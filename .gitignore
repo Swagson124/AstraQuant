@@ -1,0 +1,26 @@
+# Secrets
+.env
+
+# Virtual environment
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Generated / runtime data (per CLAUDE.md — never commit these)
+data/
+logs/
+reports/*
+!reports/.gitkeep
+
+# Editor/OS
+.vscode/
+.idea/
+Thumbs.db
+
+# Claude Code local settings (machine-specific)
+.claude/settings.local.json

@@ -1,0 +1,202 @@
+# PROJECT.md — Permanent Project Memory
+
+> **Status:** Phase 1 (Architecture & Documentation) COMPLETE — architecture approved by Mark 2026-07-17. Next: Phase 2 (Environment setup & project foundation).
+> **Last updated:** 2026-07-17
+> Both Claude Code and Claude Cowork must read this file before working, and update it after major milestones.
+
+## 1. Vision
+
+An autonomous, modular, multi-strategy quantitative trading platform. Not a script — a professional system that monitors multiple markets, runs strategies suited to market behavior, manages risk automatically, runs 24/7 on a VPS, recovers from failures, and reports daily with minimal manual involvement. It preserves the original successful bot concept (see `SPEC.md`) inside an improved professional architecture.
+
+Guiding principles: capital preservation first; nothing is assumed profitable until proven in backtests and paper trading; every component replaceable without rewriting the system.
+
+## 2. Division of labor
+
+| Who | Does |
+|---|---|
+| **Claude Code** (run inside this folder) | Architecture implementation, coding, debugging, testing, deployment, Git changes |
+| **Claude Cowork** ("Trading Bot" project) | Monitoring, reports, analysis, recurring tasks, performance review, operational assistance, planning/doc updates |
+| **Mark** | Decisions, approvals, account/keys management, go/no-go on live trading |
+
+Litmus test: changes files in `src/` or `tests/` → Claude Code. Reads outputs and decides what they mean → Cowork.
+
+## 3. Instruments & strategies
+
+All parameters are **initial targets from the original bot** (full detail in `SPEC.md`) — implemented as YAML config defaults, validated in Phases 8–9, never assumed optimal.
+
+| Symbol | Strategy | Timeframe | Initial parameters | Status |
+|---|---|---|---|---|
+| SPY | Mean reversion | 15 min | 20-MA, entry at 1.5σ, exit toward mean | Spec'd |
+| QQQ | Mean reversion | 15 min | 20-MA, entry at 1.8σ, exit toward mean | Spec'd |
+| BTC/USD | Momentum breakout | 1 hour | 20-period high/low, volume > 1.5x avg, 2x ATR trail | Spec'd |
+| GLD | Trend following | 4 hour | 50/200 EMA cross, 3x ATR trail | Spec'd |
+| USO | Trend following | 4 hour | 50/200 EMA cross, 3x ATR trail | Spec'd |
+
+Implementation-critical notes:
+
+- SPY and QQQ daily returns are ~0.9 correlated — effectively one bet; risk treats them as a combined unit.
+- Equities trade ~6.5 regular-session hours/day; a "4-hour" bar on GLD/USO means ~2 session-anchored bars per day. Definition must be identical in backtest and live.
+- USO holds oil futures and suffers roll drag (contango); trend results must be validated net of it.
+- BTC/USD trades 24/7 via Alpaca Crypto (availability varies by US state — confirm before Phase 10).
+- Intraday mean reversion is highly sensitive to spread/slippage; cost modeling is decisive.
+- BTC volume confirmation will use Alpaca-venue volume — a small slice of global BTC volume. The signal may behave differently than a bot fed aggregate exchange data; validate, don't assume equivalence.
+
+## 4. Architecture (approved 2026-07-17)
+
+Event-driven pipeline. **One code path** for backtest, paper, and live — only the data feed and execution handler are swapped:
+
+```
+DataFeed → [Bar] → Strategies → [Signal] → RiskManager → [Order] → Execution → [Fill] → Portfolio
+                                                                          ↘ logs / reports / alerts
+```
+
+Decision log:
+
+- **D1 — Single engine for backtest and live.** Eliminates backtest/live divergence, the most common cause of "worked in backtest, failed live."
+- **D2 — Strategies are plugins.** Subclass `Strategy`, implement `on_bar()`, emit Signals only. Strategies never size positions and never talk to the broker. New strategies = new file + YAML config, zero engine changes.
+- **D3 — Risk is a mandatory gate.** Only the RiskManager converts Signals to sized Orders. It can veto anything. Includes the kill switch. No bypass path exists.
+- **D4 — Broker abstraction.** All broker access through `BrokerInterface`; `AlpacaBroker` first, others (e.g. IBKR) addable later.
+- **D5 — Crash-safe state.** Local SQLite journal + reconciliation against the broker on every startup. The broker is the source of truth for positions. Automated recovery = systemd auto-restart + reconciliation.
+- **D6 — Time discipline.** UTC internally everywhere; market-calendar-aware clock (equities RTH, crypto 24/7).
+- **D7 — Built for observation.** Structured JSON logs; a `reports/` directory of machine-readable daily outputs that Claude Cowork consumes to produce morning/evening reports.
+- **D8 — Config-driven.** All parameters in YAML under `config/`; secrets only in `.env` (gitignored); nothing hardcoded.
+- **D9 — Idempotent orders.** Deterministic client order IDs so retries after network errors can never double a position.
+
+## 5. Target folder structure
+
+```
+Trading Bot/
+├── CLAUDE.md  PROJECT.md  README.md  SPEC.md
+├── .env                # secrets (never committed)
+├── config/             # settings.yaml, risk.yaml, strategies/*.yaml
+├── src/tradebot/
+│   ├── core/           # event bus, clock, models: Bar, Signal, Order, Fill, Position
+│   ├── data/           # historical + live feeds, bar aggregation, cache
+│   ├── brokers/        # BrokerInterface + alpaca/
+│   ├── strategies/     # base.py, mean_reversion.py, momentum_breakout.py, trend_following.py
+│   ├── risk/           # sizing, limits, correlation, drawdown guard, kill switch
+│   ├── execution/      # order manager, idempotency, reconciliation
+│   ├── portfolio/      # positions, equity, P&L
+│   ├── backtest/       # engine, cost models, metrics, walk-forward, optimizer
+│   ├── analytics/      # Sharpe, Sortino, profit factor, drawdown, trade stats
+│   ├── monitoring/     # health checks, heartbeat, alert triggers
+│   └── reporting/      # daily report emitters → reports/
+├── scripts/            # run_backtest.py, run_paper.py, run_live.py
+├── tests/              # pytest; risk module coverage is mandatory
+├── data/  logs/  reports/   # generated; gitignored except reports/ structure
+└── deploy/             # systemd unit, VPS setup script, healthcheck config
+```
+
+## 6. Risk policy
+
+Rows marked **(original)** come from the bot that inspired this project; unmarked values are Claude proposals. All are initial parameters to be validated in Phases 8–9; none are assumed optimal. The philosophy rows are hard rules regardless of tuning.
+
+| Rule | Value |
+|---|---|
+| Risk per trade (ATR-based sizing) | ~1% of equity max **(original)** |
+| Hard stop loss | Every position, always, placed with entry **(original)** — stops are **never removed** |
+| Risk after losses | **Never increased** — no averaging down, no revenge sizing **(original)** |
+| Risk after wins | Never scales up on winning streaks **(original)** |
+| Trailing stops | Per strategy spec (ATR-based, see SPEC.md) **(original)** |
+| Risk-on correlation rule | SPY and QQQ both long → **no additional risk-on exposure** (e.g., no new BTC longs) **(original)** |
+| Max drawdown circuit breaker | ~10% from high-water mark → full shutdown; manual review required to restart **(original)** |
+| Per-position notional | ≤ 25% of equity |
+| Gross exposure | ≤ 100% of equity (no leverage) |
+| SPY + QQQ combined open risk | ≤ 1.5% |
+| Daily loss limit | −3% → flatten everything, halt until next session |
+| Kill switch | Manual flag file/command stops all trading immediately |
+
+Open design question for Phase 7: precisely define the "risk-on" instrument set (does it include GLD? USO?) so the correlation rule is testable, not vibes.
+
+## 7. Testing gates (no skipping)
+
+- **Gate A — validation → paper (end of Phase 9):** walk-forward, out-of-sample results positive net of pessimistic costs (spread + slippage + commission); ≥100 trades in sample; profit factor ≥ 1.2 OOS (proposed); drawdown within policy. Strategies that fail get parked, not pushed through.
+- **Gate B — paper → live (evaluated in Phase 13):** ≥30 days paper trading; realized slippage within modeled bounds; zero unhandled crashes in final 14 days; daily reports generating reliably; Mark's explicit documented go decision.
+
+## 8. Roadmap (13 phases)
+
+| Phase | Deliverable | Owner | Done when |
+|---|---|---|---|
+| ✅ 1. Architecture & documentation | Plan, docs, approved architecture | Cowork + Mark | Done 2026-07-17 |
+| → 2. Environment setup & project foundation | Tools installed, git repo, package skeleton, config system, logging | Mark + Claude Code | Installs verified; skeleton imports; pytest green; first commits |
+| 3. Market data system | Historical + live bars, aggregation, cache, calendar clock | Claude Code | Correct bars for all 5 symbols incl. session-anchored 4h |
+| 4. Broker abstraction, Alpaca integration & execution engine | BrokerInterface + AlpacaBroker (paper); order manager with idempotent client IDs; startup reconciliation | Claude Code | Paper smoke test: place/cancel a test order end-to-end; restart reconciles state correctly |
+| 5. Strategy framework | Strategy base, registry, signal model | Claude Code | Dummy strategy emits signals on historical data |
+| 6. Implement initial strategies | The 5 SPEC.md strategies as plugins | Claude Code | All emit sensible signals with original target params in YAML |
+| 7. Risk management system | Sizing, limits, risk-on rule, circuit breaker, kill switch | Claude Code | All rules enforced + fully unit tested |
+| 8. Backtesting framework | Engine, cost models, full metrics suite | Claude Code | End-to-end backtest runs for all strategies |
+| 9. Optimization & validation | Walk-forward, parameter validation | Claude Code + Cowork | **Gate A verdict per strategy, documented here** |
+| 10. Paper trading | Continuous paper operation | Claude Code + Cowork | Runs daily unattended; slippage tracked vs model |
+| 11. Monitoring & Cowork integration | Health checks, report emitters, alerts | Claude Code + Cowork | Morning/evening briefings flow from reports/*.json |
+| 12. VPS deployment | Ubuntu VPS, systemd, auto-restart, healthchecks | Claude Code | Survives reboot + network cut unattended |
+| 13. Live trading preparation | Checklist, PDT/data/funding decisions | Mark + Cowork | **Gate B evaluated; documented go/no-go** |
+
+## 9. Claude Workflow Strategy
+
+### 9.1 Model selection
+
+Switch models in Claude Code with `/model`. Names below are current as of July 2026 — pick by tier if names change.
+
+| Tier | Model | Use for |
+|---|---|---|
+| Highest reasoning | Claude Opus 4.8 | Architecture decisions, strategy design, major debugging, security reviews, code reviews (especially `risk/` and `execution/`), system redesigns |
+| Standard coding | Claude Sonnet 5 | The default: implementation, writing modules, refactoring, tests, documentation, bug fixes |
+| Lightweight | Claude Haiku 4.5 | Simple edits, formatting, summaries, documentation cleanup, repetitive mechanical changes |
+
+Rule of thumb: start on Sonnet. Escalate to Opus when the question is "decide or verify something important." Drop to Haiku when the task is mechanical. Opus on easy tasks wastes tokens; Haiku on risk-code review risks capital.
+
+### 9.2 Session management
+
+- **New Claude Code conversation:** each new phase; each independent feature or bug; after a milestone commit; whenever the loaded context no longer helps the next task.
+- **Continue the existing one:** mid-task, while the files read and decisions made are still the working set.
+- **Signs context is too large:** Claude re-reads files it already read, forgets earlier decisions, contradicts itself, answers get slower or vaguer, compaction messages appear.
+- **Why these docs cut token usage:** CLAUDE.md auto-loads every session (kept lean on purpose); PROJECT.md and SPEC.md are read on demand. A fresh session recovers full project state from three files instead of replaying a long chat history.
+- **Summarize and restart:** before abandoning a long session, have it append conclusions/decisions to the Log below, commit, then start fresh.
+
+### 9.3 Claude Code vs Claude Cowork
+
+- **Claude Code:** architecture, coding, debugging, testing, deployment, Git changes.
+- **Claude Cowork:** monitoring, reports, analysis, recurring/scheduled tasks, performance review, operational assistance, planning and doc refinement.
+- Litmus test in §2. When in doubt: building → Code; operating/deciding → Cowork.
+
+### 9.4 Prompt engineering guidelines
+
+- State the goal, constraints, and acceptance criteria; name exact files/paths.
+- One feature per request. Break large tasks: ask for a plan first, approve it, then implement step by step.
+- Always request planning before implementation when a change touches more than two modules or anything in `risk/` or `execution/`.
+- Request code review (fresh session, Opus) before merging `risk/` or `execution/` changes.
+- Request tests in the same prompt as the implementation, never "later."
+- Debugging: paste the exact error output verbatim; state expected vs observed behavior.
+
+### 9.5 Git workflow
+
+- Commit at every green-test state; small commits.
+- Conventional prefixes: `feat:` `fix:` `test:` `docs:` `refactor:` `chore:`.
+- Checkpoint tag at each phase completion: e.g. `git tag phase-2-complete`.
+- `main` stays stable and runnable. Short-lived branches for experimental or multi-session work (e.g. `strategy/btc-breakout-v2`); merge only with green tests.
+- Review before merge is mandatory for `risk/` and `execution/`.
+- Never commit `.env`, `data/`, `logs/`.
+- Docs edited in Cowork are uncommitted changes on disk — Claude Code commits them (`docs:` prefix) at the start of its next session.
+
+### 9.6 Coaching triggers (both Claudes enforce)
+
+Tell Mark when: a different model tier fits the task; a session should restart (token waste); documentation is stale after a milestone; work sits uncommitted at a green-test state; a task should be split; a request belongs on the other Claude surface.
+
+## 10. Open questions
+
+- Live account size (affects position granularity and PDT rule — <$25k restricts equity day trades; 15-min mean reversion will day-trade).
+- Alert channel preference: email / Telegram / other?
+- Alpaca data tier: free (IEX) to start — upgrade to SIP before live?
+- VPS provider preference (Phase 12).
+- Alpaca Crypto availability in Mark's state.
+- Precise definition of the "risk-on" instrument set for the correlation rule (Phase 7).
+- Mean-reversion exit rule precision: exit at touch of mean, partial reversion, or opposite band? And the hard-stop distance for SPY/QQQ (SPEC defines trails for BTC/GLD/USO but no stop distance for mean reversion). Claude Code proposes definitions in Phase 6; Mark approves; Phases 8–9 validate.
+- Shorting policy per strategy: do mean reversion and EMA-cross trade both directions? Alpaca crypto is long-only; ETF shorts require a margin account. Decide before Phase 6 — this materially changes backtest results.
+- "Trend confirmation" for GLD/USO needs a testable definition (e.g., price above both EMAs, or an ADX floor).
+- ~~Repo location~~ — RESOLVED 2026-07-17: project moved to `C:\Projects\TradingBot`, outside OneDrive. Old Desktop folder retired.
+
+## 11. Log
+
+- **2026-07-17** — Project kicked off in Cowork. Architecture, roadmap, risk policy drafted; docs created.
+- **2026-07-17** — Mark approved the architecture. SPEC.md updated with original bot parameters (1.5σ/1.8σ thresholds, 1.5x volume, 2x/3x ATR trails, risk-on rule, ~10% circuit breaker) marked as to-be-validated. Roadmap restructured to 13 phases. Claude Workflow Strategy added. Phase 1 complete; Phase 2 next.
+- **2026-07-17** — Pre-Phase-2 review checkpoint (Cowork). Fixed: execution engine had no roadmap home after the 13-phase restructure — now explicitly in Phase 4. Logged: mean-reversion exit/stop ambiguity, shorting policy, trend-confirmation definition, BTC venue-volume caveat, OneDrive/git contention risk. Confirmed unchanged: architecture D1–D9, strategy specs, risk policy, gates, Code/Cowork split, model strategy, Phase 2 plan.
