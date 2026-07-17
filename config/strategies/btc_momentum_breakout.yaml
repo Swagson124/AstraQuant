@@ -1,0 +1,10 @@
+# Source: PROJECT.md §3. Initial target, not yet validated (Gate A pending).
+name: btc_momentum_breakout
+symbol: BTC/USD
+strategy_type: momentum_breakout
+timeframe: 1hour
+enabled: false
+parameters:
+  breakout_period: 20 # 20-period high/low
+  volume_multiple: 1.5 # volume confirmation > 1.5x average
+  atr_trail_multiple: 2.0

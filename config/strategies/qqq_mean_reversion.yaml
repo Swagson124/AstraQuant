@@ -1,0 +1,10 @@
+# Source: PROJECT.md §3. Initial target, not yet validated (Gate A pending).
+name: qqq_mean_reversion
+symbol: QQQ
+strategy_type: mean_reversion
+timeframe: 15min
+enabled: false
+parameters:
+  moving_average_period: 20
+  entry_threshold_sigma: 1.8
+  exit_target: mean # exact exit rule (touch/partial/opposite band) — open question, PROJECT.md §10

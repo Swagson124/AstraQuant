@@ -1,0 +1,17 @@
+# Risk policy. Source: PROJECT.md §6.
+# "(original)" = carried over from the source bot; unmarked = Claude proposal.
+# All values are initial parameters validated in Phases 8-9, never assumed optimal.
+# The philosophy flags (never_increase_risk_after_loss, never_scale_up_after_wins,
+# hard_stop_required) are non-negotiable regardless of tuning — see CLAUDE.md rule #10.
+
+risk_per_trade_pct: 1.0 # (original) ATR-based sizing, max % of equity per trade
+hard_stop_required: true # (original) every position, always, placed with entry; never removed
+never_increase_risk_after_loss: true # (original) no averaging down, no revenge sizing
+never_scale_up_after_wins: true # (original)
+per_position_max_pct: 25.0 # max notional per position, % of equity
+gross_exposure_max_pct: 100.0 # max gross exposure, % of equity (no leverage)
+spy_qqq_combined_open_risk_max_pct: 1.5 # combined open risk cap for the SPY/QQQ pair
+daily_loss_limit_pct: 3.0 # flatten everything and halt until next session
+max_drawdown_circuit_breaker_pct: 10.0 # (original) from high-water mark; manual review required to restart
+risk_on_correlation_rule: true # (original) SPY+QQQ both long -> no additional risk-on exposure (e.g. no new BTC longs)
+kill_switch_enabled: true # (original) manual flag file/command stops all trading immediately

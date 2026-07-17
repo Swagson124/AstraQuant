@@ -1,0 +1,11 @@
+# Source: PROJECT.md §3. Initial target, not yet validated (Gate A pending).
+# 4h bars are session-anchored (equities RTH) — identical definition in backtest and live (CLAUDE.md rule #6).
+name: gld_trend_following
+symbol: GLD
+strategy_type: trend_following
+timeframe: 4hour
+enabled: false
+parameters:
+  fast_ema_period: 50
+  slow_ema_period: 200
+  atr_trail_multiple: 3.0

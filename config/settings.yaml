@@ -1,0 +1,21 @@
+# Global, non-strategy, non-risk settings.
+# Secrets (API keys) never go here — see .env.example.
+
+environment: paper # paper | live — live requires explicit change + Mark's confirmation (CLAUDE.md rule #8)
+
+timezone: UTC # all internal timestamps are UTC (CLAUDE.md rule #6)
+
+symbols:
+  - SPY
+  - QQQ
+  - BTC/USD
+  - GLD
+  - USO
+
+data:
+  provider: alpaca
+  feed_tier: iex # iex (free) | sip — upgrade before live (see PROJECT.md open questions)
+
+logging:
+  level: INFO
+  format: json
