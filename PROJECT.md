@@ -1,6 +1,6 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** Phase 1 (Architecture & Documentation) COMPLETE — architecture approved by Mark 2026-07-17. Next: Phase 2 (Environment setup & project foundation).
+> **Status:** Phase 2 (Environment setup & project foundation) COMPLETE — 2026-07-17. Next: Phase 3 (Market data system), pending Mark's confirmation to start.
 > **Last updated:** 2026-07-17
 > Both Claude Code and Claude Cowork must read this file before working, and update it after major milestones.
 
@@ -118,7 +118,7 @@ Open design question for Phase 7: precisely define the "risk-on" instrument set 
 | Phase | Deliverable | Owner | Done when |
 |---|---|---|---|
 | ✅ 1. Architecture & documentation | Plan, docs, approved architecture | Cowork + Mark | Done 2026-07-17 |
-| → 2. Environment setup & project foundation | Tools installed, git repo, package skeleton, config system, logging | Mark + Claude Code | Installs verified; skeleton imports; pytest green; first commits |
+| ✅ 2. Environment setup & project foundation | Tools installed, git repo, package skeleton, config system, logging | Mark + Claude Code | Done 2026-07-17 — installs verified; skeleton imports; pytest green (12/12); ruff/black clean; 3 commits |
 | 3. Market data system | Historical + live bars, aggregation, cache, calendar clock | Claude Code | Correct bars for all 5 symbols incl. session-anchored 4h |
 | 4. Broker abstraction, Alpaca integration & execution engine | BrokerInterface + AlpacaBroker (paper); order manager with idempotent client IDs; startup reconciliation | Claude Code | Paper smoke test: place/cancel a test order end-to-end; restart reconciles state correctly |
 | 5. Strategy framework | Strategy base, registry, signal model | Claude Code | Dummy strategy emits signals on historical data |
@@ -200,3 +200,4 @@ Tell Mark when: a different model tier fits the task; a session should restart (
 - **2026-07-17** — Project kicked off in Cowork. Architecture, roadmap, risk policy drafted; docs created.
 - **2026-07-17** — Mark approved the architecture. SPEC.md updated with original bot parameters (1.5σ/1.8σ thresholds, 1.5x volume, 2x/3x ATR trails, risk-on rule, ~10% circuit breaker) marked as to-be-validated. Roadmap restructured to 13 phases. Claude Workflow Strategy added. Phase 1 complete; Phase 2 next.
 - **2026-07-17** — Pre-Phase-2 review checkpoint (Cowork). Fixed: execution engine had no roadmap home after the 13-phase restructure — now explicitly in Phase 4. Logged: mean-reversion exit/stop ambiguity, shorting policy, trend-confirmation definition, BTC venue-volume caveat, OneDrive/git contention risk. Confirmed unchanged: architecture D1–D9, strategy specs, risk policy, gates, Code/Cowork split, model strategy, Phase 2 plan.
+- **2026-07-17** — Phase 2 complete (Claude Code). Git repo initialized (global identity configured for Mark), package skeleton built (`src/tradebot/` with all 11 subpackages + `brokers/alpaca`, `scripts/`, `tests/`, `pyproject.toml`, `requirements*.txt`), validated configuration system (`config/settings.yaml`, `config/risk.yaml`, 5 `config/strategies/*.yaml` files, `.env.example`, pydantic-validated loader in `src/tradebot/core/config.py`), and centralized structured JSON logging (`src/tradebot/core/logging_config.py` — console + rotating file handlers, both JSON, configurable via `settings.yaml`, extra-field passthrough for future monitoring/reporting). 12/12 tests green, ruff/black clean, 3 commits (`docs:`, `feat: add Phase 2 package skeleton`, `feat: add validated configuration system`; logging commit pending). No trading logic, broker integration, or strategy logic implemented — none of that starts until Phase 3+.

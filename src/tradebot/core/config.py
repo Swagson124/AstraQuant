@@ -28,6 +28,8 @@ class LoggingConfig(BaseModel):
 
     level: str = "INFO"
     format: Literal["json"] = "json"
+    directory: str = "logs"
+    filename: str = "tradebot.log"
 
 
 class Settings(BaseModel):

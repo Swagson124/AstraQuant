@@ -19,3 +19,5 @@ data:
 logging:
   level: INFO
   format: json
+  directory: logs
+  filename: tradebot.log
