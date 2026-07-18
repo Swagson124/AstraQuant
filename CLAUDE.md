@@ -27,6 +27,7 @@ Claude Code builds: code, tests, architecture, deployment. Operations, monitorin
 - pytest for everything; `risk/` and `execution/` require tests before merge.
 - ruff + black; structured JSON logging (std logging + formatter); no bare `except`; docstrings on public interfaces.
 - Small commits at every green-test state, meaningful messages. Never commit `.env`, `data/`, or `logs/`.
+- Push to GitHub automatically after every meaningful, green commit (PROJECT.md §9.5) — never push a broken or dirty-lint state.
 
 ## Working with Mark
 

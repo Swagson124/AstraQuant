@@ -177,6 +177,7 @@ Rule of thumb: start on Sonnet. Escalate to Opus when the question is "decide or
 - Review before merge is mandatory for `risk/` and `execution/`.
 - Never commit `.env`, `data/`, `logs/`.
 - Docs edited in Cowork are uncommitted changes on disk — Claude Code commits them (`docs:` prefix) at the start of its next session.
+- **Continuous GitHub sync (standing policy, confirmed 2026-07-18):** after any meaningful change, push to `origin/master` automatically — Mark should not need to ask. Before every push: `git status`, review changed files, confirm no `.env`/API keys/credentials/tokens/journal DBs/logs/caches/`.venv` are staged, run the full test suite + ruff + black. Never push a broken or dirty-lint state — fix first, push only once green. This does not override stopping at planned phase/step review checkpoints or skipping architecture review before sensitive (`risk/`, `execution/`) milestones — sync happens at each approved checkpoint, not in place of it. After every push, report: commit hash, message, files changed, test status, confirmation `origin/master` matches local.
 
 ### 9.6 Coaching triggers (both Claudes enforce)
 
