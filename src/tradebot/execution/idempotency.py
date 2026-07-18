@@ -7,11 +7,17 @@ counter. That means the exact same ID can always be re-derived after a
 crash, purely from those four inputs, with no dependency on any journal
 entry having survived. Re-submitting an order with this ID after a
 crash-and-restart is then safe by construction: the broker's own
-duplicate-client-order-id rejection (verified for Alpaca: a duplicate ID
-cannot be used for another active order — PROJECT.md §11) is what actually
-prevents a double fill (CLAUDE.md rule #9). This module's only job is
-making sure "the same decision" always produces "the same ID," and "a
-different decision" always produces a different one.
+duplicate-client-order-id rejection is what actually prevents a double
+fill (CLAUDE.md rule #9). Live-verified for Alpaca 2026-07-18 (PROJECT.md
+§11, Phase 4 review step 2) to be a *permanent* rejection — attempting to
+reuse a client_order_id is rejected ("client_order_id must be unique")
+even once the original order is fully terminal (canceled), not merely
+while it's active as originally assumed. This module's only job is making
+sure "the same decision" always produces "the same ID," and "a different
+decision" always produces a different one; execution/order_manager.py's
+crash-window recovery (journaling PENDING_SUBMIT before submission) is
+what makes a retry actually safe to attempt in the first place, rather
+than relying on this rejection as the primary safeguard.
 
 strategy_id is part of the hash input specifically so two different
 strategies independently deciding to trade the same symbol, same side, on

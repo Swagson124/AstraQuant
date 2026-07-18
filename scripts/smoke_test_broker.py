@@ -96,7 +96,7 @@ def main() -> None:
 
     from tradebot.brokers.alpaca.broker import AlpacaBroker
     from tradebot.core.logging_config import configure_logging, get_logger
-    from tradebot.core.models import OrderSide, OrderStatus, OrderType, TimeInForce
+    from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
     from tradebot.execution.idempotency import generate_client_order_id
     from tradebot.execution.journal import OrderJournal
     from tradebot.execution.order_manager import OrderManager, OrderRequest
@@ -223,6 +223,82 @@ def main() -> None:
     if cancelled_in_journal.status != cancelled_at_broker.status:
         _fail("Journal status does not match broker status after sync_order_status().")
         return
+
+    # --- Step 7 (Phase 4 review, 2026-07-18): deliberate client_order_id
+    # reuse check. execution/idempotency.py's docstring previously assumed
+    # "a duplicate ID cannot be used for another active order" (inferred
+    # from Alpaca's docs, never tested against a *terminal* one
+    # specifically) — this closes that gap empirically. Result recorded
+    # below and in PROJECT.md §11.
+    #
+    # Deliberately bypasses OrderManager: OrderManager's crash-recovery
+    # logic would short-circuit on the already-journaled CANCELED row and
+    # never touch the broker at all, which would test our own idempotency
+    # cache, not Alpaca's actual server-side behavior. This is the one
+    # place in this script two submission attempts are intentional — Mark
+    # explicitly authorized it for this specific check (2026-07-18). If
+    # Alpaca accepts it, the resulting second order is identified and
+    # canceled by its own broker-assigned order id (never by
+    # client_order_id — see comment below) so the script still ends with
+    # zero open orders regardless of the outcome. This reuse attempt is
+    # deliberately NOT journaled: it is a one-off SDK-behavior probe, not
+    # a real trading decision, and journaling it would pollute the audit
+    # trail with a synthetic artifact.
+    print("\n--- Deliberate check: reusing a terminal (canceled) client_order_id ---")
+    reuse_order = Order(
+        client_order_id=submitted.client_order_id,
+        symbol=SMOKE_TEST_SYMBOL,
+        side=OrderSide.BUY,
+        quantity=SMOKE_TEST_QUANTITY,
+        order_type=OrderType.LIMIT,
+        time_in_force=TimeInForce.DAY,
+        limit_price=SMOKE_TEST_LIMIT_PRICE,
+    )
+    try:
+        reused = broker.submit_order(reuse_order)
+    except Exception as exc:  # noqa: BLE001 - recording whatever Alpaca raises is the point
+        reuse_result = f"REJECTED — {type(exc).__name__}: {exc}"
+        print(f"Alpaca REJECTED client_order_id reuse: {type(exc).__name__}: {exc}")
+    else:
+        reuse_result = f"ACCEPTED — new broker_order_id={reused.broker_order_id}"
+        print(
+            f"Alpaca ACCEPTED client_order_id reuse — new broker_order_id={reused.broker_order_id}"
+        )
+        print("Canceling the newly accepted duplicate-ID order immediately...")
+        # Cancel by the broker-assigned order id returned just now, NOT via
+        # broker.cancel_order(client_order_id) — that resolves through
+        # get_order_by_client_id, which is ambiguous the moment two orders
+        # share one client_order_id (undefined which one it would return).
+        # broker._client is AlpacaBroker's own SDK handle; reached into
+        # directly here only because this exact ambiguity makes the public
+        # BrokerInterface method unsafe for this one cleanup call.
+        broker._client.cancel_order_by_id(reused.broker_order_id)
+        for _ in range(_CANCEL_POLL_ATTEMPTS):
+            still_open = any(
+                o.broker_order_id == reused.broker_order_id for o in broker.list_open_orders()
+            )
+            if not still_open:
+                break
+            time.sleep(_CANCEL_POLL_INTERVAL_S)
+        print(f"Duplicate-ID order {reused.broker_order_id} canceled.")
+
+    print(f"EMPIRICAL RESULT (record in PROJECT.md §11): client_order_id reuse -> {reuse_result}")
+
+    # --- Settle: empirically observed 2026-07-18 (see PROJECT.md §11) that
+    # a get_order() read taken immediately after a REJECTED duplicate
+    # client_order_id submission can transiently report the *original*
+    # order's prior (pre-cancel) status before resolving to its correct
+    # terminal state moments later — a real Alpaca read-after-write
+    # consistency characteristic, not a bug in this system. Poll until the
+    # broker's own status is terminal and re-sync the journal before
+    # reconciliation runs, so a transient stale read isn't misread as a
+    # genuine discrepancy.
+    for _ in range(_CANCEL_POLL_ATTEMPTS):
+        settled = broker.get_order(submitted.client_order_id)
+        if settled is not None and settled.status.is_terminal:
+            break
+        time.sleep(_CANCEL_POLL_INTERVAL_S)
+    order_manager.sync_order_status(submitted.client_order_id)
 
     # --- Step 6c: reconciliation finds no discrepancy involving our order ---
     print("\n--- Running reconciliation ---")

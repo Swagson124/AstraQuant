@@ -24,7 +24,12 @@ from alpaca.trading.requests import (
     StopOrderRequest,
 )
 
-from tradebot.brokers.alpaca.broker import AlpacaBroker, UnknownOrderStatusError, _map_order_status
+from tradebot.brokers.alpaca.broker import (
+    AlpacaBroker,
+    UnknownOrderStatusError,
+    _map_order_status,
+    _normalize_alpaca_symbol,
+)
 from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
 
 
@@ -275,6 +280,82 @@ def test_get_positions_short_position_negative_quantity():
 
     positions = broker.get_positions()
     assert positions[0].quantity == -10.0
+
+
+# --- get_positions: crypto symbol normalization (Phase 4 review, 2026-07-18) ---
+#
+# Confirmed against Alpaca's own support documentation: the positions list
+# reports crypto holdings without the trading-pair slash ("BTCUSD"), while
+# orders use the slash form ("BTC/USD") — the two must be reconciled here,
+# inside brokers/alpaca/, so nothing outside this module ever sees Alpaca's
+# broker-specific symbol shape (D4).
+
+
+def test_get_positions_normalizes_crypto_symbol_to_slash_form():
+    client = _FakeTradingClient()
+    client.positions = [
+        _FakePosition(symbol="BTCUSD", qty="0.5", side=PositionSide.LONG, avg_entry_price="60000.0")
+    ]
+    broker = AlpacaBroker(trading_client=client)
+
+    positions = broker.get_positions()
+    assert positions[0].symbol == "BTC/USD"
+    assert positions[0].quantity == 0.5
+
+
+def test_get_positions_leaves_equity_symbols_unchanged():
+    client = _FakeTradingClient()
+    client.positions = [
+        _FakePosition(symbol="SPY", qty="10", side=PositionSide.LONG, avg_entry_price="450.0"),
+        _FakePosition(symbol="GLD", qty="5", side=PositionSide.LONG, avg_entry_price="200.0"),
+    ]
+    broker = AlpacaBroker(trading_client=client)
+
+    symbols = {p.symbol for p in broker.get_positions()}
+    assert symbols == {"SPY", "GLD"}
+
+
+def test_get_positions_normalizes_crypto_symbol_for_short_position_too():
+    client = _FakeTradingClient()
+    client.positions = [
+        _FakePosition(
+            symbol="BTCUSD", qty="0.1", side=PositionSide.SHORT, avg_entry_price="60000.0"
+        )
+    ]
+    broker = AlpacaBroker(trading_client=client)
+
+    positions = broker.get_positions()
+    assert positions[0].symbol == "BTC/USD"
+    assert positions[0].quantity == -0.1
+
+
+# --- _normalize_alpaca_symbol unit tests ---
+
+
+def test_normalize_alpaca_symbol_inserts_slash_before_usd_suffix():
+    assert _normalize_alpaca_symbol("BTCUSD") == "BTC/USD"
+
+
+def test_normalize_alpaca_symbol_is_a_noop_when_slash_already_present():
+    assert _normalize_alpaca_symbol("BTC/USD") == "BTC/USD"
+
+
+def test_normalize_alpaca_symbol_is_a_noop_for_equity_symbols():
+    for symbol in ("SPY", "QQQ", "GLD", "USO"):
+        assert _normalize_alpaca_symbol(symbol) == symbol
+
+
+def test_normalize_alpaca_symbol_generalizes_to_other_usd_quoted_pairs():
+    """Not hardcoded to "BTCUSD" specifically — any USD-quoted no-slash
+    pair is corrected the same way, matching Alpaca's only supported
+    crypto quote currency, so a future symbol needs no change here."""
+    assert _normalize_alpaca_symbol("ETHUSD") == "ETH/USD"
+
+
+def test_normalize_alpaca_symbol_is_a_noop_for_bare_usd():
+    """ "USD" itself has nothing to split a base asset from — must not be
+    mangled into "/USD" or similar."""
+    assert _normalize_alpaca_symbol("USD") == "USD"
 
 
 # --- get_capabilities ---

@@ -103,6 +103,27 @@ def _to_float_or_none(value) -> float | None:
     return float(value) if value is not None else None
 
 
+def _normalize_alpaca_symbol(raw_symbol: str) -> str:
+    """Alpaca's positions endpoint reports crypto holdings without the
+    trading-pair slash (e.g. "BTCUSD"), while orders and every other part
+    of this system use the slash form ("BTC/USD") — confirmed against
+    Alpaca's own support documentation 2026-07-18 (PROJECT.md §11):
+    "The Position list shows BTCUSD instead of BTC/USD ... you submit an
+    order to buy BTC/USD". Symbol-format normalization for this mismatch
+    belongs here and only here (D4) — nothing outside brokers/alpaca/ may
+    ever see a broker-specific symbol shape.
+
+    A no-op for every equity symbol this project trades (SPY, QQQ, GLD,
+    USO) — none end in "USD". Written to correct any USD-quoted no-slash
+    crypto pair generically (matching Alpaca's only currently supported
+    crypto quote currency), not by hardcoding "BTCUSD" specifically, so
+    a future USD-quoted crypto symbol needs no change here.
+    """
+    if "/" not in raw_symbol and raw_symbol.endswith("USD") and len(raw_symbol) > len("USD"):
+        return f"{raw_symbol[: -len('USD')]}/USD"
+    return raw_symbol
+
+
 class AlpacaBroker(BrokerInterface):
     """BrokerInterface implementation over alpaca-py's TradingClient."""
 
@@ -211,7 +232,11 @@ class AlpacaBroker(BrokerInterface):
             if p.side == PositionSide.SHORT:
                 qty = -qty
             result.append(
-                Position(symbol=p.symbol, quantity=qty, avg_entry_price=float(p.avg_entry_price))
+                Position(
+                    symbol=_normalize_alpaca_symbol(p.symbol),
+                    quantity=qty,
+                    avg_entry_price=float(p.avg_entry_price),
+                )
             )
         return result
 

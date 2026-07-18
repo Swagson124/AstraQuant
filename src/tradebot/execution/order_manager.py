@@ -10,24 +10,42 @@ know about each other:
   submitted — this module depends only on that abstraction, never a
   concrete broker (D4; enforced by tests/test_architecture_boundaries.py).
 
-Duplicate-submission safety (CLAUDE.md rule #9) has two layers, matching
-execution/idempotency.py's documented design:
-1. Fast path: if the journal already has a row for this decision's
-   client_order_id, the decision has already been submitted by this or a
-   prior process run — that row is returned as-is, no broker call made.
-2. Backstop: if the journal has no row (e.g. the process crashed after a
-   successful broker submission but before the journal write landed),
-   submission is attempted again with the SAME deterministic ID. Nothing
-   here inspects broker-specific error types to guess whether a prior
-   attempt secretly succeeded — that would require importing a concrete
-   broker's exception hierarchy, breaking broker-agnosticism. The broker's
-   own duplicate-client-order-id rejection is the actual safety net for
-   that race, exactly as execution/idempotency.py documents; resolving it
-   locally is what startup reconciliation (a later step) is for.
+Duplicate-submission / duplicate-position safety (CLAUDE.md rule #9):
+the journal always records a PENDING_SUBMIT intent row for a decision's
+deterministic client_order_id BEFORE any broker call is made (closes the
+crash window identified in the Phase 4 review — 2026-07-18: previously
+nothing was journaled until *after* a successful broker response, so a
+crash between "broker accepted the order" and "journal write landed"
+left no local record at all, and a naive retry would have submitted a
+second, undetected order). Every call to submit_order() then falls into
+one of three cases:
+1. No journal row exists: build the order, journal it as PENDING_SUBMIT,
+   then submit. Ordinary first attempt.
+2. A journal row exists and is already broker-confirmed (any status other
+   than PENDING_SUBMIT): the decision has already been submitted — return
+   that row as-is, no broker call made.
+3. A journal row exists and is still PENDING_SUBMIT: its fate is unknown
+   — the earlier attempt may have crashed before ever calling the broker,
+   or after the broker accepted it but before the confirmation was
+   journaled. Ask the broker (get_order); never guess:
+   - Broker has it -> that's authoritative (CLAUDE.md rule #5). Adopt its
+     state into the journal and return it. No second submission is ever
+     made — this is what actually prevents a duplicate position.
+   - Broker has no record -> the earlier attempt never reached it. Fall
+     through to case 1 and submit for real, with the same deterministic
+     ID (the ID's determinism, not this recovery check, is what makes a
+     genuine double-attempt safe if it ever raced with the broker itself
+     — see execution/idempotency.py).
 
-Startup reconciliation against broker-reported positions/orders, and any
-"was this actually a duplicate" recovery logic, are explicitly out of
-scope for this step.
+This recovery fires naturally on the same submit_order() call path
+whenever the same logical decision recurs — including after a process
+restart, since the deterministic ID is re-derived identically — so no
+separate "run this once at startup" method is needed. It is deliberately
+distinct from Reconciler (execution/reconciliation.py): reconciliation is
+read-only and never resubmits anything, by design; this recovery is the
+one place a *retry of the same decision* is allowed to actually reach the
+broker again, and only after confirming the broker doesn't already have
+it.
 """
 
 from __future__ import annotations
@@ -38,7 +56,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from tradebot.brokers.base import BrokerInterface
 from tradebot.core.logging_config import get_logger
-from tradebot.core.models import Order, OrderSide, OrderType, TimeInForce
+from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
 from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.journal import OrderJournal
 
@@ -92,11 +110,12 @@ class OrderManager:
         self._journal = journal
 
     def submit_order(self, request: OrderRequest) -> Order:
-        """Submit `request`, or return the already-journaled Order if this
-        exact decision was submitted before. Raises whatever the broker
-        raises on failure; nothing is journaled when submission fails, so
-        a subsequent retry re-attempts submission with the same
-        deterministic client_order_id."""
+        """Submit `request`, recover a prior crashed attempt, or return the
+        already-journaled Order if this exact decision already reached the
+        broker — see the module docstring for the three cases. Raises
+        whatever the broker raises on failure; the PENDING_SUBMIT intent
+        row is already journaled by then, so a subsequent retry with the
+        same decision safely recovers or re-attempts."""
         canonical_identity = build_canonical_identity(
             request.strategy_id, request.symbol, request.side, request.decision_time
         )
@@ -106,11 +125,20 @@ class OrderManager:
 
         existing = self._journal.get_order(client_order_id)
         if existing is not None:
-            logger.info(
-                "Duplicate submission prevented — order already journaled",
-                extra={"client_order_id": client_order_id, "status": existing.status.value},
+            if existing.status != OrderStatus.PENDING_SUBMIT:
+                logger.info(
+                    "Duplicate submission prevented — order already journaled",
+                    extra={"client_order_id": client_order_id, "status": existing.status.value},
+                )
+                return existing
+
+            recovered = self._recover_pending_submission(
+                client_order_id, canonical_identity, request.strategy_id
             )
-            return existing
+            if recovered is not None:
+                return recovered
+            # Broker confirmed it has no record of this ID — the earlier
+            # attempt never reached it. Fall through and submit for real.
 
         order = Order(
             client_order_id=client_order_id,
@@ -122,6 +150,12 @@ class OrderManager:
             limit_price=request.limit_price,
             stop_price=request.stop_price,
         )
+        # Journal the PENDING_SUBMIT intent BEFORE any broker interaction —
+        # the crash-window fix. Whatever happens next (crash before the
+        # broker call, crash after, or a clean success), this row already
+        # durably records which decision this ID represents, which is
+        # exactly what the recovery branch above needs to resolve safely.
+        self._journal.record_order(order, canonical_identity, request.strategy_id)
 
         logger.info(
             "Submitting order",
@@ -138,8 +172,9 @@ class OrderManager:
             confirmed = self._broker.submit_order(order)
         except Exception:
             logger.error(
-                "Order submission failed — not journaled; a retry with the same "
-                "decision will re-attempt submission with the same client_order_id",
+                "Order submission failed after its PENDING_SUBMIT intent was "
+                "already journaled — the row is preserved so a retry with the "
+                "same decision can recover or safely re-attempt",
                 extra={"client_order_id": client_order_id},
                 exc_info=True,
             )
@@ -155,6 +190,36 @@ class OrderManager:
             },
         )
         return confirmed
+
+    def _recover_pending_submission(
+        self, client_order_id: str, canonical_identity: str, strategy_id: str
+    ) -> Order | None:
+        """Resolve a PENDING_SUBMIT row of unknown fate by asking the
+        broker — never guessing. Returns the recovered Order if the broker
+        already has it (adopted into the journal as the authoritative
+        state, CLAUDE.md rule #5), or None if the broker has no record at
+        all, meaning it is safe for the caller to submit for real."""
+        broker_order = self._broker.get_order(client_order_id)
+        if broker_order is None:
+            logger.warning(
+                "PENDING_SUBMIT order has no record at the broker — a prior "
+                "attempt never reached it; safe to (re)submit",
+                extra={"client_order_id": client_order_id},
+            )
+            return None
+
+        logger.warning(
+            "Recovered a PENDING_SUBMIT order from a prior crash — the broker "
+            "already has it; adopting its state into the journal, no second "
+            "submission will be made",
+            extra={
+                "client_order_id": client_order_id,
+                "broker_order_id": broker_order.broker_order_id,
+                "recovered_status": broker_order.status.value,
+            },
+        )
+        self._journal.record_order(broker_order, canonical_identity, strategy_id)
+        return broker_order
 
     def sync_order_status(self, client_order_id: str) -> Order:
         """Refresh the journal's record of `client_order_id` from the

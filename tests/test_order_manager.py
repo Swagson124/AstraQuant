@@ -20,7 +20,7 @@ from tradebot.core.models import (
     Position,
     TimeInForce,
 )
-from tradebot.execution.idempotency import generate_client_order_id
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.journal import OrderJournal
 from tradebot.execution.order_manager import OrderManager, OrderRequest
 
@@ -92,6 +92,31 @@ def _manager(tmp_path) -> tuple[OrderManager, _FakeBroker, OrderJournal]:
     broker = _FakeBroker()
     journal = OrderJournal(db_path=tmp_path / "journal.sqlite3")
     return OrderManager(broker=broker, journal=journal), broker, journal
+
+
+_SPY_BUY_CLIENT_ORDER_ID = generate_client_order_id(
+    "spy_mean_reversion", "SPY", OrderSide.BUY, DECISION_TIME
+)
+_SPY_BUY_CANONICAL_IDENTITY = build_canonical_identity(
+    "spy_mean_reversion", "SPY", OrderSide.BUY, DECISION_TIME
+)
+
+
+def _pending_order(**overrides) -> Order:
+    """The PENDING_SUBMIT row OrderManager.submit_order() would have
+    journaled for _request()'s default decision, before ever calling the
+    broker — the exact state a crash in that window leaves behind."""
+    defaults = dict(
+        client_order_id=_SPY_BUY_CLIENT_ORDER_ID,
+        symbol="SPY",
+        side=OrderSide.BUY,
+        quantity=10.0,
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce.DAY,
+        status=OrderStatus.PENDING_SUBMIT,
+    )
+    defaults.update(overrides)
+    return Order(**defaults)
 
 
 # --- OrderRequest validation ---
@@ -209,7 +234,10 @@ def test_two_strategies_same_symbol_same_bar_both_submit_independently(tmp_path)
 # --- submit_order: failure handling ---
 
 
-def test_submit_order_raises_and_does_not_journal_on_broker_failure(tmp_path):
+def test_submit_order_raises_but_preserves_pending_submit_intent_on_broker_failure(tmp_path):
+    """The crash-window fix: the PENDING_SUBMIT intent is journaled BEFORE
+    the broker call, so a failure still leaves a durable record of what
+    decision this ID represents — never an empty journal."""
     manager, broker, journal = _manager(tmp_path)
     broker.raise_on_submit = RuntimeError("network timeout")
     expected_id = generate_client_order_id(
@@ -219,7 +247,10 @@ def test_submit_order_raises_and_does_not_journal_on_broker_failure(tmp_path):
     with pytest.raises(RuntimeError, match="network timeout"):
         manager.submit_order(_request())
 
-    assert journal.get_order(expected_id) is None
+    journaled = journal.get_order(expected_id)
+    assert journaled is not None
+    assert journaled.status == OrderStatus.PENDING_SUBMIT
+    assert journal.get_strategy_id(expected_id) == "spy_mean_reversion"
 
 
 def test_retry_after_broker_failure_reattempts_submission_with_same_id(tmp_path):
@@ -245,6 +276,86 @@ def test_invalid_request_raises_before_touching_broker_or_journal(tmp_path):
 
     assert broker.submit_calls == []
     assert journal.list_orders() == []
+
+
+# --- submit_order: crash-window recovery (Phase 4 review, step 1, 2026-07-18) ---
+
+
+def test_recovery_after_crash_before_broker_call_resubmits_safely(tmp_path):
+    """Crash after the PENDING_SUBMIT journal write but before
+    broker.submit_order() was ever called: the broker has no record at
+    all, so the recovery path must fall through and actually submit."""
+    manager, broker, journal = _manager(tmp_path)
+    journal.record_order(
+        _pending_order(),
+        canonical_identity=_SPY_BUY_CANONICAL_IDENTITY,
+        strategy_id="spy_mean_reversion",
+    )
+    assert broker.orders == {}  # confirms the broker genuinely never received it
+
+    result = manager.submit_order(_request())
+
+    assert len(broker.submit_calls) == 1
+    assert result.status == OrderStatus.SUBMITTED
+    assert journal.get_order(_SPY_BUY_CLIENT_ORDER_ID).status == OrderStatus.SUBMITTED
+
+
+def test_recovery_after_crash_after_broker_call_creates_no_duplicate_position(tmp_path):
+    """Crash after the broker accepted the order but before the confirmed
+    state was journaled: the journal still shows PENDING_SUBMIT while the
+    broker already has it. This is the dangerous case a naive retry would
+    turn into a duplicate position — recovery must find the broker already
+    has it and must NOT submit a second time."""
+    manager, broker, journal = _manager(tmp_path)
+    journal.record_order(
+        _pending_order(),
+        canonical_identity=_SPY_BUY_CANONICAL_IDENTITY,
+        strategy_id="spy_mean_reversion",
+    )
+    # The broker already has the confirmed order, set directly (bypassing
+    # OrderManager) to simulate the crash happening AFTER the broker
+    # accepted it but before the journal could record that fact.
+    broker.orders[_SPY_BUY_CLIENT_ORDER_ID] = _pending_order(
+        status=OrderStatus.SUBMITTED, broker_order_id="broker-preexisting"
+    )
+
+    result = manager.submit_order(_request())
+
+    assert broker.submit_calls == []  # the critical guarantee: no duplicate position
+    assert result.status == OrderStatus.SUBMITTED
+    assert result.broker_order_id == "broker-preexisting"
+    recovered = journal.get_order(_SPY_BUY_CLIENT_ORDER_ID)
+    assert recovered.status == OrderStatus.SUBMITTED
+    assert recovered.broker_order_id == "broker-preexisting"
+
+
+def test_restart_recovers_pending_submission_via_fresh_journal_and_manager(tmp_path):
+    """Literal restart simulation: a brand-new OrderJournal instance (same
+    DB file, as a fresh process would open) and a brand-new OrderManager
+    recover a PENDING_SUBMIT row left behind when a prior run crashed
+    after the broker accepted the order — proving recovery survives an
+    actual process boundary, not just reuse of the same Python objects."""
+    db_path = tmp_path / "journal.sqlite3"
+    broker = _FakeBroker()
+
+    first_journal = OrderJournal(db_path=db_path)
+    first_journal.record_order(
+        _pending_order(),
+        canonical_identity=_SPY_BUY_CANONICAL_IDENTITY,
+        strategy_id="spy_mean_reversion",
+    )
+    broker.orders[_SPY_BUY_CLIENT_ORDER_ID] = _pending_order(
+        status=OrderStatus.FILLED, filled_quantity=10.0, broker_order_id="broker-restart"
+    )
+
+    second_journal = OrderJournal(db_path=db_path)
+    new_manager = OrderManager(broker=broker, journal=second_journal)
+
+    result = new_manager.submit_order(_request())
+
+    assert broker.submit_calls == []
+    assert result.status == OrderStatus.FILLED
+    assert second_journal.get_order(_SPY_BUY_CLIENT_ORDER_ID).status == OrderStatus.FILLED
 
 
 # --- sync_order_status ---
