@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from alpaca.common.exceptions import APIError
+from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import AccountStatus, PositionSide
 from alpaca.trading.enums import OrderSide as AlpacaOrderSide
 from alpaca.trading.enums import OrderStatus as AlpacaOrderStatus
@@ -151,6 +152,80 @@ def _order(**overrides):
     )
     defaults.update(overrides)
     return Order(**defaults)
+
+
+# --- SDK contract: _FakeTradingClient must only claim methods that really exist ---
+#
+# Real incident (Phase 4 step 8, 2026-07-18): AlpacaBroker.get_order() called
+# self._client.get_order_by_client_order_id(), which does not exist on
+# alpaca-py's TradingClient (the real method is get_order_by_client_id) — a
+# typo a live paper order caught, because _FakeTradingClient above had
+# independently invented the identical wrong name, so the mock matched the
+# bug instead of reality and every unit test passed anyway. These tests
+# would have caught it immediately, with no network access required.
+#
+# Deliberately narrow: this only checks that method NAMES exist on the real
+# TradingClient class — it cannot verify signatures, return shapes, or
+# behavior without a live call. That's what scripts/smoke_test_broker.py is
+# for.
+
+# Every TradingClient method AlpacaBroker actually calls (brokers/alpaca/broker.py,
+# grep "self._client\."), named explicitly so a rename shows up as a one-line
+# diff here — the same exhaustive-enumeration philosophy as _ORDER_STATUS_MAP.
+TRADING_CLIENT_METHODS_USED_BY_ALPACA_BROKER = frozenset(
+    {
+        "get_account",
+        "get_all_positions",
+        "submit_order",
+        "cancel_order_by_id",
+        "get_order_by_client_id",
+        "get_orders",
+    }
+)
+
+
+def test_methods_alpaca_broker_calls_exist_on_the_real_sdk():
+    missing = sorted(
+        name
+        for name in TRADING_CLIENT_METHODS_USED_BY_ALPACA_BROKER
+        if not hasattr(TradingClient, name)
+    )
+    assert missing == [], (
+        f"AlpacaBroker calls TradingClient method(s) that don't exist on the "
+        f"installed alpaca-py SDK: {missing}. Either the SDK changed or "
+        "brokers/alpaca/broker.py has a typo — fix before any paper/live run."
+    )
+
+
+def test_fake_trading_client_defines_only_real_methods():
+    """The actual bug-shaped scenario this guards against: a hand-written
+    fake inventing a plausible-but-wrong method name that happens to match
+    a typo in production code, so the whole suite passes while the real
+    call would fail. Every public method the fake defines must be real."""
+    fake_public_methods = {
+        name
+        for name in vars(_FakeTradingClient)
+        if not name.startswith("_") and callable(getattr(_FakeTradingClient, name))
+    }
+    missing = sorted(name for name in fake_public_methods if not hasattr(TradingClient, name))
+    assert missing == [], (
+        f"_FakeTradingClient defines method(s) that don't exist on the real "
+        f"TradingClient: {missing}. This mock would hide a broken call from "
+        "the entire test suite."
+    )
+
+
+def test_fake_trading_client_covers_every_method_alpaca_broker_calls():
+    """The complementary direction: the fake must not be *missing* a method
+    AlpacaBroker actually calls — a coverage gap here means some code path
+    is untested by the whole fake-based suite."""
+    fake_public_methods = {
+        name
+        for name in vars(_FakeTradingClient)
+        if not name.startswith("_") and callable(getattr(_FakeTradingClient, name))
+    }
+    uncovered = sorted(TRADING_CLIENT_METHODS_USED_BY_ALPACA_BROKER - fake_public_methods)
+    assert uncovered == [], f"_FakeTradingClient has no stand-in for: {uncovered}"
 
 
 # --- get_account ---
