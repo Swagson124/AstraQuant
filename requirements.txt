@@ -3,3 +3,4 @@ PyYAML>=6.0
 pandas>=2.0
 numpy>=1.26
 alpaca-py>=0.20
+pyarrow>=15.0
