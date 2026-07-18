@@ -1,11 +1,12 @@
-"""Tests for tradebot.execution.idempotency.generate_client_order_id."""
+"""Tests for tradebot.execution.idempotency: canonical identity + client order ID."""
 
+import hashlib
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
 from tradebot.core.models import OrderSide
-from tradebot.execution.idempotency import generate_client_order_id
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 
 DECISION_TIME = datetime(2026, 6, 15, 13, 45, tzinfo=UTC)
 
@@ -128,3 +129,38 @@ def test_slash_in_symbol_is_fine_and_does_not_collide_with_delimiter():
         "btc_momentum_breakout", "BTC/USD", OrderSide.BUY, DECISION_TIME
     )
     assert btc_id.startswith("tb-")
+
+
+# --- build_canonical_identity ---
+
+
+def test_canonical_identity_is_deterministic():
+    a = build_canonical_identity("spy_mean_reversion", "SPY", OrderSide.BUY, DECISION_TIME)
+    b = build_canonical_identity("spy_mean_reversion", "SPY", OrderSide.BUY, DECISION_TIME)
+    assert a == b
+
+
+def test_canonical_identity_is_human_readable_and_contains_all_inputs():
+    canonical = build_canonical_identity("spy_mean_reversion", "SPY", OrderSide.BUY, DECISION_TIME)
+    assert canonical == "spy_mean_reversion|SPY|buy|2026-06-15T13:45:00+00:00"
+
+
+def test_generate_client_order_id_hashes_the_canonical_identity():
+    canonical = build_canonical_identity("spy_mean_reversion", "SPY", OrderSide.BUY, DECISION_TIME)
+    client_order_id = generate_client_order_id(
+        "spy_mean_reversion", "SPY", OrderSide.BUY, DECISION_TIME
+    )
+    expected = f"tb-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+    assert client_order_id == expected
+
+
+def test_canonical_identity_rejects_naive_decision_time():
+    with pytest.raises(ValueError, match="timezone-aware UTC"):
+        build_canonical_identity(
+            "spy_mean_reversion", "SPY", OrderSide.BUY, datetime(2026, 6, 15, 13, 45)
+        )
+
+
+def test_canonical_identity_rejects_empty_strategy_id():
+    with pytest.raises(ValueError, match="strategy_id must not be empty"):
+        build_canonical_identity(" ", "SPY", OrderSide.BUY, DECISION_TIME)

@@ -45,6 +45,34 @@ _PREFIX = "tb"
 _HASH_HEX_LENGTH = 32  # 128 bits — collision risk is negligible at any realistic order volume
 
 
+def build_canonical_identity(
+    strategy_id: str,
+    symbol: str,
+    side: OrderSide,
+    decision_time: datetime,
+) -> str:
+    """Build the human-readable logical-identity string that
+    generate_client_order_id() hashes.
+
+    Exposed separately (not just an internal detail) so callers — the
+    order journal (execution/journal.py) in particular — can store *why* a
+    given client_order_id exists alongside the ID itself, for auditability
+    and debugging. The hash remains the authoritative ID used by the
+    broker; this string is never sent to a broker.
+    """
+    if not strategy_id.strip():
+        raise ValueError("strategy_id must not be empty")
+    if not symbol.strip():
+        raise ValueError("symbol must not be empty")
+    for name, value in (("strategy_id", strategy_id), ("symbol", symbol)):
+        if _DELIMITER in value:
+            raise ValueError(f"{name} must not contain {_DELIMITER!r}, got {value!r}")
+    if decision_time.tzinfo is None or decision_time.utcoffset() != timedelta(0):
+        raise ValueError(f"decision_time must be timezone-aware UTC, got {decision_time!r}")
+
+    return _DELIMITER.join([strategy_id, symbol, side.value, decision_time.isoformat()])
+
+
 def generate_client_order_id(
     strategy_id: str,
     symbol: str,
@@ -58,16 +86,6 @@ def generate_client_order_id(
     Calling this again with identical arguments (e.g. after a crash and
     restart re-processes the same bar) always returns the identical ID.
     """
-    if not strategy_id.strip():
-        raise ValueError("strategy_id must not be empty")
-    if not symbol.strip():
-        raise ValueError("symbol must not be empty")
-    for name, value in (("strategy_id", strategy_id), ("symbol", symbol)):
-        if _DELIMITER in value:
-            raise ValueError(f"{name} must not contain {_DELIMITER!r}, got {value!r}")
-    if decision_time.tzinfo is None or decision_time.utcoffset() != timedelta(0):
-        raise ValueError(f"decision_time must be timezone-aware UTC, got {decision_time!r}")
-
-    canonical = _DELIMITER.join([strategy_id, symbol, side.value, decision_time.isoformat()])
+    canonical = build_canonical_identity(strategy_id, symbol, side, decision_time)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"{_PREFIX}-{digest[:_HASH_HEX_LENGTH]}"
