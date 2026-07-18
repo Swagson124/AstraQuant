@@ -26,6 +26,7 @@ def test_load_settings():
         "USO": "equity",
     }
     assert settings.data.feed_tier == "iex"
+    assert settings.data.adjustment == "all"
 
 
 def test_load_risk_config():

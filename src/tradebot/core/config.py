@@ -21,6 +21,13 @@ class DataConfig(BaseModel):
 
     provider: str
     feed_tier: Literal["iex", "sip"]
+    adjustment: Literal["raw", "split", "dividend", "all"] = "all"
+    """Equity price adjustment mode. "all" (split+dividend) is the default:
+    verified live 2026-07 that Alpaca's raw bars are unadjusted, and USO's
+    2020 1:8 reverse split makes unadjusted history unusable for 200-EMA
+    trend backtests (PROJECT.md §10/§11). Crypto has no adjustment concept.
+    Changing this requires clearing data/cache/bars/ — cached files don't
+    record which adjustment mode produced them."""
 
 
 class SymbolConfig(BaseModel):

@@ -23,6 +23,8 @@ symbols:
 data:
   provider: alpaca
   feed_tier: iex # iex (free) | sip — upgrade before live (see PROJECT.md open questions)
+  adjustment: all # raw | split | dividend | all — verified live 2026-07: Alpaca raw bars are
+  # unadjusted; USO's 2020 1:8 reverse split breaks unadjusted 200-EMA trend backtests (PROJECT.md §10/§11)
 
 logging:
   level: INFO

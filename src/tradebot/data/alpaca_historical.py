@@ -19,8 +19,18 @@ outer exponential-backoff-with-jitter retry around each call, logs every
 retry via core.logging_config, and raises AlpacaFetchError after
 exhausting retries.
 
-Not yet exercised against the live endpoint — no credentials exist in this
-repo yet (PROJECT.md §11). Verify empirically once .env is populated.
+Verified empirically against the live paper API 2026-07 (PROJECT.md §11).
+That verification found two things this client corrects for:
+1. Alpaca's bars endpoint treats a bare `end` date as midnight UTC of that
+   date — an exclusive upper bound, contradicting the documented "inclusive
+   end of the interval" — which silently dropped the entire end date's
+   data. `_request_raw_bars` converts `end` to the last microsecond of that
+   UTC day before requesting.
+2. Alpaca's raw equity bars are unadjusted for splits/dividends by default.
+   USO's 2020 1:8 reverse split makes unadjusted history unusable for
+   200-EMA trend backtests, so equity requests always pass an `adjustment`
+   mode (default "all" = split+dividend adjusted, config-driven via
+   settings.yaml's data.adjustment). Crypto has no adjustment concept.
 """
 
 from __future__ import annotations
@@ -28,7 +38,7 @@ from __future__ import annotations
 import os
 import random
 import time
-from datetime import UTC, date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
 from tradebot.core.calendar import MarketCalendar
@@ -57,6 +67,7 @@ class AlpacaHistoricalClient:
         crypto_client: object | None = None,
         cache: BarCache | None = None,
         feed: Literal["iex", "sip"] = "iex",
+        adjustment: Literal["raw", "split", "dividend", "all"] = "all",
         sleep=time.sleep,
         max_retries: int = MAX_RETRIES,
     ) -> None:
@@ -64,6 +75,7 @@ class AlpacaHistoricalClient:
         self._crypto_client = crypto_client
         self._cache = cache if cache is not None else BarCache()
         self._feed = feed
+        self._adjustment = adjustment
         self._sleep = sleep
         self._max_retries = max_retries
 
@@ -158,14 +170,21 @@ class AlpacaHistoricalClient:
         from alpaca.data.requests import CryptoBarsRequest, StockBarsRequest
         from alpaca.data.timeframe import TimeFrame
 
+        # A bare `end` date is treated as midnight UTC of that date (exclusive),
+        # dropping the whole end date's data — verified empirically against the
+        # live API (PROJECT.md §11). The last microsecond of that UTC day makes
+        # `end` genuinely inclusive.
+        end_inclusive = datetime(end.year, end.month, end.day, 23, 59, 59, 999999, tzinfo=UTC)
+
         if market_type == "equity":
             client = self._stock_client or self._build_stock_client()
             request = StockBarsRequest(
                 symbol_or_symbols=symbol,
                 timeframe=TimeFrame.Minute,
                 start=start,
-                end=end,
+                end=end_inclusive,
                 feed=self._feed,
+                adjustment=self._adjustment,
             )
             bar_set = client.get_stock_bars(request)
         else:
@@ -174,7 +193,7 @@ class AlpacaHistoricalClient:
                 symbol_or_symbols=symbol,
                 timeframe=TimeFrame.Minute,
                 start=start,
-                end=end,
+                end=end_inclusive,
             )
             bar_set = client.get_crypto_bars(request)
 

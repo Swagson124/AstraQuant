@@ -121,22 +121,22 @@ def test_early_close_session_is_returned_as_is():
 # --- MarketCalendar: session lookup, holidays, caching ---
 
 
-def test_session_for_date_returns_session():
+def test_session_for_date_returns_session(tmp_path):
     backend = FakeCalendarBackend(
         {2026: {date(2026, 3, 9): _utc_session((13, 30), (20, 0), date(2026, 3, 9))}}
     )
-    calendar = MarketCalendar(backend)
+    calendar = MarketCalendar(backend, cache_dir=tmp_path)
     session = calendar.session_for_date(date(2026, 3, 9))
     assert session is not None
     assert session.open.hour == 13
 
 
-def test_session_for_date_returns_none_on_closed_day():
+def test_session_for_date_returns_none_on_closed_day(tmp_path):
     # 2026-12-25 (Christmas) simply absent from the backend's data.
     backend = FakeCalendarBackend(
         {2026: {date(2026, 3, 9): _utc_session((13, 30), (20, 0), date(2026, 3, 9))}}
     )
-    calendar = MarketCalendar(backend)
+    calendar = MarketCalendar(backend, cache_dir=tmp_path)
     assert calendar.session_for_date(date(2026, 12, 25)) is None
 
 

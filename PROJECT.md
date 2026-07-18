@@ -191,7 +191,7 @@ Tell Mark when: a different model tier fits the task; a session should restart (
 - Alpaca Crypto availability in Mark's state.
 - Precise definition of the "risk-on" instrument set for the correlation rule (Phase 7).
 - Indicator treatment of partial session bars (the 2.5h final GLD/USO bar): include, skip, or handle specially in EMA/ATR/σ calculations? Decide in Phase 5/6; validate impact in Phases 8–9.
-- Price adjustment for equity bars: Alpaca returns unadjusted bars by default and the data layer has no adjustment handling. USO's 1:8 reverse split (April 2020) makes unadjusted history unusable for 200-EMA trend backtests; dividends distort SPY/QQQ/GLD σ thresholds slightly. Decide adjustment mode + cache implications in Phase 4 pre-work.
+- ~~Price adjustment for equity bars~~ — RESOLVED 2026-07-18: `data.adjustment: all` (split+dividend) in `config/settings.yaml`, `DataConfig.adjustment`, threaded into `AlpacaHistoricalClient`'s `StockBarsRequest` (crypto has no adjustment concept, untouched). Verified live: unadjusted USO close on 2020-04-21 was 3.18, split-adjusted was 25.44 (ratio ≈8.0, matching the actual 1:8 reverse split). Cache implication accepted as a documented limitation, not solved generically: `data/cache/bars/` doesn't record which adjustment mode produced its contents, so changing `data.adjustment` requires manually clearing that directory.
 - Mean-reversion exit rule precision: exit at touch of mean, partial reversion, or opposite band? And the hard-stop distance for SPY/QQQ (SPEC defines trails for BTC/GLD/USO but no stop distance for mean reversion). Claude Code proposes definitions in Phase 6; Mark approves; Phases 8–9 validate.
 - Shorting policy per strategy: do mean reversion and EMA-cross trade both directions? Alpaca crypto is long-only; ETF shorts require a margin account. Decide before Phase 6 — this materially changes backtest results.
 - "Trend confirmation" for GLD/USO needs a testable definition (e.g., price above both EMAs, or an ADX floor).
@@ -211,6 +211,36 @@ Verified against Alpaca's official docs/forum 2026-07-17 (no live API keys exist
 - **Rate limit:** 200 API calls/min on the free plan (1,000/min on the paid "unlimited" data add-on) — sets the backoff/retry target.
 - **Historical depth:** ~5 years of IEX data available for free.
 - Sources: [Historical bars reference](https://docs.alpaca.markets/reference/stockbars), [Market Data FAQ](https://docs.alpaca.markets/us/docs/market-data-faq), [Get bars for opening hours only (forum)](https://forum.alpaca.markets/t/get-bars-for-opening-hours-only-and-following-market-timing/7750), [Crypto bars reference](https://docs.alpaca.markets/reference/cryptobars-1), [About Market Data API](https://docs.alpaca.markets/us/docs/about-market-data-api).
+
+### Live empirical verification (Phase 4 step 1, 2026-07-18)
+
+Run via `scripts/verify_alpaca.py` (read-only; places no orders) against Mark's real paper account, using our own `MarketCalendar`/`AlpacaHistoricalClient`/`validate_bar_series` code, not fresh ad hoc SDK calls — this tested our actual data layer, not just Alpaca's API in the abstract.
+
+- **Naive-ET calendar assumption: HELD.** Alpaca's raw `Calendar.open`/`.close` are confirmed naive datetimes representing exchange-local wall-clock time; `AlpacaCalendarBackend`'s zoneinfo conversion is correct as built.
+- **Bug found and fixed — end-date exclusivity:** a bare `end` date is silently treated as midnight UTC of that date (an exclusive upper bound), contradicting Alpaca's own docs ("inclusive end of the interval"). Every historical fetch in Phase 3 had been silently dropping its requested end date's data. Fixed in `alpaca_historical.py._request_raw_bars` by converting `end` to `23:59:59.999999` UTC of that date before requesting; regression-tested (`test_request_end_is_end_of_day_not_a_bare_date`) so it's caught even without live API access in future runs.
+- **Bug found and fixed — test cache pollution:** two tests in `test_calendar.py` (`test_session_for_date_returns_session`, `test_session_for_date_returns_none_on_closed_day`) constructed `MarketCalendar` without `cache_dir=tmp_path`, silently writing incomplete fake data into the real `data/cache/calendar/2026.json` on every full-suite run. This is what caused the first verification attempt to report June 15 as a closed market day. Fixed; confirmed the full suite no longer creates `data/cache/`.
+- **Price adjustment implemented** — see §10 (RESOLVED). Verified live across USO's actual 2020 split.
+- **Data availability boundary (USO):** IEX daily-bar history for USO is sparse right at the 2020 split (111 bars for all of 2020, starting abruptly 2020-04-21) and only becomes dense (~500 bars/year, full calendar) from **2021-01-04** onward. Actionable for Phase 8/9: don't trust signals generated from 2020 USO data; treat 2021 as the practical start of reliable adjusted history for the 200-EMA warm-up.
+- **feed=iex acceptance: confirmed** — explicit `feed="iex"` requests succeed and return data.
+- **Per-symbol IEX coverage/gaps, 5 trading days (2026-07-13 to 07-17), 1-minute bars, `validate_bar_series` gap counts:**
+
+  | Symbol | Bars | Gap warnings | Note |
+  |---|---|---|---|
+  | SPY | 1974 | 23 | Densest, fewest gaps |
+  | QQQ | 1978 | 81 | Dense, more gaps than SPY |
+  | GLD | 1705 | 213 | Noticeably thinner + gappier |
+  | USO | 1038 | 385 | **Thinnest by far** — confirms "watch USO" |
+  | BTC/USD | 9797 (7 days, 24/7) | 234 | 73% of bars (7183/9797) have **zero volume** |
+
+  Liquidity ranking (densest to thinnest) is SPY > QQQ > GLD > USO — consistent with each instrument's real trading volume. USO's gap density is a genuine backtesting-accuracy concern for its trend-following strategy (SPEC.md already flags USO roll-drag; data sparsity compounds it) — validate net of both in Phases 8–9.
+- **BTC/USD volume sparsity:** 73% of 1-minute crypto bars have zero trades on Alpaca's venue. Directly relevant to the momentum breakout strategy's "volume > 1.5x average" confirmation rule (SPEC.md) — that signal will be noisy at 1-minute granularity; validate at the strategy's actual 1-hour timeframe in Phases 8–9, don't assume the 1-minute sparsity generalizes away.
+- **Timestamps:** confirmed timezone-aware UTC (`zoneinfo.ZoneInfo('UTC')`) throughout, both equity and crypto, both raw SDK bars and our own `Bar` model — no naive-datetime surprises anywhere in the bar path (only the raw `Calendar` object is naive, as expected).
+- **Order type support per asset class** (documentation-verified, not live-tested — placing an order would violate this step's read-only requirement):
+  - Equity: market, limit, stop, stop_limit, trailing_stop, bracket, OCO, OTO; time_in_force day/gtc/opg/cls/ioc/fok.
+  - Crypto: **market, limit, stop_limit only** — no plain `stop`, no `trailing_stop`; time_in_force gtc/ioc only.
+  - **Confirms the expected finding:** BTC momentum breakout's 2x ATR trailing stop (SPEC.md) has no native crypto order type. The execution engine (Phase 4) must synthesize trailing-stop/stop-loss behavior for crypto via price monitoring + market/stop_limit order submission — this is engine-side logic Alpaca does not provide.
+  - Sources: [Crypto orders](https://docs.alpaca.markets/docs/crypto-orders), [Placing orders](https://docs.alpaca.markets/us/docs/orders-at-alpaca).
+- **Account status:** paper account ACTIVE, USD, $100,000 cash/equity, $400,000 buying power (4x margin, Alpaca paper default), not flagged as PDT, not trading-blocked.
 
 ## 12. Log
 

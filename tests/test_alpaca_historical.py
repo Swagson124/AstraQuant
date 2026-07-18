@@ -130,6 +130,44 @@ def test_cache_miss_fetches_and_caches(tmp_path):
     assert len(stock_client.requests) == 1
 
 
+def test_request_end_is_end_of_day_not_a_bare_date(tmp_path):
+    """Regression test for a live-verified bug (PROJECT.md §11): Alpaca treats
+    a bare `end` date as midnight UTC (exclusive), silently dropping that
+    date's data. The request sent to Alpaca must carry an end-of-day datetime."""
+    stock_client = _FakeMarketDataClient([_bar_set_for("SPY", date(2026, 6, 1), 1)])
+    client = AlpacaHistoricalClient(stock_client=stock_client, cache=BarCache(cache_dir=tmp_path))
+
+    client.fetch_raw_bars("SPY", "equity", date(2026, 6, 1), date(2026, 6, 1))
+
+    sent_end = stock_client.requests[0].end
+    assert isinstance(sent_end, datetime)
+    assert (sent_end.hour, sent_end.minute, sent_end.second) == (23, 59, 59)
+    assert sent_end.date() == date(2026, 6, 1)
+
+
+def test_request_defaults_to_all_adjustment(tmp_path):
+    """Regression test (PROJECT.md §10/§11): Alpaca's raw equity bars are
+    unadjusted; USO's 2020 1:8 reverse split breaks unadjusted 200-EMA trend
+    backtests. Equity requests must carry an adjustment mode."""
+    stock_client = _FakeMarketDataClient([_bar_set_for("SPY", date(2026, 6, 1), 1)])
+    client = AlpacaHistoricalClient(stock_client=stock_client, cache=BarCache(cache_dir=tmp_path))
+
+    client.fetch_raw_bars("SPY", "equity", date(2026, 6, 1), date(2026, 6, 1))
+
+    assert stock_client.requests[0].adjustment == "all"
+
+
+def test_request_adjustment_is_configurable(tmp_path):
+    stock_client = _FakeMarketDataClient([_bar_set_for("SPY", date(2026, 6, 1), 1)])
+    client = AlpacaHistoricalClient(
+        stock_client=stock_client, cache=BarCache(cache_dir=tmp_path), adjustment="raw"
+    )
+
+    client.fetch_raw_bars("SPY", "equity", date(2026, 6, 1), date(2026, 6, 1))
+
+    assert stock_client.requests[0].adjustment == "raw"
+
+
 def test_second_call_for_same_range_hits_cache_not_alpaca(tmp_path):
     stock_client = _FakeMarketDataClient([_bar_set_for("SPY", date(2026, 6, 1), 5)])
     client = AlpacaHistoricalClient(stock_client=stock_client, cache=BarCache(cache_dir=tmp_path))
