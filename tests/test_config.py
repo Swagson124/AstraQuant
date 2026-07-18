@@ -17,7 +17,14 @@ def test_load_settings():
     settings = load_settings()
     assert settings.environment == "paper"
     assert settings.timezone == "UTC"
-    assert settings.symbols == ["SPY", "QQQ", "BTC/USD", "GLD", "USO"]
+    assert [s.symbol for s in settings.symbols] == ["SPY", "QQQ", "BTC/USD", "GLD", "USO"]
+    assert {s.symbol: s.market_type for s in settings.symbols} == {
+        "SPY": "equity",
+        "QQQ": "equity",
+        "BTC/USD": "crypto",
+        "GLD": "equity",
+        "USO": "equity",
+    }
     assert settings.data.feed_tier == "iex"
 
 

@@ -23,6 +23,19 @@ class DataConfig(BaseModel):
     feed_tier: Literal["iex", "sip"]
 
 
+class SymbolConfig(BaseModel):
+    """A traded instrument and its market type.
+
+    market_type drives how the data layer anchors bars for this symbol
+    (session-anchored for "equity", calendar/UTC-anchored for "crypto") —
+    adding a new instrument never requires touching timeframe or calendar
+    code, only a new entry here plus its own strategy YAML.
+    """
+
+    symbol: str
+    market_type: Literal["equity", "crypto"]
+
+
 class LoggingConfig(BaseModel):
     """Structured logging settings."""
 
@@ -37,7 +50,7 @@ class Settings(BaseModel):
 
     environment: Literal["paper", "live"]
     timezone: str
-    symbols: list[str]
+    symbols: list[SymbolConfig]
     data: DataConfig
     logging: LoggingConfig
 

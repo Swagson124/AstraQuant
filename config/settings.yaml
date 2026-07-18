@@ -5,12 +5,20 @@ environment: paper # paper | live — live requires explicit change + Mark's con
 
 timezone: UTC # all internal timestamps are UTC (CLAUDE.md rule #6)
 
+# market_type drives bar anchoring in the data layer (session-anchored for
+# equity, calendar/UTC-anchored for crypto). Adding a new instrument is just
+# a new entry here plus its own config/strategies/*.yaml file.
 symbols:
-  - SPY
-  - QQQ
-  - BTC/USD
-  - GLD
-  - USO
+  - symbol: SPY
+    market_type: equity
+  - symbol: QQQ
+    market_type: equity
+  - symbol: BTC/USD
+    market_type: crypto
+  - symbol: GLD
+    market_type: equity
+  - symbol: USO
+    market_type: equity
 
 data:
   provider: alpaca
