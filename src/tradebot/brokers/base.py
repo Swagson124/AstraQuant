@@ -67,6 +67,27 @@ class HealthCheckResult(BaseModel):
         return [f"{c.name}: {c.detail}" for c in self.checks if not c.passed]
 
 
+class BrokerCapabilities(BaseModel):
+    """What a broker supports for a given asset class.
+
+    Queried once, up front, so a strategy/risk layer can validate its
+    intended order types before submission — not discover a rejection
+    after the fact. Deliberately minimal: one flat set of booleans, not a
+    general capability-negotiation framework. Not (yet) part of
+    BrokerInterface's abstract method list — AlpacaBroker exposes a
+    concrete get_capabilities(market_type) for now; promote it to the ABC
+    when a second broker or actual strategy validation code needs to call
+    it polymorphically.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    supports_shorting: bool
+    supports_crypto: bool
+    supports_trailing_stop: bool
+    supports_stop_limit: bool
+
+
 class BrokerInterface(ABC):
     """Abstract broker contract.
 
