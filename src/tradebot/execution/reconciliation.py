@@ -25,13 +25,14 @@ a full-history lookup, not an open-orders-only one. A terminal order
 (filled/canceled/rejected/expired) legitimately and expectedly falls out
 of list_open_orders() the instant it settles; that absence alone proves
 nothing. AlpacaBroker implements get_order() via
-get_order_by_client_order_id, which Alpaca's API does not filter by
-status — consistent with test_alpaca_broker.py's existing coverage of
-fetching orders by client_order_id regardless of state, and with
+get_order_by_client_id, which Alpaca's API does not filter by status —
+consistent with test_alpaca_broker.py's existing coverage of fetching
+orders by client_order_id regardless of state, and with
 OrderManager.sync_order_status() already relying on get_order() to
-observe a SUBMITTED order transitioning all the way to FILLED. This has
-not been independently re-verified live against Alpaca specifically for
-very old/purged orders (no long-retention scenario has been tested
+observe a SUBMITTED order transitioning all the way to FILLED. Live-
+verified 2026-07-18 (Phase 4 step 8 smoke test) against a real Alpaca
+paper order through SUBMITTED and CANCELED. Not independently verified
+for very old/purged orders (no long-retention scenario has been tested
 against the real API); if a broker's get_order() ever turned out to have
 a limited lookback window, ORDER_MISSING_AT_BROKER could false-positive
 for that broker, and this module has no way to detect or work around that

@@ -278,7 +278,7 @@ class AlpacaBroker(BrokerInterface):
         from alpaca.common.exceptions import APIError
 
         try:
-            alpaca_order = self._client.get_order_by_client_order_id(client_order_id)
+            alpaca_order = self._client.get_order_by_client_id(client_order_id)
         except APIError as exc:
             if exc.status_code == 404:
                 return None

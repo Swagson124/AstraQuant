@@ -113,7 +113,7 @@ class _FakeTradingClient:
         self.orders[order.client_order_id] = order
         return order
 
-    def get_order_by_client_order_id(self, client_order_id):
+    def get_order_by_client_id(self, client_order_id):
         if client_order_id not in self.orders:
             raise _not_found_error()
         return self.orders[client_order_id]
@@ -353,7 +353,7 @@ def test_get_order_reraises_non_404_errors():
     def raising_get_order(client_order_id):
         raise server_error
 
-    client.get_order_by_client_order_id = raising_get_order
+    client.get_order_by_client_id = raising_get_order
     broker = AlpacaBroker(trading_client=client)
 
     with pytest.raises(APIError):
