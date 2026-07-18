@@ -12,10 +12,12 @@ __pycache__/
 .ruff_cache/
 
 # Generated / runtime data (per CLAUDE.md — never commit these)
-data/
-logs/
-reports/*
-!reports/.gitkeep
+# Anchored to repo root (leading /) so these don't accidentally match
+# src/tradebot/data/ or any other same-named subpackage/directory.
+/data/
+/logs/
+/reports/*
+!/reports/.gitkeep
 
 # Editor/OS
 .vscode/
