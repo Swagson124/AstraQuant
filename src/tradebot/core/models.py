@@ -229,3 +229,37 @@ class Position(BaseModel):
                 f"Position.avg_entry_price must be positive, got {self.avg_entry_price}"
             )
         return self
+
+
+class AccountInfo(BaseModel):
+    """A broker-agnostic account snapshot.
+
+    Every broker implementation of BrokerInterface.get_account() returns
+    this same shape — no Alpaca-specific fields (e.g. Alpaca's
+    pattern_day_trader flag) leak in here; a broker maps its own account
+    representation onto this model internally.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    account_id: str
+    is_active: bool
+    is_trading_blocked: bool
+    currency: str
+    cash: float
+    equity: float
+    buying_power: float
+
+    @model_validator(mode="after")
+    def _validate(self) -> AccountInfo:
+        if not self.account_id.strip():
+            raise ValueError("AccountInfo.account_id must not be empty")
+        if not self.currency.strip():
+            raise ValueError("AccountInfo.currency must not be empty")
+        if self.cash < 0:
+            raise ValueError(f"AccountInfo.cash must be >= 0, got {self.cash}")
+        if self.equity < 0:
+            raise ValueError(f"AccountInfo.equity must be >= 0, got {self.equity}")
+        if self.buying_power < 0:
+            raise ValueError(f"AccountInfo.buying_power must be >= 0, got {self.buying_power}")
+        return self

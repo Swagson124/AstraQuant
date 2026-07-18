@@ -1,4 +1,4 @@
-"""Tests for tradebot.core.models: Bar, Order, Fill, Position, OrderStatus."""
+"""Tests for tradebot.core.models: Bar, Order, Fill, Position, OrderStatus, AccountInfo."""
 
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from tradebot.core.models import (
+    AccountInfo,
     Bar,
     Fill,
     Order,
@@ -293,3 +294,57 @@ def test_position_rejects_zero_quantity():
 def test_position_rejects_non_positive_avg_entry_price():
     with pytest.raises(ValidationError, match="avg_entry_price must be positive"):
         Position(symbol="SPY", quantity=10.0, avg_entry_price=0)
+
+
+# --- AccountInfo ---
+
+
+def _account_info(**overrides):
+    defaults = dict(
+        account_id="paper-account-1",
+        is_active=True,
+        is_trading_blocked=False,
+        currency="USD",
+        cash=100000.0,
+        equity=100000.0,
+        buying_power=400000.0,
+    )
+    defaults.update(overrides)
+    return AccountInfo(**defaults)
+
+
+def test_valid_account_info_constructs():
+    account = _account_info()
+    assert account.is_active is True
+    assert account.buying_power == 400000.0
+
+
+def test_account_info_rejects_empty_account_id():
+    with pytest.raises(ValidationError, match="account_id must not be empty"):
+        _account_info(account_id="  ")
+
+
+def test_account_info_rejects_empty_currency():
+    with pytest.raises(ValidationError, match="currency must not be empty"):
+        _account_info(currency=" ")
+
+
+def test_account_info_rejects_negative_cash():
+    with pytest.raises(ValidationError, match="cash must be >= 0"):
+        _account_info(cash=-1.0)
+
+
+def test_account_info_rejects_negative_equity():
+    with pytest.raises(ValidationError, match="equity must be >= 0"):
+        _account_info(equity=-1.0)
+
+
+def test_account_info_rejects_negative_buying_power():
+    with pytest.raises(ValidationError, match="buying_power must be >= 0"):
+        _account_info(buying_power=-1.0)
+
+
+def test_account_info_is_immutable():
+    account = _account_info()
+    with pytest.raises(Exception):
+        account.cash = 0.0
