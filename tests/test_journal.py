@@ -156,6 +156,19 @@ def test_get_canonical_identity_returns_none_for_unknown_id(tmp_path):
     assert journal.get_canonical_identity("tb-does-not-exist") is None
 
 
+def test_get_strategy_id_round_trip(tmp_path):
+    journal = _journal(tmp_path)
+    order = _order()
+    journal.record_order(order, canonical_identity=CANONICAL, strategy_id="spy_mean_reversion")
+
+    assert journal.get_strategy_id(order.client_order_id) == "spy_mean_reversion"
+
+
+def test_get_strategy_id_returns_none_for_unknown_id(tmp_path):
+    journal = _journal(tmp_path)
+    assert journal.get_strategy_id("tb-does-not-exist") is None
+
+
 # --- list_orders ---
 
 

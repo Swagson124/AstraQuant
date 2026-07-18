@@ -213,6 +213,15 @@ class OrderJournal:
             ).fetchone()
         return row["canonical_identity"] if row is not None else None
 
+    def get_strategy_id(self, client_order_id: str) -> str | None:
+        """Which strategy's decision this client_order_id belongs to."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT strategy_id FROM orders WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()
+        return row["strategy_id"] if row is not None else None
+
     def record_fill(self, fill: Fill) -> None:
         """Insert `fill` if fill_id hasn't been recorded before — a no-op
         on a duplicate fill_id, so processing the same fill event twice
