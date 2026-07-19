@@ -24,6 +24,11 @@ from pydantic import BaseModel
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings, load_strategy_configs
 from tradebot.core.models import Bar, Signal
 from tradebot.core.timeframe import Timeframe
+from tradebot.strategies.errors import (
+    BarContextMismatchError,
+    ConflictingBarError,
+    OutOfOrderBarError,
+)
 
 
 class Strategy(ABC):
@@ -45,6 +50,36 @@ class Strategy(ABC):
         self.symbol = symbol
         self.timeframe = timeframe
         self.parameters = parameters
+        self._last_bar: Bar | None = None
+        self._eligible_bars_seen: int = 0
+
+    def _advance(self, bar: Bar) -> bool:
+        """Shared bar validation/gating gate (PROJECT.md §13.2), called
+        first inside every concrete on_bar(). Returns True only for a
+        newly-accepted, non-partial bar (i.e. a bar concrete strategy
+        logic should process); False for an identical duplicate or an
+        accepted partial bar. Raises before any state mutation on a
+        context mismatch, a conflicting same-interval bar, or an
+        out-of-order bar.
+        """
+        if bar.symbol != self.symbol or bar.timeframe != self.timeframe:
+            raise BarContextMismatchError(self.strategy_id, self.symbol, self.timeframe, bar)
+
+        last_bar = self._last_bar
+        if last_bar is not None:
+            same_interval = bar.start == last_bar.start and bar.end == last_bar.end
+            if same_interval:
+                if bar == last_bar:
+                    return False
+                raise ConflictingBarError(self.strategy_id, last_bar, bar)
+            if bar.start < last_bar.end:
+                raise OutOfOrderBarError(self.strategy_id, last_bar, bar)
+
+        self._last_bar = bar
+        if bar.is_partial:
+            return False
+        self._eligible_bars_seen += 1
+        return True
 
     @abstractmethod
     def on_bar(self, bar: Bar) -> list[Signal]:
