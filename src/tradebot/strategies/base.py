@@ -131,6 +131,10 @@ def build_strategies_from_config(config_dir: Path = DEFAULT_CONFIG_DIR) -> list[
     equity/crypto anchor differently — core.timeframe) lives only in
     settings.yaml, deliberately never duplicated into strategy YAML.
     """
+    from tradebot.strategies.registry_bootstrap import bootstrap_strategy_registry
+
+    bootstrap_strategy_registry()
+
     settings = load_settings(config_dir)
     market_type_by_symbol = {s.symbol: s.market_type for s in settings.symbols}
 
