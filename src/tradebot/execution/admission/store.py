@@ -1,0 +1,847 @@
+"""AdmissionStore: the one place admission-owned tables are mutated.
+
+Architecture review (this implementation round, item 8): "execution must
+not contain raw SQL for admission tables" — execution/oto_submitter.py and
+any future execution/ workflow code call methods on this class; they never
+open a connection or write SQL against triggers/reservations/contingent
+authorizations/oto_* tables themselves. This module is also the one place
+that writes to the journal's `orders` table *from within an admission
+transaction* — a deliberate, narrow, documented exception: T2a/T2b must
+insert/update an `orders` row atomically with admission rows in the same
+commit, which `execution.journal.OrderJournal` (Phase 4, its own
+connection-per-call) cannot participate in. `_insert_order_row`/
+`_update_order_row` below mirror OrderJournal's insert shape exactly
+(same columns, same values) rather than reimplementing journal logic —
+they exist only because atomicity requires writing within this
+transaction, not because the journal's design was wrong for Phase 4's
+purposes.
+
+admission/ never imports brokers/ (enforced by
+tests/test_architecture_boundaries.py) — every method here is pure
+database mechanics; nothing calls out to a broker.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from tradebot.core.identity import build_expected_child_spec_id
+from tradebot.core.scaled_decimal import from_scaled_int
+from tradebot.core.sqlite_util import open_connection
+from tradebot.execution.admission.models import (
+    ExpectedChildSpec,
+    ResolvedChildEvidence,
+    T2bIngestionOutcome,
+    T2bResult,
+)
+from tradebot.execution.admission.schema import init_schema
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parents[4] / "data" / "journal.sqlite3"
+
+# --- contingent_protective_authorizations exact transition table
+# (architecture review, this implementation round, item 4) ---
+_CONTINGENT_AUTHORIZATION_TRANSITIONS: dict[str, frozenset[str]] = {
+    "PENDING_ENTRY": frozenset({"CLAIMED"}),
+    "CLAIMED": frozenset({"PARTIALLY_ACTIVE", "FULLY_ACTIVE", "RELEASED"}),
+    "PARTIALLY_ACTIVE": frozenset({"FULLY_ACTIVE", "CONVERTED", "RELEASED", "TERMINAL"}),
+    "FULLY_ACTIVE": frozenset({"CONVERTED", "TERMINAL"}),
+    "CONVERTED": frozenset(),
+    "RELEASED": frozenset(),
+    "TERMINAL": frozenset(),
+}
+
+# --- cancellation_intents exact transition table (Phase 7A audit
+# amendment, item 4): T7 previously performed an unconditional UPDATE with
+# no existence check and no transition validation — a cancellation_intent_id
+# for a row that didn't exist silently "succeeded", and a stale/reordered
+# call could regress a terminal outcome back to an earlier state. Every
+# terminal state (the three CONFIRMED_* outcomes and RESOLVED_MANUALLY) has
+# no outgoing transitions; a same-state replay is handled separately as an
+# idempotent no-op, not as a table lookup.
+_CANCELLATION_INTENT_TRANSITIONS: dict[str, frozenset[str]] = {
+    "REQUESTED": frozenset(
+        {
+            "SUBMITTED_TO_BROKER",
+            "CONFIRMED_CANCELED",
+            "CONFIRMED_FILLED_INSTEAD",
+            "CONFIRMED_PARTIAL_THEN_CANCELED",
+            "AMBIGUOUS",
+        }
+    ),
+    "SUBMITTED_TO_BROKER": frozenset(
+        {
+            "CONFIRMED_CANCELED",
+            "CONFIRMED_FILLED_INSTEAD",
+            "CONFIRMED_PARTIAL_THEN_CANCELED",
+            "AMBIGUOUS",
+        }
+    ),
+    "AMBIGUOUS": frozenset(
+        {
+            "RESOLVED_MANUALLY",
+            "CONFIRMED_CANCELED",
+            "CONFIRMED_FILLED_INSTEAD",
+            "CONFIRMED_PARTIAL_THEN_CANCELED",
+        }
+    ),
+    "CONFIRMED_CANCELED": frozenset(),
+    "CONFIRMED_FILLED_INSTEAD": frozenset(),
+    "CONFIRMED_PARTIAL_THEN_CANCELED": frozenset(),
+    "RESOLVED_MANUALLY": frozenset(),
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class InvalidStateTransitionError(Exception):
+    """Raised when a caller attempts a transition not present in the
+    reviewed transition table — never silently allowed."""
+
+
+class ReservationConflictError(Exception):
+    """Raised when T2a is asked to claim a reservation that is already
+    claimed by a *different* client_order_id — a real conflict, not a safe
+    idempotent replay."""
+
+
+class AdmissionRowMissingError(Exception):
+    """Raised when a caller-referenced admission row that must already
+    exist (a risk_decisions row a trigger is being blocked against, a
+    cancellation_intents row an outcome is being resolved against) is
+    absent — never treated as a silent no-op. This is deliberately
+    distinct from the plain ValueError this module raises for "no such
+    reservation/spec" caller-usage errors: an AdmissionRowMissingError
+    means a row that Phase 7A's own prior steps should have durably
+    created is missing, which is an invariant violation, not a bad
+    argument (Phase 7A audit amendment, items 2 and 4)."""
+
+
+class AdmissionStore:
+    def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
+        self._db_path = db_path
+
+    @contextmanager
+    def _unit_of_work(self):
+        """TradingUnitOfWork: one sqlite3 connection, one BEGIN IMMEDIATE,
+        one commit or rollback. Schema initialization runs BEFORE the
+        transaction starts (Connection.executescript() implicitly commits
+        any open transaction, so it cannot run after BEGIN IMMEDIATE)."""
+        conn = open_connection(self._db_path)
+        try:
+            init_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+        except Exception:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+        finally:
+            conn.close()
+
+    # --- shared order-row helpers (see module docstring) ---
+
+    def _insert_order_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        client_order_id: str,
+        canonical_identity: str,
+        strategy_id: str,
+        symbol: str,
+        side: str,
+        quantity: float,
+        order_type: str,
+        time_in_force: str,
+        status: str,
+        limit_price: float | None = None,
+        stop_price: float | None = None,
+        broker_order_id: str | None = None,
+        filled_quantity: float = 0.0,
+    ) -> None:
+        now = _now_iso()
+        conn.execute(
+            """
+            INSERT INTO orders (
+                client_order_id, canonical_identity, strategy_id, symbol, side,
+                quantity, order_type, time_in_force, status, limit_price, stop_price,
+                broker_order_id, filled_quantity, filled_avg_price, submitted_at,
+                updated_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+            """,
+            (
+                client_order_id,
+                canonical_identity,
+                strategy_id,
+                symbol,
+                side,
+                quantity,
+                order_type,
+                time_in_force,
+                status,
+                limit_price,
+                stop_price,
+                broker_order_id,
+                filled_quantity,
+                now,
+                now,
+                now,
+            ),
+        )
+
+    def _update_order_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        client_order_id: str,
+        status: str,
+        broker_order_id: str | None = None,
+        filled_quantity: float | None = None,
+    ) -> None:
+        row = conn.execute(
+            "SELECT filled_quantity FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"_update_order_row: no existing order row for {client_order_id!r}")
+        new_filled = filled_quantity if filled_quantity is not None else row["filled_quantity"]
+        conn.execute(
+            "UPDATE orders SET status = ?, broker_order_id = COALESCE(?, broker_order_id), "
+            "filled_quantity = ?, updated_at = ? WHERE client_order_id = ?",
+            (status, broker_order_id, new_filled, _now_iso(), client_order_id),
+        )
+
+    # --- T1: decision_and_initial_reservation (Phase 7A primitive) ---
+
+    def t1_decision_and_initial_reservation(
+        self,
+        *,
+        trigger_key: str,
+        trigger_type: str,
+        decision_state: str,
+        decision_json: str | None = None,
+        entry_reservation: dict | None = None,
+    ) -> str:
+        """Durably records a decision, atomically with the entry
+        reservation it authorizes (if any). Idempotent on trigger_key: an
+        existing risk_decisions row is returned unchanged, never
+        re-decided (single-shot-per-trigger, architecture review item 4).
+
+        The exposure-limit math that would decide `decision_state` and the
+        contents of `entry_reservation` is Phase 7B's ExposureLedger — not
+        implemented here. This method's only job is the atomic, durable
+        write of whatever decision it is given.
+        """
+        with self._unit_of_work() as conn:
+            existing = conn.execute(
+                "SELECT state FROM risk_decisions WHERE trigger_key = ?", (trigger_key,)
+            ).fetchone()
+            if existing is not None:
+                return existing["state"]
+
+            now = _now_iso()
+            conn.execute(
+                "INSERT OR IGNORE INTO triggers "
+                "(trigger_id, trigger_key, trigger_type, created_at) VALUES (?, ?, ?, ?)",
+                (f"trg-id-{trigger_key}", trigger_key, trigger_type, now),
+            )
+            evaluation_id = f"eval-{uuid4().hex}"
+            conn.execute(
+                "INSERT INTO risk_decision_evaluation_log "
+                "(evaluation_id, trigger_key, outcome, detail_json, evaluated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (evaluation_id, trigger_key, decision_state, decision_json or "{}", now),
+            )
+
+            reservation_id = None
+            reservation_kind = None
+            if entry_reservation is not None:
+                reservation_id = entry_reservation["entry_reservation_id"]
+                reservation_kind = "entry"
+                conn.execute(
+                    """
+                    INSERT INTO entry_reservations (
+                        entry_reservation_id, trigger_key, position_episode_id, strategy_id,
+                        symbol, quantity_scale, price_scale, money_scale, original_quantity,
+                        remaining_quantity, max_limit_price, original_notional,
+                        original_risk_amount, state, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+                    """,
+                    (
+                        reservation_id,
+                        trigger_key,
+                        entry_reservation.get("position_episode_id"),
+                        entry_reservation["strategy_id"],
+                        entry_reservation["symbol"],
+                        entry_reservation["quantity_scale"],
+                        entry_reservation["price_scale"],
+                        entry_reservation["money_scale"],
+                        entry_reservation["original_quantity"],
+                        entry_reservation["original_quantity"],
+                        entry_reservation["max_limit_price"],
+                        entry_reservation["original_notional"],
+                        entry_reservation["original_risk_amount"],
+                        now,
+                        entry_reservation["expires_at"],
+                    ),
+                )
+                # Contingent protective authorization is created atomically with
+                # the entry reservation (architecture review item 4).
+                conn.execute(
+                    """
+                    INSERT INTO contingent_protective_authorizations (
+                        contingent_authorization_id, entry_reservation_id, position_episode_id,
+                        symbol, strategy_id, quantity_scale, authorized_quantity, state,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_ENTRY', ?, ?)
+                    """,
+                    (
+                        f"cpa-{reservation_id}",
+                        reservation_id,
+                        entry_reservation.get("position_episode_id"),
+                        entry_reservation["symbol"],
+                        entry_reservation["strategy_id"],
+                        entry_reservation["quantity_scale"],
+                        entry_reservation["original_quantity"],
+                        now,
+                        now,
+                    ),
+                )
+
+            conn.execute(
+                "INSERT INTO risk_decisions "
+                "(trigger_key, state, latest_evaluation_id, decision_json, reservation_id, "
+                "reservation_kind, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    trigger_key,
+                    decision_state,
+                    evaluation_id,
+                    decision_json,
+                    reservation_id,
+                    reservation_kind,
+                    now,
+                ),
+            )
+            return decision_state
+
+    # --- T2a: oto_presubmit_admission ---
+
+    def t2a_presubmit_admission(
+        self,
+        *,
+        entry_reservation_id: str,
+        contingent_authorization_id: str,
+        parent_client_order_id: str,
+        canonical_identity: str,
+        strategy_id: str,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        time_in_force: str,
+        expected_child: ExpectedChildSpec,
+    ) -> str:
+        """T2a: claims the entry reservation and contingent authorization,
+        journals the parent PENDING_SUBMIT order, and records the expected
+        child specification — all in one commit, entirely before any
+        broker call. Idempotent: retrying with the same
+        parent_client_order_id after a prior successful T2a is a no-op
+        that returns the already-admitted expected_child_spec_id, never a
+        second claim or a second journal row.
+        """
+        with self._unit_of_work() as conn:
+            existing_expected = conn.execute(
+                "SELECT expected_child_spec_id FROM oto_expected_children "
+                "WHERE parent_client_order_id = ?",
+                (parent_client_order_id,),
+            ).fetchone()
+            if existing_expected is not None:
+                return existing_expected["expected_child_spec_id"]
+
+            reservation = conn.execute(
+                "SELECT state, claimed_client_order_id FROM entry_reservations "
+                "WHERE entry_reservation_id = ?",
+                (entry_reservation_id,),
+            ).fetchone()
+            if reservation is None:
+                raise ValueError(f"No entry_reservation {entry_reservation_id!r}")
+            if reservation["state"] not in ("RESERVED", "CLAIMED"):
+                raise ReservationConflictError(
+                    f"entry_reservation {entry_reservation_id!r} is in state "
+                    f"{reservation['state']!r}, not claimable"
+                )
+            if (
+                reservation["state"] == "CLAIMED"
+                and reservation["claimed_client_order_id"] != parent_client_order_id
+            ):
+                raise ReservationConflictError(
+                    f"entry_reservation {entry_reservation_id!r} is already claimed by "
+                    f"{reservation['claimed_client_order_id']!r}, not {parent_client_order_id!r}"
+                )
+
+            # The parent order row must exist BEFORE anything that
+            # FOREIGN KEY-references orders(client_order_id) — both
+            # entry_reservations.claimed_client_order_id and
+            # contingent_protective_authorizations.parent_client_order_id
+            # do, so the order insert comes first within this transaction.
+            self._insert_order_row(
+                conn,
+                client_order_id=parent_client_order_id,
+                canonical_identity=canonical_identity,
+                strategy_id=strategy_id,
+                symbol=symbol,
+                side="buy",
+                quantity=quantity,
+                order_type="limit",
+                time_in_force=time_in_force,
+                status="pending_submit",
+                limit_price=limit_price,
+            )
+
+            conn.execute(
+                "UPDATE entry_reservations SET state = 'CLAIMED', claimed_client_order_id = ? "
+                "WHERE entry_reservation_id = ?",
+                (parent_client_order_id, entry_reservation_id),
+            )
+            self._transition_contingent_authorization(conn, contingent_authorization_id, "CLAIMED")
+            conn.execute(
+                "UPDATE contingent_protective_authorizations SET parent_client_order_id = ? "
+                "WHERE contingent_authorization_id = ?",
+                (parent_client_order_id, contingent_authorization_id),
+            )
+
+            expected_child_spec_id = build_expected_child_spec_id(
+                parent_client_order_id, "stop_child"
+            )
+            conn.execute(
+                """
+                INSERT INTO oto_expected_children (
+                    expected_child_spec_id, parent_client_order_id, contingent_authorization_id,
+                    symbol, side, max_quantity, quantity_scale, stop_price, price_scale,
+                    order_type, time_in_force, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    expected_child_spec_id,
+                    parent_client_order_id,
+                    contingent_authorization_id,
+                    expected_child.symbol,
+                    expected_child.side,
+                    expected_child.max_quantity,
+                    expected_child.quantity_scale,
+                    expected_child.stop_price,
+                    expected_child.price_scale,
+                    expected_child.order_type,
+                    expected_child.time_in_force,
+                    _now_iso(),
+                ),
+            )
+            return expected_child_spec_id
+
+    # --- T2b: oto_response_ingestion ---
+
+    def t2b_response_ingestion(
+        self,
+        *,
+        parent_client_order_id: str,
+        parent_broker_order_id: str,
+        parent_status: str,
+        parent_filled_quantity: float,
+        children: list[ResolvedChildEvidence],
+    ) -> T2bResult:
+        """T2b: ingests the synchronous submit response (or crash-recovery
+        evidence) for one OTO parent. Strictly idempotent (architecture
+        review item 3): validates exactly one child matching the expected
+        specification before accepting it; a repeat call with identical
+        evidence is a no-op; zero children, multiple children, or any
+        specification mismatch blocks the associated trigger rather than
+        guessing; a *conflicting* replay (different child identity for the
+        same expected spec) is never silently overwritten.
+        """
+        with self._unit_of_work() as conn:
+            expected_row = conn.execute(
+                "SELECT * FROM oto_expected_children WHERE parent_client_order_id = ?",
+                (parent_client_order_id,),
+            ).fetchone()
+            if expected_row is None:
+                raise ValueError(
+                    f"t2b_response_ingestion: no oto_expected_children row for "
+                    f"{parent_client_order_id!r} — T2a must run first"
+                )
+
+            trigger_key = self._trigger_key_for_parent(conn, parent_client_order_id)
+
+            # Blocked-path parent-evidence preservation (Phase 7A audit
+            # amendment, item 6): the parent's own broker evidence
+            # (broker_order_id/status/filled_quantity) came from the same
+            # synchronous response or crash-recovery lookup as the
+            # malformed child data, and is independently trustworthy — it
+            # is retained on every blocked path below for reconciliation
+            # and operator diagnosis. Only the *child* evidence is ever
+            # withheld. This never links or accepts an invalid child row.
+            def _preserve_parent_evidence() -> None:
+                self._update_order_row(
+                    conn,
+                    client_order_id=parent_client_order_id,
+                    status=parent_status,
+                    broker_order_id=parent_broker_order_id,
+                    filled_quantity=parent_filled_quantity,
+                )
+
+            if len(children) == 0:
+                _preserve_parent_evidence()
+                self._block_trigger(conn, trigger_key, "INTEGRITY_BLOCKED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_ZERO_CHILDREN,
+                    detail="Nested response contained zero children for an OTO parent.",
+                )
+            if len(children) > 1:
+                _preserve_parent_evidence()
+                self._block_trigger(conn, trigger_key, "INTEGRITY_BLOCKED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MULTIPLE_CHILDREN,
+                    detail=f"Nested response contained {len(children)} children, expected 1.",
+                )
+
+            child = children[0]
+            mismatch = self._spec_mismatch(expected_row, child)
+            if mismatch is not None:
+                _preserve_parent_evidence()
+                self._block_trigger(conn, trigger_key, "INTEGRITY_BLOCKED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH,
+                    detail=mismatch,
+                )
+
+            existing_child = conn.execute(
+                "SELECT child_client_order_id FROM oto_children WHERE expected_child_spec_id = ?",
+                (expected_row["expected_child_spec_id"],),
+            ).fetchone()
+            if existing_child is not None:
+                if existing_child["child_client_order_id"] == child.child_client_order_id:
+                    return T2bResult(
+                        outcome=T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING,
+                        detail="Identical evidence already recorded — safe no-op replay.",
+                    )
+                _preserve_parent_evidence()
+                self._block_trigger(conn, trigger_key, "MANUAL_RESOLUTION_REQUIRED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_REPLAY,
+                    detail=(
+                        f"Existing child {existing_child['child_client_order_id']!r} conflicts "
+                        f"with replayed evidence for {child.child_client_order_id!r} — never "
+                        "overwritten."
+                    ),
+                )
+
+            # First successful ingestion.
+            self._update_order_row(
+                conn,
+                client_order_id=parent_client_order_id,
+                status=parent_status,
+                broker_order_id=parent_broker_order_id,
+                filled_quantity=parent_filled_quantity,
+            )
+            # child.quantity/child.stop_price are scaled integers
+            # (core.scaled_decimal), matching every other admission-layer
+            # value — but orders.quantity/orders.stop_price are the
+            # journal's real-unit REAL columns (execution/journal.py, a
+            # Phase 4 contract this table intentionally mirrors, see this
+            # module's docstring). Phase 7A audit amendment item 1: these
+            # must be converted at this exact seam, exactly once — not
+            # reinterpreted as already being real units.
+            real_child_quantity = float(from_scaled_int(child.quantity, child.quantity_scale))
+            real_child_stop_price = float(from_scaled_int(child.stop_price, child.price_scale))
+            self._insert_order_row(
+                conn,
+                client_order_id=child.child_client_order_id,
+                canonical_identity=f"{parent_client_order_id}|stop_child",
+                strategy_id=self._strategy_id_for_parent(conn, parent_client_order_id),
+                symbol=child.symbol,
+                side=child.side,
+                quantity=real_child_quantity,
+                order_type=child.order_type,
+                time_in_force=child.time_in_force,
+                status=child.status,
+                stop_price=None,
+                broker_order_id=child.broker_child_order_id,
+            )
+            conn.execute(
+                "UPDATE orders SET stop_price = ? WHERE client_order_id = ?",
+                (real_child_stop_price, child.child_client_order_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO oto_children (
+                    expected_child_spec_id, child_client_order_id, resolved_at,
+                    last_nested_check_at, reconciliation_evidence_json
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    expected_row["expected_child_spec_id"],
+                    child.child_client_order_id,
+                    _now_iso(),
+                    _now_iso(),
+                    child.evidence,
+                ),
+            )
+            conn.execute(
+                "UPDATE entry_reservations SET state = 'SUBMITTED' "
+                "WHERE claimed_client_order_id = ?",
+                (parent_client_order_id,),
+            )
+            return T2bResult(
+                outcome=T2bIngestionOutcome.RESOLVED,
+                detail=f"Child {child.child_client_order_id!r} resolved and journaled.",
+            )
+
+    @staticmethod
+    def _spec_mismatch(expected_row: sqlite3.Row, child: ResolvedChildEvidence) -> str | None:
+        checks = (
+            ("symbol", expected_row["symbol"], child.symbol),
+            ("side", expected_row["side"], child.side),
+            ("quantity", expected_row["max_quantity"], child.quantity),
+            ("quantity_scale", expected_row["quantity_scale"], child.quantity_scale),
+            ("stop_price", expected_row["stop_price"], child.stop_price),
+            ("price_scale", expected_row["price_scale"], child.price_scale),
+            ("order_type", expected_row["order_type"], child.order_type),
+            ("time_in_force", expected_row["time_in_force"], child.time_in_force),
+        )
+        for field, expected, actual in checks:
+            if expected != actual:
+                return f"{field} mismatch: expected {expected!r}, got {actual!r}"
+        return None
+
+    @staticmethod
+    def _trigger_key_for_parent(conn: sqlite3.Connection, parent_client_order_id: str) -> str:
+        row = conn.execute(
+            "SELECT trigger_key FROM entry_reservations WHERE claimed_client_order_id = ?",
+            (parent_client_order_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"No entry_reservation claimed by {parent_client_order_id!r}")
+        return row["trigger_key"]
+
+    @staticmethod
+    def _strategy_id_for_parent(conn: sqlite3.Connection, parent_client_order_id: str) -> str:
+        row = conn.execute(
+            "SELECT strategy_id FROM entry_reservations WHERE claimed_client_order_id = ?",
+            (parent_client_order_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"No entry_reservation claimed by {parent_client_order_id!r}")
+        return row["strategy_id"]
+
+    def _block_trigger(self, conn: sqlite3.Connection, trigger_key: str, state: str) -> None:
+        """Phase 7A audit amendment, item 2: previously an unconditional
+        UPDATE — a trigger_key with no risk_decisions row (should never
+        happen given T1 always inserts one, but "should never happen" is
+        exactly what a durable invariant guard exists for) silently
+        reported success while blocking nothing. rowcount is checked and
+        this raises rather than letting T2b's caller believe the trigger
+        was blocked when it wasn't; the raise propagates out of the
+        enclosing unit-of-work, which rolls back the whole transaction —
+        no successful T2bResult is ever returned in that case."""
+        cursor = conn.execute(
+            "UPDATE risk_decisions SET state = ?, updated_at = ? WHERE trigger_key = ?",
+            (state, _now_iso(), trigger_key),
+        )
+        if cursor.rowcount != 1:
+            raise AdmissionRowMissingError(
+                f"_block_trigger: expected exactly one risk_decisions row for "
+                f"trigger_key {trigger_key!r}, affected {cursor.rowcount}"
+            )
+
+    # --- contingent_protective_authorizations transitions (item 4) ---
+
+    def _transition_contingent_authorization(
+        self, conn: sqlite3.Connection, contingent_authorization_id: str, new_state: str
+    ) -> None:
+        row = conn.execute(
+            "SELECT state FROM contingent_protective_authorizations "
+            "WHERE contingent_authorization_id = ?",
+            (contingent_authorization_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                f"No contingent_protective_authorization {contingent_authorization_id!r}"
+            )
+        current = row["state"]
+        allowed = _CONTINGENT_AUTHORIZATION_TRANSITIONS.get(current, frozenset())
+        if new_state not in allowed:
+            raise InvalidStateTransitionError(
+                f"contingent_protective_authorizations: {current!r} -> {new_state!r} is not a "
+                f"permitted transition (allowed from {current!r}: {sorted(allowed)})"
+            )
+        conn.execute(
+            "UPDATE contingent_protective_authorizations SET state = ?, updated_at = ? "
+            "WHERE contingent_authorization_id = ?",
+            (new_state, _now_iso(), contingent_authorization_id),
+        )
+
+    def transition_contingent_authorization(
+        self, contingent_authorization_id: str, new_state: str
+    ) -> None:
+        """Public entry point for transitioning a contingent protective
+        authorization outside the T2a flow (e.g. later phases converting
+        PARTIALLY_ACTIVE -> CONVERTED as fills accrue). Validated against
+        the exact transition table above; an invalid transition raises
+        rather than silently applying."""
+        with self._unit_of_work() as conn:
+            self._transition_contingent_authorization(conn, contingent_authorization_id, new_state)
+
+    # --- T5: cancellation_intent ---
+
+    def t5_record_cancellation_intent(
+        self,
+        *,
+        cancellation_intent_id: str,
+        target_client_order_id: str,
+        step_id: str | None = None,
+    ) -> None:
+        """T5: durably records a cancellation attempt as REQUESTED before
+        any broker cancel RPC — mirrors OrderManager.submit_order's
+        existing PENDING_SUBMIT-before-broker-call pattern."""
+        with self._unit_of_work() as conn:
+            existing = conn.execute(
+                "SELECT state FROM cancellation_intents WHERE cancellation_intent_id = ?",
+                (cancellation_intent_id,),
+            ).fetchone()
+            if existing is not None:
+                return
+            conn.execute(
+                "INSERT INTO cancellation_intents "
+                "(cancellation_intent_id, target_client_order_id, step_id, state, requested_at) "
+                "VALUES (?, ?, ?, 'REQUESTED', ?)",
+                (cancellation_intent_id, target_client_order_id, step_id, _now_iso()),
+            )
+
+    # --- T7: cancellation_outcome_resolution ---
+
+    def t7_cancellation_outcome_resolution(
+        self,
+        *,
+        cancellation_intent_id: str,
+        resolved_state: str,
+        evidence: str,
+        resolved_by: str | None = None,
+    ) -> None:
+        """T7: durably records the resolved (or still-ambiguous) outcome
+        of a cancellation attempt. Reservation-quantity release, contingent
+        authorization conversion, and fallback-protection installation are
+        Phase 7C concerns layered on top of this primitive — this method
+        only makes the cancellation_intents row's own state transition
+        atomic and durable.
+
+        Phase 7A audit amendment, item 4: previously an unconditional
+        UPDATE with no existence check and no transition validation — a
+        cancellation_intent_id for a row that doesn't exist silently
+        "succeeded" (zero rows affected, no error), and nothing prevented
+        a stale or reordered call from regressing a terminal outcome
+        (a confirmed cancellation, RESOLVED_MANUALLY) back to an earlier
+        state. This now: raises AdmissionRowMissingError if the target row
+        doesn't exist; treats a replay of the row's *current* state as a
+        safe idempotent no-op rather than a transition; and validates
+        every real transition against _CANCELLATION_INTENT_TRANSITIONS,
+        raising InvalidStateTransitionError for anything not explicitly
+        permitted — including every regression out of a terminal state.
+        """
+        with self._unit_of_work() as conn:
+            row = conn.execute(
+                "SELECT state FROM cancellation_intents WHERE cancellation_intent_id = ?",
+                (cancellation_intent_id,),
+            ).fetchone()
+            if row is None:
+                raise AdmissionRowMissingError(
+                    f"t7_cancellation_outcome_resolution: no cancellation_intents row for "
+                    f"{cancellation_intent_id!r} — t5_record_cancellation_intent must run first"
+                )
+            current = row["state"]
+            if current == resolved_state:
+                # Idempotent same-state replay — a safe no-op, not a
+                # transition subject to the allowed-transition table.
+                return
+            allowed = _CANCELLATION_INTENT_TRANSITIONS.get(current, frozenset())
+            if resolved_state not in allowed:
+                raise InvalidStateTransitionError(
+                    f"cancellation_intents: {current!r} -> {resolved_state!r} is not a "
+                    f"permitted transition (allowed from {current!r}: {sorted(allowed)})"
+                )
+            cursor = conn.execute(
+                "UPDATE cancellation_intents SET state = ?, resolved_at = ?, "
+                "resolution_evidence_json = ?, resolved_by = ? WHERE cancellation_intent_id = ?",
+                (resolved_state, _now_iso(), evidence, resolved_by, cancellation_intent_id),
+            )
+            if cursor.rowcount != 1:
+                raise AdmissionRowMissingError(
+                    f"t7_cancellation_outcome_resolution: expected exactly one "
+                    f"cancellation_intents row for {cancellation_intent_id!r}, affected "
+                    f"{cursor.rowcount}"
+                )
+
+    # --- account-activity cursor (architecture review v5.1 item 6) ---
+
+    def get_account_activity_cursor(self) -> str | None:
+        with self._unit_of_work() as conn:
+            row = conn.execute(
+                "SELECT opaque_cursor FROM account_activity_cursor WHERE id = 1"
+            ).fetchone()
+            return row["opaque_cursor"] if row is not None else None
+
+    def apply_account_activity_page(
+        self, activities: list[dict], opaque_next_cursor: str | None
+    ) -> int:
+        """Idempotently applies every activity in `activities` (each a
+        dict with activity_id/baseline_adjustment/high_water_adjustment/
+        money_scale) not already recorded in account_activity_applications,
+        then advances the cursor to `opaque_next_cursor` — atomically.
+        Returns the number of newly-applied activities (0 for an empty or
+        fully already-applied page, which never invents a new cursor
+        value — it simply writes back whatever `opaque_next_cursor` the
+        caller supplies, which for an empty page is expected to be the
+        same cursor that was read).
+
+        money_scale (Phase 7A audit amendment, item 3) is recorded
+        alongside each activity's adjustment amounts rather than assumed —
+        two activities applied under different money scales must remain
+        independently interpretable after persistence and reload, exactly
+        like every other scaled-integer value in this store (never a
+        single implicit shared scale, core.scaled_decimal's governing
+        rule).
+        """
+        with self._unit_of_work() as conn:
+            applied = 0
+            now = _now_iso()
+            for activity in activities:
+                existing = conn.execute(
+                    "SELECT 1 FROM account_activity_applications WHERE activity_id = ?",
+                    (activity["activity_id"],),
+                ).fetchone()
+                if existing is not None:
+                    continue
+                conn.execute(
+                    "INSERT INTO account_activity_applications "
+                    "(activity_id, applied_at, baseline_adjustment, high_water_adjustment, "
+                    "money_scale) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        activity["activity_id"],
+                        now,
+                        activity["baseline_adjustment"],
+                        activity["high_water_adjustment"],
+                        activity["money_scale"],
+                    ),
+                )
+                applied += 1
+
+            conn.execute(
+                "INSERT INTO account_activity_cursor (id, opaque_cursor, updated_at) "
+                "VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET opaque_cursor = excluded.opaque_cursor, "
+                "updated_at = excluded.updated_at",
+                (opaque_next_cursor, now),
+            )
+            return applied

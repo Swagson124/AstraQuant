@@ -76,6 +76,18 @@ class RiskConfig(BaseModel):
     max_drawdown_circuit_breaker_pct: float
     risk_on_correlation_rule: bool
     kill_switch_enabled: bool
+    min_order_notional_usd: float = Field(gt=0)
+    """Crypto minimum order notional (Phase 7A audit amendment, item 7).
+    Configurable, not an immutable broker constant: the value is an
+    *empirical observation* from the Step 0 spike (2026-07-19, a real
+    Alpaca paper-API crypto order was correctly rejected below $10
+    notional) — Alpaca has not documented this as a guaranteed permanent
+    minimum, so it must remain overridable, not hardcoded. Currently
+    dormant: no code path reads this setting, because BTC/USD entry is
+    disabled during Phase 7 (no crypto-entry behavior is authorized by
+    this amendment). It exists now so a future crypto-entry sizing path
+    (Phase 7B+) has a config-driven floor to consult rather than needing
+    to reintroduce it as a hardcoded literal."""
 
 
 class MeanReversionParameters(BaseModel):

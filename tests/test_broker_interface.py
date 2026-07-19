@@ -11,11 +11,17 @@ from tradebot.brokers.base import (
     HealthCheckResult,
 )
 from tradebot.core.models import AccountInfo, Order, OrderSide, OrderType, Position, TimeInForce
+from tradebot.core.order_history import NestedOrderView, OrderHistoryQuery, OrderHistoryResult
 
 
 class _FullyImplementedBroker(BrokerInterface):
     """A minimal but complete BrokerInterface implementation, used only to
     prove the abstract contract can be satisfied — not a real broker."""
+
+    def __init__(self) -> None:
+        self._orders_by_client_id: dict[str, Order] = {}
+        self._orders_by_broker_id: dict[str, Order] = {}
+        self._children_by_broker_id: dict[str, tuple[Order, ...]] = {}
 
     def health_check(self) -> HealthCheckResult:
         return self.build_health_check_result(
@@ -43,10 +49,19 @@ class _FullyImplementedBroker(BrokerInterface):
         raise NotImplementedError
 
     def get_order(self, client_order_id: str):
-        return None
+        return self._orders_by_client_id.get(client_order_id)
 
     def list_open_orders(self) -> list[Order]:
         return []
+
+    def get_nested_order(self, broker_order_id: str) -> NestedOrderView:
+        parent = self._orders_by_broker_id[broker_order_id]
+        return NestedOrderView(
+            parent=parent, children=self._children_by_broker_id.get(broker_order_id, ())
+        )
+
+    def query_order_history(self, query: OrderHistoryQuery) -> OrderHistoryResult:
+        return OrderHistoryResult(orders=(), retrieval_evidence="fake broker, no history")
 
 
 def _order():
@@ -82,6 +97,41 @@ def test_fully_implemented_broker_can_be_instantiated_and_used():
     assert broker.get_positions() == []
     assert broker.submit_order(_order()).client_order_id == "tb-1"
     assert broker.get_account().account_id == "fake-1"
+
+
+# --- resolve_parent_with_nested_children (the canonical OTO lookup) ---
+
+
+def test_resolve_parent_with_nested_children_returns_none_when_broker_has_no_record():
+    broker = _FullyImplementedBroker()
+    assert broker.resolve_parent_with_nested_children("tb-unknown") is None
+
+
+def test_resolve_parent_with_nested_children_composes_get_order_and_get_nested_order():
+    broker = _FullyImplementedBroker()
+    parent = _order().model_copy(update={"broker_order_id": "broker-parent-1"})
+    child = _order().model_copy(
+        update={
+            "client_order_id": "tb-child-1",
+            "broker_order_id": "broker-child-1",
+            "side": OrderSide.SELL,
+        }
+    )
+    broker._orders_by_client_id["tb-1"] = parent
+    broker._orders_by_broker_id["broker-parent-1"] = parent
+    broker._children_by_broker_id["broker-parent-1"] = (child,)
+
+    result = broker.resolve_parent_with_nested_children("tb-1")
+    assert result is not None
+    assert result.parent.client_order_id == "tb-1"
+    assert result.children == (child,)
+
+
+def test_resolve_parent_with_nested_children_raises_if_parent_has_no_broker_order_id_yet():
+    broker = _FullyImplementedBroker()
+    broker._orders_by_client_id["tb-1"] = _order()  # broker_order_id is None (PENDING_SUBMIT)
+    with pytest.raises(ValueError, match="no broker_order_id yet"):
+        broker.resolve_parent_with_nested_children("tb-1")
 
 
 # --- HealthCheckItem / HealthCheckResult ---

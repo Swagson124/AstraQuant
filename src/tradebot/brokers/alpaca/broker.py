@@ -35,6 +35,7 @@ from tradebot.core.models import (
     Position,
     TimeInForce,
 )
+from tradebot.core.order_history import NestedOrderView, OrderHistoryQuery, OrderHistoryResult
 
 logger = get_logger("brokers.alpaca")
 
@@ -47,17 +48,22 @@ class UnknownOrderStatusError(Exception):
 
 
 # Every alpaca.trading.enums.OrderStatus member, mapped explicitly.
-# stopped/held/pending_review/suspended are rare/ambiguous states without a
+# stopped/pending_review/suspended are rare/ambiguous states without a
 # precise terminal/non-terminal definition in Alpaca's own docs; each is
 # mapped conservatively to a non-terminal status so this system keeps
-# watching the order rather than writing it off as done.
+# watching the order rather than writing it off as done. "held" is mapped
+# to its own OrderStatus.HELD (not SUBMITTED) — empirically verified
+# 2026-07-19 (Phase 7A Step 0 spike, PROJECT.md) against a real paper OTO
+# stop-loss child: a held contingent child is not a working order, and
+# conflating the two would make it indistinguishable from a live resting
+# stop in the journal/reconciliation.
 _ORDER_STATUS_MAP: dict[str, OrderStatus] = {
     "new": OrderStatus.SUBMITTED,
     "pending_new": OrderStatus.SUBMITTED,
     "accepted": OrderStatus.SUBMITTED,
     "accepted_for_bidding": OrderStatus.SUBMITTED,
     "pending_review": OrderStatus.SUBMITTED,
-    "held": OrderStatus.SUBMITTED,
+    "held": OrderStatus.HELD,
     "stopped": OrderStatus.SUBMITTED,  # a fill is guaranteed but hasn't happened yet
     "replaced": OrderStatus.SUBMITTED,
     "pending_replace": OrderStatus.SUBMITTED,
@@ -316,6 +322,51 @@ class AlpacaBroker(BrokerInterface):
 
         alpaca_orders = self._client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
         return [self._to_order(o) for o in alpaca_orders]
+
+    def get_nested_order(self, broker_order_id: str) -> NestedOrderView:
+        """Explicit-nested fetch by broker id — the canonical OTO lookup's
+        second, authoritative step (Phase 7A Step 0 spike: some Alpaca
+        calls include `legs` by default, but only `GetOrderByIdRequest
+        (nested=True)` is a guaranteed contract; this is the one place in
+        the codebase that sets it)."""
+        from alpaca.trading.requests import GetOrderByIdRequest
+
+        alpaca_order = self._client.get_order_by_id(
+            broker_order_id, filter=GetOrderByIdRequest(nested=True)
+        )
+        parent = self._to_order(alpaca_order)
+        children = tuple(self._to_order(leg) for leg in (alpaca_order.legs or []))
+        return NestedOrderView(parent=parent, children=children)
+
+    def query_order_history(self, query: OrderHistoryQuery) -> OrderHistoryResult:
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        alpaca_orders = self._client.get_orders(
+            GetOrdersRequest(
+                status=QueryOrderStatus(query.status),
+                after=query.after,
+                until=query.until,
+                limit=query.limit,
+                direction=query.direction,
+                nested=query.include_nested_legs,
+            )
+        )
+        views = tuple(
+            NestedOrderView(
+                parent=self._to_order(o),
+                children=tuple(self._to_order(leg) for leg in (o.legs or [])),
+            )
+            for o in alpaca_orders
+        )
+        return OrderHistoryResult(
+            orders=views,
+            retrieval_evidence=(
+                f"GET /v2/orders status={query.status} after={query.after} "
+                f"until={query.until} limit={query.limit} direction={query.direction} "
+                f"nested={query.include_nested_legs}"
+            ),
+        )
 
     def _to_order(self, alpaca_order) -> Order:
         submitted_at = alpaca_order.submitted_at

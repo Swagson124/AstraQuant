@@ -73,6 +73,12 @@ class _FakeBroker(BrokerInterface):
     def list_open_orders(self) -> list[Order]:  # pragma: no cover - unused
         raise NotImplementedError
 
+    def get_nested_order(self, broker_order_id: str):  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def query_order_history(self, query):  # pragma: no cover - unused
+        raise NotImplementedError
+
 
 def _request(**overrides) -> OrderRequest:
     defaults = dict(

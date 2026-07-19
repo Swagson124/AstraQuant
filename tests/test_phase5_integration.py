@@ -153,6 +153,12 @@ class _FakeBroker(BrokerInterface):
             raise self.raise_on_read
         return [o for o in self._orders.values() if not o.status.is_terminal]
 
+    def get_nested_order(self, broker_order_id: str):  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def query_order_history(self, query):  # pragma: no cover - unused
+        raise NotImplementedError
+
     def set_order(self, order: Order) -> None:
         self._orders[order.client_order_id] = order
 

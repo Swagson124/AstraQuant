@@ -92,3 +92,59 @@ def test_files_importing_package_does_not_flag_unrelated_imports(tmp_path):
     clean_file = tmp_path / "clean_strategy.py"
     clean_file.write_text("from tradebot.core.models import Bar\n", encoding="utf-8")
     assert _files_importing_package([clean_file], "brokers") == []
+
+
+# --- risk/ purity (Phase 7 architecture review, v5 §11 / this implementation
+# round item 8) ---
+#
+# risk/ must remain pure evaluation: no SQLite, no broker I/O. It consumes
+# an already-assembled PortfolioSnapshot DTO (core/) rather than building
+# one itself. Enforced now even though risk/ is still empty in Phase 7A —
+# this is exactly the boundary Phase 7B's pipelines must respect from
+# their first commit, not a retrofit.
+
+RISK_FORBIDDEN_PACKAGES = ["execution", "brokers"]
+
+
+def test_risk_never_imports_execution_or_brokers():
+    py_files = list((SRC_ROOT / "risk").rglob("*.py"))
+    offenders = {
+        package: files
+        for package in RISK_FORBIDDEN_PACKAGES
+        if (files := _files_importing_package(py_files, package))
+    }
+    assert offenders == {}, f"risk/ importing forbidden packages: {offenders}"
+
+
+# --- admission/ purity (this implementation round item 8) ---
+#
+# execution/admission/ owns durable trigger/reservation state but must
+# never import a concrete broker implementation — every broker-shaped
+# dependency it needs (none, today) would have to be injected, matching
+# the same pattern execution/oto_submitter.py and
+# execution/account_activity_adapter.py already use for their own
+# broker-shaped ports.
+
+
+def test_admission_never_imports_brokers():
+    py_files = list((SRC_ROOT / "execution" / "admission").rglob("*.py"))
+    offenders = _files_importing_package(py_files, "brokers")
+    assert offenders == [], f"execution/admission/ importing brokers/: {offenders}"
+
+
+# --- execution workflow code writes admission state only through
+# AdmissionStore, never with its own raw SQL (this implementation round
+# item 8: "execution must not contain raw SQL for admission tables") ---
+
+
+def test_oto_submitter_contains_no_raw_sqlite_access():
+    text = (SRC_ROOT / "execution" / "oto_submitter.py").read_text(encoding="utf-8")
+    assert "import sqlite3" not in text, (
+        "execution/oto_submitter.py must mutate admission-owned tables only "
+        "through AdmissionStore methods, never with its own SQL connection"
+    )
+
+
+def test_account_activity_adapter_contains_no_raw_sqlite_access():
+    text = (SRC_ROOT / "execution" / "account_activity_adapter.py").read_text(encoding="utf-8")
+    assert "import sqlite3" not in text

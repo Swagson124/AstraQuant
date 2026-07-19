@@ -31,6 +31,7 @@ from tradebot.brokers.alpaca.broker import (
     _normalize_alpaca_symbol,
 )
 from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
+from tradebot.core.order_history import OrderHistoryQuery
 
 
 @dataclass
@@ -68,6 +69,7 @@ class _FakeAlpacaOrder:
     filled_avg_price: str | None = None
     submitted_at: datetime | None = None
     updated_at: datetime | None = None
+    legs: list | None = None
 
 
 def _not_found_error() -> APIError:
@@ -123,6 +125,12 @@ class _FakeTradingClient:
         if client_order_id not in self.orders:
             raise _not_found_error()
         return self.orders[client_order_id]
+
+    def get_order_by_id(self, order_id, filter=None):
+        for order in self.orders.values():
+            if order.id == str(order_id):
+                return order
+        raise _not_found_error()
 
     def cancel_order_by_id(self, order_id):
         self.canceled_order_ids.append(order_id)
@@ -184,6 +192,7 @@ TRADING_CLIENT_METHODS_USED_BY_ALPACA_BROKER = frozenset(
         "submit_order",
         "cancel_order_by_id",
         "get_order_by_client_id",
+        "get_order_by_id",
         "get_orders",
     }
 )
@@ -559,7 +568,7 @@ def test_list_open_orders_maps_all():
         (AlpacaOrderStatus.ACCEPTED, OrderStatus.SUBMITTED),
         (AlpacaOrderStatus.ACCEPTED_FOR_BIDDING, OrderStatus.SUBMITTED),
         (AlpacaOrderStatus.PENDING_REVIEW, OrderStatus.SUBMITTED),
-        (AlpacaOrderStatus.HELD, OrderStatus.SUBMITTED),
+        (AlpacaOrderStatus.HELD, OrderStatus.HELD),
         (AlpacaOrderStatus.STOPPED, OrderStatus.SUBMITTED),
         (AlpacaOrderStatus.REPLACED, OrderStatus.SUBMITTED),
         (AlpacaOrderStatus.PENDING_REPLACE, OrderStatus.SUBMITTED),
@@ -581,3 +590,121 @@ def test_map_order_status_covers_every_known_alpaca_status(alpaca_status, expect
 def test_map_order_status_raises_loudly_for_unknown_status():
     with pytest.raises(UnknownOrderStatusError, match="No mapping defined"):
         _map_order_status("some_future_status_alpaca_invented")
+
+
+# --- get_nested_order / query_order_history (Phase 7A, items 7 & 10) ---
+
+
+def _fake_child_leg(**overrides) -> _FakeAlpacaOrder:
+    defaults = dict(
+        client_order_id="alpaca-child-1",
+        id="broker-child-1",
+        symbol="SPY",
+        side=AlpacaOrderSide.SELL,
+        qty="1",
+        type=AlpacaOrderType.STOP,
+        time_in_force=AlpacaTimeInForce.DAY,
+        status=AlpacaOrderStatus.HELD,
+        stop_price="5",
+    )
+    defaults.update(overrides)
+    return _FakeAlpacaOrder(**defaults)
+
+
+def test_get_nested_order_uses_get_order_by_id_with_explicit_nested_filter():
+    client = _FakeTradingClient()
+    child = _fake_child_leg()
+    parent = _FakeAlpacaOrder(
+        client_order_id="tb-parent-1",
+        id="broker-parent-1",
+        symbol="SPY",
+        side=AlpacaOrderSide.BUY,
+        qty="1",
+        type=AlpacaOrderType.LIMIT,
+        time_in_force=AlpacaTimeInForce.DAY,
+        status=AlpacaOrderStatus.ACCEPTED,
+        limit_price="10",
+        legs=[child],
+    )
+    client.orders["tb-parent-1"] = parent
+    broker = AlpacaBroker(trading_client=client)
+
+    result = broker.get_nested_order("broker-parent-1")
+    assert result.parent.client_order_id == "tb-parent-1"
+    assert len(result.children) == 1
+    assert result.children[0].client_order_id == "alpaca-child-1"
+    assert result.children[0].status == OrderStatus.HELD
+
+
+def test_get_nested_order_returns_empty_children_when_no_legs():
+    client = _FakeTradingClient()
+    parent = _FakeAlpacaOrder(
+        client_order_id="tb-parent-1",
+        id="broker-parent-1",
+        symbol="SPY",
+        side=AlpacaOrderSide.BUY,
+        qty="1",
+        type=AlpacaOrderType.MARKET,
+        time_in_force=AlpacaTimeInForce.DAY,
+        status=AlpacaOrderStatus.FILLED,
+        legs=None,
+    )
+    client.orders["tb-parent-1"] = parent
+    broker = AlpacaBroker(trading_client=client)
+
+    result = broker.get_nested_order("broker-parent-1")
+    assert result.children == ()
+
+
+def test_query_order_history_maps_orders_and_legs_to_broker_agnostic_result():
+    client = _FakeTradingClient()
+    child = _fake_child_leg()
+    parent = _FakeAlpacaOrder(
+        client_order_id="tb-parent-1",
+        id="broker-parent-1",
+        symbol="SPY",
+        side=AlpacaOrderSide.BUY,
+        qty="1",
+        type=AlpacaOrderType.LIMIT,
+        time_in_force=AlpacaTimeInForce.DAY,
+        status=AlpacaOrderStatus.CANCELED,
+        limit_price="10",
+        legs=[child],
+    )
+    client.orders["tb-parent-1"] = parent
+    broker = AlpacaBroker(trading_client=client)
+
+    result = broker.query_order_history(
+        OrderHistoryQuery(status="all", limit=5, direction="desc", include_nested_legs=True)
+    )
+    assert len(result.orders) == 1
+    assert result.orders[0].parent.client_order_id == "tb-parent-1"
+    assert len(result.orders[0].children) == 1
+    assert "status=all" in result.retrieval_evidence
+
+
+def test_resolve_parent_with_nested_children_end_to_end_against_alpaca_broker():
+    """The canonical OTO lookup: client_order_id -> broker id -> explicit
+    nested re-fetch — exercised against AlpacaBroker's real composition of
+    get_order() + get_nested_order(), not just the fake in isolation."""
+    client = _FakeTradingClient()
+    child = _fake_child_leg()
+    parent = _FakeAlpacaOrder(
+        client_order_id="tb-parent-1",
+        id="broker-parent-1",
+        symbol="SPY",
+        side=AlpacaOrderSide.BUY,
+        qty="1",
+        type=AlpacaOrderType.LIMIT,
+        time_in_force=AlpacaTimeInForce.DAY,
+        status=AlpacaOrderStatus.ACCEPTED,
+        limit_price="10",
+        legs=[child],
+    )
+    client.orders["tb-parent-1"] = parent
+    broker = AlpacaBroker(trading_client=client)
+
+    result = broker.resolve_parent_with_nested_children("tb-parent-1")
+    assert result is not None
+    assert result.parent.client_order_id == "tb-parent-1"
+    assert result.children[0].client_order_id == "alpaca-child-1"

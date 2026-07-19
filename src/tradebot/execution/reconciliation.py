@@ -83,7 +83,8 @@ from pydantic import BaseModel, ConfigDict
 
 from tradebot.brokers.base import BrokerInterface
 from tradebot.core.logging_config import get_logger
-from tradebot.core.models import OrderSide, OrderStatus
+from tradebot.core.models import OrderStatus
+from tradebot.core.position_reconstruction import compute_local_positions
 from tradebot.execution.journal import OrderJournal
 from tradebot.execution.order_manager import OrderManager
 
@@ -393,13 +394,8 @@ class Reconciler:
     def _compute_local_positions(self) -> dict[str, float]:
         """Derive each symbol's expected net position from the journal's
         filled-order history — see module docstring "On positions, shorts,
-        and fractional quantities"."""
-        net: dict[str, float] = {}
-        for order in self._journal.list_orders():
-            if order.filled_quantity <= 0:
-                continue
-            signed = (
-                order.filled_quantity if order.side == OrderSide.BUY else -order.filled_quantity
-            )
-            net[order.symbol] = net.get(order.symbol, 0.0) + signed
-        return {symbol: qty for symbol, qty in net.items() if abs(qty) > _POSITION_EPSILON}
+        and fractional quantities". Delegates to the shared
+        core.position_reconstruction implementation (Phase 7A audit
+        amendment, item 8) rather than duplicating the signed-sum logic
+        here."""
+        return compute_local_positions(self._journal.list_orders())

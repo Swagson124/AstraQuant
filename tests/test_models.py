@@ -109,6 +109,7 @@ def test_terminal_statuses_report_is_terminal_true(status):
     [
         OrderStatus.PENDING_SUBMIT,
         OrderStatus.SUBMITTED,
+        OrderStatus.HELD,
         OrderStatus.PARTIALLY_FILLED,
         OrderStatus.PENDING_CANCEL,
     ],

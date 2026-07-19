@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 
 from tradebot.core.logging_config import get_logger
 from tradebot.core.models import AccountInfo, Order, Position
+from tradebot.core.order_history import NestedOrderView, OrderHistoryQuery, OrderHistoryResult
 
 logger = get_logger("brokers.base")
 
@@ -149,6 +150,48 @@ class BrokerInterface(ABC):
     def list_open_orders(self) -> list[Order]:
         """Return every order the broker considers still open (non-terminal)."""
         raise NotImplementedError
+
+    @abstractmethod
+    def get_nested_order(self, broker_order_id: str) -> NestedOrderView:
+        """Fetch one order by its broker-assigned id with nested child
+        legs *explicitly* requested — never relying on a response that
+        merely happens to include legs by default (Phase 7A Step 0
+        empirical spike: this was observed for some Alpaca calls, but is
+        not a guaranteed contract). Raises if the broker has no record of
+        `broker_order_id`."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def query_order_history(self, query: OrderHistoryQuery) -> OrderHistoryResult:
+        """Broker-agnostic order-history query (open/closed/all, bounded
+        by after/until/limit/direction), optionally with nested legs
+        resolved per order. Callers outside brokers/ never construct a
+        raw broker-specific request object (D4)."""
+        raise NotImplementedError
+
+    def resolve_parent_with_nested_children(self, client_order_id: str) -> NestedOrderView | None:
+        """The canonical OTO lookup (Phase 7 architecture review, v5.1
+        item 7 / this implementation round item 7): look up the
+        deterministic parent by client_order_id, obtain its broker id,
+        then explicitly re-fetch by broker id with nested legs requested
+        — never trusting whatever `get_order` happened to return by
+        default. Shared here (a concrete method, not abstract) so every
+        BrokerInterface implementation gets one canonical procedure rather
+        than reimplementing this two-step lookup itself.
+
+        Returns None if the broker has no record of `client_order_id` at
+        all (distinct from a record existing with zero children, which
+        `get_nested_order` represents as `children=()`).
+        """
+        parent = self.get_order(client_order_id)
+        if parent is None:
+            return None
+        if parent.broker_order_id is None:
+            raise ValueError(
+                f"resolve_parent_with_nested_children: order {client_order_id!r} has no "
+                "broker_order_id yet — cannot perform the explicit-nested re-fetch"
+            )
+        return self.get_nested_order(parent.broker_order_id)
 
     @staticmethod
     def build_health_check_result(checks: list[HealthCheckItem]) -> HealthCheckResult:

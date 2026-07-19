@@ -15,3 +15,7 @@ daily_loss_limit_pct: 3.0 # flatten everything and halt until next session
 max_drawdown_circuit_breaker_pct: 10.0 # (original) from high-water mark; manual review required to restart
 risk_on_correlation_rule: true # (original) SPY+QQQ both long -> no additional risk-on exposure (e.g. no new BTC longs)
 kill_switch_enabled: true # (original) manual flag file/command stops all trading immediately
+min_order_notional_usd: 10.00 # crypto minimum order notional. Empirically observed against the real Alpaca
+  # paper API on 2026-07-19 (Phase 7A Step 0 spike: a sub-$10 BTC/USD order was correctly rejected) — not
+  # a documented, guaranteed-permanent Alpaca constant, hence configurable rather than hardcoded. Dormant:
+  # BTC/USD entry is disabled during Phase 7, so nothing reads this setting yet.

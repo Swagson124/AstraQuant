@@ -104,6 +104,13 @@ class OrderStatus(StrEnum):
 
     PENDING_SUBMIT = "pending_submit"
     SUBMITTED = "submitted"
+    HELD = "held"
+    """A contingent child order (e.g. an OTO stop-loss leg) accepted by the
+    broker but not yet live/workable because its parent hasn't reached the
+    fill condition that activates it. Nonterminal. Distinct from SUBMITTED
+    (a working order) — conflating the two was Phase 7's own Step 0
+    empirical spike finding (2026-07-19): Alpaca reports a held OTO child
+    with its own real status value, not as an ordinary open order."""
     PARTIALLY_FILLED = "partially_filled"
     FILLED = "filled"
     PENDING_CANCEL = "pending_cancel"

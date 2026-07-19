@@ -292,3 +292,30 @@ def test_journal_survives_restart_new_instance_same_path(tmp_path):
     retrieved = second_instance.get_order("tb-abc123")
     assert retrieved is not None
     assert second_instance.get_canonical_identity("tb-abc123") == CANONICAL
+
+
+# --- OrderStatus.HELD round trip (Phase 7A, added 2026-07-19) ---
+
+
+def test_held_status_round_trips_through_journal(tmp_path):
+    journal = _journal(tmp_path)
+    held_order = _order(status=OrderStatus.HELD, stop_price=5.00, order_type=OrderType.STOP)
+    journal.record_order(held_order, canonical_identity=CANONICAL, strategy_id="spy_mean_reversion")
+
+    retrieved = journal.get_order("tb-abc123")
+    assert retrieved is not None
+    assert retrieved.status == OrderStatus.HELD
+    assert retrieved.status.is_terminal is False
+
+
+def test_held_status_included_in_open_style_status_filter(tmp_path):
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(status=OrderStatus.HELD, stop_price=5.00, order_type=OrderType.STOP),
+        canonical_identity=CANONICAL,
+        strategy_id="spy_mean_reversion",
+    )
+    nonterminal = [s for s in OrderStatus if not s.is_terminal]
+    results = journal.list_orders(statuses=nonterminal)
+    assert len(results) == 1
+    assert results[0].status == OrderStatus.HELD

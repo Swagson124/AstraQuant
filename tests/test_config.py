@@ -1,6 +1,7 @@
 """Tests for tradebot.core.config: the real config/ files must parse and validate."""
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from tradebot.core.config import (
@@ -45,6 +46,54 @@ def test_load_risk_config():
     assert risk.never_scale_up_after_wins is True
     assert risk.risk_on_correlation_rule is True
     assert risk.kill_switch_enabled is True
+    assert risk.min_order_notional_usd == 10.00
+
+
+# --- min_order_notional_usd (Phase 7A audit amendment, item 7) ---
+
+
+def _risk_config_dict(**overrides) -> dict:
+    defaults = dict(
+        risk_per_trade_pct=1.0,
+        hard_stop_required=True,
+        never_increase_risk_after_loss=True,
+        never_scale_up_after_wins=True,
+        per_position_max_pct=25.0,
+        gross_exposure_max_pct=100.0,
+        spy_qqq_combined_open_risk_max_pct=1.5,
+        daily_loss_limit_pct=3.0,
+        max_drawdown_circuit_breaker_pct=10.0,
+        risk_on_correlation_rule=True,
+        kill_switch_enabled=True,
+        min_order_notional_usd=10.00,
+    )
+    defaults.update(overrides)
+    return defaults
+
+
+def test_risk_config_requires_min_order_notional_usd():
+    data = _risk_config_dict()
+    del data["min_order_notional_usd"]
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(data)
+
+
+def test_risk_config_rejects_a_non_positive_min_order_notional_usd():
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(min_order_notional_usd=0.0))
+
+
+def test_risk_config_min_order_notional_usd_is_overridable(tmp_path):
+    """Configuration loading and override behavior: a config/ directory
+    with a different min_order_notional_usd must load with that override,
+    proving the value is genuinely config-driven, not hardcoded."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    overridden = _risk_config_dict(min_order_notional_usd=25.00)
+    (config_dir / "risk.yaml").write_text(yaml.safe_dump(overridden), encoding="utf-8")
+
+    risk = load_risk_config(config_dir=config_dir)
+    assert risk.min_order_notional_usd == 25.00
 
 
 def test_load_strategy_configs():
