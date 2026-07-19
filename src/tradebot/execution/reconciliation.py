@@ -210,18 +210,30 @@ class Reconciler:
         safe to proceed. No trading loop, strategy processing, or live
         data consumption may begin before this returns successfully.
 
-        Two distinct, both fail-closed, failure modes:
+        Three distinct, all fail-closed, failure modes:
         - reconciliation itself couldn't complete (broker unreachable,
           etc.) — the ReconciliationError already raised by run()
           propagates completely unwrapped and uncaught here, preserving
           its original traceback and __cause__.
+        - run() returned something that isn't actually a
+          ReconciliationReport — raises ReconciliationError. Checked by
+          isinstance, not duck-typed attribute access: an object that
+          merely happens to expose has_discrepancies=False would
+          otherwise sail past a bare `if report.has_discrepancies` check
+          and be returned as if it were a genuine clean report.
         - reconciliation completed but found a discrepancy — raises
           ReconciliationFailedError with the full report attached.
 
-        Never catches either failure mode and downgrades it to a warning
-        or a return value; both are always exceptions.
+        Never catches any failure mode and downgrades it to a warning or
+        a return value; all three are always exceptions.
         """
         report = self.run()
+        if not isinstance(report, ReconciliationReport):
+            raise ReconciliationError(
+                f"Reconciler.run() returned {report!r}, not a "
+                "ReconciliationReport — refusing to treat this as a clean "
+                "startup."
+            )
         if report.has_discrepancies:
             raise ReconciliationFailedError(report)
         return report

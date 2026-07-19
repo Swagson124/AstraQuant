@@ -538,6 +538,32 @@ def test_run_or_raise_never_silently_passes_a_malformed_result(tmp_path, monkeyp
         assert result is None
 
 
+def test_run_or_raise_rejects_false_as_a_report(tmp_path, monkeypatch):
+    reconciler, broker, journal = _setup(tmp_path)
+    monkeypatch.setattr(reconciler, "run", lambda: False)
+
+    with pytest.raises(ReconciliationError, match="ReconciliationReport"):
+        reconciler.run_or_raise()
+
+
+def test_run_or_raise_rejects_an_object_that_merely_duck_types_as_clean(tmp_path, monkeypatch):
+    """The actual bypass an isinstance check closes that a bare truthiness
+    or duck-typed attribute check would miss: an object that merely
+    happens to expose has_discrepancies=False would sail past
+    `if report.has_discrepancies: raise ...` and be returned as if it
+    were a genuine clean ReconciliationReport. Only an explicit
+    isinstance(report, ReconciliationReport) check catches this."""
+
+    class _FakeReportLookalike:
+        has_discrepancies = False
+
+    reconciler, broker, journal = _setup(tmp_path)
+    monkeypatch.setattr(reconciler, "run", lambda: _FakeReportLookalike())
+
+    with pytest.raises(ReconciliationError, match="ReconciliationReport"):
+        reconciler.run_or_raise()
+
+
 # --- The ordering guarantee: nothing downstream runs before the gate passes ---
 
 
