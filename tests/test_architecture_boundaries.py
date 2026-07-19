@@ -43,3 +43,52 @@ def test_brokers_base_is_itself_broker_agnostic():
     may import a broker SDK."""
     offenders = _files_importing_alpaca([SRC_ROOT / "brokers" / "base.py"])
     assert offenders == [], f"brokers/base.py must not import Alpaca: {offenders}"
+
+
+# --- Strategy isolation (D2/D3, Phase 5 step 2) ---
+#
+# Strategies emit Signals only — never a sized Order, never a broker call,
+# never portfolio state. This is enforced structurally: strategies/ must
+# never import brokers/, execution/, portfolio/, or risk/ at all, not just
+# "not Alpaca specifically" (test_broker_agnostic_packages_never_import_alpaca
+# above only scans for the Alpaca SDK; this is the general cross-package
+# check strategies/ additionally needs).
+
+STRATEGY_FORBIDDEN_PACKAGES = ["brokers", "execution", "portfolio", "risk"]
+
+
+def _files_importing_package(paths: list[Path], package: str) -> list[Path]:
+    offenders = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        if f"import tradebot.{package}" in text or f"from tradebot.{package}" in text:
+            offenders.append(path)
+    return offenders
+
+
+def test_strategies_never_import_brokers_execution_portfolio_or_risk():
+    py_files = list((SRC_ROOT / "strategies").rglob("*.py"))
+    offenders = {
+        package: files
+        for package in STRATEGY_FORBIDDEN_PACKAGES
+        if (files := _files_importing_package(py_files, package))
+    }
+    assert offenders == {}, f"strategies/ importing forbidden packages: {offenders}"
+
+
+def test_files_importing_package_detects_a_forbidden_import(tmp_path):
+    """Proves the detector above actually has teeth: strategies/ currently
+    contains nothing that violates the boundary, so the real test above
+    would pass vacuously even if this helper were broken. This exercises
+    it directly against a synthetic offending file."""
+    bad_file = tmp_path / "bad_strategy.py"
+    bad_file.write_text(
+        "from tradebot.brokers.alpaca.broker import AlpacaBroker\n", encoding="utf-8"
+    )
+    assert _files_importing_package([bad_file], "brokers") == [bad_file]
+
+
+def test_files_importing_package_does_not_flag_unrelated_imports(tmp_path):
+    clean_file = tmp_path / "clean_strategy.py"
+    clean_file.write_text("from tradebot.core.models import Bar\n", encoding="utf-8")
+    assert _files_importing_package([clean_file], "brokers") == []
