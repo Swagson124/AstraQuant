@@ -17,9 +17,11 @@ or call a broker directly would have nowhere to import that logic from.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 from pydantic import BaseModel
 
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings, load_strategy_configs
 from tradebot.core.models import Bar, Signal
 from tradebot.core.timeframe import Timeframe
 
@@ -57,3 +59,74 @@ class Strategy(ABC):
         override to be usable.
         """
         raise NotImplementedError
+
+
+_STRATEGY_REGISTRY: dict[str, type[Strategy]] = {}
+
+
+def register_strategy(strategy_type: str):
+    """Class decorator: register a concrete Strategy subclass against a
+    strategy_type string — config/strategies/*.yaml's strategy_type field
+    is the only thing that ever selects which class runs. No if/elif
+    chain exists anywhere that hardcodes strategy selection; adding a new
+    strategy type means adding a new decorated file, nothing else.
+    """
+
+    def _decorator(strategy_cls: type[Strategy]) -> type[Strategy]:
+        if strategy_type in _STRATEGY_REGISTRY:
+            raise ValueError(
+                f"strategy_type {strategy_type!r} is already registered to "
+                f"{_STRATEGY_REGISTRY[strategy_type].__name__} — cannot also "
+                f"register {strategy_cls.__name__} under the same type"
+            )
+        _STRATEGY_REGISTRY[strategy_type] = strategy_cls
+        return strategy_cls
+
+    return _decorator
+
+
+def build_strategies_from_config(config_dir: Path = DEFAULT_CONFIG_DIR) -> list[Strategy]:
+    """Instantiate every *enabled* strategy declared in
+    config/strategies/*.yaml, dispatched to its registered class purely
+    by strategy_type — this function contains no strategy-specific logic
+    of its own. Disabled strategies (Gate A not yet passed) are skipped,
+    not instantiated inert.
+
+    symbol -> market_type (needed to resolve a real Timeframe, since
+    equity/crypto anchor differently — core.timeframe) lives only in
+    settings.yaml, deliberately never duplicated into strategy YAML.
+    """
+    settings = load_settings(config_dir)
+    market_type_by_symbol = {s.symbol: s.market_type for s in settings.symbols}
+
+    strategies: list[Strategy] = []
+    for config in load_strategy_configs(config_dir):
+        if not config.enabled:
+            continue
+
+        strategy_cls = _STRATEGY_REGISTRY.get(config.strategy_type)
+        if strategy_cls is None:
+            raise ValueError(
+                f"No strategy class registered for strategy_type "
+                f"{config.strategy_type!r} (from {config.name!r}) — register one "
+                f"with @register_strategy({config.strategy_type!r})"
+            )
+
+        market_type = market_type_by_symbol.get(config.symbol)
+        if market_type is None:
+            raise ValueError(
+                f"Strategy {config.name!r} trades {config.symbol!r}, which has no "
+                "market_type entry in config/settings.yaml's symbols list"
+            )
+
+        timeframe = Timeframe.from_config(config.timeframe, market_type)
+        strategies.append(
+            strategy_cls(
+                strategy_id=config.name,
+                symbol=config.symbol,
+                timeframe=timeframe,
+                parameters=config.parameters,
+            )
+        )
+
+    return strategies

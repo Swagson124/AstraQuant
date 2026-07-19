@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, model_validator
 
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
@@ -78,15 +78,77 @@ class RiskConfig(BaseModel):
     kill_switch_enabled: bool
 
 
+class MeanReversionParameters(BaseModel):
+    """spy_mean_reversion, qqq_mean_reversion (SPEC.md)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    moving_average_period: int
+    entry_threshold_sigma: float
+    exit_target: Literal["mean"]
+    """Exact exit rule (touch/partial/opposite band) is an open question
+    (PROJECT.md §10) — "mean" is the only value any config declares today."""
+
+
+class MomentumBreakoutParameters(BaseModel):
+    """btc_momentum_breakout (SPEC.md)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    breakout_period: int
+    volume_multiple: float
+    atr_trail_multiple: float
+
+
+class TrendFollowingParameters(BaseModel):
+    """gld_trend_following, uso_trend_following (SPEC.md)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    fast_ema_period: int
+    slow_ema_period: int
+    atr_trail_multiple: float
+
+
+_STRATEGY_TYPE_TO_PARAMETERS: dict[str, type[BaseModel]] = {
+    "mean_reversion": MeanReversionParameters,
+    "momentum_breakout": MomentumBreakoutParameters,
+    "trend_following": TrendFollowingParameters,
+}
+
+
 class StrategyConfig(BaseModel):
-    """A single strategy's configuration (config/strategies/*.yaml)."""
+    """A single strategy's configuration (config/strategies/*.yaml).
+
+    parameters is dispatched to the correct typed model explicitly from
+    strategy_type (_dispatch_parameters below) — never via pydantic's
+    union auto-detection, which would guess from field-shape alone and
+    could pick the wrong model silently if two parameter shapes ever
+    happened to overlap.
+    """
 
     name: str
     symbol: str
     strategy_type: Literal["mean_reversion", "momentum_breakout", "trend_following"]
     timeframe: str
     enabled: bool
-    parameters: dict[str, float | int | str]
+    parameters: MeanReversionParameters | MomentumBreakoutParameters | TrendFollowingParameters
+
+    @model_validator(mode="before")
+    @classmethod
+    def _dispatch_parameters(cls, data):
+        if not isinstance(data, dict) or not isinstance(data.get("parameters"), dict):
+            return data
+        strategy_type = data.get("strategy_type")
+        parameters_cls = _STRATEGY_TYPE_TO_PARAMETERS.get(strategy_type)
+        if parameters_cls is None:
+            raise ValueError(
+                f"Unknown strategy_type {strategy_type!r} — no parameter model "
+                f"registered for it. Known types: {sorted(_STRATEGY_TYPE_TO_PARAMETERS)}"
+            )
+        data = dict(data)
+        data["parameters"] = parameters_cls.model_validate(data["parameters"])
+        return data
 
 
 def _read_yaml(path: Path) -> dict:
