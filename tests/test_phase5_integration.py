@@ -100,8 +100,12 @@ class _DummyIntegrationStrategy(Strategy):
 @pytest.fixture
 def clean_registry():
     """Isolates registry mutations to one test — see
-    tests/test_strategy_base.py's identical fixture and rationale."""
+    tests/test_strategy_base.py's identical fixture and rationale. Starts
+    from an empty registry (not the live one) so a dummy registered under
+    a real strategy_type string (e.g. "mean_reversion") never collides
+    with an actual production strategy module registered at import time."""
     original = dict(strategy_base._STRATEGY_REGISTRY)
+    strategy_base._STRATEGY_REGISTRY.clear()
     yield strategy_base._STRATEGY_REGISTRY
     strategy_base._STRATEGY_REGISTRY.clear()
     strategy_base._STRATEGY_REGISTRY.update(original)

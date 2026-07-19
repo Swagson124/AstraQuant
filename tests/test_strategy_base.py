@@ -145,6 +145,7 @@ def clean_registry():
     into; a test registering a dummy class under a real strategy_type
     string must never leak into another test or a later real import."""
     original = dict(strategy_base._STRATEGY_REGISTRY)
+    strategy_base._STRATEGY_REGISTRY.clear()
     yield strategy_base._STRATEGY_REGISTRY
     strategy_base._STRATEGY_REGISTRY.clear()
     strategy_base._STRATEGY_REGISTRY.update(original)
