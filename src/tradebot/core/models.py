@@ -1,7 +1,6 @@
 """Core domain models.
 
-Bar, Order, Fill, Position, and their supporting enums. Signal is added in
-Phase 5 (strategy framework), not preemptively.
+Bar, Order, Fill, Position, Signal, and their supporting enums.
 
 Order/Fill/Position are broker-agnostic by design: fields and enum values
 (OrderSide, OrderType, TimeInForce, OrderStatus) reflect standard brokerage
@@ -9,6 +8,13 @@ concepts, not Alpaca's API shape specifically. Alpaca-specific mapping
 (e.g. translating Alpaca's own order-status strings to OrderStatus) lives
 in brokers/alpaca/, never here — this is what lets a second broker be added
 later without touching this file.
+
+Signal is strategy-agnostic and, more importantly, sizing-and-broker-free
+by design (D2/D3): it represents only a strategy's decision to enter or
+exit a position, never a quantity, price, order type, or stop distance —
+those are what the RiskManager (Phase 7) derives from a Signal, never what
+a Signal carries itself. A Strategy that wanted to smuggle sizing into a
+Signal would have nowhere to put it; the field doesn't exist here.
 """
 
 from __future__ import annotations
@@ -262,4 +268,52 @@ class AccountInfo(BaseModel):
             raise ValueError(f"AccountInfo.equity must be >= 0, got {self.equity}")
         if self.buying_power < 0:
             raise ValueError(f"AccountInfo.buying_power must be >= 0, got {self.buying_power}")
+        return self
+
+
+class SignalAction(StrEnum):
+    """What a Strategy is deciding to do — direction and intent, nothing
+    more. ENTER_SHORT/EXIT_SHORT are unused by any current strategy
+    (SPEC.md's initial 5 are long-only), but shorting policy is an open
+    PROJECT.md question; this vocabulary doesn't preempt that answer."""
+
+    ENTER_LONG = "enter_long"
+    EXIT_LONG = "exit_long"
+    ENTER_SHORT = "enter_short"
+    EXIT_SHORT = "exit_short"
+
+
+class Signal(BaseModel):
+    """A strategy's decision to enter or exit a position — nothing about
+    how large, at what price, or through which broker. See module
+    docstring: those fields don't exist here by design (D2/D3), not by
+    convention a Strategy could work around.
+
+    decision_time shares its name and semantics with
+    execution.order_manager.OrderRequest.decision_time — it is the
+    triggering bar's close, and becomes that exact value once Phase 7
+    risk sizing turns this Signal into an order.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    strategy_id: str
+    symbol: str
+    timeframe: Timeframe
+    action: SignalAction
+    decision_time: datetime
+    reason: str | None = None
+    """Human-readable rationale (e.g. "close > mean + 1.5 sigma"), for
+    logging/audit only (CLAUDE.md D7) — never evaluated by anything."""
+
+    @model_validator(mode="after")
+    def _validate(self) -> Signal:
+        if not self.strategy_id.strip():
+            raise ValueError("Signal.strategy_id must not be empty")
+        if not self.symbol.strip():
+            raise ValueError("Signal.symbol must not be empty")
+        if self.decision_time.tzinfo is None or self.decision_time.utcoffset() != timedelta(0):
+            raise ValueError(
+                f"Signal.decision_time must be timezone-aware UTC, got {self.decision_time!r}"
+            )
         return self

@@ -14,6 +14,8 @@ from tradebot.core.models import (
     OrderStatus,
     OrderType,
     Position,
+    Signal,
+    SignalAction,
     TimeInForce,
 )
 from tradebot.core.timeframe import Timeframe
@@ -348,3 +350,70 @@ def test_account_info_is_immutable():
     account = _account_info()
     with pytest.raises(Exception):
         account.cash = 0.0
+
+
+# --- Signal ---
+
+
+def _signal(**overrides):
+    defaults = dict(
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        timeframe=FIFTEEN_MIN,
+        action=SignalAction.ENTER_LONG,
+        decision_time=datetime(2026, 6, 15, 13, 45, tzinfo=UTC),
+    )
+    defaults.update(overrides)
+    return Signal(**defaults)
+
+
+def test_valid_signal_constructs_with_no_reason_given():
+    signal = _signal()
+    assert signal.action == SignalAction.ENTER_LONG
+    assert signal.reason is None
+
+
+def test_signal_with_reason_constructs():
+    signal = _signal(reason="close > mean + 1.5 sigma")
+    assert signal.reason == "close > mean + 1.5 sigma"
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        SignalAction.ENTER_LONG,
+        SignalAction.EXIT_LONG,
+        SignalAction.ENTER_SHORT,
+        SignalAction.EXIT_SHORT,
+    ],
+)
+def test_signal_accepts_every_action(action):
+    signal = _signal(action=action)
+    assert signal.action == action
+
+
+def test_signal_rejects_naive_decision_time():
+    with pytest.raises(ValidationError, match="timezone-aware UTC"):
+        _signal(decision_time=datetime(2026, 6, 15, 13, 45))
+
+
+def test_signal_rejects_non_utc_decision_time():
+    eastern = timezone(timedelta(hours=-5))
+    with pytest.raises(ValidationError, match="timezone-aware UTC"):
+        _signal(decision_time=datetime(2026, 6, 15, 9, 45, tzinfo=eastern))
+
+
+def test_signal_rejects_empty_strategy_id():
+    with pytest.raises(ValidationError, match="strategy_id must not be empty"):
+        _signal(strategy_id="   ")
+
+
+def test_signal_rejects_empty_symbol():
+    with pytest.raises(ValidationError, match="symbol must not be empty"):
+        _signal(symbol="")
+
+
+def test_signal_is_immutable():
+    signal = _signal()
+    with pytest.raises(Exception):
+        signal.action = SignalAction.EXIT_LONG
