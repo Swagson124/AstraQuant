@@ -1,6 +1,6 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** ✅ Phase 5 (Strategy framework) COMPLETE — 2026-07-18. Signal model, Strategy ABC + isolation boundary, config-driven registry with typed parameters, DataFeed abstraction, and the reconciliation startup gate all built and integration-tested end to end. Next: Phase 6 (implement the 5 SPEC.md strategies), pending Mark's confirmation to start.
+> **Status:** ✅ Phase 5 (Strategy framework) COMPLETE — 2026-07-18. Signal model, Strategy ABC + isolation boundary, config-driven registry with typed parameters, DataFeed abstraction, and the reconciliation startup gate all built and integration-tested end to end. **Phase 6 architecture APPROVED — 2026-07-18** (see §13): exact formulas, indicator mathematics, bar-gating/dedup contract, typed config, and a 7-step implementation sequence for the 5 SPEC.md strategies. Implementation has not started — Step 1 requires Mark's separate go-ahead per CLAUDE.md phase discipline.
 > **Last updated:** 2026-07-18
 > Both Claude Code and Claude Cowork must read this file before working, and update it after major milestones.
 
@@ -122,7 +122,7 @@ Open design question for Phase 7: precisely define the "risk-on" instrument set 
 | ✅ 3. Market data system | Historical + live bars, aggregation, cache, calendar clock | Claude Code | Done 2026-07-17 — correct bars for all 5 symbols incl. session-anchored 4h; 94/94 tests green, ruff/black clean |
 | ✅ 4. Broker abstraction, Alpaca integration & execution engine | BrokerInterface + AlpacaBroker (paper); order manager with idempotent client IDs; startup reconciliation | Claude Code | Done 2026-07-18 — paper smoke test passed: order placed, verified, canceled, reconciled end-to-end against the real paper account |
 | ✅ 5. Strategy framework | Strategy base, registry, signal model | Claude Code | Done 2026-07-18 — dummy strategy built via the real registry from typed config, consumes historical data through DataFeed, and emits Signals only after the reconciliation gate passes (integration-tested end to end) |
-| 6. Implement initial strategies | The 5 SPEC.md strategies as plugins | Claude Code | All emit sensible signals with original target params in YAML |
+| 6. Implement initial strategies | The 5 SPEC.md strategies as plugins | Claude Code | Architecture approved 2026-07-18 (§13); not started. `tests/test_phase6_integration.py` (§13.11) exercises all 5 real enabled configs end-to-end (YAML → typed `StrategyConfig` → registry bootstrap → `build_strategies_from_config()` → `HistoricalDataFeed` → each real `Strategy.on_bar()` → immutable Signals) against deterministic synthetic bar sequences, proving SPY/QQQ/BTC/GLD/USO each emit their expected entry and exit recommendations using their actual committed YAML parameters |
 | 7. Risk management system | Sizing, limits, risk-on rule, circuit breaker, kill switch | Claude Code | All rules enforced + fully unit tested |
 | 8. Backtesting framework | Engine, cost models, full metrics suite | Claude Code | End-to-end backtest runs for all strategies |
 | 9. Optimization & validation | Walk-forward, parameter validation | Claude Code + Cowork | **Gate A verdict per strategy, documented here** |
@@ -193,9 +193,9 @@ Tell Mark when: a different model tier fits the task; a session should restart (
 - Precise definition of the "risk-on" instrument set for the correlation rule (Phase 7).
 - ~~Indicator treatment of partial session bars~~ — RESOLVED 2026-07-18 (Phase 5 planning, Mark's decision): **Option B**. Partial bars (the 2.5h final GLD/USO bar) are still delivered to `Strategy.on_bar()` for visibility and logging, but excluded from indicator state updates (EMA, ATR, etc.) — only full bars move indicator state. Scope check: this affects only GLD/USO's 4h bars; SPY/QQQ's 15-min bars divide the 6.5h session evenly (never partial) and BTC/USD is calendar-anchored (never partial). Still a hypothesis to validate in Phases 8–9 like every other SPEC.md parameter, not assumed optimal — but the implementation direction for Phase 6's GLD/USO trend-following logic is now decided.
 - ~~Price adjustment for equity bars~~ — RESOLVED 2026-07-18: `data.adjustment: all` (split+dividend) in `config/settings.yaml`, `DataConfig.adjustment`, threaded into `AlpacaHistoricalClient`'s `StockBarsRequest` (crypto has no adjustment concept, untouched). Verified live: unadjusted USO close on 2020-04-21 was 3.18, split-adjusted was 25.44 (ratio ≈8.0, matching the actual 1:8 reverse split). Cache implication accepted as a documented limitation, not solved generically: `data/cache/bars/` doesn't record which adjustment mode produced its contents, so changing `data.adjustment` requires manually clearing that directory.
-- Mean-reversion exit rule precision: exit at touch of mean, partial reversion, or opposite band? And the hard-stop distance for SPY/QQQ (SPEC defines trails for BTC/GLD/USO but no stop distance for mean reversion). Claude Code proposes definitions in Phase 6; Mark approves; Phases 8–9 validate.
-- Shorting policy per strategy: do mean reversion and EMA-cross trade both directions? Alpaca crypto is long-only; ETF shorts require a margin account. Decide before Phase 6 — this materially changes backtest results.
-- "Trend confirmation" for GLD/USO needs a testable definition (e.g., price above both EMAs, or an ADX floor).
+- ~~Mean-reversion exit rule precision~~ — RESOLVED 2026-07-18 (Phase 6 architecture approval, §13): exit at touch of mean (`close >= mean`), no separate stop-loss parameter added — protective stops are Phase 7's job unless SPEC.md requires a strategy-level stop, which it doesn't here. Still a hypothesis to validate in Phases 8–9, not assumed optimal.
+- ~~Shorting policy per strategy~~ — RESOLVED 2026-07-18 (Phase 6 architecture approval, §13): all 5 Phase 6 strategies are long-only. No strategy emits `ENTER_SHORT`/`EXIT_SHORT`.
+- ~~"Trend confirmation" for GLD/USO needs a testable definition~~ — RESOLVED 2026-07-18 (Phase 6 architecture approval, §13): `fast_ema > slow_ema` AND `close > fast_ema` AND `close > slow_ema` — all three conditions required, exactly.
 - ~~Repo location~~ — RESOLVED 2026-07-17: project moved to `C:\Projects\TradingBot`, outside OneDrive. Old Desktop folder retired.
 
 ## 11. Data source verification (Phase 3 — Alpaca market data)
@@ -252,6 +252,8 @@ Three safety items from Cowork's Phase 4 architecture review (§12 log), verifie
 - **Crypto symbol format (step 3 of the review):** confirmed via Alpaca's own support documentation (not a live position — the paper account currently holds none, and creating one wasn't explicitly authorized for this check): the positions endpoint reports crypto holdings **without** the trading-pair slash (`BTCUSD`), while orders and the asset catalog (`get_asset()`, live-checked, returned `symbol='BTC/USD'`) use the slash form. Source: [Why am I seeing BTCUSD after I bought BTC/USD?](https://alpaca.markets/support/symbology-positions-list) — quoted directly: "The Position list shows BTCUSD instead of BTC/USD... you submit an order to buy BTC/USD." Fixed in `AlpacaBroker.get_positions()` via a new `_normalize_alpaca_symbol()` helper (broker-boundary only, D4) that generically strips the slash-insertion for any USD-quoted no-slash symbol, not hardcoded to "BTCUSD" specifically. **Not yet live-verified against an actual owned BTC/USD position** — flagged as an open TODO for whenever this account first holds one (e.g. during Phase 10 paper trading), to confirm the documentation matches the real response exactly.
 
 ## 12. Log
+
+- **2026-07-18** — **Phase 6 architecture APPROVED** (Mark + Claude Code), not yet implemented. Full design for the 5 SPEC.md strategies recorded in §13 after three rounds of review: a shared `Strategy._advance()` bar-gating algorithm (symbol/timeframe context validation, full-Bar-equality duplicate detection, `ConflictingBarError`/`OutOfOrderBarError` typed exceptions, forward gaps permitted); a pure indicator library (`RollingMeanStd` with population stdev, SMA-seeded `EMA`, Wilder `ATR` with an SMA true-range seed, `RollingHighLow`, `RollingVolumeAverage`) with exact warm-up boundaries; exact per-strategy entry/exit formulas (mean reversion: `close <= mean - entry_threshold_sigma*std` / exit `close >= mean`; momentum breakout: `close > prior_high` AND `volume >= volume_multiple*prior_avg_volume`, ATR-trail exit `close <= peak - atr_trail_multiple*atr`; trend following: `fast_ema > slow_ema` AND `close > fast_ema` AND `close > slow_ema`, same ATR-trail exit form); market-derived `_long_signal_episode_active`/`_highest_high_since_signal_episode` state that never assumes an order was filled or a position exists; typed config additions (`volume_period`, `atr_period`, strict Pydantic bounds); an explicit idempotent registration bootstrap (`strategies/registry_bootstrap.py`); and a fail-stop operating contract (an exception after `_advance()` accepts a bar is fatal to that run — no Phase 6 transactional rollback/recovery, future recovery rebuilds state from an authoritative source and replays). Resolves 3 long-standing §10 open questions (mean-reversion exit rule, shorting policy, GLD/USO trend-confirmation definition — see §10). Phase 6's own done-when criterion is `tests/test_phase6_integration.py` (§13.11), not yet written. Implementation is 7 steps (§13.10); Step 1 has not started and requires Mark's separate confirmation per CLAUDE.md phase discipline. Zero production code, tests, YAML, or tooling changed this session — documentation only.
 
 - **2026-07-18** — **Phase 5 (Strategy framework) COMPLETE** (Claude Code): final integration step, satisfying the done-when criterion. New `tests/test_phase5_integration.py` proves, end to end, that a registered dummy strategy — built from typed `StrategyConfig` through the real `@register_strategy`/`build_strategies_from_config()` path — receives bars through `HistoricalDataFeed` and emits `Signal`s only after `Reconciler.run_or_raise()` succeeds. Every piece reused exactly as built in steps 1–5 (`Signal`, `Strategy`+registry, `DataFeed`, `run_or_raise()`); the only new code is `_run_pipeline()`, a private, narrowly-scoped test harness matching the one intended usage pattern (gate first, then drain the feed through the strategy) — explicitly not a general orchestration engine, which stays Phase 8/10's job. The dummy strategy lives only in `tests/`, never in `src/tradebot/strategies/`, so "no real strategies implemented" holds literally even at Phase 5's close.
 
@@ -311,3 +313,141 @@ Three safety items from Cowork's Phase 4 architecture review (§12 log), verifie
   No strategy logic, risk changes, or live-trading pathway were added — `AlpacaBroker` still hardcodes `paper=True` with no override, exactly as before. 263/263 tests green (no new pytest tests added — the smoke script is intentionally excluded, per its own docstring, from the automated suite), ruff/black clean, 1 commit. **Phase 4 is now complete**: `BrokerInterface` + `AlpacaBroker`, idempotent client order IDs, the SQLite journal, `OrderManager`, startup reconciliation, and now an empirically-verified paper order lifecycle (submit → verify → idempotent-resubmit → cancel → reconcile), all proven against the real Alpaca paper API, not just mocks. Recommended (not actioned) follow-up for a future session: a lightweight contract test asserting the fake `TradingClient`'s method names actually exist on the real SDK class, so a renamed/misspelled SDK call fails fast in `pytest` instead of waiting for a live smoke test to find it.
 
 - **2026-07-17** — Phase 3 complete (Claude Code). Verified Alpaca's actual free-tier data behavior against official docs/forum before building anything (§11) — no server-side RTH filter on multi-hour bars was the key finding, confirming the design. Built: extensible `Timeframe` (amount+unit+anchor, not a fixed enum of 3 shapes — anchor derives from the new `SymbolConfig.market_type`, so future instruments need no code change); `Bar` model with UTC/OHLC validation and preserved `is_partial`; `MarketCalendar` with DST-safe (zoneinfo-based) session lookup, disk-cached, backed by `AlpacaCalendarBackend` (ET->UTC conversion verified against alpaca-py's actual `Calendar` model source); `aggregation.py` as the single session-/calendar-anchored aggregation path used by both backtest and live (proven identical via a test running both call patterns over the same fixture); `validation.py` for series-level gap/ordering/duplicate checks; a deterministic Parquet `BarCache` with corruption detection; `AlpacaHistoricalClient` (pagination confirmed handled internally by alpaca-py's SDK, so not reimplemented; added its own exponential-backoff-with-jitter retry, verified against the real `APIError` contract); `LivePoller` (scheduled polling only, no websockets, self-healing via lookback+dedupe). Fixed a real pre-existing bug along the way: `.gitignore`'s unanchored `data/`/`logs/` rules had silently kept `src/tradebot/data/__init__.py` out of every commit since Phase 2 — anchored to `/data/`, `/logs/`, `/reports/*`. Final integration test proves correct bars (incl. the GLD/USO 6.5h-session -> 1 full 4h + 1 partial 2.5h bar split) for all 5 real configured symbols. 94/94 tests green, ruff/black clean, 8 commits. Scope held exactly to the 7 allowed items (models, calendar, aggregation, Alpaca retrieval, caching, validation, polling) — no `DataFeed` unifying interface added since it wasn't on the approved list; strategies/risk/execution/portfolio/brokers remain untouched Phase 2 stubs. Not yet empirically verified against a live Alpaca connection — no `.env` credentials exist yet; flagged for Phase 4.
+
+## 13. Phase 6 architecture (approved 2026-07-18, not yet implemented)
+
+Approved by Mark after three review rounds. This section is the durable record of the approved design; `SPEC.md`'s strategy parameters remain the initial-target hypotheses this implements — nothing here is assumed profitable before Phases 8–9. **Implementation has not started.** Step 1 (§13.10) requires Mark's separate go-ahead, per CLAUDE.md phase discipline.
+
+### 13.1 Module architecture
+
+```
+strategies/
+  errors.py              # StrategyInputError, BarContextMismatchError, ConflictingBarError, OutOfOrderBarError
+  base.py                # Strategy ABC + shared _advance() gate + registry + build_strategies_from_config()
+  registry_bootstrap.py  # bootstrap_strategy_registry() — the one place that imports all 3 concrete modules
+  indicators.py           # RollingMeanStd, EMA, ATR, RollingHighLow, RollingVolumeAverage (pure, Bar-free)
+  mean_reversion.py       # MeanReversionStrategy — spy_mean_reversion, qqq_mean_reversion
+  momentum_breakout.py    # MomentumBreakoutStrategy — btc_momentum_breakout
+  trend_following.py      # TrendFollowingStrategy — gld_trend_following, uso_trend_following (one class, two configs)
+```
+
+`on_bar()` remains the sole abstract method on `Strategy` (CLAUDE.md D2) — `_advance()` is a concrete helper subclasses call, not a second required override. `strategies/` continues to import only `core.models`/`core.timeframe`/`core.config` — `test_architecture_boundaries.py`'s existing `rglob` scan already covers every new file with zero test-infrastructure changes.
+
+### 13.2 Shared bar validation/gating algorithm
+
+`Strategy.__init__` adds `self._last_bar: Bar | None = None` and `self._eligible_bars_seen: int = 0`. `Strategy._advance(self, bar) -> bool`, called first inside every concrete `on_bar()`, in this exact order:
+
+1. **Context check, always first, including the very first bar this instance ever sees:** `bar.symbol != self.symbol` or `bar.timeframe != self.timeframe` → raise `BarContextMismatchError`, before any comparison or mutation.
+2. If no prior bar recorded (`self._last_bar is None`): nothing to compare against — go to step 4.
+3. Else, compare `bar` to `self._last_bar`:
+   - Same interval (`start`/`end` both equal) and full field equality (`bar == self._last_bar`, frozen-pydantic value equality) → **duplicate**: return `False`, zero mutation.
+   - Same interval, any field differs (OHLCV, `is_partial`, etc.) → raise `ConflictingBarError`, before mutation.
+   - `bar.start < self._last_bar.end` (older/overlapping, different interval) → raise `OutOfOrderBarError`, before mutation.
+   - Else (`bar.start >= self._last_bar.end`) → forward, gap permitted, accept.
+4. On accept: `self._last_bar = bar`. If `bar.is_partial`: return `False` (seen, nothing else mutates — Option B, §10). Else: `self._eligible_bars_seen += 1`; return `True`.
+
+Deduplication compares only against the immediately-previous accepted bar (O(1) state) — matches Phase 5's `DataFeed` forward-only contract; not a full-history set.
+
+### 13.3 Indicator mathematics and warm-up table
+
+All five are pure (primitive floats in, no `Bar`/`Signal`/`Strategy` references), updated only with eligible (non-partial) bars.
+
+- **`RollingMeanStd(window)`** — deque of eligible closes, `maxlen=window`. `value()` → `None` until `len==window`; else `(mean, population_stdev)` (`ddof=0`).
+- **`RollingHighLow(window)`** — deque of `(high,low)`. `high()`/`low()` → `None` until `len==window`; else `max`/`min`.
+- **`RollingVolumeAverage(window)`** — deque of volumes. `average()` → `None` until `len==window`; else mean.
+- **`EMA(period)`** — `alpha = 2/(period+1)`, **SMA-seeded**: updates 1..period-1 buffer the close, `value()` is `None`; update `period` seeds `value = mean(first period closes)`; update `period+1`+ applies `value = alpha*close + (1-alpha)*value`.
+- **`ATR(period)`** — Wilder. `TR_t = max(high-low, |high-prev_close|, |low-prev_close|)`; first eligible bar (no `prev_close`): `TR_1 = high_1-low_1`. Seed at update `period`: `value = mean(TR_1..TR_period)`. Update `period+1`+: `value = (value*(period-1)+TR_t)/period`.
+
+| Indicator | Seed | First defined | Strategy-observed first usable read |
+|---|---|---|---|
+| `RollingMeanStd(N)` | none | update `#N` | eligible bar `N+1` (read-before-update) |
+| `RollingHighLow(P)` | none | update `#P` | eligible bar `P+1` (read-before-update) |
+| `RollingVolumeAverage(V)` | none | update `#V` | eligible bar `V+1` (read-before-update) |
+| `EMA(T)` | SMA of first T | update `#T` | eligible bar `T` (update-before-read, current-bar-inclusive) |
+| `ATR(T)` | SMA of first T TRs | update `#T` | eligible bar `T` (update-before-read, current-bar-inclusive) |
+
+EMA and ATR are current-bar-inclusive by design (a "50 EMA"/"14-period ATR" conventionally includes today's bar — this is the indicator's definition, not contamination, unlike a fixed threshold a single bar could self-satisfy). Mean-reversion's stdev, momentum breakout's rolling high/low and volume average are strictly prior-bar-only (read before that bar's own update) to prevent an extreme current bar from validating itself against its own threshold.
+
+### 13.4 Per-strategy formulas
+
+Common: `_advance()` gates first (§13.2). Entry/exit are structurally mutually exclusive via `_long_signal_episode_active` (§13.5), so at most one `Signal` per bar is guaranteed by control flow.
+
+**Mean reversion (SPY, QQQ), long-only.** State: `RollingMeanStd(moving_average_period)`.
+- Entry (not in episode): `close <= mean - entry_threshold_sigma * population_std` → `ENTER_LONG`.
+- Exit (in episode): `close >= mean` → `EXIT_LONG`.
+- Update `rolling.update(close)` last. Upper band is intentionally unused (long-only). No stop-loss parameter (protective stops are Phase 7's job).
+
+**Momentum breakout (BTC/USD), long-only.** State: `RollingHighLow(breakout_period)`, `RollingVolumeAverage(volume_period)`, `ATR(atr_period)`, `_highest_high_since_signal_episode`.
+- `atr.update(...)` first (current-bar-inclusive).
+- Entry (not in episode): `close > prior_rolling_high` AND `volume >= volume_multiple * prior_rolling_average_volume` → `ENTER_LONG`, seed peak `= bar.high`.
+- Exit (in episode): peak ratchets to `max(peak, bar.high)`; `close <= peak - atr_trail_multiple * current_atr` → `EXIT_LONG`, reset peak.
+- `rolling_high_low`/`rolling_volume.update(...)` last, after the entry read.
+
+**Trend following (GLD, USO — one class, two configs), long-only.** State: `EMA(fast_ema_period)`, `EMA(slow_ema_period)`, `ATR(atr_period)`, `_highest_high_since_signal_episode`.
+- `ema_fast`, `ema_slow`, `atr` all update first (current-bar-inclusive).
+- Entry (not in episode) requires **all three**, exactly:
+  - `fast_ema > slow_ema`
+  - `close > fast_ema`
+  - `close > slow_ema`
+  → `ENTER_LONG`, seed peak `= bar.high`.
+- Exit (in episode): peak ratchets to `max(peak, bar.high)`; `close <= peak - atr_trail_multiple * current_atr` → `EXIT_LONG`, reset peak. An EMA-relationship flip alone never exits — SPEC.md specifies only the ATR trail for GLD/USO; no second exit trigger is added.
+
+### 13.5 Market-derived signal-episode semantics
+
+`_long_signal_episode_active: bool` means only *"this strategy has already emitted `ENTER_LONG` during the current market-condition episode"* — set only by this strategy's own emissions, never by, or informed by, whether an order was accepted, filled, or reflects a real position. `_highest_high_since_signal_episode` means *"highest bar high since the entry-signal episode began"* — anchored to the strategy's own signal history, never a fill or entry price; the ATR-trail formula never references either. A rejected/never-filled `ENTER_LONG` can still legitimately produce a later spurious `EXIT_LONG` — intended, not a bug: a future portfolio-aware orchestration layer determines whether either recommendation is applicable to actual holdings, not the strategy itself.
+
+### 13.6 Typed configuration & constraints
+
+```python
+class MeanReversionParameters(BaseModel):        # unchanged
+    moving_average_period: int = Field(ge=2)
+    entry_threshold_sigma: float = Field(gt=0)
+    exit_target: Literal["mean"]
+
+class MomentumBreakoutParameters(BaseModel):
+    breakout_period: int = Field(ge=1)
+    volume_multiple: float = Field(gt=0)
+    volume_period: int = Field(default=20, ge=1)   # NEW, decoupled from breakout_period
+    atr_trail_multiple: float = Field(gt=0)
+    atr_period: int = Field(default=14, ge=1)      # NEW
+
+class TrendFollowingParameters(BaseModel):
+    fast_ema_period: int = Field(ge=1)
+    slow_ema_period: int                            # must exceed fast_ema_period (cross-field validator)
+    atr_trail_multiple: float = Field(gt=0)
+    atr_period: int = Field(default=14, ge=1)      # NEW
+```
+
+`extra="forbid"` unchanged on all three. YAML additions still pending implementation: `btc_momentum_breakout.yaml` gains `volume_period: 20`, `atr_period: 14`; `gld_trend_following.yaml`/`uso_trend_following.yaml` each gain `atr_period: 14`; mean-reversion YAMLs unchanged.
+
+### 13.7 Registration bootstrap
+
+New `strategies/registry_bootstrap.py::bootstrap_strategy_registry()` imports the three concrete strategy modules (for their `@register_strategy` side effect) — the only place in the codebase that does. `build_strategies_from_config()` calls it via a function-local import (avoids a circular top-level import through `base.py`) before any registry lookup. Decorator-based registration and the existing duplicate-registration guard are unchanged — no if/elif dispatch anywhere. Idempotent via Python's module cache; adding a 4th strategy type means editing this one file's one line.
+
+### 13.8 Fail-stop operating contract
+
+- `_advance()` accepts and records a bar (§13.2 step 4) before concrete strategy processing completes.
+- Any unexpected exception raised after an eligible bar has been accepted is **fatal to that strategy-processing run**.
+- The caller must stop and must not retry the same bar against the same strategy instance.
+- Future recovery must rebuild strategy state and replay eligible bars from an authoritative source (not attempted in Phase 6).
+- **No transactional rollback or recovery machinery is built in Phase 6** — deliberately out of scope, deferred to whichever future phase owns crash recovery for the strategy layer.
+
+### 13.9 Approved decisions
+
+Long-only strategies · market-derived `_long_signal_episode_active` semantics · no assumed orders/fills/portfolio positions · shared symbol/timeframe + duplicate/conflict/order gate (§13.2) · full-Bar equality for duplicate detection · typed strategy-input exceptions (`BarContextMismatchError`/`ConflictingBarError`/`OutOfOrderBarError`, all `StrategyInputError`) · partial-bar Option B (bookkeeping only, PROJECT.md §10) · population standard deviation · SMA-seeded EMA · Wilder ATR with SMA true-range seed · exact indicator warm-up boundaries (§13.3 table) · prior-only mean-reversion/breakout/volume references · current-bar-inclusive EMA and ATR · exact comparison boundaries (§13.4) · highest market high since the `ENTER_LONG` signal episode as the ATR-trail anchor · strict Pydantic parameter constraints (§13.6) · explicit idempotent registration bootstrap (§13.7) · immediate-previous-bar deduplication scope · forward gaps permitted · same-interval changed payload treated as a conflict · mean-reversion upper band intentionally unused · ATR-trailing exits only for momentum breakout and trend following (mean reversion exits at the mean, no ATR involvement at all) · future portfolio-aware orchestration determines whether recommendations apply to actual holdings.
+
+### 13.10 Seven-step implementation sequence
+
+Each step: tests first → focused implementation → complete suite → Ruff → Black → secret/status check → feature/docs commits as appropriate → push → stop for review.
+
+1. Strategy input exceptions and shared bar gate.
+2. Complete indicator library.
+3. Typed configuration, YAML values, and registration bootstrap.
+4. Mean-reversion strategy.
+5. Momentum-breakout strategy.
+6. Trend-following strategy.
+7. Cross-strategy integration, architecture verification, documentation close-out, and `phase-6-complete` tag.
+
+### 13.11 Phase 6 done-when integration requirement
+
+`tests/test_phase6_integration.py` (not yet written) is Phase 6's own done-when criterion, mirroring Phase 5's closing integration test. It must exercise all 5 real enabled configurations end-to-end through: real strategy YAML → typed `StrategyConfig` parsing → the production registry bootstrap (§13.7) → `build_strategies_from_config()` → `HistoricalDataFeed` → each real `Strategy.on_bar()` → immutable, broker-agnostic `Signal`s. It must use deterministic synthetic bar sequences and prove that SPY, QQQ, BTC/USD, GLD, and USO each emit their expected entry and exit recommendations using their actual committed YAML parameters — not mocked strategies, not hand-constructed signals.
