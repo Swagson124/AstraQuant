@@ -466,4 +466,35 @@ Each step: tests first → focused implementation → complete suite → Ruff �
 
 ### 13.11 Phase 6 done-when integration requirement
 
-`tests/test_phase6_integration.py` (not yet written) is Phase 6's own done-when criterion, mirroring Phase 5's closing integration test. It must exercise all 5 real enabled configurations end-to-end through: real strategy YAML → typed `StrategyConfig` parsing → the production registry bootstrap (§13.7) → `build_strategies_from_config()` → `HistoricalDataFeed` → each real `Strategy.on_bar()` → immutable, broker-agnostic `Signal`s. It must use deterministic synthetic bar sequences and prove that SPY, QQQ, BTC/USD, GLD, and USO each emit their expected entry and exit recommendations using their actual committed YAML parameters — not mocked strategies, not hand-constructed signals.
+`tests/test_phase6_integration.py` (written and passing — Step 7, 2026-07-19) is Phase 6's own done-when criterion, mirroring Phase 5's closing integration test. It exercises all 5 real enabled configurations end-to-end through: real strategy YAML → typed `StrategyConfig` parsing → the production registry bootstrap (§13.7) → `build_strategies_from_config()` → `HistoricalDataFeed` → each real `Strategy.on_bar()` → immutable, broker-agnostic `Signal`s. It uses deterministic synthetic bar sequences and proves that SPY, QQQ, BTC/USD, GLD, and USO each emit their expected entry and exit recommendations using their actual committed YAML parameters — not mocked strategies, not hand-constructed signals.
+
+## 14. Phase 6 independent audit (Cowork, 2026-07-19)
+
+### 14.1 Verdict
+
+**Approved with non-blocking findings.** Cowork independently ran the full suite (571/571 passing). No Critical or High findings were identified. No Phase 6 code fixes are required before Phase 7 begins. Phase 6 remains complete at tag `phase-6-complete` — none of the findings below change that status; they are forward-looking evaluation and design requirements for later phases.
+
+### 14.2 Non-blocking findings
+
+**M1 — Partial-session economic consequence.** Under approved Option B (§10), partial-session bars reach `Strategy.on_bar()` only for bookkeeping: they produce no Signals, update no indicators, do not ratchet trailing peaks, and do not evaluate ATR exits. For GLD and USO (4h bars on a 6.5h session), this means the final 2.5-hour session bar is economically invisible to the strategy — an afternoon move may not affect strategy state until the next eligible full bar. Phase 6 behavior is unchanged by this finding. **Required for Phase 8–9:** an explicit evaluation comparing Option B against reasonable alternative session-bar treatments before GLD/USO backtest or validation results are trusted.
+
+**M2 — Canonical warm-up anchor.** SMA-seeded `EMA` and other stateful indicators (§13.3) are path-dependent: their value depends on the exact sequence of bars they were fed from a cold start, not just recent history. Backtesting and live startup must therefore define a deterministic replay/warm-up anchor for every strategy, symbol, timeframe, and parameter set — arbitrarily requesting "enough recent bars" is insufficient for exact replay equivalence between two runs (or between backtest and live). **Marked as a required Phase 8/10 design decision.**
+
+**L1 — New parameter hypotheses.** `volume_period = 20` and `atr_period = 14` (§13.6) are explicit conventional hypotheses added where SPEC.md did not define periods of its own. They must be evaluated like every other strategy parameter during strategy validation (Phase 9) and must not be treated as proven or grandfathered values merely because they were the Phase 6 implementation defaults.
+
+**L2 — Momentum ATR warm-up gate.** Momentum breakout cannot enter until ATR is also warm: warm-up is `max(breakout_period + 1, volume_period + 1, atr_period)`, not just `breakout_period + 1`. This is intentional, confirmed correct behavior — it ensures the ATR trailing-stop machinery is available before any entry can occur, so an entry can never happen without its own exit mechanism already being computable.
+
+### 14.3 Mandatory Phase 7 handoff contracts
+
+Recorded here as architecture requirements for Phase 7 planning — not planned or implemented in this step:
+
+1. Signals are recommendations, not evidence of positions, accepted orders, or fills.
+2. `EXIT_LONG` while no long position exists must be a safe no-op and must never create a short.
+3. `ENTER_LONG` while already long must not pyramid unless an explicit risk policy later authorizes pyramiding.
+4. Risk rejection, broker rejection, cancellation, delayed fill, or partial fill must not mutate strategy indicator or signal-episode state.
+5. Divergence between strategy signal episodes and actual portfolio state must be tracked and observable.
+6. Execution or portfolio state must not be fed back into Phase 6 strategy objects.
+7. Phase 7 must preserve one-order idempotency for the same strategy, symbol, action, and decision bar.
+8. Only `StrategyInputError` failures (§13.2/§13.8) are guaranteed to occur before strategy-state mutation.
+9. Any unexpected error after `_advance()` accepts a bar is fatal to that strategy instance; callers must stop rather than catch and continue (§13.8).
+10. Future recovery must rebuild the strategy and replay bars from the canonical authoritative warm-up anchor (see M2, §14.2).
