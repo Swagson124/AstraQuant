@@ -70,10 +70,14 @@ def test_load_strategy_configs():
     assert by_name["qqq_mean_reversion"].parameters.entry_threshold_sigma == 1.8
     assert isinstance(by_name["btc_momentum_breakout"].parameters, MomentumBreakoutParameters)
     assert by_name["btc_momentum_breakout"].parameters.volume_multiple == 1.5
+    assert by_name["btc_momentum_breakout"].parameters.volume_period == 20
+    assert by_name["btc_momentum_breakout"].parameters.atr_period == 14
     assert isinstance(by_name["gld_trend_following"].parameters, TrendFollowingParameters)
     assert by_name["gld_trend_following"].parameters.atr_trail_multiple == 3.0
+    assert by_name["gld_trend_following"].parameters.atr_period == 14
     assert isinstance(by_name["uso_trend_following"].parameters, TrendFollowingParameters)
     assert by_name["uso_trend_following"].symbol == "USO"
+    assert by_name["uso_trend_following"].parameters.atr_period == 14
 
 
 def test_settings_rejects_invalid_environment():
@@ -184,3 +188,205 @@ def test_rejects_unknown_parameter_field_for_the_matched_type():
 def test_rejects_incomplete_parameters_for_the_matched_type():
     with pytest.raises(ValidationError, match="entry_threshold_sigma"):
         _strategy_config(strategy_type="mean_reversion", parameters={"moving_average_period": 20})
+
+
+# --- Step 3A: typed parameter validation (Field constraints, defaults, frozen) ---
+
+
+def _momentum_strategy_config(**parameter_overrides):
+    parameters = {
+        "breakout_period": 20,
+        "volume_multiple": 1.5,
+        "atr_trail_multiple": 2.0,
+    }
+    parameters.update(parameter_overrides)
+    return _strategy_config(strategy_type="momentum_breakout", parameters=parameters)
+
+
+def _trend_strategy_config(**parameter_overrides):
+    parameters = {
+        "fast_ema_period": 50,
+        "slow_ema_period": 200,
+        "atr_trail_multiple": 3.0,
+    }
+    parameters.update(parameter_overrides)
+    return _strategy_config(strategy_type="trend_following", parameters=parameters)
+
+
+def test_momentum_breakout_defaults_volume_period_and_atr_period():
+    config = _momentum_strategy_config()
+    assert config.parameters.volume_period == 20
+    assert config.parameters.atr_period == 14
+
+
+def test_trend_following_defaults_atr_period():
+    config = _trend_strategy_config()
+    assert config.parameters.atr_period == 14
+
+
+def test_mean_reversion_parameters_frozen_rejects_mutation():
+    config = _strategy_config()
+    with pytest.raises(ValidationError):
+        config.parameters.moving_average_period = 30
+
+
+def test_momentum_breakout_parameters_frozen_rejects_mutation():
+    config = _momentum_strategy_config()
+    with pytest.raises(ValidationError):
+        config.parameters.breakout_period = 30
+
+
+def test_trend_following_parameters_frozen_rejects_mutation():
+    config = _trend_strategy_config()
+    with pytest.raises(ValidationError):
+        config.parameters.fast_ema_period = 30
+
+
+# --- MeanReversionParameters validation ---
+
+
+def _mean_reversion_parameters(**overrides):
+    parameters = {
+        "moving_average_period": 20,
+        "entry_threshold_sigma": 1.5,
+        "exit_target": "mean",
+    }
+    parameters.update(overrides)
+    return parameters
+
+
+def test_rejects_moving_average_period_of_one():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(moving_average_period=1))
+
+
+def test_rejects_moving_average_period_of_zero():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(moving_average_period=0))
+
+
+def test_rejects_entry_threshold_sigma_of_zero():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(entry_threshold_sigma=0))
+
+
+def test_rejects_negative_entry_threshold_sigma():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(entry_threshold_sigma=-1.5))
+
+
+def test_accepts_moving_average_period_boundary_of_two():
+    config = _strategy_config(parameters=_mean_reversion_parameters(moving_average_period=2))
+    assert config.parameters.moving_average_period == 2
+
+
+def test_rejects_boolean_for_moving_average_period():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(moving_average_period=True))
+
+
+# --- MomentumBreakoutParameters validation ---
+
+
+def test_rejects_breakout_period_of_zero():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(breakout_period=0)
+
+
+def test_accepts_breakout_period_boundary_of_one():
+    config = _momentum_strategy_config(breakout_period=1)
+    assert config.parameters.breakout_period == 1
+
+
+def test_rejects_volume_period_of_zero():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(volume_period=0)
+
+
+def test_accepts_volume_period_boundary_of_one():
+    config = _momentum_strategy_config(volume_period=1)
+    assert config.parameters.volume_period == 1
+
+
+def test_rejects_volume_multiple_of_zero():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(volume_multiple=0)
+
+
+def test_rejects_negative_volume_multiple():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(volume_multiple=-1.5)
+
+
+def test_rejects_atr_period_of_zero():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(atr_period=0)
+
+
+def test_accepts_atr_period_boundary_of_one():
+    config = _momentum_strategy_config(atr_period=1)
+    assert config.parameters.atr_period == 1
+
+
+def test_rejects_atr_trail_multiple_of_zero():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(atr_trail_multiple=0)
+
+
+def test_rejects_negative_atr_trail_multiple():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(atr_trail_multiple=-2.0)
+
+
+def test_volume_period_independent_from_breakout_period():
+    config = _momentum_strategy_config(breakout_period=20, volume_period=10)
+    assert config.parameters.breakout_period == 20
+    assert config.parameters.volume_period == 10
+
+
+def test_rejects_boolean_for_breakout_period():
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(breakout_period=True)
+
+
+# --- TrendFollowingParameters validation ---
+
+
+def test_rejects_fast_ema_period_of_zero():
+    with pytest.raises(ValidationError):
+        _trend_strategy_config(fast_ema_period=0)
+
+
+def test_accepts_fast_ema_period_boundary_of_one():
+    config = _trend_strategy_config(fast_ema_period=1, slow_ema_period=2)
+    assert config.parameters.fast_ema_period == 1
+
+
+def test_rejects_slow_ema_period_of_zero():
+    with pytest.raises(ValidationError):
+        _trend_strategy_config(fast_ema_period=1, slow_ema_period=0)
+
+
+def test_rejects_slow_ema_period_equal_to_fast_ema_period():
+    with pytest.raises(ValidationError, match="50"):
+        _trend_strategy_config(fast_ema_period=50, slow_ema_period=50)
+
+
+def test_rejects_slow_ema_period_less_than_fast_ema_period():
+    with pytest.raises(ValidationError, match="200"):
+        _trend_strategy_config(fast_ema_period=200, slow_ema_period=50)
+
+
+def test_accepts_slow_ema_period_one_greater_than_fast_ema_period():
+    config = _trend_strategy_config(fast_ema_period=50, slow_ema_period=51)
+    assert config.parameters.slow_ema_period == 51
+
+
+def test_rejects_boolean_for_fast_ema_period():
+    with pytest.raises(ValidationError):
+        _trend_strategy_config(fast_ema_period=True)
+
+
+def test_trend_following_rejects_atr_trail_multiple_of_zero():
+    with pytest.raises(ValidationError):
+        _trend_strategy_config(atr_trail_multiple=0)

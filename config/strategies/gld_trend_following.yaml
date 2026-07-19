@@ -9,3 +9,4 @@ parameters:
   fast_ema_period: 50
   slow_ema_period: 200
   atr_trail_multiple: 3.0
+  atr_period: 14

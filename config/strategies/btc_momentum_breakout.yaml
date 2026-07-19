@@ -7,4 +7,6 @@ enabled: false
 parameters:
   breakout_period: 20 # 20-period high/low
   volume_multiple: 1.5 # volume confirmation > 1.5x average
+  volume_period: 20
   atr_trail_multiple: 2.0
+  atr_period: 14

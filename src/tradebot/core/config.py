@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
@@ -83,8 +83,8 @@ class MeanReversionParameters(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    moving_average_period: int
-    entry_threshold_sigma: float
+    moving_average_period: int = Field(ge=2, strict=True)
+    entry_threshold_sigma: float = Field(gt=0)
     exit_target: Literal["mean"]
     """Exact exit rule (touch/partial/opposite band) is an open question
     (PROJECT.md §10) — "mean" is the only value any config declares today."""
@@ -95,9 +95,12 @@ class MomentumBreakoutParameters(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    breakout_period: int
-    volume_multiple: float
-    atr_trail_multiple: float
+    breakout_period: int = Field(ge=1, strict=True)
+    volume_multiple: float = Field(gt=0)
+    volume_period: int = Field(default=20, ge=1, strict=True)
+    """Independent from breakout_period even when their initial values match."""
+    atr_trail_multiple: float = Field(gt=0)
+    atr_period: int = Field(default=14, ge=1, strict=True)
 
 
 class TrendFollowingParameters(BaseModel):
@@ -105,9 +108,19 @@ class TrendFollowingParameters(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    fast_ema_period: int
-    slow_ema_period: int
-    atr_trail_multiple: float
+    fast_ema_period: int = Field(ge=1, strict=True)
+    slow_ema_period: int = Field(ge=1, strict=True)
+    atr_trail_multiple: float = Field(gt=0)
+    atr_period: int = Field(default=14, ge=1, strict=True)
+
+    @model_validator(mode="after")
+    def _slow_must_exceed_fast(self) -> TrendFollowingParameters:
+        if self.slow_ema_period <= self.fast_ema_period:
+            raise ValueError(
+                f"slow_ema_period ({self.slow_ema_period}) must exceed "
+                f"fast_ema_period ({self.fast_ema_period})"
+            )
+        return self
 
 
 _STRATEGY_TYPE_TO_PARAMETERS: dict[str, type[BaseModel]] = {
