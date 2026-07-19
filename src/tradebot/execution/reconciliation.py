@@ -61,9 +61,17 @@ failure is logged at CRITICAL and re-raised as ReconciliationError —
 fail closed. Discrepancies found (as opposed to a failure to complete)
 are a normal, expected outcome, not an error.
 
-Deciding what to *do* about a returned ReconciliationReport — halt
-startup, alert, require manual review — is deliberately left to the
-caller. No such policy exists in this module yet.
+The startup gate (Phase 5 step 5, CLAUDE.md rule #5): Reconciler.run_or_raise()
+is the one sanctioned way a trading loop, strategy processing, or live data
+consumption may begin. It runs reconciliation and raises — never returns a
+"proceed anyway" signal — on either fail-closed path: reconciliation
+couldn't complete (ReconciliationError, already raised by run(), let
+through completely unwrapped) or it completed but found a discrepancy
+(ReconciliationFailedError, raised here with the full report attached).
+Neither failure is ever caught and downgraded to a warning or a return
+value. Wiring run_or_raise() in before an actual trading loop begins is
+Phase 10's job (no loop exists yet to gate) — this module only provides
+the primitive, unconditionally.
 """
 
 from __future__ import annotations
@@ -130,6 +138,28 @@ class ReconciliationError(Exception):
     normal outcome reported in ReconciliationReport instead."""
 
 
+class ReconciliationFailedError(Exception):
+    """Raised by Reconciler.run_or_raise() when reconciliation completed
+    but found one or more discrepancies — the startup gate has failed and
+    nothing downstream (a trading loop, strategy processing, live data
+    consumption) may begin.
+
+    The full ReconciliationReport is attached as `.report` so a caller —
+    or a human reading the traceback — can see exactly what was wrong,
+    not just that something was.
+    """
+
+    def __init__(self, report: ReconciliationReport) -> None:
+        self.report = report
+        discrepancies = [*report.order_discrepancies, *report.position_discrepancies]
+        detail = "; ".join(f"[{d.type.value}] {d.identifier}: {d.detail}" for d in discrepancies)
+        super().__init__(
+            f"Startup reconciliation found {len(report.order_discrepancies)} order "
+            f"and {len(report.position_discrepancies)} position discrepancies — "
+            f"refusing to allow trading to begin. {detail}"
+        )
+
+
 class Reconciler:
     """Compares the journal against the broker and reports discrepancies.
     Never places, cancels, or otherwise corrects anything at the broker."""
@@ -173,6 +203,27 @@ class Reconciler:
             )
         else:
             logger.info("Reconciliation completed — journal and broker are in sync")
+        return report
+
+    def run_or_raise(self) -> ReconciliationReport:
+        """The startup gate: run reconciliation and raise if it is not
+        safe to proceed. No trading loop, strategy processing, or live
+        data consumption may begin before this returns successfully.
+
+        Two distinct, both fail-closed, failure modes:
+        - reconciliation itself couldn't complete (broker unreachable,
+          etc.) — the ReconciliationError already raised by run()
+          propagates completely unwrapped and uncaught here, preserving
+          its original traceback and __cause__.
+        - reconciliation completed but found a discrepancy — raises
+          ReconciliationFailedError with the full report attached.
+
+        Never catches either failure mode and downgrades it to a warning
+        or a return value; both are always exceptions.
+        """
+        report = self.run()
+        if report.has_discrepancies:
+            raise ReconciliationFailedError(report)
         return report
 
     def _reconcile_orders(self) -> tuple[list[Discrepancy], list[str]]:

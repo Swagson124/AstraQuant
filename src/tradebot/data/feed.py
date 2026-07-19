@@ -86,7 +86,18 @@ class HistoricalDataFeed(DataFeed):
 class LiveDataFeed(DataFeed):
     """Wraps a LivePoller, flattening its possibly-multi-bar
     wait_and_poll() results (missed-poll backfill) into one bar per
-    next_bar() call."""
+    next_bar() call.
+
+    Strict division of responsibility with LivePoller, deliberately not
+    duplicated here: LivePoller owns all polling cadence and waiting — it
+    computes the next bar-close boundary and sleeps until past it
+    (data/live_poller.py's next_boundary()/wait_and_poll()). LiveDataFeed
+    owns only buffering and one-bar-at-a-time delivery on top of whatever
+    wait_and_poll() returns. This class contains no sleep, no time
+    arithmetic, and no boundary computation of its own — if it ever
+    needs any of those, that is a sign the responsibility split has been
+    violated, not a reason to add them here.
+    """
 
     def __init__(self, poller: LivePoller) -> None:
         self._poller = poller
