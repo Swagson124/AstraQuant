@@ -1,0 +1,127 @@
+# Phase 7B Architecture — v5.28 (governing)
+
+**Status: DESIGNED — EXECUTABLE GATE PENDING INDEPENDENT COWORK RE-RUN.** No Phase 7B production code has been written. This document records only the final, approved v5.28 architecture — not the 28 conversational drafts (v5 through v5.28) that preceded it. The executable proof of this architecture lives in `tests/preflight/phase7b/` and is described in `EXECUTABLE_PREFLIGHT.md` in this same directory.
+
+Phase 7B extends Phase 7A's admission layer with: a risk-evaluation attempt/evidence lifecycle (T0–T3), integrity holds and safety-authorized dispatch, reservation revision/repair verification, and a migration path from Phase 7A's existing schema. All of it is expressed as SQLite schema, `CHECK` constraints, and triggers — enforced by the database itself, not by application code discipline.
+
+## T0–T3 attempt lifecycle
+
+`risk_evaluation_attempts` records one claim per risk-evaluation attempt on a `trigger_key`. Its lifecycle is enforced by seven triggers, all installed and none superseded:
+
+```text
+trg_attempt_insert_blocked_by_hold
+trg_attempt_insert_shape
+trg_attempt_state_transition
+trg_acquisition_result_immutable
+trg_completion_requires_evidence
+trg_attempt_identity_immutable
+trg_attempt_terminal_row_immutable
+```
+
+**Approved forward-only lifecycle:**
+
+```text
+CLAIMED ──────────────► EXTERNAL_EVIDENCE_COMPLETE ──────────────► COMMITTED
+   │                            │                                    (terminal)
+   │                            ├────────────────────────────────► FAILED
+   │                            │                                    (terminal)
+   └───────────────────────────►└────────────────────────────────► ABANDONED
+                                                                      (terminal)
+```
+
+- No insert may create a row outside `CLAIMED` shape (`trg_attempt_insert_shape`) — every attempt starts CLAIMED, with no acquisition/finalization/provenance metadata.
+- No insert is permitted while an `ACTIVE` integrity hold exists for the trigger (`trg_attempt_insert_blocked_by_hold`).
+- `acquisition_result` may be set exactly once, exactly at the `CLAIMED → EXTERNAL_EVIDENCE_COMPLETE` transition (`trg_acquisition_result_immutable`).
+- That same transition is rejected unless a matching `risk_evaluation_evidence` row already exists for `(attempt_id, acquisition_result)` (`trg_completion_requires_evidence`) — evidence must exist before the attempt can claim to have it.
+- `COMMITTED` and `FAILED` are reachable only from `EXTERNAL_EVIDENCE_COMPLETE`; `ABANDONED` is reachable from either `CLAIMED` or `EXTERNAL_EVIDENCE_COMPLETE` (`trg_attempt_state_transition`).
+- Identity and claim-basis fields (`attempt_id`, `trigger_key`, `attempt_number`, `ownership_token`, `claimed_at`) are immutable from insertion (`trg_attempt_identity_immutable`). `lease_expires_at` is deliberately left mutable — no lease-renewal/takeover contract has been approved yet, and none is invented here; this is an open item for a future amendment, not an oversight.
+- Once a row reaches `COMMITTED`, `FAILED`, or `ABANDONED`, **every** column is frozen (`trg_attempt_terminal_row_immutable`) — a terminal row can never be reverted, including back to `CLAIMED`.
+- Illegal outcome/failure-reason combinations (e.g. `CLAIMED` with a non-null `outcome`, `COMMITTED` without `finalized_at`) remain rejected by the table's own per-state `CHECK` constraint, unchanged since v5.26.
+
+## Close-reservation admission
+
+`close_reservations` accepts new rows through exactly two paths, both enforced by `trg_close_reservation_insert_shape`:
+
+**Ordinary path** (`safety_authorization_id IS NULL`, no active hold for the trigger): permitted `reservation_kind` values are
+
+```text
+strategy_exit
+pending_entry_partial_close
+```
+
+No other kind may be inserted ordinarily — `protective_stop`, `daily_loss_liquidation`, and `drawdown_liquidation` are rejected on this path (proven by `test_ordinary_insertion_of_unsupported_close_kind_rejected`, parametrized over all three).
+
+**Safety-authorized path** (`safety_authorization_id` set, referencing an `AUTHORIZED`, unlinked, unexpired `hold_safety_authorizations` row under an `ACTIVE` hold): permitted only the already-approved purpose mapping —
+
+```text
+purpose = protective_stop_restoration  →  reservation_kind = protective_stop
+purpose = emergency_exit               →  reservation_kind IN (daily_loss_liquidation, drawdown_liquidation)
+```
+
+— with `order_type IN ('stop','stop_limit')`, matching `trigger_key`/`position_episode_id`/`strategy_id`/`symbol`/`quantity_scale`, and `granted_quantity <= max_authorized_quantity`, all required by the same trigger.
+
+The claim-time unsupported-kind blocker (the full relational check inside `trg_close_reservation_claim_gate`) is retained as defense in depth — a row that somehow reached a mismatched kind/purpose combination still cannot be claimed.
+
+**Phase 7C extension contract.** A new ordinary close kind may be enabled only by atomically extending, in the same change: the deterministic identity source, the insertion rule (`trg_close_reservation_insert_shape`), the identity-assignment trigger, claim validation (`trg_close_reservation_claim_gate`), and the corresponding implementation tests. Partial extension is not a supported intermediate state.
+
+## Legacy migration identity
+
+A reservation already `CLAIMED` (or further) under Phase 7A, before Phase 7B's migration runs, cannot be re-attributed to a `trigger_signal_envelope` or a `hold_safety_authorizations` row — neither exists for it. The migration assigns it a third, distinct identity source, exactly:
+
+```text
+client_order_id_scheme    = legacy_migration_v1
+client_order_id_scheme_version = 1
+identity_source_type      = legacy_migration
+identity_source_id        = the reservation's own primary key
+                             (entry_reservation_id / close_reservation_id — self-referential)
+expected_client_order_id  = the preserved pre-migration claimed_client_order_id
+```
+
+This is enforced at the `CHECK`-constraint level (not just by migration-code convention) on both `entry_reservations` and `close_reservations`: the `legacy_migration_v1` branch of the identity-shape `CHECK` requires `identity_source_id IS <own primary key>` and `expected_client_order_id IS claimed_client_order_id` literally, so a row claiming this identity that doesn't satisfy both is rejected by the database regardless of how it was written.
+
+**This identity may be created only during migration**, for a row that is already claimed or past-claim (never for a `RESERVED` row — the `CHECK`'s claimed-shape requirement transitively forces `claimed_client_order_id` non-null wherever `legacy_migration` appears), and it can never be produced by any runtime path:
+
+- **Insertion**: `trg_entry_reservation_insert_shape` / `trg_close_reservation_insert_shape` require all five identity columns `NULL` at insert time, unconditionally — a fresh row can never carry this scheme from birth.
+- **Assignment**: `trg_entry/close_reservation_expected_client_order_id_assignment` enumerate only the `trigger_signal_envelope` and `safety_authorization` disjuncts. There is no `legacy_migration` disjunct in either trigger — an attempt to assign this scheme through the normal runtime assignment path is rejected, not because of an extra guard, but because the trigger's allowed-transition list simply does not contain it.
+- **Post-migration mutation**: once assigned (by the migration rebuild, which bypasses these triggers by construction — the identity columns are populated directly on the already-final row before the new table is swapped in and triggers are created), the assignment trigger's only non-no-op branches all require `OLD.expected_client_order_id IS NULL`. Since a migrated row's value is already non-null, any further attempt to change, clear, or re-point it is rejected.
+
+Regression coverage: `test_new_reservation_cannot_insert_legacy_migration_v1`, `test_new_reservation_cannot_assign_legacy_migration_v1_at_runtime`, `test_migrated_legacy_identity_cannot_be_modified_afterward`, `test_upgrade_path_preserves_transforms_archives_holds_and_targets`.
+
+## Migration and quarantine
+
+- **Fresh installation**: `init_schema()` (real, committed Phase 7A/4 schema) followed by the Phase 7B migration on an empty admission layer — no legacy rows to transform.
+- **Phase 7A upgrade**: the same migration function, now operating over real pre-existing `entry_reservations`/`close_reservations` rows. Each legacy row is read, classified, and either preserved as-is (`RESERVED`), migrated into the finalized legacy-identity shape (validly claimed), **tombstoned** (transformed in place to a permanently `RELEASED`, non-dispatchable shape with `release_reason = 'migration_anomaly_quarantined'` — used when the claim can't be trusted but the row's core identity FKs remain valid), or **archived** (moved to `migration_anomaly_archive` and removed from the live table — used only when even the tombstone shape can't repair the row, e.g. a `close_reservations` row whose `position_episode_id` doesn't actually belong to its own `strategy_id`/`symbol`).
+- **Atomicity and rollback**: the entire migration (new tables, additive columns, legacy-row rebuild, table swap, trigger creation, ledger write) runs inside one `BEGIN IMMEDIATE` transaction. A failure injected at any of nine distinct phases (`after_new_tables` through `after_ledger_write`) rolls back completely — proven by re-checking table shape, row counts, specific preserved values, and the `PRAGMA foreign_key_check` violation set (unchanged, not necessarily empty — a deliberately-seeded anomalous legacy row is itself a pre-existing violation by design) after every injected failure point.
+- **Foreign-key restoration**: `PRAGMA foreign_keys` is set `OFF` before the migration transaction (SQLite forbids toggling it mid-transaction) and restored to `ON` in a `finally` block regardless of outcome.
+- **Migration-only anomalies**: every quarantined/archived row is backed by a `trigger_integrity_holds` row (`hold_type = 'MIGRATION_ANOMALY'`) and an `integrity_hold_targets` row recording the exact granular reason. A hold whose `trigger_key` cannot be resolved (the archive case) has `trigger_key IS NULL` — **no synthetic row is ever inserted into the real `triggers` table** to manufacture one; `trg_hold_null_trigger_key_requires_archive_only_targets` requires such a hold's targets to be `migration_anomaly_archive` rows exclusively.
+- **Archive-target resolution**: an archived row can be resolved only as `PERMANENTLY_QUARANTINED` (never `REPAIRED` — there is no live row left to repair), enforced by the three-branch `trg_integrity_target_permanent_quarantine_precondition` (entry / close / archive).
+- **Object verification and fingerprinting**: `compute_owned_schema_fingerprint()` hashes only Phase-7B-owned tables, indexes, and triggers (enumerated, not inferred), so an unrelated future table or column addition never invalidates it, while any change to an owned trigger does. `schema_migrations` is the migration ledger — re-running the migration with an unchanged source checksum is a verified no-op; a changed checksum against an existing ledger row raises `MigrationDriftError` rather than silently re-applying.
+
+## Reservation, hold, safety, quarantine, revision and repair contracts
+
+- Entry and close reservations carry a `validation_revision` counter, starting at 0, bumped by exactly 1 on every ordinary update (`trg_*_validation_revision_bump`), never settable directly to any other value or in combination with any other column change (`trg_*_validation_revision_guard`).
+- Repair verification (`integrity_target_repair_verifications`) requires the verification's `observed_validation_revision` to equal the target row's *current* revision, both at verification-insert time and again at resolution time — a verification captured before a subsequent revision bump is stale and cannot resolve the target.
+- Verification rows are append-only (no `UPDATE`, no `DELETE`), and one verification can resolve at most one target (`idx_one_target_per_verification`).
+- A `PERMANENTLY_QUARANTINED` resolution can never carry a `repair_verification_id` — the two resolution outcomes are mutually exclusive at the trigger level.
+- A parent hold cannot resolve while any of its targets remain `ACTIVE` (`trg_hold_cannot_resolve_with_active_targets`); once every target resolves, the hold may resolve, and resolving it expires any remaining `AUTHORIZED` safety authorizations under it.
+- Safety authorizations: created only under an `ACTIVE` hold, for an `OPEN` episode, at most one `AUTHORIZED` per episode; linked to at most one `RESERVED`, unclaimed close reservation; consumed exactly once, atomically with the reservation's claim; expiration releases the linked reservation exactly once (and vice versa — reservation release expires the authorization exactly once), each direction guarded against re-triggering the other.
+
+## Partial-fill episode opening
+
+`position_episodes.opening_entry_reservation_id` / `opening_fill_id` (additive Phase 7A columns) record the exact entry reservation and fill that opened an episode. Insertion requires the referenced entry reservation to be `PARTIALLY_FILLED` or `FILLED`, unlinked, and claimed, and the referenced fill to belong to that reservation's claimed order, same symbol, positive quantity. Episode creation reciprocally links the entry reservation back (`position_episode_id`) in the same transaction, aborting if the reciprocal link fails. Both opening-evidence columns are immutable once set.
+
+## `RiskContextService` implementation obligations
+
+The following are **not** schema-proven by this preflight — they are runtime behaviors of code that does not exist yet, and must become mandatory implementation acceptance tests when `RiskContextService` is built:
+
+- **Single shared service instance per process** — construction must not be repeated per call.
+- **Live account-integrity snapshot acquisition** — `account_snapshot_identity`/`exposure_ledger_snapshot_identity` must come from a real broker call, not a stale or synthetic value.
+- **Evidence-freshness rejection before use** — evidence past `valid_until_at` (or `risk_evaluation_evidence`'s completion/retrieval ordering) must be rejected by the service before use, not merely recorded.
+- **Broker-grounded exposure-ledger retrieval** — `current_open_long_quantity` and related fields must be computed from real broker positions, not derived solely from local reservation rows.
+- **Fail-closed bootstrap** — if the service's own bootstrap (broker connectivity, policy load) fails, it must refuse to admit any attempt, never default to permissive.
+
+Do not treat the schema's ability to *store* these values as proof that the service correctly *populates* them.
+
+## Executable proof
+
+See `docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md` for the exact commands, environment, and pytest results that exercise every contract in this document against real SQLite. The durable, executable manifest and test suite live at `tests/preflight/phase7b/`.

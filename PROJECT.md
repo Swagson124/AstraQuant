@@ -551,3 +551,25 @@ All 9 fixes landed as an amendment to the same unpushed Phase 7A commit (`git co
 ### 15.4 Done-when for Phase 7A
 
 `pytest` (668/668 passing — 97 new since Phase 6's 571-test baseline: schema/FK enforcement, unit-of-work rollback, T2a/T2b idempotency and adversarial-replay/conflict cases, contingent-authorization transition validity, scaled-decimal directional rounding and overflow, account-activity cursor idempotency, coherent-snapshot retry behavior, architecture-boundary imports), `ruff check .`, and `black --check .` all green. No live or paper order was submitted by any Phase 7A code path during implementation (only by the separate, already-reviewed Step 0 spike). **Phase 7B is not started.**
+
+## 16. Phase 7B architecture — v5.28 (designed, not implemented)
+
+**Status: DESIGNED — EXECUTABLE GATE PENDING INDEPENDENT COWORK RE-RUN.** Cowork's prior audit rejected the gate solely because the temporary preflight artifacts from the Claude Code session that produced them were unavailable for independent re-run — not because of any finding against the design itself. This section, and the durable artifacts it points to, exist to close that gap. **Phase 7B production implementation has not started.** Nothing in `src/` has changed.
+
+Phase 7B's architecture went through 28 conversational review rounds (v5 → v5.28) in Claude Code, each round produced against a real adversarial reviewer, before converging on a design that is now proven — not merely asserted — against real SQLite. The full history is not reproduced in PROJECT.md; only the final governing architecture is recorded, at:
+
+- **`docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md`** — the governing v5.28 architecture: T0–T3 attempt lifecycle, close-reservation admission rules, the legacy migration identity contract, migration/quarantine behavior, reservation/hold/safety/revision/repair contracts, partial-fill episode opening, and the `RiskContextService` implementation-obligation checklist.
+- **`docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md`** — the reproducibility evidence: exact commands, environment, recovery/hash record, and full pytest output.
+- **`tests/preflight/phase7b/`** — the durable, executable manifest and test suite itself (`phase7b_v528_manifest.py`, `test_phase7b_v528_full_integration.py`, `test_phase7b_v526_preflight.py`). Test-only; not imported by any `src/` code.
+
+**The seven `risk_evaluation_attempts` triggers** (the complete, final active-trigger manifest for the T0–T3 attempt lifecycle): `trg_attempt_insert_blocked_by_hold`, `trg_attempt_insert_shape`, `trg_attempt_state_transition`, `trg_acquisition_result_immutable`, `trg_completion_requires_evidence`, `trg_attempt_identity_immutable`, `trg_attempt_terminal_row_immutable`.
+
+**Close-kind restrictions:** ordinary close-reservation insertion (no active hold, no safety authorization) is limited to `strategy_exit`/`pending_entry_partial_close`; the safety-authorized path remains limited to its approved `protective_stop`/`daily_loss_liquidation`/`drawdown_liquidation` purpose mapping.
+
+**Legacy migration identity contract:** a reservation already claimed under Phase 7A before the Phase 7B migration runs is assigned `client_order_id_scheme = legacy_migration_v1`, `identity_source_type = legacy_migration`, `identity_source_id` = its own primary key (self-referential), `expected_client_order_id` = its preserved pre-migration `claimed_client_order_id` — enforced at the `CHECK`-constraint level, creatable only by the migration rebuild, and immutable and unassignable by any runtime path thereafter.
+
+**`RiskContextService` implementation obligations** (not schema-proven — mandatory acceptance tests when that service is built, not reasons for another architecture round): single shared instance per process; live account-integrity snapshot acquisition; evidence-freshness rejection before use; broker-grounded exposure-ledger retrieval; fail-closed bootstrap.
+
+**Executable proof:** `tests/preflight/phase7b` — 73/73 passing (11 + 62), zero failures, zero `xfail`, active-trigger set verified to exactly match the durable manifest, no superseded trigger installed. Full committed suite: 779/779 passing (706 baseline + 73). See `EXECUTABLE_PREFLIGHT.md` for exact commands and full output.
+
+Do not treat this section as architecture approval. **Architecture approval requires Cowork's independent re-run of `tests/preflight/phase7b` to return the same result from these durable paths**, not this session's own report of it.
