@@ -13,6 +13,7 @@ from tradebot.execution.admission.models import (
     T2bIngestionOutcome,
 )
 from tradebot.execution.admission.store import (
+    CONTINGENT_AUTHORIZATION_TRANSITIONS,
     AdmissionRowMissingError,
     AdmissionStore,
     InvalidStateTransitionError,
@@ -424,6 +425,26 @@ def test_t2b_spec_mismatch_blocks_the_trigger(tmp_path, override):
 
 
 # --- contingent_protective_authorizations transitions (item 4) ---
+
+
+def test_contingent_authorization_transitions_table_is_publicly_importable():
+    """Phase 7B Slice 3 imports this exact table by reference (PROJECT.md
+    §16) rather than duplicating its values — a rename-only exposure, no
+    behavior change. This regression proves the public name carries the
+    same, unmodified transition rules."""
+    assert CONTINGENT_AUTHORIZATION_TRANSITIONS["PENDING_ENTRY"] == frozenset({"CLAIMED"})
+    assert CONTINGENT_AUTHORIZATION_TRANSITIONS["CLAIMED"] == frozenset(
+        {"PARTIALLY_ACTIVE", "FULLY_ACTIVE", "RELEASED"}
+    )
+    assert CONTINGENT_AUTHORIZATION_TRANSITIONS["PARTIALLY_ACTIVE"] == frozenset(
+        {"FULLY_ACTIVE", "CONVERTED", "RELEASED", "TERMINAL"}
+    )
+    assert CONTINGENT_AUTHORIZATION_TRANSITIONS["FULLY_ACTIVE"] == frozenset(
+        {"CONVERTED", "TERMINAL"}
+    )
+    assert CONTINGENT_AUTHORIZATION_TRANSITIONS["CONVERTED"] == frozenset()
+    assert CONTINGENT_AUTHORIZATION_TRANSITIONS["RELEASED"] == frozenset()
+    assert CONTINGENT_AUTHORIZATION_TRANSITIONS["TERMINAL"] == frozenset()
 
 
 def test_valid_contingent_authorization_transitions(tmp_path):

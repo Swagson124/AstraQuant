@@ -1,0 +1,899 @@
+"""Phase 7B Slice 3 — Entry Reservation Admission Reconciliation.
+
+Tests for `phase7b_entry_reservation_store.Phase7BEntryReservationStore.
+admit_entry_reservation()`, the one public operation that reconciles Phase 7A's
+`AdmissionStore.t2a_presubmit_admission` atomic pattern (order-journal + claim)
+with the Phase 7B identity model, for entry reservations only (PROJECT.md §16).
+
+All prerequisite rows are built through real production functions —
+`AdmissionStore.t1_decision_and_initial_reservation` (trigger/reservation/
+contingent-authorization creation), `phase7b_schema.migrate_phase7b_schema`
+(schema migration), `AdmissionStore.t2a_presubmit_admission` (the legacy-claim
+fixture), and `execution.journal.OrderJournal.record_order` (the colliding-order
+fixture) — never hand-built rows imitating their output. The only rows this
+file seeds directly are `risk_policy_snapshots` and `trigger_signal_envelopes`,
+which have no production writer anywhere in the repository (PROJECT.md §16,
+PHASE_7B_ARCHITECTURE.md).
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import textwrap
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
+from tradebot.core.scaled_decimal import from_scaled_int
+from tradebot.core.sqlite_util import open_connection
+from tradebot.execution.admission.models import ExpectedChildSpec
+from tradebot.execution.admission.phase7b_entry_reservation_models import (
+    ContingentAuthorizationConflictError,
+    ContingentAuthorizationNotFoundError,
+    EntryReservationBlockedByHoldError,
+    EntryReservationNotFoundError,
+    EnvelopeEvidenceInvalidError,
+    EnvelopeMismatchError,
+    EnvelopeNotFoundError,
+    IdentityConflictError,
+    InvalidReservationStateError,
+    OrderJournalConflictError,
+    PreexistingOrderBypassedAdmissionError,
+    PreexistingOrderConflictError,
+)
+from tradebot.execution.admission.phase7b_entry_reservation_store import (
+    Phase7BEntryReservationStore,
+)
+from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema, new_id
+from tradebot.execution.admission.schema import init_schema
+from tradebot.execution.admission.store import AdmissionStore
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
+from tradebot.execution.journal import OrderJournal
+
+STRATEGY_ID = "spy_mean_reversion"
+SYMBOL = "SPY"
+DECISION_TIME = datetime(2026, 7, 20, 14, 30, 0, tzinfo=UTC)
+
+
+def _migrated_db(tmp_path: Path) -> Path:
+    """A fresh Phase 7A schema, migrated to Phase 7B — no legacy rows."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+    return db_path
+
+
+def _seed_envelope(
+    db_path: Path,
+    *,
+    trigger_key: str,
+    strategy_id: str = STRATEGY_ID,
+    symbol: str = SYMBOL,
+    decision_time_text: str | None = None,
+    action: str = "ENTER_LONG",
+) -> None:
+    """The one legitimate fixture-seeded prerequisite: no production writer
+    exists for `risk_policy_snapshots` or `trigger_signal_envelopes`
+    (PROJECT.md §16)."""
+    if decision_time_text is None:
+        decision_time_text = DECISION_TIME.isoformat()
+    conn = open_connection(db_path)
+    try:
+        policy_hash = new_id("pol")
+        now = datetime.now(UTC).isoformat()
+        conn.execute(
+            "INSERT INTO risk_policy_snapshots "
+            "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+            "first_recorded_at) VALUES (?, 1, '{}', 1, ?)",
+            (policy_hash, now),
+        )
+        conn.execute(
+            "INSERT INTO trigger_signal_envelopes "
+            "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
+            "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
+            "economic_expiry_at, recorded_at) "
+            "VALUES (?, 1, ?, ?, ?, ?, '15Min', 'bar-1', '{}', 'hash', ?, ?, ?)",
+            (
+                trigger_key,
+                strategy_id,
+                symbol,
+                action,
+                decision_time_text,
+                policy_hash,
+                (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _create_reserved(
+    db_path: Path,
+    *,
+    entry_reservation_id: str,
+    trigger_key: str,
+    strategy_id: str = STRATEGY_ID,
+    symbol: str = SYMBOL,
+    quantity_scale: int = 0,
+    price_scale: int = 2,
+    money_scale: int = 2,
+    original_quantity: int = 10,
+    max_limit_price: int = 45000,
+    original_notional: int = 450000,
+    original_risk_amount: int = 4500,
+) -> str:
+    """Real production creation via T1, against the already-migrated schema
+    at db_path. Returns the contingent_authorization_id T1 created."""
+    store = AdmissionStore(db_path=db_path)
+    contingent_authorization_id = f"cpa-{entry_reservation_id}"
+    store.t1_decision_and_initial_reservation(
+        trigger_key=trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": strategy_id,
+            "symbol": symbol,
+            "quantity_scale": quantity_scale,
+            "price_scale": price_scale,
+            "money_scale": money_scale,
+            "original_quantity": original_quantity,
+            "max_limit_price": max_limit_price,
+            "original_notional": original_notional,
+            "original_risk_amount": original_risk_amount,
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        },
+    )
+    return contingent_authorization_id
+
+
+def _canonical_id(strategy_id: str, symbol: str, decision_time: datetime) -> str:
+    return generate_client_order_id(strategy_id, symbol, OrderSide.BUY, decision_time)
+
+
+@pytest.fixture
+def admitted(tmp_path):
+    """A fully admitted entry reservation: T1-created, migrated schema,
+    envelope seeded, admit_entry_reservation() already run once."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-1"
+    trigger_key = "trg-1"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = Phase7BEntryReservationStore(conn)
+    record = store.admit_entry_reservation(entry_reservation_id)
+    conn.close()
+    return {
+        "db_path": db_path,
+        "entry_reservation_id": entry_reservation_id,
+        "trigger_key": trigger_key,
+        "record": record,
+        "client_order_id": _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME),
+    }
+
+
+# --------------------------------------------------------------------------
+# Success path
+# --------------------------------------------------------------------------
+
+
+def test_admit_entry_reservation_success(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-1"
+    trigger_key = "trg-1"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = Phase7BEntryReservationStore(conn)
+    record = store.admit_entry_reservation(entry_reservation_id)
+
+    expected_client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
+    assert record.state == "CLAIMED"
+    assert record.claimed_client_order_id == expected_client_order_id
+    assert record.expected_client_order_id == expected_client_order_id
+    assert record.client_order_id_scheme == "strategy_signal_v1"
+    assert record.client_order_id_scheme_version == 1
+    assert record.identity_source_type == "trigger_signal_envelope"
+    assert record.identity_source_id == trigger_key
+
+    order_row = conn.execute(
+        "SELECT * FROM orders WHERE client_order_id = ?", (expected_client_order_id,)
+    ).fetchone()
+    assert order_row is not None
+    assert order_row["status"] == "pending_submit"
+    assert order_row["quantity"] == float(from_scaled_int(10, 0))
+    assert order_row["limit_price"] == float(from_scaled_int(45000, 2))
+    assert order_row["stop_price"] is None
+    assert order_row["side"] == "buy"
+
+    auth_row = conn.execute(
+        "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    assert auth_row["state"] == "CLAIMED"
+    assert auth_row["parent_client_order_id"] == expected_client_order_id
+
+    revision = conn.execute(
+        "SELECT validation_revision FROM entry_reservations WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()["validation_revision"]
+    assert revision == 2
+    conn.close()
+
+
+def test_admit_entry_reservation_nontrivial_scaled_values(tmp_path):
+    """Correction 2: a nontrivial scale/value pair exposes an omitted
+    float(from_scaled_int(...)) conversion or a wrong scale."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-scaled"
+    trigger_key = "trg-scaled"
+    _create_reserved(
+        db_path,
+        entry_reservation_id=entry_reservation_id,
+        trigger_key=trigger_key,
+        quantity_scale=6,
+        price_scale=4,
+        original_quantity=123456789,
+        max_limit_price=1234567,
+    )
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = Phase7BEntryReservationStore(conn)
+    store.admit_entry_reservation(entry_reservation_id)
+
+    expected_client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
+    order_row = conn.execute(
+        "SELECT quantity, limit_price FROM orders WHERE client_order_id = ?",
+        (expected_client_order_id,),
+    ).fetchone()
+    assert order_row["quantity"] == float(from_scaled_int(123456789, 6))
+    assert order_row["quantity"] == pytest.approx(123.456789)
+    assert order_row["limit_price"] == float(from_scaled_int(1234567, 4))
+    assert order_row["limit_price"] == pytest.approx(123.4567)
+    conn.close()
+
+
+def test_legacy_migration_fixture_produces_valid_admittable_row(tmp_path):
+    """Auxiliary, clearly-separate migration-behavior test (per the approved
+    plan's Correction 1 note): proves T1-before-migration + migrate is a
+    legitimate alternative ordering for a never-claimed (RESERVED) row —
+    which passes through migration untouched but for NULL identity columns
+    (phase7b_schema._migrate_entry_row) — and that admit_entry_reservation
+    succeeds on it normally. This is NOT the primary success-path fixture
+    (that always migrates first, per Correction 1's required ordering), and
+    it is deliberately NOT exercised against an already-CLAIMED legacy row:
+    a legacy-migrated CLAIMED row is schema-legitimately identified as
+    legacy_migration_v1 / legacy_migration, which admit_entry_reservation
+    correctly treats as an identity conflict rather than a valid replay —
+    see test_replay_detects_corrupted_scheme_via_legacy_migration_path."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+    finally:
+        conn.close()
+
+    entry_reservation_id = "er-legacy-reserved"
+    trigger_key = "trg-legacy-reserved"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    try:
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    record = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    assert record.state == "CLAIMED"
+    assert record.client_order_id_scheme == "strategy_signal_v1"
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# Exact replay
+# --------------------------------------------------------------------------
+
+
+def test_replay_is_idempotent_no_writes(admitted):
+    conn = open_connection(admitted["db_path"])
+    revision_before = conn.execute(
+        "SELECT validation_revision FROM entry_reservations WHERE entry_reservation_id = ?",
+        (admitted["entry_reservation_id"],),
+    ).fetchone()["validation_revision"]
+
+    store = Phase7BEntryReservationStore(conn)
+    record = store.admit_entry_reservation(admitted["entry_reservation_id"])
+
+    revision_after = conn.execute(
+        "SELECT validation_revision FROM entry_reservations WHERE entry_reservation_id = ?",
+        (admitted["entry_reservation_id"],),
+    ).fetchone()["validation_revision"]
+
+    assert record.claimed_client_order_id == admitted["client_order_id"]
+    assert revision_after == revision_before
+    conn.close()
+
+
+def test_replay_detects_corrupted_scheme_via_legacy_migration_path(tmp_path):
+    """Correction 4, per the binding fixture clarification: exercised through
+    the real, schema-legal legacy-migration path — never by mutating an
+    immutable identity column directly. The migrated row's identity VALUE
+    matches the independently recomputed canonical ID, but its scheme/source
+    metadata is legacy_migration_v1 / legacy_migration / <own PK>, not
+    strategy_signal_v1 / trigger_signal_envelope / <trigger_key>."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+    finally:
+        conn.close()
+
+    entry_reservation_id = "er-legacy-conflict"
+    trigger_key = "trg-legacy-conflict"
+    store = AdmissionStore(db_path=db_path)
+    contingent_authorization_id = _create_reserved(
+        db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key
+    )
+    claimed_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
+    store.t2a_presubmit_admission(
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=claimed_id,
+        canonical_identity=build_canonical_identity(
+            STRATEGY_ID, SYMBOL, OrderSide.BUY, DECISION_TIME
+        ),
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity=10.0,
+        limit_price=450.0,
+        time_in_force="day",
+        expected_child=ExpectedChildSpec(
+            parent_client_order_id=claimed_id,
+            symbol=SYMBOL,
+            max_quantity=10,
+            quantity_scale=0,
+            stop_price=44000,
+            price_scale=2,
+            order_type="stop",
+            time_in_force="day",
+        ),
+    )
+
+    conn = open_connection(db_path)
+    try:
+        migrate_phase7b_schema(conn)
+        migrated = conn.execute(
+            "SELECT client_order_id_scheme, identity_source_type, identity_source_id, "
+            "expected_client_order_id, claimed_client_order_id FROM entry_reservations "
+            "WHERE entry_reservation_id = ?",
+            (entry_reservation_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    # Confirm the legacy classification actually happened before asserting on it.
+    assert migrated["client_order_id_scheme"] == "legacy_migration_v1"
+    assert migrated["identity_source_type"] == "legacy_migration"
+    assert migrated["identity_source_id"] == entry_reservation_id
+    assert migrated["expected_client_order_id"] == claimed_id
+    assert migrated["claimed_client_order_id"] == claimed_id
+
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    with pytest.raises(IdentityConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+def test_replay_conflict_when_recomputed_id_disagrees(admitted):
+    """trigger_signal_envelopes carries no immutability trigger (unlike the
+    reservation's own identity columns), so mutating its decision_time after
+    a successful admission is the schema-legal way to make the replay path's
+    independently recomputed client_order_id disagree with what is already
+    durably persisted — a genuine ID-value conflict, distinct from the
+    scheme-metadata conflict covered by the legacy-migration test."""
+    conn = open_connection(admitted["db_path"])
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET decision_time = ? WHERE trigger_key = ?",
+        ((DECISION_TIME + timedelta(hours=1)).isoformat(), admitted["trigger_key"]),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(admitted["db_path"])
+    with pytest.raises(IdentityConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(admitted["entry_reservation_id"])
+    conn.close()
+
+
+def test_replay_conflict_when_order_row_fields_mismatch(admitted):
+    """After a real admission, a differing immutable order field must be
+    detected on replay rather than silently accepted."""
+    conn = open_connection(admitted["db_path"])
+    conn.execute(
+        "UPDATE orders SET quantity = quantity + 1 WHERE client_order_id = ?",
+        (admitted["client_order_id"],),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(admitted["db_path"])
+    with pytest.raises(OrderJournalConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(admitted["entry_reservation_id"])
+    conn.close()
+
+
+def test_replay_conflict_when_authorization_identity_mismatch(admitted):
+    # parent_client_order_id carries a real FK to orders(client_order_id), so
+    # the mismatch value must itself be a real, distinct, existing order.
+    other_client_order_id = "tb-" + "0" * 32
+    journal = OrderJournal(db_path=admitted["db_path"])
+    journal.record_order(
+        Order(
+            client_order_id=other_client_order_id,
+            symbol=SYMBOL,
+            side=OrderSide.BUY,
+            quantity=1.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            limit_price=1.0,
+            status=OrderStatus.PENDING_SUBMIT,
+        ),
+        "unrelated-order-for-fk-satisfaction",
+        STRATEGY_ID,
+    )
+
+    conn = open_connection(admitted["db_path"])
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET parent_client_order_id = ? "
+        "WHERE entry_reservation_id = ?",
+        (other_client_order_id, admitted["entry_reservation_id"]),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(admitted["db_path"])
+    with pytest.raises(ContingentAuthorizationConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(admitted["entry_reservation_id"])
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# Reservation-state / not-found
+# --------------------------------------------------------------------------
+
+
+def test_unknown_entry_reservation_id_raises_not_found(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    with pytest.raises(EntryReservationNotFoundError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation("does-not-exist")
+    conn.close()
+
+
+def test_quarantined_reservation_raises_invalid_state(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-quarantined"
+    trigger_key = "trg-quarantined"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE entry_reservations SET permanently_quarantined_at = ? "
+        "WHERE entry_reservation_id = ?",
+        (1700000000000000, entry_reservation_id),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(db_path)
+    with pytest.raises(InvalidReservationStateError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# Envelope: absent / mismatched / evidence-invalid
+# --------------------------------------------------------------------------
+
+
+def test_missing_envelope_raises_not_found(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-no-envelope"
+    trigger_key = "trg-no-envelope"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    # deliberately not seeding an envelope
+
+    conn = open_connection(db_path)
+    with pytest.raises(EnvelopeNotFoundError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+def test_mismatched_envelope_strategy_raises_mismatch(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-mismatch"
+    trigger_key = "trg-mismatch"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key, strategy_id="qqq_mean_reversion")
+
+    conn = open_connection(db_path)
+    with pytest.raises(EnvelopeMismatchError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "decision_time_text",
+    [
+        "not-a-timestamp",
+        "2026-07-20T14:30:00",  # naive, no tzinfo
+        "2026-07-20T14:30:00-05:00",  # non-UTC offset
+    ],
+)
+def test_unparseable_decision_time_raises_evidence_invalid(tmp_path, decision_time_text):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-bad-time"
+    trigger_key = "trg-bad-time"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key, decision_time_text=decision_time_text)
+
+    conn = open_connection(db_path)
+    with pytest.raises(EnvelopeEvidenceInvalidError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+def test_unparseable_decision_time_on_claimed_replay_raises_evidence_invalid(admitted):
+    """Correction 2 (of the envelope round): the malformed-decision_time
+    failure mode must be covered on the CLAIMED replay path too, not only
+    on first-time admission."""
+    conn = open_connection(admitted["db_path"])
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET decision_time = 'garbage' WHERE trigger_key = ?",
+        (admitted["trigger_key"],),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(admitted["db_path"])
+    with pytest.raises(EnvelopeEvidenceInvalidError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(admitted["entry_reservation_id"])
+    conn.close()
+
+
+def test_action_value_never_inspected(tmp_path):
+    """action is opaque evidence — any string is accepted, never branched on."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-action"
+    trigger_key = "trg-action"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key, action="some_unrecognized_action_string")
+
+    conn = open_connection(db_path)
+    record = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    assert record.state == "CLAIMED"
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# Pre-existing orders (real OrderJournal, no broker)
+# --------------------------------------------------------------------------
+
+
+def test_preexisting_pending_submit_order_on_reserved_reservation_conflicts(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-preexisting"
+    trigger_key = "trg-preexisting"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
+    journal = OrderJournal(db_path=db_path)
+    journal.record_order(
+        Order(
+            client_order_id=client_order_id,
+            symbol=SYMBOL,
+            side=OrderSide.BUY,
+            quantity=10.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            limit_price=450.0,
+            status=OrderStatus.PENDING_SUBMIT,
+        ),
+        build_canonical_identity(STRATEGY_ID, SYMBOL, OrderSide.BUY, DECISION_TIME),
+        STRATEGY_ID,
+    )
+
+    conn = open_connection(db_path)
+    with pytest.raises(PreexistingOrderConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+    # nothing durable was written by the failed admission attempt
+    conn = open_connection(db_path)
+    row = conn.execute(
+        "SELECT state, expected_client_order_id FROM entry_reservations "
+        "WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    assert row["expected_client_order_id"] is None
+    conn.close()
+
+
+def test_preexisting_order_progressed_past_pending_submit_raises_bypass_error(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-bypass"
+    trigger_key = "trg-bypass"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
+    journal = OrderJournal(db_path=db_path)
+    canonical_identity = build_canonical_identity(STRATEGY_ID, SYMBOL, OrderSide.BUY, DECISION_TIME)
+    base = Order(
+        client_order_id=client_order_id,
+        symbol=SYMBOL,
+        side=OrderSide.BUY,
+        quantity=10.0,
+        order_type=OrderType.LIMIT,
+        time_in_force=TimeInForce.DAY,
+        limit_price=450.0,
+        status=OrderStatus.PENDING_SUBMIT,
+    )
+    journal.record_order(base, canonical_identity, STRATEGY_ID)
+    # Advance the journaled status — real local upsert, no broker involved.
+    journal.record_order(
+        base.model_copy(update={"status": OrderStatus.SUBMITTED, "broker_order_id": "bkr-1"}),
+        canonical_identity,
+        STRATEGY_ID,
+    )
+
+    conn = open_connection(db_path)
+    with pytest.raises(PreexistingOrderBypassedAdmissionError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# Contingent-authorization states (Correction 3)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_state",
+    ["CLAIMED", "PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED", "RELEASED", "TERMINAL"],
+)
+def test_invalid_authorization_state_conflicts_and_rolls_back(tmp_path, bad_state):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-auth-state"
+    trigger_key = "trg-auth-state"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET state = ?, updated_at = ? "
+        "WHERE entry_reservation_id = ?",
+        (bad_state, datetime.now(UTC).isoformat(), entry_reservation_id),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(db_path)
+    with pytest.raises(ContingentAuthorizationConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+    # full rollback: identity assignment, order insert, and claim from this
+    # same failed call must not persist.
+    conn = open_connection(db_path)
+    row = conn.execute(
+        "SELECT state, expected_client_order_id, claimed_client_order_id "
+        "FROM entry_reservations WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    assert row["expected_client_order_id"] is None
+    assert row["claimed_client_order_id"] is None
+    expected_client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
+    order_row = conn.execute(
+        "SELECT 1 FROM orders WHERE client_order_id = ?", (expected_client_order_id,)
+    ).fetchone()
+    assert order_row is None
+    conn.close()
+
+
+def test_pending_entry_authorization_with_parent_id_already_set_conflicts(tmp_path):
+    """Defensive-only: no committed production code can produce this shape
+    (T1 always leaves parent_client_order_id NULL; every code path that sets
+    it also moves state off PENDING_ENTRY in the same operation). Constructed
+    via a direct, minimal fixture mutation to prove the guard itself."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-auth-inconsistent"
+    trigger_key = "trg-auth-inconsistent"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    stale_client_order_id = "tb-" + "1" * 32
+    journal = OrderJournal(db_path=db_path)
+    journal.record_order(
+        Order(
+            client_order_id=stale_client_order_id,
+            symbol=SYMBOL,
+            side=OrderSide.BUY,
+            quantity=1.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            limit_price=1.0,
+            status=OrderStatus.PENDING_SUBMIT,
+        ),
+        "unrelated-order-for-fk-satisfaction",
+        STRATEGY_ID,
+    )
+
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET parent_client_order_id = ? "
+        "WHERE entry_reservation_id = ?",
+        (stale_client_order_id, entry_reservation_id),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(db_path)
+    with pytest.raises(ContingentAuthorizationConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+def test_missing_authorization_raises_not_found(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-no-auth"
+    trigger_key = "trg-no-auth"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    conn.execute(
+        "DELETE FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(db_path)
+    with pytest.raises(ContingentAuthorizationNotFoundError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# Active-hold enforcement — database-authoritative, no precheck
+# --------------------------------------------------------------------------
+
+
+def test_active_hold_blocks_claim_and_rolls_back(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-held"
+    trigger_key = "trg-held"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    hold_id = new_id("hold")
+    conn.execute(
+        "INSERT INTO trigger_integrity_holds "
+        "(hold_id, hold_type, trigger_key, observing_attempt_id, observed_terminal_evaluation_id, "
+        "reason, detail_json, created_at, state) "
+        "VALUES (?, 'MIGRATION_ANOMALY', ?, NULL, NULL, "
+        "'trigger_relationship_unresolvable', '{}', ?, 'ACTIVE')",
+        (hold_id, trigger_key, 1700000000000000),
+    )
+    conn.commit()
+    conn.close()
+
+    conn = open_connection(db_path)
+    with pytest.raises(EntryReservationBlockedByHoldError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+    conn = open_connection(db_path)
+    row = conn.execute(
+        "SELECT state, expected_client_order_id FROM entry_reservations "
+        "WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    assert row["expected_client_order_id"] is None
+    expected_client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
+    order_row = conn.execute(
+        "SELECT 1 FROM orders WHERE client_order_id = ?", (expected_client_order_id,)
+    ).fetchone()
+    assert order_row is None
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# Restart / reconstruction
+# --------------------------------------------------------------------------
+
+
+def test_state_survives_connection_restart(admitted):
+    conn = open_connection(admitted["db_path"])
+    record = Phase7BEntryReservationStore(conn).get_entry_reservation(
+        admitted["entry_reservation_id"]
+    )
+    assert record is not None
+    assert record.state == "CLAIMED"
+    assert record.claimed_client_order_id == admitted["client_order_id"]
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# python -O
+# --------------------------------------------------------------------------
+
+
+def test_domain_exceptions_survive_python_dash_o(tmp_path):
+    script = textwrap.dedent("""
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, {src!r})
+        from tradebot.execution.admission.phase7b_entry_reservation_models import (
+            EntryReservationNotFoundError,
+            Phase7BReservationError,
+        )
+        assert issubclass(EntryReservationNotFoundError, Phase7BReservationError)
+
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.schema import init_schema
+        from tradebot.execution.admission.phase7b_entry_reservation_store import (
+            Phase7BEntryReservationStore,
+        )
+
+        db_path = Path({db_path!r})
+        conn = open_connection(db_path)
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+        try:
+            Phase7BEntryReservationStore(conn).admit_entry_reservation("does-not-exist")
+        except EntryReservationNotFoundError:
+            pass
+        else:
+            raise SystemExit("expected EntryReservationNotFoundError")
+        conn.close()
+        print("OK")
+        """).format(
+        src=str(Path(__file__).resolve().parents[1] / "src"),
+        db_path=str(tmp_path / "opt_journal.sqlite3"),
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout

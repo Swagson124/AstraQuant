@@ -43,8 +43,11 @@ from tradebot.execution.admission.schema import init_schema
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[4] / "data" / "journal.sqlite3"
 
 # --- contingent_protective_authorizations exact transition table
-# (architecture review, this implementation round, item 4) ---
-_CONTINGENT_AUTHORIZATION_TRANSITIONS: dict[str, frozenset[str]] = {
+# (architecture review, this implementation round, item 4). Public (no
+# leading underscore): Phase 7B Slice 3's admission-reconciliation store
+# imports this exact table by reference rather than duplicating its values,
+# to avoid drift between the two modules (PROJECT.md §16). ---
+CONTINGENT_AUTHORIZATION_TRANSITIONS: dict[str, frozenset[str]] = {
     "PENDING_ENTRY": frozenset({"CLAIMED"}),
     "CLAIMED": frozenset({"PARTIALLY_ACTIVE", "FULLY_ACTIVE", "RELEASED"}),
     "PARTIALLY_ACTIVE": frozenset({"FULLY_ACTIVE", "CONVERTED", "RELEASED", "TERMINAL"}),
@@ -671,7 +674,7 @@ class AdmissionStore:
                 f"No contingent_protective_authorization {contingent_authorization_id!r}"
             )
         current = row["state"]
-        allowed = _CONTINGENT_AUTHORIZATION_TRANSITIONS.get(current, frozenset())
+        allowed = CONTINGENT_AUTHORIZATION_TRANSITIONS.get(current, frozenset())
         if new_state not in allowed:
             raise InvalidStateTransitionError(
                 f"contingent_protective_authorizations: {current!r} -> {new_state!r} is not a "
