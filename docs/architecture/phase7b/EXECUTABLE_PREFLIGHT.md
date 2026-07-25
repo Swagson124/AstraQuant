@@ -23,11 +23,19 @@ All three still existed at that exact path when this durability task began — t
 
 | File | SHA-256 |
 |---|---|
-| `phase7b_v528_manifest.py` | `c08d6e69cf10972cd8949512ef5cdf156b500d95aba8275ba937a03f3796742e` |
+| `phase7b_v528_manifest.py` | `b965152c02246b4741f7132bca96e71c6ec5963f6a83355371dcc5e8322f0a69` (canonical Git-blob hash; corrected — see below) |
 | `test_phase7b_v528_full_integration.py` | `dd0bf69800554b0d48aee60ba5b465c6c2d900d5cc1a5d49dfad4c77427d78df` |
 | `test_phase7b_v526_preflight.py` | `c1ee8623a0bea1c7041788ebd7a0ac38fe17f766f170bcdcf16e54c5aee64f11` |
 
 Hashes were identical before copying (scratchpad) and after copying (durable `tests/preflight/phase7b/`) — confirmed via `sha256sum` on both paths. No reconstruction, regeneration, or simplification was performed. The durable copies ran and passed with **zero modification** on the first execution from their new location (see below) — the pre-existing `sys.path` adjustments in each file (absolute path to `src/`, and the test file's own directory for the manifest import) remained valid unchanged, since they are computed relative to `__file__`, not hardcoded to the old scratchpad location.
+
+### Canonical hash correction (Phase 7B D1 remediation)
+
+Attestation hashes identify **canonical repository bytes** — the committed Git blob — not whatever byte sequence a given platform happens to materialize on checkout. `phase7b_v528_manifest.py` is canonical **LF text**; its authoritative SHA-256 is the SHA-256 of the committed Git blob, `b965152c02246b4741f7132bca96e71c6ec5963f6a83355371dcc5e8322f0a69`. The table below has been corrected to this value.
+
+The previously documented `c08d6e69cf10972cd8949512ef5cdf156b500d95aba8275ba937a03f3796742e` was **not** a distinct attested artifact — it was a Windows CRLF working-tree materialization of the same LF blob, produced when `core.autocrlf=true` re-expanded line endings on checkout before `.gitattributes` carried an explicit rule for this path. That value is retired and is non-authoritative.
+
+`test_phase7b_v528_full_integration.py` and `test_phase7b_v526_preflight.py` are exact-byte files governed by an exact-path `-text` rule in `.gitattributes`: no text/EOL filter is ever applied to them on checkin or checkout, on any platform, so their working-tree bytes are always identical to their committed blob bytes. `phase7b_v528_manifest.py` is instead governed by an exact-path `text eol=lf` rule, guaranteeing LF checkout on every platform regardless of `core.autocrlf`. After Git applies the committed `.gitattributes`, working-tree hashes for all three files must equal the canonical values in the table below — this is verified automatically by `tests/test_phase7b_preflight_attestation.py`.
 
 **Excluded from automatic Ruff/Black rewriting.** `tests/preflight/phase7b/` is carved out of both tools' formatting scope (`pyproject.toml`: `[tool.ruff] extend-exclude`, `[tool.black] extend-exclude`) so neither can silently rewrite these hash-attested bytes to satisfy style rules. This does not affect pytest: the directory is still collected and executed normally (see `tests/preflight/phase7b -q` below), and the exclusion is scoped to exactly this path — no other test directory is affected.
 

@@ -9,16 +9,20 @@
 * text=auto eol=lf
 
 # Phase 7B hash-attested preflight artifacts — content and SHA-256 are
-# fixed by governance review (PROJECT.md §16). Exempt from all text/EOL
-# normalization so no checkout, clone, or platform can alter their bytes.
+# fixed by governance review (PROJECT.md §16). The canonical artifact is
+# always the committed Git blob; working-tree hashes must match it after
+# Git applies these rules.
 #
-# phase7b_v528_manifest.py is deliberately NOT listed here: its current
-# working-tree copy already carries CRLF line endings that autocrlf-based
-# normalization (the blanket rule above) silently reconciles against the
-# LF-only committed blob. Verified empirically: adding -text to this path
-# disables that reconciliation and makes git report the file as modified
-# on every line, even though no byte changed. Until that pre-existing
-# CRLF/LF divergence is corrected as its own change, this file stays
-# under the blanket text=auto eol=lf rule to avoid false dirty state.
+# phase7b_v528_manifest.py is canonical LF text. Its authoritative
+# SHA-256 is the SHA-256 of the committed Git blob
+# (b965152c02246b4741f7132bca96e71c6ec5963f6a83355371dcc5e8322f0a69).
+# An explicit `text eol=lf` rule (rather than relying on the blanket
+# text=auto eol=lf rule) makes this canonical-LF policy unambiguous and
+# guarantees LF checkout on every platform regardless of core.autocrlf.
+tests/preflight/phase7b/phase7b_v528_manifest.py text eol=lf
+
+# The following two artifacts are exact-byte files: their committed
+# blobs are governed by -text so no text/EOL filter is ever applied to
+# them on checkin or checkout, on any platform.
 tests/preflight/phase7b/test_phase7b_v528_full_integration.py -text
 tests/preflight/phase7b/test_phase7b_v526_preflight.py -text
