@@ -18,6 +18,12 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# tests/preflight/phase7b/ holds recovered, hash-attested executable
+# architecture-gate artifacts (see docs/architecture/phase7b/
+# EXECUTABLE_PREFLIGHT.md) whose bytes are independently attested by
+# Cowork's re-run. They must never be reformatted to satisfy style
+# rules -- pytest still collects and runs them normally.
+extend-exclude = ["tests/preflight/phase7b"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
@@ -25,3 +31,9 @@ select = ["E", "F", "I", "UP"]
 [tool.black]
 line-length = 100
 target-version = ["py311"]
+# Mirrors the Ruff exclusion above: these are hash-attested
+# architecture-gate artifacts, not ordinary source under this project's
+# style rules. See docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md.
+extend-exclude = '''
+^/tests/preflight/phase7b/
+'''

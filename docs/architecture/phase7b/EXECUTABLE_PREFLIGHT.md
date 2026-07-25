@@ -29,6 +29,8 @@ All three still existed at that exact path when this durability task began — t
 
 Hashes were identical before copying (scratchpad) and after copying (durable `tests/preflight/phase7b/`) — confirmed via `sha256sum` on both paths. No reconstruction, regeneration, or simplification was performed. The durable copies ran and passed with **zero modification** on the first execution from their new location (see below) — the pre-existing `sys.path` adjustments in each file (absolute path to `src/`, and the test file's own directory for the manifest import) remained valid unchanged, since they are computed relative to `__file__`, not hardcoded to the old scratchpad location.
 
+**Excluded from automatic Ruff/Black rewriting.** `tests/preflight/phase7b/` is carved out of both tools' formatting scope (`pyproject.toml`: `[tool.ruff] extend-exclude`, `[tool.black] extend-exclude`) so neither can silently rewrite these hash-attested bytes to satisfy style rules. This does not affect pytest: the directory is still collected and executed normally (see `tests/preflight/phase7b -q` below), and the exclusion is scoped to exactly this path — no other test directory is affected.
+
 ## Commands executed
 
 ```powershell
