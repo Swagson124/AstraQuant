@@ -93,6 +93,10 @@ class MigrationDriftError(Exception):
     re-applying a changed migration over already-migrated data."""
 
 
+class Phase7BSchemaVerificationError(RuntimeError):
+    """Raised when the installed Phase 7B schema fails verification."""
+
+
 NEW_TABLE_DDL: list[str] = [
     "\n    CREATE TABLE IF NOT EXISTS risk_policy_snapshots (\n        policy_hash TEXT PRIMARY KEY,\n        schema_version INTEGER NOT NULL,\n        canonical_policy_json TEXT NOT NULL CHECK (json_valid(canonical_policy_json)),\n        evaluator_version INTEGER NOT NULL,\n        first_recorded_at TEXT NOT NULL\n    )\n    ",  # noqa: E501
     "\n    CREATE TABLE IF NOT EXISTS trigger_signal_envelopes (\n        trigger_key TEXT PRIMARY KEY REFERENCES triggers(trigger_key),\n        schema_version INTEGER NOT NULL,\n        strategy_id TEXT NOT NULL,\n        symbol TEXT NOT NULL,\n        action TEXT NOT NULL,\n        decision_time TEXT NOT NULL,\n        timeframe TEXT NOT NULL,\n        source_bar_identity TEXT NOT NULL,\n        payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),\n        payload_hash TEXT NOT NULL,\n        policy_hash TEXT NOT NULL REFERENCES risk_policy_snapshots(policy_hash),\n        economic_expiry_at TEXT NOT NULL,\n        recorded_at TEXT NOT NULL\n    )\n    ",  # noqa: E501
@@ -387,7 +391,10 @@ def verify_shared_table_columns(conn: sqlite3.Connection) -> None:
     for table, required in PHASE_7B_SHARED_TABLE_REQUIRED_COLUMNS.items():
         present = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         missing = required - present
-        assert not missing, f"{table} missing required Phase 7B columns: {missing}"
+        if missing:
+            raise Phase7BSchemaVerificationError(
+                f"{table} missing required Phase 7B columns: {missing}"
+            )
 
 
 def verify_complete_manifest(conn: sqlite3.Connection) -> None:
@@ -398,7 +405,8 @@ def verify_complete_manifest(conn: sqlite3.Connection) -> None:
     matching migration-ledger checksum."""
     tables = _sqlite_master_names(conn, "table")
     missing_tables = EXPECTED_NEW_TABLES - tables
-    assert not missing_tables, f"missing Phase 7B tables: {missing_tables}"
+    if missing_tables:
+        raise Phase7BSchemaVerificationError(f"missing Phase 7B tables: {missing_tables}")
 
     for table, cols in {
         "entry_reservations": EXPECTED_ENTRY_RESERVATIONS_COLUMNS,
@@ -407,34 +415,44 @@ def verify_complete_manifest(conn: sqlite3.Connection) -> None:
     }.items():
         present = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         missing = cols - present
-        assert not missing, f"{table} missing expected columns: {missing}"
+        if missing:
+            raise Phase7BSchemaVerificationError(f"{table} missing expected columns: {missing}")
 
     indexes = _sqlite_master_names(conn, "index")
     missing_idx = EXPECTED_INDEXES - indexes
-    assert not missing_idx, f"missing expected indexes: {missing_idx}"
+    if missing_idx:
+        raise Phase7BSchemaVerificationError(f"missing expected indexes: {missing_idx}")
 
     installed_triggers = _sqlite_master_names(conn, "trigger")
     missing_triggers = EXPECTED_ACTIVE_TRIGGERS - installed_triggers
     unexpected_triggers = installed_triggers - EXPECTED_ACTIVE_TRIGGERS
-    assert not missing_triggers, f"missing expected active triggers: {missing_triggers}"
-    assert (
-        not unexpected_triggers
-    ), f"unexpected triggers installed beyond the final manifest: {unexpected_triggers}"
+    if missing_triggers:
+        raise Phase7BSchemaVerificationError(
+            f"missing expected active triggers: {missing_triggers}"
+        )
+    if unexpected_triggers:
+        raise Phase7BSchemaVerificationError(
+            f"unexpected triggers installed beyond the final manifest: {unexpected_triggers}"
+        )
 
     installed_superseded = installed_triggers & SUPERSEDED_TRIGGER_NAMES
-    assert not installed_superseded, f"superseded triggers present: {installed_superseded}"
+    if installed_superseded:
+        raise Phase7BSchemaVerificationError(f"superseded triggers present: {installed_superseded}")
 
-    assert GOVERNING_ATTEMPT_TRIGGER_NAMES <= EXPECTED_ACTIVE_TRIGGERS, (
-        "governing attempt-trigger set is not a subset of the derived active-trigger "
-        f"manifest: {GOVERNING_ATTEMPT_TRIGGER_NAMES - EXPECTED_ACTIVE_TRIGGERS}"
-    )
-    assert GOVERNING_ATTEMPT_TRIGGER_NAMES <= installed_triggers, (
-        "governing attempt-trigger set is not fully installed: "
-        f"{GOVERNING_ATTEMPT_TRIGGER_NAMES - installed_triggers}"
-    )
+    if not (GOVERNING_ATTEMPT_TRIGGER_NAMES <= EXPECTED_ACTIVE_TRIGGERS):
+        raise Phase7BSchemaVerificationError(
+            "governing attempt-trigger set is not a subset of the derived active-trigger "
+            f"manifest: {GOVERNING_ATTEMPT_TRIGGER_NAMES - EXPECTED_ACTIVE_TRIGGERS}"
+        )
+    if not (GOVERNING_ATTEMPT_TRIGGER_NAMES <= installed_triggers):
+        raise Phase7BSchemaVerificationError(
+            "governing attempt-trigger set is not fully installed: "
+            f"{GOVERNING_ATTEMPT_TRIGGER_NAMES - installed_triggers}"
+        )
 
     violations = conn.execute("PRAGMA foreign_key_check").fetchall()
-    assert not violations, f"foreign_key_check violations: {violations}"
+    if violations:
+        raise Phase7BSchemaVerificationError(f"foreign_key_check violations: {violations}")
 
     verify_shared_table_columns(conn)
 
@@ -443,10 +461,10 @@ def verify_complete_manifest(conn: sqlite3.Connection) -> None:
         "WHERE migration_version=?",
         (MIGRATION_VERSION,),
     ).fetchone()
-    assert ledger is not None, "migration ledger row missing after migration"
-    assert (
-        ledger["migration_checksum"] == MIGRATION_CHECKSUM
-    ), "migration ledger checksum does not match source"
+    if ledger is None:
+        raise Phase7BSchemaVerificationError("migration ledger row missing after migration")
+    if ledger["migration_checksum"] != MIGRATION_CHECKSUM:
+        raise Phase7BSchemaVerificationError("migration ledger checksum does not match source")
 
 
 # ---------------------------------------------------------------------------
@@ -816,7 +834,7 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
 
         violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
-            raise AssertionError(f"foreign_key_check violations: {violations}")
+            raise Phase7BSchemaVerificationError(f"foreign_key_check violations: {violations}")
 
         fingerprint = compute_owned_schema_fingerprint(conn)
         conn.execute(

@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
@@ -495,7 +498,7 @@ def test_governing_seven_trigger_set_is_actually_installed(conn):
 
 def test_verify_complete_manifest_rejects_a_missing_governing_trigger(conn):
     conn.execute("DROP TRIGGER trg_attempt_terminal_row_immutable")
-    with pytest.raises(AssertionError):
+    with pytest.raises(p.Phase7BSchemaVerificationError):
         p.verify_complete_manifest(conn)
 
 
@@ -549,3 +552,96 @@ def test_verify_shared_table_columns_passes_on_a_correctly_migrated_database(con
 def test_position_episodes_gained_opening_evidence_columns(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(position_episodes)").fetchall()}
     assert {"opening_entry_reservation_id", "opening_fill_id"} <= cols
+
+
+# ---------------------------------------------------------------------------
+# Optimization-safety: schema verification must not depend on `assert`,
+# which `python -O` strips. Runs the production module under `-O` in a
+# subprocess (rather than reimplementing its verification logic here) to
+# prove `verify_complete_manifest` and `verify_shared_table_columns` still
+# fail closed with `Phase7BSchemaVerificationError` when __debug__ is False.
+# ---------------------------------------------------------------------------
+
+_OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    if __debug__:
+        print("FAIL: __debug__ is True; -O was not honored", file=sys.stderr)
+        sys.exit(1)
+
+    from tradebot.core.sqlite_util import open_connection
+    from tradebot.execution.admission import phase7b_schema as p
+    from tradebot.execution.admission.schema import init_schema
+
+    # --- verify_complete_manifest: dropped governing trigger must still be caught ---
+    manifest_dir = Path(tempfile.mkdtemp())
+    conn = open_connection(manifest_dir / "manifest.sqlite3")
+    init_schema(conn)
+    result = p.migrate_phase7b_schema(conn)
+    if result != "APPLIED":
+        print(f"FAIL: unexpected migration result {result!r}", file=sys.stderr)
+        sys.exit(2)
+
+    conn.execute("DROP TRIGGER trg_attempt_insert_shape")
+
+    try:
+        p.verify_complete_manifest(conn)
+    except p.Phase7BSchemaVerificationError:
+        pass
+    else:
+        print(
+            "FAIL: verify_complete_manifest did not raise with "
+            "trg_attempt_insert_shape dropped",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+    conn.close()
+
+    # --- verify_shared_table_columns: missing shared column must still be caught ---
+    shared_dir = Path(tempfile.mkdtemp())
+    conn2 = open_connection(shared_dir / "shared_columns.sqlite3")
+    conn2.execute("CREATE TABLE entry_reservations (entry_reservation_id TEXT PRIMARY KEY)")
+    conn2.execute("CREATE TABLE close_reservations (close_reservation_id TEXT PRIMARY KEY)")
+    conn2.execute("CREATE TABLE position_episodes (position_episode_id TEXT PRIMARY KEY)")
+
+    try:
+        p.verify_shared_table_columns(conn2)
+    except p.Phase7BSchemaVerificationError:
+        pass
+    else:
+        print(
+            "FAIL: verify_shared_table_columns did not raise on an incomplete table",
+            file=sys.stderr,
+        )
+        sys.exit(4)
+    conn2.close()
+
+    print("OK")
+    sys.exit(0)
+    """)
+
+
+def test_schema_verification_is_optimization_safe_under_python_dash_o(tmp_path):
+    """Regression for B1: production safety checks in phase7b_schema must
+    not rely on `assert`, which `python -O` compiles out (__debug__ is
+    False). Runs the production module in a real -O subprocess rather than
+    copying its verification logic into this test."""
+    script_path = tmp_path / "phase7b_optimized_regression.py"
+    script_path.write_text(_OPTIMIZED_SUBPROCESS_SCRIPT, encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-O", str(script_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, (
+        "optimized (-O) subprocess regression failed "
+        f"(exit code {result.returncode}):\n"
+        f"--- stdout ---\n{result.stdout}\n"
+        f"--- stderr ---\n{result.stderr}"
+    )
+    assert "OK" in result.stdout
