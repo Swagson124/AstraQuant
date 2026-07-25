@@ -23,9 +23,9 @@ trg_attempt_terminal_row_immutable
 ```text
 CLAIMED ──────────────► EXTERNAL_EVIDENCE_COMPLETE ──────────────► COMMITTED
    │                            │                                    (terminal)
-   │                            ├────────────────────────────────► FAILED
-   │                            │                                    (terminal)
-   └───────────────────────────►└────────────────────────────────► ABANDONED
+   │                            └────────────────────────────────► FAILED
+   │                                                                 (terminal)
+   └────────────────────────────────────────────────────────────► ABANDONED
                                                                       (terminal)
 ```
 
@@ -33,7 +33,7 @@ CLAIMED ──────────────► EXTERNAL_EVIDENCE_COMPLETE
 - No insert is permitted while an `ACTIVE` integrity hold exists for the trigger (`trg_attempt_insert_blocked_by_hold`).
 - `acquisition_result` may be set exactly once, exactly at the `CLAIMED → EXTERNAL_EVIDENCE_COMPLETE` transition (`trg_acquisition_result_immutable`).
 - That same transition is rejected unless a matching `risk_evaluation_evidence` row already exists for `(attempt_id, acquisition_result)` (`trg_completion_requires_evidence`) — evidence must exist before the attempt can claim to have it.
-- `COMMITTED` and `FAILED` are reachable only from `EXTERNAL_EVIDENCE_COMPLETE`; `ABANDONED` is reachable from either `CLAIMED` or `EXTERNAL_EVIDENCE_COMPLETE` (`trg_attempt_state_transition`).
+- `COMMITTED` and `FAILED` are reachable only from `EXTERNAL_EVIDENCE_COMPLETE`; `ABANDONED` is reachable only from `CLAIMED` (`trg_attempt_state_transition`). **Lifecycle clarification (amendment recorded in `PROJECT.md` §16, Cowork Slice 2 audit, 2026-07-25 — `APPROVE_PHASE_7B_SLICE_2`):** the original v5.28 wording of this bullet, and `trg_attempt_state_transition`'s own `WHEN` clause, both described `EXTERNAL_EVIDENCE_COMPLETE → ABANDONED` as a permitted transition. In practice that transition is schema-unreachable: the attempts-table shape `CHECK` requires an `ABANDONED` row to have `acquisition_result IS NULL`, while `trg_acquisition_result_immutable` forbids ever clearing an already-set `acquisition_result` once the `CLAIMED → EXTERNAL_EVIDENCE_COMPLETE` transition has set it. After `EXTERNAL_EVIDENCE_COMPLETE`, an attempt can therefore only terminate through `COMMITTED` or `FAILED`. This is a documentation correction only — `trg_attempt_state_transition`'s permissive `WHEN` clause is a harmless, redundant artifact and is intentionally left unmodified (see `PROJECT.md` §16 carry-forward items); no Slice 1 schema, trigger, or preflight file was changed.
 - Identity and claim-basis fields (`attempt_id`, `trigger_key`, `attempt_number`, `ownership_token`, `claimed_at`) are immutable from insertion (`trg_attempt_identity_immutable`). `lease_expires_at` is deliberately left mutable — no lease-renewal/takeover contract has been approved yet, and none is invented here; this is an open item for a future amendment, not an oversight.
 - Once a row reaches `COMMITTED`, `FAILED`, or `ABANDONED`, **every** column is frozen (`trg_attempt_terminal_row_immutable`) — a terminal row can never be reverted, including back to `CLAIMED`.
 - Illegal outcome/failure-reason combinations (e.g. `CLAIMED` with a non-null `outcome`, `COMMITTED` without `finalized_at`) remain rejected by the table's own per-state `CHECK` constraint, unchanged since v5.26.
