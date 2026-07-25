@@ -1,0 +1,24 @@
+# Repository EOL policy.
+#
+# Goal: source, Markdown, and config files use LF consistently on Windows
+# and Linux so core.autocrlf stops producing CRLF-only dirty-tree noise.
+# No tracked file in this repo currently requires CRLF; if one is added
+# (e.g. a .bat/.cmd/.ps1 script that genuinely needs it), add an explicit
+# `-text` or `eol=crlf` exact-path override below rather than editing the
+# blanket rule.
+* text=auto eol=lf
+
+# Phase 7B hash-attested preflight artifacts — content and SHA-256 are
+# fixed by governance review (PROJECT.md §16). Exempt from all text/EOL
+# normalization so no checkout, clone, or platform can alter their bytes.
+#
+# phase7b_v528_manifest.py is deliberately NOT listed here: its current
+# working-tree copy already carries CRLF line endings that autocrlf-based
+# normalization (the blanket rule above) silently reconciles against the
+# LF-only committed blob. Verified empirically: adding -text to this path
+# disables that reconciliation and makes git report the file as modified
+# on every line, even though no byte changed. Until that pre-existing
+# CRLF/LF divergence is corrected as its own change, this file stays
+# under the blanket text=auto eol=lf rule to avoid false dirty state.
+tests/preflight/phase7b/test_phase7b_v528_full_integration.py -text
+tests/preflight/phase7b/test_phase7b_v526_preflight.py -text
