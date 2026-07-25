@@ -1,0 +1,551 @@
+"""Tests for tradebot.execution.admission.phase7b_schema: the production
+Phase 7B schema and migration foundation.
+
+Exercises the *production* migration path (`schema.init_schema()` +
+`phase7b_schema.migrate_phase7b_schema()`), not merely the standalone
+preflight manifest at `tests/preflight/phase7b/` (which remains test-only
+and is not imported here). Mirrors that preflight suite's proven
+fresh-install / upgrade / no-op / drift / injected-failure scenarios
+against the production module, so a divergence between the two would
+show up as a production test failure even though the preflight suite
+stays green.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+
+import pytest
+
+from tradebot.core.sqlite_util import open_connection
+from tradebot.execution.admission import phase7b_schema as p
+from tradebot.execution.admission.schema import init_schema
+
+now_epoch_us = p.now_epoch_us
+new_id = p.new_id
+iso_now = p.iso_now
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and seed helpers
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def conn(tmp_path) -> sqlite3.Connection:
+    c = open_connection(tmp_path / "phase7b.sqlite3")
+    init_schema(c)
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    yield c
+    c.close()
+
+
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    return {r["name"] for r in rows}
+
+
+def _trigger_names(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+    return {r["name"] for r in rows}
+
+
+def seed_trigger(conn, trigger_key: str, trigger_type: str = "strategy_signal") -> None:
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+        "VALUES (?, ?, ?, ?)",
+        (new_id("trg-id"), trigger_key, trigger_type, iso_now()),
+    )
+
+
+def seed_episode(conn, strategy_id: str, symbol: str, state: str = "OPEN") -> str:
+    episode_id = new_id("ep")
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
+        "opened_at, state, max_attributed_quantity_reached, quantity_scale) "
+        "VALUES (?, ?, ?, ?, ?, 100, 6)",
+        (episode_id, symbol, strategy_id, iso_now(), state),
+    )
+    return episode_id
+
+
+def seed_order(
+    conn, client_order_id, strategy_id, symbol, side="buy", order_type="limit", status="accepted"
+):
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+        "side, quantity, order_type, time_in_force, status, created_at) "
+        "VALUES (?, 'x', ?, ?, ?, 1.0, ?, 'day', ?, ?)",
+        (client_order_id, strategy_id, symbol, side, order_type, status, iso_now()),
+    )
+
+
+def _seed_legacy_phase7a_data(c: sqlite3.Connection) -> dict:
+    """Seeds representative Phase 7A data (pre-Phase-7B schema) before the
+    migration runs: an untouched RESERVED entry, a validly-claimed entry,
+    an unrecoverable-claim entry (tombstone target), a normal RESERVED
+    close, a validly-claimed close, and a close whose episode relationship
+    is broken (archive target)."""
+    seed_trigger(c, "legacy-trg-1")
+    seed_trigger(c, "legacy-trg-2")
+    seed_trigger(c, "legacy-trg-3")
+    episode_id = seed_episode(c, "legacy-strat", "SPY")
+
+    reserved_entry_id = new_id("er")
+    c.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) VALUES (?, 'legacy-trg-1', 'legacy-strat', 'SPY', "
+        "6, 2, 2, 100000000, 100000000, 20000, 2000000, 100000, 'RESERVED', ?, ?)",
+        (reserved_entry_id, iso_now(), iso_now()),
+    )
+
+    claimed_entry_id = new_id("er")
+    order_id = f"legacy-order-{claimed_entry_id}"
+    seed_order(c, order_id, "legacy-strat", "SPY", side="buy", order_type="limit")
+    c.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, claimed_client_order_id, created_at, expires_at) VALUES (?, "
+        "'legacy-trg-2', 'legacy-strat', 'SPY', 6, 2, 2, 100000000, 100000000, 20000, "
+        "2000000, 100000, 'SUBMITTED', ?, ?, ?)",
+        (claimed_entry_id, order_id, iso_now(), iso_now()),
+    )
+
+    orphan_entry_id = new_id("er")
+    c.commit()
+    c.execute("PRAGMA foreign_keys = OFF")
+    c.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, claimed_client_order_id, created_at, expires_at) VALUES (?, "
+        "'legacy-trg-3', 'legacy-strat', 'SPY', 6, 2, 2, 100000000, 100000000, 20000, "
+        "2000000, 100000, 'SUBMITTED', 'no-such-order', ?, ?)",
+        (orphan_entry_id, iso_now(), iso_now()),
+    )
+    c.commit()
+    c.execute("PRAGMA foreign_keys = ON")
+
+    reserved_close_id = new_id("cr")
+    c.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "created_at, expires_at) VALUES (?, 'legacy-trg-1', ?, 'strategy_exit', "
+        "'legacy-strat', 'SPY', 6, 2, 100000000, 100000000, 100000000, 'RESERVED', ?, ?)",
+        (reserved_close_id, episode_id, iso_now(), iso_now()),
+    )
+
+    claimed_close_id = new_id("cr")
+    close_order_id = f"legacy-close-order-{claimed_close_id}"
+    seed_order(c, close_order_id, "legacy-strat", "SPY", side="sell", order_type="market")
+    c.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "claimed_client_order_id, created_at, expires_at) VALUES (?, 'legacy-trg-2', ?, "
+        "'strategy_exit', 'legacy-strat', 'SPY', 6, 2, 100000000, 100000000, 100000000, "
+        "'SUBMITTED', ?, ?, ?)",
+        (claimed_close_id, episode_id, close_order_id, iso_now(), iso_now()),
+    )
+
+    mismatched_episode_id = seed_episode(c, "other-strat", "QQQ")
+    c.commit()
+    c.execute("PRAGMA foreign_keys = OFF")
+    mismatched_close_id = new_id("cr")
+    c.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "created_at, expires_at) VALUES (?, 'legacy-trg-3', ?, 'strategy_exit', "
+        "'legacy-strat', 'SPY', 6, 2, 100000000, 100000000, 100000000, 'RESERVED', ?, ?)",
+        (mismatched_close_id, mismatched_episode_id, iso_now(), iso_now()),
+    )
+    c.commit()
+    c.execute("PRAGMA foreign_keys = ON")
+
+    return {
+        "reserved_entry_id": reserved_entry_id,
+        "claimed_entry_id": claimed_entry_id,
+        "claimed_entry_order_id": order_id,
+        "orphan_entry_id": orphan_entry_id,
+        "reserved_close_id": reserved_close_id,
+        "claimed_close_id": claimed_close_id,
+        "claimed_close_order_id": close_order_id,
+        "mismatched_close_id": mismatched_close_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fresh installation
+# ---------------------------------------------------------------------------
+
+
+def test_fresh_installation_returns_applied_and_installs_complete_manifest(tmp_path):
+    c = open_connection(tmp_path / "fresh.sqlite3")
+    init_schema(c)
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_fresh_installation_has_no_legacy_rows_to_transform(conn):
+    assert conn.execute("SELECT COUNT(*) AS n FROM entry_reservations").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM close_reservations").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM migration_anomaly_archive").fetchone()["n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Repeat invocation is a verified no-op
+# ---------------------------------------------------------------------------
+
+
+def test_repeat_invocation_is_verified_noop(conn):
+    result = p.migrate_phase7b_schema(conn)
+    assert result == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(conn)
+
+
+def test_repeat_invocation_via_init_schema_reentry_is_still_a_noop(conn):
+    # init_schema() itself is called on every AdmissionStore unit-of-work;
+    # it must remain safe to call repeatedly even though it does not
+    # itself invoke the Phase 7B migration (see module docstring).
+    init_schema(conn)
+    result = p.migrate_phase7b_schema(conn)
+    assert result == "NOOP_ALREADY_APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# Checksum drift fails closed
+# ---------------------------------------------------------------------------
+
+
+def test_checksum_drift_against_existing_ledger_row_fails_closed(tmp_path):
+    c = open_connection(tmp_path / "drift.sqlite3")
+    init_schema(c)
+    p.migrate_phase7b_schema(c)
+    c.execute(
+        "UPDATE schema_migrations SET migration_checksum='tampered' WHERE migration_version=?",
+        (p.MIGRATION_VERSION,),
+    )
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(c)
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# Real Phase 7A upgrade: preserve / transform / archive / hold / target
+# ---------------------------------------------------------------------------
+
+
+def test_upgrade_path_preserves_transforms_archives_holds_and_targets(tmp_path):
+    c = open_connection(tmp_path / "upgrade.sqlite3")
+    init_schema(c)
+    ids = _seed_legacy_phase7a_data(c)
+
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c)
+
+    reserved_entry = c.execute(
+        "SELECT state, claimed_client_order_id, validation_revision "
+        "FROM entry_reservations WHERE entry_reservation_id=?",
+        (ids["reserved_entry_id"],),
+    ).fetchone()
+    assert reserved_entry["state"] == "RESERVED"
+    assert reserved_entry["claimed_client_order_id"] is None
+    assert reserved_entry["validation_revision"] == 0
+
+    claimed_entry = c.execute(
+        "SELECT state, claimed_client_order_id, claimed_at, expected_client_order_id, "
+        "client_order_id_scheme, identity_source_type, identity_source_id "
+        "FROM entry_reservations WHERE entry_reservation_id=?",
+        (ids["claimed_entry_id"],),
+    ).fetchone()
+    assert claimed_entry["state"] == "SUBMITTED"
+    assert claimed_entry["claimed_client_order_id"] == ids["claimed_entry_order_id"]
+    assert claimed_entry["claimed_at"] is not None
+    assert claimed_entry["expected_client_order_id"] == ids["claimed_entry_order_id"]
+    assert claimed_entry["client_order_id_scheme"] == "legacy_migration_v1"
+    assert claimed_entry["identity_source_type"] == "legacy_migration"
+    assert claimed_entry["identity_source_id"] == ids["claimed_entry_id"]
+
+    orphan_entry = c.execute(
+        "SELECT state, claimed_client_order_id, release_reason "
+        "FROM entry_reservations WHERE entry_reservation_id=?",
+        (ids["orphan_entry_id"],),
+    ).fetchone()
+    assert orphan_entry["state"] == "RELEASED"
+    assert orphan_entry["claimed_client_order_id"] is None
+    assert orphan_entry["release_reason"] == "migration_anomaly_quarantined"
+    orphan_target = c.execute(
+        "SELECT reason, state FROM integrity_hold_targets "
+        "WHERE target_table='entry_reservations' AND target_row_id=?",
+        (ids["orphan_entry_id"],),
+    ).fetchone()
+    assert orphan_target["reason"] == "no_corresponding_order"
+    assert orphan_target["state"] == "ACTIVE"
+
+    reserved_close = c.execute(
+        "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+        (ids["reserved_close_id"],),
+    ).fetchone()
+    assert reserved_close["state"] == "RESERVED"
+
+    claimed_close = c.execute(
+        "SELECT state, claimed_client_order_id, expected_client_order_id, "
+        "client_order_id_scheme, identity_source_type, identity_source_id "
+        "FROM close_reservations WHERE close_reservation_id=?",
+        (ids["claimed_close_id"],),
+    ).fetchone()
+    assert claimed_close["state"] == "SUBMITTED"
+    assert claimed_close["claimed_client_order_id"] == ids["claimed_close_order_id"]
+    assert claimed_close["expected_client_order_id"] == ids["claimed_close_order_id"]
+    assert claimed_close["client_order_id_scheme"] == "legacy_migration_v1"
+    assert claimed_close["identity_source_type"] == "legacy_migration"
+    assert claimed_close["identity_source_id"] == ids["claimed_close_id"]
+
+    # The permanently unresolvable (episode-mismatched) row must be archived
+    # out of the live table entirely -- never dispatchable from either table.
+    mismatched_still_present = c.execute(
+        "SELECT 1 FROM close_reservations WHERE close_reservation_id=?",
+        (ids["mismatched_close_id"],),
+    ).fetchone()
+    assert mismatched_still_present is None, "mismatched row must be archived out of the live table"
+
+    archive_row = c.execute(
+        "SELECT anomaly_reason, transformation_applied FROM migration_anomaly_archive "
+        "WHERE original_primary_key=?",
+        (ids["mismatched_close_id"],),
+    ).fetchone()
+    assert archive_row["anomaly_reason"] == "episode_relationship_mismatch"
+    assert archive_row["transformation_applied"] == "ARCHIVED_IDENTITY_UNRESOLVABLE"
+
+    archive_hold = c.execute(
+        "SELECT h.reason, h.trigger_key, t.target_table FROM trigger_integrity_holds h "
+        "JOIN integrity_hold_targets t ON t.hold_id = h.hold_id "
+        "WHERE t.target_table='migration_anomaly_archive'"
+    ).fetchone()
+    assert archive_hold["reason"] == "episode_relationship_mismatch"
+    assert archive_hold["trigger_key"] is None
+    assert archive_hold["target_table"] == "migration_anomaly_archive"
+
+    violations = c.execute("PRAGMA foreign_key_check").fetchall()
+    assert not violations
+
+    rerun_result = p.migrate_phase7b_schema(c)
+    assert rerun_result == "NOOP_ALREADY_APPLIED"
+    still_reserved = c.execute(
+        "SELECT state FROM entry_reservations WHERE entry_reservation_id=?",
+        (ids["reserved_entry_id"],),
+    ).fetchone()
+    assert still_reserved["state"] == "RESERVED"
+
+    c.close()
+
+
+def test_orphaned_quarantined_entry_row_cannot_be_claimed_or_dispatched(tmp_path):
+    """An invalid legacy row transformed into RELEASED/quarantined must
+    never become dispatchable: RELEASED with no claimed_client_order_id
+    can never transition forward per trg_entry_reservation_state_transition
+    (RELEASED has no outgoing transitions in the approved lifecycle)."""
+    c = open_connection(tmp_path / "quarantine_dispatch.sqlite3")
+    init_schema(c)
+    ids = _seed_legacy_phase7a_data(c)
+    p.migrate_phase7b_schema(c)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        c.execute(
+            "UPDATE entry_reservations SET state='CLAIMED' WHERE entry_reservation_id=?",
+            (ids["orphan_entry_id"],),
+        )
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# Injected-failure rollback (all nine migration phases)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fail_at",
+    [
+        "after_new_tables",
+        "after_additive_columns",
+        "after_final_table_create",
+        "after_entry_migration",
+        "after_close_migration",
+        "after_data_migration",
+        "after_table_swap",
+        "after_triggers",
+        "after_ledger_write",
+    ],
+)
+def test_injected_failure_rolls_back_completely(tmp_path, fail_at):
+    c = open_connection(tmp_path / f"fail_{fail_at}.sqlite3")
+    init_schema(c)
+    ids = _seed_legacy_phase7a_data(c)
+
+    pre_tables = _table_names(c)
+    pre_entry_count = c.execute("SELECT COUNT(*) AS n FROM entry_reservations").fetchone()["n"]
+    pre_close_count = c.execute("SELECT COUNT(*) AS n FROM close_reservations").fetchone()["n"]
+    pre_reserved_state = c.execute(
+        "SELECT state FROM entry_reservations WHERE entry_reservation_id=?",
+        (ids["reserved_entry_id"],),
+    ).fetchone()["state"]
+    pre_fk_violations = c.execute("PRAGMA foreign_key_check").fetchall()
+
+    with pytest.raises(p.InjectedMigrationFailure):
+        p.migrate_phase7b_schema(c, fail_at=fail_at)
+
+    # PRAGMA foreign_keys must be restored to ON regardless of the failure.
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+    post_tables = _table_names(c)
+    assert post_tables == pre_tables, "rollback must leave no new Phase 7B tables behind"
+    assert not (p.EXPECTED_NEW_TABLES & post_tables), "rollback must not install any Phase 7B table"
+
+    post_entry_count = c.execute("SELECT COUNT(*) AS n FROM entry_reservations").fetchone()["n"]
+    post_close_count = c.execute("SELECT COUNT(*) AS n FROM close_reservations").fetchone()["n"]
+    assert post_entry_count == pre_entry_count
+    assert post_close_count == pre_close_count
+
+    post_reserved_state = c.execute(
+        "SELECT state FROM entry_reservations WHERE entry_reservation_id=?",
+        (ids["reserved_entry_id"],),
+    ).fetchone()["state"]
+    assert post_reserved_state == pre_reserved_state
+
+    post_fk_violations = c.execute("PRAGMA foreign_key_check").fetchall()
+    assert (
+        post_fk_violations == pre_fk_violations
+    ), "FK violation set must be unchanged after rollback"
+
+    installed_triggers = _trigger_names(c)
+    assert not (
+        p.EXPECTED_ACTIVE_TRIGGERS & installed_triggers
+    ), "no Phase 7B trigger may survive a rolled-back migration"
+
+    ledger_row = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone()
+    assert (
+        ledger_row is None
+    ), "schema_migrations must not exist after a rolled-back fresh migration"
+
+    # A subsequent clean call must still succeed -- the rollback must not
+    # have left the connection or database in a poisoned state.
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_foreign_keys_pragma_restored_on_success_path(tmp_path):
+    c = open_connection(tmp_path / "fk_restore.sqlite3")
+    init_schema(c)
+    p.migrate_phase7b_schema(c)
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# Trigger manifest completeness
+# ---------------------------------------------------------------------------
+
+
+def test_all_expected_active_triggers_installed(conn):
+    installed = _trigger_names(conn)
+    assert p.EXPECTED_ACTIVE_TRIGGERS <= installed
+
+
+def test_no_superseded_trigger_is_installed(conn):
+    installed = _trigger_names(conn)
+    assert not (installed & p.SUPERSEDED_TRIGGER_NAMES)
+
+
+def test_governing_seven_trigger_set_matches_exactly(conn):
+    expected = {
+        "trg_attempt_insert_blocked_by_hold",
+        "trg_attempt_insert_shape",
+        "trg_attempt_state_transition",
+        "trg_acquisition_result_immutable",
+        "trg_completion_requires_evidence",
+        "trg_attempt_identity_immutable",
+        "trg_attempt_terminal_row_immutable",
+    }
+    assert p.GOVERNING_ATTEMPT_TRIGGER_NAMES == expected
+    assert len(p.GOVERNING_ATTEMPT_TRIGGER_NAMES) == 7
+
+
+def test_governing_seven_trigger_set_is_subset_of_derived_active_triggers(conn):
+    assert p.GOVERNING_ATTEMPT_TRIGGER_NAMES <= p.EXPECTED_ACTIVE_TRIGGERS
+
+
+def test_governing_seven_trigger_set_is_actually_installed(conn):
+    installed = _trigger_names(conn)
+    assert p.GOVERNING_ATTEMPT_TRIGGER_NAMES <= installed
+
+
+def test_verify_complete_manifest_rejects_a_missing_governing_trigger(conn):
+    conn.execute("DROP TRIGGER trg_attempt_terminal_row_immutable")
+    with pytest.raises(AssertionError):
+        p.verify_complete_manifest(conn)
+
+
+# ---------------------------------------------------------------------------
+# Owned-object fingerprint / checksum plumbing
+# ---------------------------------------------------------------------------
+
+
+def test_migration_ledger_row_matches_module_checksum(conn):
+    row = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (p.MIGRATION_VERSION,),
+    ).fetchone()
+    assert row["migration_checksum"] == p.MIGRATION_CHECKSUM
+
+
+def test_owned_schema_fingerprint_is_deterministic_and_stable_across_calls(conn):
+    first = p.compute_owned_schema_fingerprint(conn)
+    second = p.compute_owned_schema_fingerprint(conn)
+    assert first == second
+    assert len(first) == len(hashlib.sha256(b"").hexdigest())
+
+
+def test_owned_schema_fingerprint_changes_if_an_owned_trigger_is_mutated(conn):
+    before = p.compute_owned_schema_fingerprint(conn)
+    conn.execute("DROP TRIGGER trg_hold_insert_shape")
+    conn.execute(
+        "CREATE TRIGGER trg_hold_insert_shape BEFORE INSERT ON trigger_integrity_holds "
+        "WHEN NEW.state != 'ACTIVE' BEGIN SELECT RAISE(ABORT, 'mutated for test'); END"
+    )
+    after = p.compute_owned_schema_fingerprint(conn)
+    assert before != after
+
+
+def test_owned_schema_fingerprint_unaffected_by_unrelated_future_table(conn):
+    before = p.compute_owned_schema_fingerprint(conn)
+    conn.execute("CREATE TABLE some_future_unrelated_table (id INTEGER PRIMARY KEY)")
+    after = p.compute_owned_schema_fingerprint(conn)
+    assert before == after
+
+
+# ---------------------------------------------------------------------------
+# Shared-table column presence (position_episodes / entry / close reservations)
+# ---------------------------------------------------------------------------
+
+
+def test_verify_shared_table_columns_passes_on_a_correctly_migrated_database(conn):
+    p.verify_shared_table_columns(conn)
+
+
+def test_position_episodes_gained_opening_evidence_columns(conn):
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(position_episodes)").fetchall()}
+    assert {"opening_entry_reservation_id", "opening_fill_id"} <= cols
