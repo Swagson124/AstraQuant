@@ -36,6 +36,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from tradebot.core.config import RiskConfig
 from tradebot.core.identity import build_trigger_key_for_signal
 from tradebot.core.models import Bar, Signal
 from tradebot.core.timeframe import Timeframe
@@ -158,7 +159,12 @@ def _validate_and_derive(
         if not math.isfinite(value):
             raise NonFiniteBarValueError(f"source_bar.{field_name} is not finite: {value!r}")
 
-    policy_dump = policy_snapshot.policy.model_dump()
+    # Canonical policy content is built from only RiskConfig's own declared
+    # fields — never a subclass's or extra fields — so a RiskConfig subclass
+    # (or an extra subclass field) can never affect canonical_policy_json or
+    # policy_hash.
+    full_policy_dump = policy_snapshot.policy.model_dump()
+    policy_dump = {name: full_policy_dump[name] for name in RiskConfig.model_fields}
     for field_name, value in policy_dump.items():
         if isinstance(value, float) and not math.isfinite(value):
             raise NonFinitePolicyValueError(f"policy.{field_name} is not finite: {value!r}")
@@ -183,7 +189,11 @@ def _validate_and_derive(
         "schema_version": _ENVELOPE_SCHEMA_VERSION,
         "strategy_id": signal.strategy_id,
         "symbol": signal.symbol,
-        "timeframe": timeframe_text,
+        "timeframe": {
+            "amount": signal.timeframe.amount,
+            "unit": signal.timeframe.unit.value,
+            "anchor": signal.timeframe.anchor.value,
+        },
         "action": signal.action.value,
         "decision_time": signal.decision_time.isoformat(),
         "reason": signal.reason,
@@ -215,17 +225,23 @@ def _row_to_record(
     trigger_row: sqlite3.Row,
     envelope_row: sqlite3.Row,
     *,
-    decision_time: datetime,
+    signal: Signal,
     economic_expiry_at: datetime,
 ) -> SignalIntakeRecord:
+    # triggers.created_at is parse-validated (timezone-aware UTC) for its
+    # own sake but deliberately not exposed on the public DTO — see
+    # SignalIntakeRecord's docstring.
+    _parse_persisted_utc_timestamp("triggers.created_at", trigger_row["created_at"])
     return SignalIntakeRecord(
         trigger_key=envelope_row["trigger_key"],
         trigger_id=trigger_row["trigger_id"],
+        trigger_type="strategy_signal",
+        envelope_schema_version=envelope_row["schema_version"],
         strategy_id=envelope_row["strategy_id"],
         symbol=envelope_row["symbol"],
-        action=envelope_row["action"],
-        decision_time=decision_time,
-        timeframe=envelope_row["timeframe"],
+        action=signal.action,
+        decision_time=signal.decision_time,
+        timeframe=signal.timeframe,
         source_bar_identity=envelope_row["source_bar_identity"],
         payload_hash=envelope_row["payload_hash"],
         policy_hash=envelope_row["policy_hash"],
@@ -233,7 +249,6 @@ def _row_to_record(
         recorded_at=_parse_persisted_utc_timestamp(
             "trigger_signal_envelopes.recorded_at", envelope_row["recorded_at"]
         ),
-        created_at=_parse_persisted_utc_timestamp("triggers.created_at", trigger_row["created_at"]),
     )
 
 
@@ -319,7 +334,7 @@ def _create(
     return _row_to_record(
         trigger_row,
         envelope_row,
-        decision_time=signal.decision_time,
+        signal=signal,
         economic_expiry_at=economic_expiry_at,
     )
 
@@ -413,7 +428,7 @@ def _verify_replay(
     return _row_to_record(
         trigger_row,
         envelope_row,
-        decision_time=signal.decision_time,
+        signal=signal,
         economic_expiry_at=economic_expiry_at,
     )
 

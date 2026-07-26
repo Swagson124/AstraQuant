@@ -20,6 +20,8 @@ test_phase7b_entry_reservation_admission.py's own convention).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import sqlite3
 import subprocess
@@ -53,9 +55,13 @@ from tradebot.execution.admission.phase7b_signal_intake_models import (
     SignalBarSymbolMismatchError,
     SignalBarTimeframeMismatchError,
     SignalIntakePersistenceInvariantError,
+    SignalIntakeRecord,
     TriggerConflictError,
 )
-from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
+from tradebot.execution.admission.phase7b_signal_intake_store import (
+    Phase7BSignalIntakeStore,
+    _dumps_or_raise,
+)
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 
@@ -210,8 +216,15 @@ def test_happy_path_creates_all_three_rows(tmp_path):
     assert envelope_row["strategy_id"] == STRATEGY_ID
     assert envelope_row["symbol"] == SYMBOL
     assert envelope_row["action"] == "enter_long"
+    # The dedicated envelope timeframe column is the flat f"{amount}{unit}:{anchor}"
+    # TEXT value — distinct from the DTO's typed Timeframe and from payload_json's
+    # structured {"amount", "unit", "anchor"} representation (see the payload_json
+    # pinning test below).
     assert envelope_row["timeframe"] == "15minute:session_open"
-    assert record.timeframe == "15minute:session_open"
+    assert record.trigger_type == "strategy_signal"
+    assert record.envelope_schema_version == 1
+    assert record.action == SignalAction.ENTER_LONG
+    assert record.timeframe == TIMEFRAME
     assert envelope_row["policy_hash"] == record.policy_hash == snapshot_row["policy_hash"]
     assert snapshot_row["evaluator_version"] == 1
     conn.close()
@@ -395,13 +408,9 @@ def test_t1_first_ordering_is_prohibited(tmp_path):
             policy_snapshot=_policy_snapshot(),
             economic_expiry_at=_economic_expiry(),
         )
-    assert (
-        conn.execute(
-            "SELECT COUNT(*) AS n FROM trigger_signal_envelopes WHERE trigger_key = ?",
-            (trigger_key,),
-        ).fetchone()["n"]
-        == 0
-    )
+    # T1 already created the bare trigger row; this call must perform zero
+    # Slice 4 writes of its own (no envelope, no snapshot).
+    assert _row_counts(conn) == (1, 0, 0)
     conn.close()
 
 
@@ -443,6 +452,7 @@ def test_envelope_only_state_rejected(tmp_path):
     conn.execute("PRAGMA foreign_keys = ON")
 
     store = Phase7BSignalIntakeStore(conn)
+    before = _row_counts(conn)
     with pytest.raises(SignalIntakePersistenceInvariantError):
         store.record_strategy_signal(
             signal=signal,
@@ -450,6 +460,10 @@ def test_envelope_only_state_rejected(tmp_path):
             policy_snapshot=_policy_snapshot(),
             economic_expiry_at=_economic_expiry(),
         )
+    # Zero Slice 4 writes beyond the fixture-seeded orphan envelope/snapshot:
+    # no trigger, no additional envelope, no additional snapshot.
+    assert before == (0, 1, 1)
+    assert _row_counts(conn) == before
     conn.close()
 
 
@@ -519,7 +533,12 @@ def test_trigger_replay_nonnull_linkage_column_conflict(tmp_path, column):
 
 
 def test_trigger_created_at_not_compared_only_parsed(tmp_path):
+    """triggers.created_at is not part of the public DTO (it is parse-
+    validated internally only — see test_signal_intake_record_field_set_
+    and_types), so a differing-but-validly-parseable value must never
+    surface as a replay conflict."""
     conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    assert "created_at" not in SignalIntakeRecord.model_fields
     different_but_valid = (datetime.now(UTC) - timedelta(days=3)).isoformat()
     conn.execute(
         "UPDATE triggers SET created_at = ? WHERE trigger_key = ?",
@@ -529,7 +548,7 @@ def test_trigger_created_at_not_compared_only_parsed(tmp_path):
     replayed = store.record_strategy_signal(
         signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
     )
-    assert replayed.created_at.isoformat() == different_but_valid
+    assert replayed == record
     conn.close()
 
 
@@ -1008,3 +1027,246 @@ def test_signal_intake_store_has_no_hidden_configuration_io():
 # Item 31 (plan §8): scaled quantity/price/money — not applicable. Signal
 # carries no such field (core/models.py); this is a documented non-test,
 # not a gap.
+
+
+# --------------------------------------------------------------------------
+# 32+: Codex remediation regressions (2026-07-26) — commit 9b628d5 rejected.
+# See PROJECT.md's Slice 4 rejection/remediation entry for the full findings.
+# --------------------------------------------------------------------------
+
+
+def test_payload_json_pins_exact_structured_timeframe_and_hash(tmp_path):
+    """payload_json's timeframe must be the structured
+    {"amount", "unit", "anchor"} object, independently recomputed here and
+    compared byte-for-byte — not the dedicated envelope timeframe column's
+    flat f"{amount}{unit}:{anchor}" TEXT value, which is a separate,
+    unrelated representation."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    signal = _signal()
+    record = store.record_strategy_signal(
+        signal=signal,
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    envelope_row = conn.execute(
+        "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()
+
+    expected_payload = {
+        "schema_version": 1,
+        "strategy_id": STRATEGY_ID,
+        "symbol": SYMBOL,
+        "timeframe": {
+            "amount": TIMEFRAME.amount,
+            "unit": TIMEFRAME.unit.value,
+            "anchor": TIMEFRAME.anchor.value,
+        },
+        "action": "enter_long",
+        "decision_time": BAR_END.isoformat(),
+        "reason": signal.reason,
+    }
+    expected_json = json.dumps(expected_payload, sort_keys=True, separators=(",", ":"))
+    expected_hash = hashlib.sha256(expected_json.encode("utf-8")).hexdigest()
+
+    assert envelope_row["payload_json"] == expected_json
+    assert envelope_row["payload_hash"] == expected_hash == record.payload_hash
+    # The dedicated envelope timeframe column remains the flat TEXT value.
+    assert envelope_row["timeframe"] == "15minute:session_open"
+    conn.close()
+
+
+def test_signal_intake_record_field_set_and_types(tmp_path):
+    """SignalIntakeRecord's public field set must be exactly the approved
+    set — no created_at, typed action/timeframe, plus trigger_type and
+    envelope_schema_version."""
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+
+    assert set(SignalIntakeRecord.model_fields) == {
+        "trigger_key",
+        "trigger_id",
+        "trigger_type",
+        "envelope_schema_version",
+        "strategy_id",
+        "symbol",
+        "action",
+        "decision_time",
+        "timeframe",
+        "source_bar_identity",
+        "payload_hash",
+        "policy_hash",
+        "economic_expiry_at",
+        "recorded_at",
+    }
+    assert record.trigger_type == "strategy_signal"
+    assert record.envelope_schema_version == 1
+    assert isinstance(record.action, SignalAction)
+    assert record.action == SignalAction.ENTER_LONG
+    assert isinstance(record.timeframe, Timeframe)
+    assert record.timeframe == TIMEFRAME
+    assert isinstance(record.decision_time, datetime)
+    assert isinstance(record.economic_expiry_at, datetime)
+    assert isinstance(record.recorded_at, datetime)
+    conn.close()
+
+
+def test_risk_config_subclass_extra_field_excluded_from_policy_hash(tmp_path):
+    """Canonical policy content must be built from only
+    RiskConfig.model_fields — a subclass instance's extra field must never
+    affect canonical_policy_json or policy_hash."""
+
+    class _RiskConfigWithExtra(RiskConfig):
+        extra_marker_field: str = "must-not-affect-hash"
+
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+
+    base_policy = _real_risk_config()
+    subclass_policy = _RiskConfigWithExtra(**base_policy.model_dump())
+    assert subclass_policy.extra_marker_field == "must-not-affect-hash"
+
+    record_base = store.record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=RiskPolicySnapshotInput(evaluator_version=1, policy=base_policy),
+        economic_expiry_at=_economic_expiry(),
+    )
+    record_subclass = store.record_strategy_signal(
+        signal=_signal(strategy_id="qqq_mean_reversion", symbol="QQQ"),
+        source_bar=_bar(symbol="QQQ"),
+        policy_snapshot=RiskPolicySnapshotInput(evaluator_version=1, policy=subclass_policy),
+        economic_expiry_at=_economic_expiry(),
+    )
+
+    assert record_base.policy_hash == record_subclass.policy_hash
+    snapshot_count = conn.execute("SELECT COUNT(*) AS n FROM risk_policy_snapshots").fetchone()["n"]
+    assert snapshot_count == 1
+    conn.close()
+
+
+def test_three_fresh_timestamps_identical_and_unchanged_on_replay(tmp_path):
+    """triggers.created_at, trigger_signal_envelopes.recorded_at, and
+    risk_policy_snapshots.first_recorded_at must all be written from the
+    same single "now" capture on creation, and none may change on replay."""
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+
+    trigger_row = conn.execute(
+        "SELECT created_at FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()
+    envelope_row = conn.execute(
+        "SELECT recorded_at, policy_hash FROM trigger_signal_envelopes WHERE trigger_key = ?",
+        (record.trigger_key,),
+    ).fetchone()
+    snapshot_row = conn.execute(
+        "SELECT first_recorded_at FROM risk_policy_snapshots WHERE policy_hash = ?",
+        (envelope_row["policy_hash"],),
+    ).fetchone()
+    assert (
+        trigger_row["created_at"]
+        == envelope_row["recorded_at"]
+        == snapshot_row["first_recorded_at"]
+    )
+    original = trigger_row["created_at"]
+
+    replayed = store.record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+    assert replayed.recorded_at.isoformat() == original
+
+    trigger_row_after = conn.execute(
+        "SELECT created_at FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()
+    envelope_row_after = conn.execute(
+        "SELECT recorded_at FROM trigger_signal_envelopes WHERE trigger_key = ?",
+        (record.trigger_key,),
+    ).fetchone()
+    snapshot_row_after = conn.execute(
+        "SELECT first_recorded_at FROM risk_policy_snapshots WHERE policy_hash = ?",
+        (envelope_row["policy_hash"],),
+    ).fetchone()
+    assert trigger_row_after["created_at"] == original
+    assert envelope_row_after["recorded_at"] == original
+    assert snapshot_row_after["first_recorded_at"] == original
+    conn.close()
+
+
+def test_reason_only_change_on_replay_conflicts(tmp_path):
+    """Signal.reason is replay-authoritative audit evidence baked into
+    payload_json/payload_hash even though it is never branched on — a
+    reason-only change for the same trigger_key must raise
+    EnvelopeConflictError, never silently pass through."""
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    changed_reason_signal = _signal(reason="a completely different rationale")
+    with pytest.raises(EnvelopeConflictError):
+        store.record_strategy_signal(
+            signal=changed_reason_signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+def test_dumps_or_raise_wraps_serialization_failure_as_typed_exception():
+    """A json.dumps failure (TypeError/ValueError) must never escape as a
+    raw exception — _dumps_or_raise must wrap it as the caller-supplied
+    typed domain exception."""
+
+    class _Unserializable:
+        pass
+
+    with pytest.raises(SignalIntakePersistenceInvariantError):
+        _dumps_or_raise({"bad": _Unserializable()}, SignalIntakePersistenceInvariantError)
+
+    with pytest.raises(NonFinitePolicyValueError):
+        _dumps_or_raise(float("nan"), NonFinitePolicyValueError)
+
+
+def test_trigger_id_conflict_independent_of_other_columns(tmp_path):
+    """trigger_id disagreement must be independently detected as a
+    TriggerConflictError even when trigger_type and the nullable linkage
+    columns all still match."""
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE triggers SET trigger_id = 'trg-id-corrupted' WHERE trigger_key = ?",
+        (record.trigger_key,),
+    )
+    conn.commit()
+    with pytest.raises(TriggerConflictError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+def test_new_trigger_same_authoritative_policy_reuses_single_snapshot(tmp_path):
+    """A second, different trigger_key using the same authoritative policy
+    content must reuse the one existing risk_policy_snapshots row (matching
+    the freshly-derived content exactly), never create a second row."""
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+
+    other_record = store.record_strategy_signal(
+        signal=_signal(strategy_id="qqq_mean_reversion", symbol="QQQ"),
+        source_bar=_bar(symbol="QQQ"),
+        policy_snapshot=policy_snapshot,
+        economic_expiry_at=expiry,
+    )
+
+    assert other_record.policy_hash == record.policy_hash
+    snapshot_rows = conn.execute(
+        "SELECT * FROM risk_policy_snapshots WHERE policy_hash = ?", (record.policy_hash,)
+    ).fetchall()
+    assert len(snapshot_rows) == 1
+    assert snapshot_rows[0]["evaluator_version"] == policy_snapshot.evaluator_version
+    assert snapshot_rows[0]["schema_version"] == 1
+    total_snapshots = conn.execute("SELECT COUNT(*) AS n FROM risk_policy_snapshots").fetchone()[
+        "n"
+    ]
+    assert total_snapshots == 1
+    conn.close()

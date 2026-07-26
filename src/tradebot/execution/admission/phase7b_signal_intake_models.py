@@ -4,18 +4,29 @@ tradebot.execution.admission.phase7b_signal_intake_store.
 Phase 7B Slice 4 — Strategy Signal Intake and Evidence Capture (PROJECT.md
 §16). Plain typed containers only, mirroring phase7b_entry_reservation_models.
 py's convention: no custom cross-field validators here beyond what pydantic
-gives for free — Phase 7B's architecture is explicit that invariants "are
-enforced by the database itself, not by application code discipline"
-(PHASE_7B_ARCHITECTURE.md).
+gives for free.
+
+Unlike Slice 1-3's schema (CHECK constraints and triggers, "enforced by the
+database itself, not by application code discipline" per
+PHASE_7B_ARCHITECTURE.md), this slice adds no new CHECK constraint or trigger
+of its own. Its replay-conflict invariants — payload/policy content equality,
+trigger shape agreement — are enforced by explicit comparison in
+phase7b_signal_intake_store.py's application code, not by the database. Only
+structural invariants (trigger_key/policy_hash uniqueness, the
+trigger_signal_envelopes → triggers foreign key, canonical_policy_json's
+json_valid CHECK) are database-enforced here.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from tradebot.core.config import RiskConfig
+from tradebot.core.models import SignalAction
+from tradebot.core.timeframe import Timeframe
 
 
 class RiskPolicySnapshotInput(BaseModel):
@@ -36,23 +47,28 @@ class RiskPolicySnapshotInput(BaseModel):
 class SignalIntakeRecord(BaseModel):
     """Typed mirror of the evidence `record_strategy_signal` durably wrote
     (or, on replay, already durably held) across `triggers`,
-    `trigger_signal_envelopes`, and `risk_policy_snapshots`."""
+    `trigger_signal_envelopes`, and `risk_policy_snapshots`.
+
+    `triggers.created_at` is deliberately not exposed here: it is parse-
+    validated internally (as timezone-aware UTC) but never compared on
+    replay, so it must not appear in the public DTO."""
 
     model_config = ConfigDict(frozen=True)
 
     trigger_key: str
     trigger_id: str
+    trigger_type: Literal["strategy_signal"]
+    envelope_schema_version: int
     strategy_id: str
     symbol: str
-    action: str
+    action: SignalAction
     decision_time: datetime
-    timeframe: str
+    timeframe: Timeframe
     source_bar_identity: str
     payload_hash: str
     policy_hash: str
     economic_expiry_at: datetime
     recorded_at: datetime
-    created_at: datetime
 
 
 class SignalIntakeError(Exception):
