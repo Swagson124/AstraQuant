@@ -1,0 +1,309 @@
+{
+  "$defs": {
+    "CommandEvidence": {
+      "additionalProperties": false,
+      "description": "Coordinator-captured, independently verifiable record of one command run.",
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Argv",
+          "type": "array"
+        },
+        "exit_code": {
+          "title": "Exit Code",
+          "type": "integer"
+        },
+        "finished_at": {
+          "format": "date-time",
+          "title": "Finished At",
+          "type": "string"
+        },
+        "raw_stderr_path": {
+          "title": "Raw Stderr Path",
+          "type": "string"
+        },
+        "raw_stdout_path": {
+          "title": "Raw Stdout Path",
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "title": "Started At",
+          "type": "string"
+        },
+        "stderr_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Stderr Sha256",
+          "type": "string"
+        },
+        "stdout_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Stdout Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "argv",
+        "exit_code",
+        "started_at",
+        "finished_at",
+        "stdout_sha256",
+        "stderr_sha256",
+        "raw_stdout_path",
+        "raw_stderr_path"
+      ],
+      "title": "CommandEvidence",
+      "type": "object"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "description": "A single reviewer-raised defect, identified by a stable fingerprint.",
+      "properties": {
+        "explanation": {
+          "title": "Explanation",
+          "type": "string"
+        },
+        "fingerprint": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Fingerprint",
+          "type": "string"
+        },
+        "line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Line"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "remediation_criteria": {
+          "title": "Remediation Criteria",
+          "type": "string"
+        },
+        "requirement": {
+          "title": "Requirement",
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "critical",
+            "important",
+            "minor"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "severity",
+        "requirement",
+        "path",
+        "explanation",
+        "remediation_criteria"
+      ],
+      "title": "Finding",
+      "type": "object"
+    },
+    "GateReport": {
+      "additionalProperties": false,
+      "description": "The aggregate pass/fail outcome and evidence for a manifest's gates.",
+      "properties": {
+        "commands": {
+          "items": {
+            "$ref": "#/$defs/CommandEvidence"
+          },
+          "title": "Commands",
+          "type": "array"
+        },
+        "manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Manifest Sha256",
+          "type": "string"
+        },
+        "passed": {
+          "title": "Passed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "manifest_sha256",
+        "passed",
+        "commands"
+      ],
+      "title": "GateReport",
+      "type": "object"
+    },
+    "ReviewDecision": {
+      "description": "Codex's verdict on a Claude candidate during REVIEWING.",
+      "enum": [
+        "APPROVE",
+        "REVISE",
+        "HUMAN_REQUIRED"
+      ],
+      "title": "ReviewDecision",
+      "type": "string"
+    },
+    "ReviewVerdict": {
+      "additionalProperties": false,
+      "description": "Codex's structured review decision and findings for one candidate.",
+      "properties": {
+        "candidate_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Candidate Digest",
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/$defs/ReviewDecision"
+        },
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/Finding"
+          },
+          "title": "Findings",
+          "type": "array"
+        }
+      },
+      "required": [
+        "decision",
+        "candidate_digest",
+        "findings"
+      ],
+      "title": "ReviewVerdict",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The complete, self-contained evidence package handed to the Cowork auditor.",
+  "properties": {
+    "baseline_commit": {
+      "pattern": "^[0-9a-f]{7,40}$",
+      "title": "Baseline Commit",
+      "type": "string"
+    },
+    "candidate_commit": {
+      "pattern": "^[0-9a-f]{7,40}$",
+      "title": "Candidate Commit",
+      "type": "string"
+    },
+    "carry_forwards": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Carry Forwards",
+      "type": "array"
+    },
+    "changed_files": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Changed Files",
+      "type": "array"
+    },
+    "codex_reviews": {
+      "items": {
+        "$ref": "#/$defs/ReviewVerdict"
+      },
+      "title": "Codex Reviews",
+      "type": "array"
+    },
+    "cowork_verdict_schema": {
+      "additionalProperties": true,
+      "title": "Cowork Verdict Schema",
+      "type": "object"
+    },
+    "gate_report": {
+      "$ref": "#/$defs/GateReport"
+    },
+    "generated_at": {
+      "format": "date-time",
+      "title": "Generated At",
+      "type": "string"
+    },
+    "invariants": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Invariants",
+      "type": "array"
+    },
+    "manifest_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Manifest Sha256",
+      "type": "string"
+    },
+    "prior_rejections": {
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "title": "Prior Rejections",
+      "type": "array"
+    },
+    "requested_verdicts": {
+      "maxItems": 3,
+      "minItems": 3,
+      "prefixItems": [
+        {
+          "const": "APPROVE",
+          "type": "string"
+        },
+        {
+          "const": "REVISE",
+          "type": "string"
+        },
+        {
+          "const": "HUMAN_REQUIRED",
+          "type": "string"
+        }
+      ],
+      "title": "Requested Verdicts",
+      "type": "array"
+    },
+    "requirements": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Requirements",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slice_id": {
+      "title": "Slice Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "slice_id",
+    "manifest_sha256",
+    "baseline_commit",
+    "candidate_commit",
+    "requirements",
+    "invariants",
+    "changed_files",
+    "gate_report",
+    "codex_reviews",
+    "prior_rejections",
+    "carry_forwards",
+    "requested_verdicts",
+    "cowork_verdict_schema",
+    "generated_at"
+  ],
+  "title": "CoworkAuditBundle",
+  "type": "object"
+}

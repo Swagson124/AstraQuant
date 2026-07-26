@@ -1,0 +1,99 @@
+{
+  "$defs": {
+    "ClaudeOutcome": {
+      "description": "Claude's self-reported outcome for one implementation or remediation pass.",
+      "enum": [
+        "IMPLEMENTED",
+        "REMEDIATED",
+        "HUMAN_REQUIRED",
+        "BLOCKED"
+      ],
+      "title": "ClaudeOutcome",
+      "type": "string"
+    },
+    "ReportedCommand": {
+      "additionalProperties": false,
+      "description": "Claude's self-reported summary of one command it ran.",
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Argv",
+          "type": "array"
+        },
+        "exit_code": {
+          "title": "Exit Code",
+          "type": "integer"
+        },
+        "summary": {
+          "minLength": 1,
+          "title": "Summary",
+          "type": "string"
+        }
+      },
+      "required": [
+        "argv",
+        "exit_code",
+        "summary"
+      ],
+      "title": "ReportedCommand",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Claude's structured report at the end of one implementation/remediation pass.",
+  "properties": {
+    "assumptions": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Assumptions",
+      "type": "array"
+    },
+    "changed_files": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Changed Files",
+      "type": "array"
+    },
+    "commands": {
+      "items": {
+        "$ref": "#/$defs/ReportedCommand"
+      },
+      "title": "Commands",
+      "type": "array"
+    },
+    "outcome": {
+      "$ref": "#/$defs/ClaudeOutcome"
+    },
+    "requested_next_state": {
+      "enum": [
+        "VERIFYING",
+        "HUMAN_REQUIRED",
+        "BLOCKED"
+      ],
+      "title": "Requested Next State",
+      "type": "string"
+    },
+    "unresolved_issues": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Unresolved Issues",
+      "type": "array"
+    }
+  },
+  "required": [
+    "outcome",
+    "changed_files",
+    "commands",
+    "assumptions",
+    "unresolved_issues",
+    "requested_next_state"
+  ],
+  "title": "ClaudeResult",
+  "type": "object"
+}

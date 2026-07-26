@@ -1,0 +1,99 @@
+{
+  "$defs": {
+    "Finding": {
+      "additionalProperties": false,
+      "description": "A single reviewer-raised defect, identified by a stable fingerprint.",
+      "properties": {
+        "explanation": {
+          "title": "Explanation",
+          "type": "string"
+        },
+        "fingerprint": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Fingerprint",
+          "type": "string"
+        },
+        "line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Line"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "remediation_criteria": {
+          "title": "Remediation Criteria",
+          "type": "string"
+        },
+        "requirement": {
+          "title": "Requirement",
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "critical",
+            "important",
+            "minor"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "severity",
+        "requirement",
+        "path",
+        "explanation",
+        "remediation_criteria"
+      ],
+      "title": "Finding",
+      "type": "object"
+    },
+    "ReviewDecision": {
+      "description": "Codex's verdict on a Claude candidate during REVIEWING.",
+      "enum": [
+        "APPROVE",
+        "REVISE",
+        "HUMAN_REQUIRED"
+      ],
+      "title": "ReviewDecision",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Codex's structured review decision and findings for one candidate.",
+  "properties": {
+    "candidate_digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Candidate Digest",
+      "type": "string"
+    },
+    "decision": {
+      "$ref": "#/$defs/ReviewDecision"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "title": "Findings",
+      "type": "array"
+    }
+  },
+  "required": [
+    "decision",
+    "candidate_digest",
+    "findings"
+  ],
+  "title": "ReviewVerdict",
+  "type": "object"
+}

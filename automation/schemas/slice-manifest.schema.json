@@ -1,0 +1,277 @@
+{
+  "$defs": {
+    "AdoptedChange": {
+      "additionalProperties": false,
+      "description": "A file path and content hash a prior slice run committed, pinned for reuse.",
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "title": "AdoptedChange",
+      "type": "object"
+    },
+    "GateSpec": {
+      "additionalProperties": false,
+      "description": "One command a run must pass, e.g. a focused pytest invocation.",
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Argv",
+          "type": "array"
+        },
+        "expected_exit_code": {
+          "default": 0,
+          "title": "Expected Exit Code",
+          "type": "integer"
+        },
+        "name": {
+          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "title": "Name",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 600,
+          "maximum": 3600,
+          "minimum": 1,
+          "title": "Timeout Seconds",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "argv"
+      ],
+      "title": "GateSpec",
+      "type": "object"
+    },
+    "ModelRouting": {
+      "additionalProperties": false,
+      "description": "Which model and effort tier each participant in the loop must use.",
+      "properties": {
+        "claude_effort": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "title": "Claude Effort",
+          "type": "string"
+        },
+        "claude_implementer": {
+          "minLength": 1,
+          "title": "Claude Implementer",
+          "type": "string"
+        },
+        "codex_coordinator": {
+          "minLength": 1,
+          "title": "Codex Coordinator",
+          "type": "string"
+        },
+        "codex_effort": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "title": "Codex Effort",
+          "type": "string"
+        },
+        "cowork_auditor": {
+          "minLength": 1,
+          "title": "Cowork Auditor",
+          "type": "string"
+        },
+        "cowork_effort": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "title": "Cowork Effort",
+          "type": "string"
+        }
+      },
+      "required": [
+        "codex_coordinator",
+        "codex_effort",
+        "claude_implementer",
+        "claude_effort",
+        "cowork_auditor",
+        "cowork_effort"
+      ],
+      "title": "ModelRouting",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The coordinator-authored, immutable scope contract for one slice run.",
+  "properties": {
+    "adopted_changes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AdoptedChange"
+      },
+      "title": "Adopted Changes",
+      "type": "array"
+    },
+    "allowed_paths": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Allowed Paths",
+      "type": "array"
+    },
+    "artifact_paths": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 2,
+      "title": "Artifact Paths",
+      "type": "array"
+    },
+    "baseline_commit": {
+      "pattern": "^[0-9a-f]{7,40}$",
+      "title": "Baseline Commit",
+      "type": "string"
+    },
+    "candidate_commit": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{7,40}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Candidate Commit"
+    },
+    "cowork_required": {
+      "title": "Cowork Required",
+      "type": "boolean"
+    },
+    "forbidden_paths": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Forbidden Paths",
+      "type": "array"
+    },
+    "gates": {
+      "items": {
+        "$ref": "#/$defs/GateSpec"
+      },
+      "minItems": 1,
+      "title": "Gates",
+      "type": "array"
+    },
+    "human_only_actions": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Human Only Actions",
+      "type": "array"
+    },
+    "invariants": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Invariants",
+      "type": "array"
+    },
+    "max_claude_passes": {
+      "default": 6,
+      "maximum": 12,
+      "minimum": 1,
+      "title": "Max Claude Passes",
+      "type": "integer"
+    },
+    "model_routing": {
+      "$ref": "#/$defs/ModelRouting"
+    },
+    "objective": {
+      "minLength": 1,
+      "title": "Objective",
+      "type": "string"
+    },
+    "repeated_finding_limit": {
+      "default": 3,
+      "maximum": 6,
+      "minimum": 1,
+      "title": "Repeated Finding Limit",
+      "type": "integer"
+    },
+    "requirement_sources": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Requirement Sources",
+      "type": "array"
+    },
+    "reviewer_criteria": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Reviewer Criteria",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slice_id": {
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9-]*$",
+      "title": "Slice Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "slice_id",
+    "objective",
+    "baseline_commit",
+    "requirement_sources",
+    "allowed_paths",
+    "forbidden_paths",
+    "artifact_paths",
+    "gates",
+    "invariants",
+    "reviewer_criteria",
+    "cowork_required",
+    "human_only_actions",
+    "model_routing"
+  ],
+  "title": "SliceManifest",
+  "type": "object"
+}
