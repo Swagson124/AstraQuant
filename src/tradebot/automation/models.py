@@ -266,6 +266,18 @@ class TransitionEvent(StrictModel):
     occurred_at: datetime
     reason: str = Field(min_length=1)
     evidence_path: str | None = None
+    request_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description=(
+            "SHA-256 of the canonical JSON of the originally requested transition "
+            "(manifest hash, expected state, requested target -- not any "
+            "ceiling-overridden actual target --, reason, timestamp, evidence path, "
+            "claude_pass_increment, sorted finding fingerprints, and candidate "
+            "commit). Identifies the full request behind this event for replay "
+            "comparison, since to_state alone cannot distinguish a ceiling override "
+            "from a genuinely different request."
+        ),
+    )
 
     @field_validator("occurred_at")
     @classmethod

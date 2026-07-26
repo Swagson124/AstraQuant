@@ -59,6 +59,12 @@
           "title": "Reason",
           "type": "string"
         },
+        "request_sha256": {
+          "description": "SHA-256 of the canonical JSON of the originally requested transition (manifest hash, expected state, requested target -- not any ceiling-overridden actual target --, reason, timestamp, evidence path, claude_pass_increment, sorted finding fingerprints, and candidate commit). Identifies the full request behind this event for replay comparison, since to_state alone cannot distinguish a ceiling override from a genuinely different request.",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Request Sha256",
+          "type": "string"
+        },
         "sequence": {
           "minimum": 1,
           "title": "Sequence",
@@ -74,7 +80,8 @@
         "from_state",
         "to_state",
         "occurred_at",
-        "reason"
+        "reason",
+        "request_sha256"
       ],
       "title": "TransitionEvent",
       "type": "object"

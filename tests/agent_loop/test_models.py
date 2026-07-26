@@ -64,6 +64,7 @@ def test_transition_event_requires_utc() -> None:
             to_state=RunPhase.IMPLEMENTING,
             occurred_at=datetime(2026, 7, 26),
             reason="manifest verified",
+            request_sha256="a" * 64,
         )
 
 
