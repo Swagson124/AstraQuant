@@ -55,6 +55,16 @@ class InvalidReservationStateError(Phase7BReservationError):
     create."""
 
 
+class UnsupportedMarketTypeForAdmissionError(Phase7BReservationError):
+    """Raised when the reservation's symbol resolves — via the committed
+    config/settings.yaml, through the existing typed configuration loader —
+    to anything other than exactly an "equity" market_type, including a
+    symbol absent from config/settings.yaml entirely. Checked before any
+    mutation and before branching between first admission and a CLAIMED
+    replay, so a crypto (or otherwise unresolved) reservation can neither
+    enter nor replay through this equity-only operation."""
+
+
 class EntryReservationBlockedByHoldError(Phase7BReservationError):
     """Raised when claiming the reservation is rejected because an ACTIVE
     trigger_integrity_holds row exists for the trigger_key

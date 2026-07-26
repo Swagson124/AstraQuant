@@ -21,13 +21,26 @@ touches `close_reservations`, holds, safety authorizations, or the broker.
 
 `order_type`/`time_in_force` have no column on `entry_reservations` at all —
 mirroring `AdmissionStore.t2a_presubmit_admission`'s own precedent of taking
-`time_in_force` from the caller rather than the reservation, this module uses
-fixed internal defaults (`limit` / `day`) for the equity entries this slice is
-exercised against today. This is a narrow, deliberately scoped placeholder,
-not a general policy: a future orchestration layer (whichever slice actually
-wires strategy-to-admission dispatch) must supply the real per-symbol value
-before crypto entries (which reject `day`, per PROJECT.md §11) are admitted
-through this path.
+`time_in_force` from the caller rather than the reservation, they are resolved
+from `_MARKET_TYPE_EXECUTION_TERMS`, the single committed market-type-to-
+execution-terms mapping, keyed by the symbol's `market_type` as resolved from
+the authoritative `config/settings.yaml` (via `core.config.load_settings`).
+Only `"equity"` is mapped. A symbol resolving to anything else — including
+`"crypto"`, or a symbol absent from `config/settings.yaml` entirely — raises
+`UnsupportedMarketTypeForAdmissionError` before any mutation and before
+branching between first admission and a CLAIMED replay, so a crypto reservation
+(which Alpaca crypto rejects `day` for, per PROJECT.md §11) can neither enter
+nor replay through this equity-only operation. Extending support to another
+market type requires adding its entry to that one mapping, never a
+caller-supplied override.
+
+The linked `contingent_protective_authorizations` row's full protective basis
+(`strategy_id`, `symbol`, `quantity_scale`, `authorized_quantity` against the
+reservation's `original_quantity`, and `position_episode_id` when both sides
+are non-`NULL`) is validated against the reservation before any mutation, on
+both the first-admission and CLAIMED-replay paths — distinct from, and
+additional to, the lifecycle-state-specific checks (`PENDING_ENTRY`/`CLAIMED`
+shape) each path already performs.
 """
 
 from __future__ import annotations
@@ -35,6 +48,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
 from tradebot.core.models import OrderSide
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.execution.admission.phase7b_entry_reservation_models import (
@@ -52,6 +66,7 @@ from tradebot.execution.admission.phase7b_entry_reservation_models import (
     PreexistingOrderBypassedAdmissionError,
     PreexistingOrderConflictError,
     ReservationPersistenceInvariantError,
+    UnsupportedMarketTypeForAdmissionError,
 )
 from tradebot.execution.admission.phase7b_schema import now_epoch_us
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
@@ -64,8 +79,16 @@ from tradebot.execution.idempotency import build_canonical_identity, generate_cl
 # remains authoritative; do not replace it with a pre-check").
 _HOLD_BLOCK_MESSAGE_FRAGMENT = "entry reservation dispatch blocked"
 
-_ENTRY_ORDER_TYPE = "limit"
-_ENTRY_TIME_IN_FORCE = "day"
+# Single committed market-type-to-execution-terms mapping (order_type,
+# time_in_force) — the sole source either order insertion (_admit_reserved)
+# or replay comparison (_verify_replay) ever reads these from, so the two
+# can never drift apart. Only "equity" is mapped: this operation is
+# equity-only by design (PROJECT.md §16 remediation), and a market_type this
+# mapping does not cover — including "crypto" — is exactly what
+# UnsupportedMarketTypeForAdmissionError rejects, before any mutation.
+_MARKET_TYPE_EXECUTION_TERMS: dict[str, tuple[str, str]] = {
+    "equity": ("limit", "day"),
+}
 
 _ADMITTABLE_STATES = frozenset({"RESERVED", "CLAIMED"})
 _ORDER_IDENTITY_FIELDS = (
@@ -121,6 +144,71 @@ def _parse_decision_time(raw_decision_time: str | None) -> datetime:
     return parsed
 
 
+def _resolve_execution_terms(symbol: str) -> tuple[str, str]:
+    """Resolves (order_type, time_in_force) for `symbol` from the
+    authoritative, committed config/settings.yaml, via the existing typed
+    `load_settings` loader — never a caller-supplied value. A symbol whose
+    market_type is not "equity" (including "crypto", or a symbol absent
+    from config/settings.yaml entirely) raises
+    UnsupportedMarketTypeForAdmissionError; this operation is equity-only.
+    """
+    settings = load_settings(DEFAULT_CONFIG_DIR)
+    market_type = next(
+        (entry.market_type for entry in settings.symbols if entry.symbol == symbol), None
+    )
+    terms = _MARKET_TYPE_EXECUTION_TERMS.get(market_type) if market_type is not None else None
+    if terms is None:
+        raise UnsupportedMarketTypeForAdmissionError(
+            f"symbol {symbol!r} resolves to market_type {market_type!r} in "
+            "config/settings.yaml, which this equity-only admission operation does not "
+            f"support (supported market types: {sorted(_MARKET_TYPE_EXECUTION_TERMS)})"
+        )
+    return terms
+
+
+def _validate_authorization_basis(reservation_row: sqlite3.Row, auth_row: sqlite3.Row) -> None:
+    """Validates the linked contingent_protective_authorizations row's full
+    protective basis against the reservation it is supposed to protect —
+    distinct from (and checked before) the lifecycle-state-specific checks
+    in _admit_reserved/_verify_replay. position_episode_id is compared only
+    when both sides are non-NULL: entry_reservations.position_episode_id can
+    become non-NULL only once the reservation is PARTIALLY_FILLED or FILLED
+    (trg_position_episode_opening_evidence_insert_validation), which never
+    overlaps with RESERVED/CLAIMED — the only states this operation acts on
+    — so it is ordinarily NULL on both sides."""
+    entry_reservation_id = reservation_row["entry_reservation_id"]
+    mismatches: dict[str, tuple[object, object]] = {}
+    if auth_row["strategy_id"] != reservation_row["strategy_id"]:
+        mismatches["strategy_id"] = (auth_row["strategy_id"], reservation_row["strategy_id"])
+    if auth_row["symbol"] != reservation_row["symbol"]:
+        mismatches["symbol"] = (auth_row["symbol"], reservation_row["symbol"])
+    if auth_row["quantity_scale"] != reservation_row["quantity_scale"]:
+        mismatches["quantity_scale"] = (
+            auth_row["quantity_scale"],
+            reservation_row["quantity_scale"],
+        )
+    if auth_row["authorized_quantity"] != reservation_row["original_quantity"]:
+        mismatches["authorized_quantity_vs_original_quantity"] = (
+            auth_row["authorized_quantity"],
+            reservation_row["original_quantity"],
+        )
+    if (
+        auth_row["position_episode_id"] is not None
+        and reservation_row["position_episode_id"] is not None
+        and auth_row["position_episode_id"] != reservation_row["position_episode_id"]
+    ):
+        mismatches["position_episode_id"] = (
+            auth_row["position_episode_id"],
+            reservation_row["position_episode_id"],
+        )
+    if mismatches:
+        raise ContingentAuthorizationConflictError(
+            f"contingent_protective_authorizations {auth_row['contingent_authorization_id']!r} "
+            f"linked to entry_reservation {entry_reservation_id!r} disagrees with it on its "
+            f"protective basis: {mismatches!r}"
+        )
+
+
 class EntryReservationRepository:
     def get(
         self, conn: sqlite3.Connection, entry_reservation_id: str
@@ -171,6 +259,26 @@ class Phase7BEntryReservationStore:
                     "cannot itself produce"
                 )
 
+            # Fail-closed market boundary (PROJECT.md §16 remediation):
+            # resolved from the committed config/settings.yaml and enforced
+            # before any mutation and before branching between first
+            # admission and a CLAIMED replay, so a crypto reservation can
+            # neither enter nor replay through this equity-only operation.
+            order_type, time_in_force = _resolve_execution_terms(reservation_row["symbol"])
+
+            auth_row = conn.execute(
+                "SELECT * FROM contingent_protective_authorizations "
+                "WHERE entry_reservation_id = ?",
+                (entry_reservation_id,),
+            ).fetchone()
+            if auth_row is None:
+                raise ContingentAuthorizationNotFoundError(
+                    f"no contingent_protective_authorizations row for entry_reservation_id "
+                    f"{entry_reservation_id!r} — T1 always creates exactly one atomically "
+                    "with the entry reservation"
+                )
+            _validate_authorization_basis(reservation_row, auth_row)
+
             envelope_row = conn.execute(
                 "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
                 (reservation_row["trigger_key"],),
@@ -201,16 +309,35 @@ class Phase7BEntryReservationStore:
             )
 
             if state == "CLAIMED":
-                return self._verify_replay(conn, reservation_row, client_order_id, decision_time)
+                return self._verify_replay(
+                    conn,
+                    reservation_row,
+                    auth_row,
+                    client_order_id,
+                    decision_time,
+                    order_type,
+                    time_in_force,
+                )
 
-            return self._admit_reserved(conn, reservation_row, client_order_id, decision_time)
+            return self._admit_reserved(
+                conn,
+                reservation_row,
+                auth_row,
+                client_order_id,
+                decision_time,
+                order_type,
+                time_in_force,
+            )
 
     def _verify_replay(
         self,
         conn: sqlite3.Connection,
         reservation_row: sqlite3.Row,
+        auth_row: sqlite3.Row,
         client_order_id: str,
         decision_time: datetime,
+        order_type: str,
+        time_in_force: str,
     ) -> EntryReservationRecord:
         entry_reservation_id = reservation_row["entry_reservation_id"]
         if (
@@ -258,8 +385,8 @@ class Phase7BEntryReservationStore:
             "symbol": reservation_row["symbol"],
             "side": OrderSide.BUY.value,
             "quantity": expected_quantity,
-            "order_type": _ENTRY_ORDER_TYPE,
-            "time_in_force": _ENTRY_TIME_IN_FORCE,
+            "order_type": order_type,
+            "time_in_force": time_in_force,
             "limit_price": expected_limit_price,
             "stop_price": None,
         }
@@ -274,15 +401,6 @@ class Phase7BEntryReservationStore:
                 f"{entry_reservation_id!r}'s recomputed values on: {mismatches!r}"
             )
 
-        auth_row = conn.execute(
-            "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
-            (entry_reservation_id,),
-        ).fetchone()
-        if auth_row is None:
-            raise ContingentAuthorizationNotFoundError(
-                f"no contingent_protective_authorizations row for entry_reservation_id "
-                f"{entry_reservation_id!r}"
-            )
         if auth_row["state"] != "CLAIMED" or auth_row["parent_client_order_id"] != client_order_id:
             raise ContingentAuthorizationConflictError(
                 f"contingent_protective_authorizations {auth_row['contingent_authorization_id']!r} "
@@ -298,8 +416,11 @@ class Phase7BEntryReservationStore:
         self,
         conn: sqlite3.Connection,
         reservation_row: sqlite3.Row,
+        auth_row: sqlite3.Row,
         client_order_id: str,
         decision_time: datetime,
+        order_type: str,
+        time_in_force: str,
     ) -> EntryReservationRecord:
         entry_reservation_id = reservation_row["entry_reservation_id"]
         strategy_id = reservation_row["strategy_id"]
@@ -326,6 +447,17 @@ class Phase7BEntryReservationStore:
                 f"{existing_order['status']!r} (past pending_submit) while entry_reservation "
                 f"{entry_reservation_id!r} is still RESERVED — this order may have already "
                 "reached the broker without passing through risk admission"
+            )
+
+        # Lifecycle-state-specific shape (the protective basis itself was
+        # already validated in the shared prefix, before this method ran).
+        if auth_row["state"] != "PENDING_ENTRY" or auth_row["parent_client_order_id"] is not None:
+            raise ContingentAuthorizationConflictError(
+                f"contingent_protective_authorizations "
+                f"{auth_row['contingent_authorization_id']!r} linked to RESERVED "
+                f"entry_reservation {entry_reservation_id!r} is not in the one valid pre-claim "
+                f"shape (state={auth_row['state']!r}, "
+                f"parent_client_order_id={auth_row['parent_client_order_id']!r})"
             )
 
         conn.execute(
@@ -362,8 +494,8 @@ class Phase7BEntryReservationStore:
                 symbol,
                 OrderSide.BUY.value,
                 quantity,
-                _ENTRY_ORDER_TYPE,
-                _ENTRY_TIME_IN_FORCE,
+                order_type,
+                time_in_force,
                 limit_price,
                 now,
                 now,
@@ -387,24 +519,6 @@ class Phase7BEntryReservationStore:
                 f"passing every precondition this module checks: {exc}"
             ) from exc
 
-        auth_row = conn.execute(
-            "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
-            (entry_reservation_id,),
-        ).fetchone()
-        if auth_row is None:
-            raise ContingentAuthorizationNotFoundError(
-                f"no contingent_protective_authorizations row for entry_reservation_id "
-                f"{entry_reservation_id!r} — T1 always creates exactly one atomically with "
-                "the entry reservation"
-            )
-        if auth_row["state"] != "PENDING_ENTRY" or auth_row["parent_client_order_id"] is not None:
-            raise ContingentAuthorizationConflictError(
-                f"contingent_protective_authorizations "
-                f"{auth_row['contingent_authorization_id']!r} linked to RESERVED "
-                f"entry_reservation {entry_reservation_id!r} is not in the one valid pre-claim "
-                f"shape (state={auth_row['state']!r}, "
-                f"parent_client_order_id={auth_row['parent_client_order_id']!r})"
-            )
         if "CLAIMED" not in CONTINGENT_AUTHORIZATION_TRANSITIONS.get("PENDING_ENTRY", frozenset()):
             raise ReservationPersistenceInvariantError(
                 "PENDING_ENTRY -> CLAIMED is not in CONTINGENT_AUTHORIZATION_TRANSITIONS"
