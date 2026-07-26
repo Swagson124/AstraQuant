@@ -171,11 +171,15 @@ def _validate_authorization_basis(reservation_row: sqlite3.Row, auth_row: sqlite
     protective basis against the reservation it is supposed to protect —
     distinct from (and checked before) the lifecycle-state-specific checks
     in _admit_reserved/_verify_replay. position_episode_id is compared only
-    when both sides are non-NULL: entry_reservations.position_episode_id can
-    become non-NULL only once the reservation is PARTIALLY_FILLED or FILLED
-    (trg_position_episode_opening_evidence_insert_validation), which never
-    overlaps with RESERVED/CLAIMED — the only states this operation acts on
-    — so it is ordinarily NULL on both sides."""
+    when both sides are non-NULL: entry_reservations.position_episode_id is
+    ordinarily NULL at T1 creation time (no upstream caller has a real
+    episode to link yet), but a caller-supplied value is genuinely
+    admissible — trg_entry_reservation_insert_shape does not constrain this
+    column at all, and T1's own INSERT passes it straight through to both
+    entry_reservations and the linked contingent_protective_authorizations
+    row atomically (store.py). A two-sided mismatch is therefore a real,
+    reachable case, not merely a defensive one; the NULL-skip only covers
+    the equally legitimate case where no episode has been supplied at all."""
     entry_reservation_id = reservation_row["entry_reservation_id"]
     mismatches: dict[str, tuple[object, object]] = {}
     if auth_row["strategy_id"] != reservation_row["strategy_id"]:

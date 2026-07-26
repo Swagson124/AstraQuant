@@ -7,13 +7,20 @@ with the Phase 7B identity model, for entry reservations only (PROJECT.md §16).
 
 All prerequisite rows are built through real production functions —
 `AdmissionStore.t1_decision_and_initial_reservation` (trigger/reservation/
-contingent-authorization creation), `phase7b_schema.migrate_phase7b_schema`
-(schema migration), `AdmissionStore.t2a_presubmit_admission` (the legacy-claim
-fixture), and `execution.journal.OrderJournal.record_order` (the colliding-order
-fixture) — never hand-built rows imitating their output. The only rows this
-file seeds directly are `risk_policy_snapshots` and `trigger_signal_envelopes`,
-which have no production writer anywhere in the repository (PROJECT.md §16,
-PHASE_7B_ARCHITECTURE.md).
+contingent-authorization creation, including a caller-supplied
+`position_episode_id` where a test needs one — T1's real INSERT passes it
+straight through unconstrained; see `_create_reserved`), `phase7b_schema.
+migrate_phase7b_schema` (schema migration), `AdmissionStore.
+t2a_presubmit_admission` (the legacy-claim fixture), and `execution.journal.
+OrderJournal.record_order` (the colliding-order fixture) — never hand-built
+rows imitating their output. The rows this file seeds directly are
+`risk_policy_snapshots` and `trigger_signal_envelopes` (no production writer
+for either exists anywhere in the repository — PROJECT.md §16,
+PHASE_7B_ARCHITECTURE.md) and `position_episodes` (position-episode opening
+is explicitly deferred beyond Slice 3; no production writer exists for it
+either, so any test needing a real, pre-existing episode to link a
+reservation/authorization to creates one directly via
+`_create_position_episode`).
 """
 
 from __future__ import annotations
@@ -147,9 +154,18 @@ def _create_reserved(
     max_limit_price: int = 45000,
     original_notional: int = 450000,
     original_risk_amount: int = 4500,
+    position_episode_id: str | None = None,
 ) -> str:
     """Real production creation via T1, against the already-migrated schema
-    at db_path. Returns the contingent_authorization_id T1 created."""
+    at db_path. Returns the contingent_authorization_id T1 created.
+
+    `position_episode_id`, when supplied, must already exist as a real
+    `position_episodes` row (FK-enforced) — T1's own INSERT passes it
+    straight through to both the entry_reservations row and its linked
+    contingent_protective_authorizations row (store.py: both read from the
+    same `entry_reservation.get("position_episode_id")`), unconstrained by
+    `trg_entry_reservation_insert_shape`, which does not reference this
+    column at all. Confirmed by direct inspection of both, not assumed."""
     store = AdmissionStore(db_path=db_path)
     contingent_authorization_id = f"cpa-{entry_reservation_id}"
     store.t1_decision_and_initial_reservation(
@@ -158,7 +174,7 @@ def _create_reserved(
         decision_state="ADMITTED",
         entry_reservation={
             "entry_reservation_id": entry_reservation_id,
-            "position_episode_id": None,
+            "position_episode_id": position_episode_id,
             "strategy_id": strategy_id,
             "symbol": symbol,
             "quantity_scale": quantity_scale,
@@ -679,33 +695,58 @@ def test_cpa_basis_mismatch_on_claimed_replay_conflicts(admitted, field, bad_val
     conn.close()
 
 
-def test_cpa_position_episode_id_set_while_reservation_null_is_not_a_conflict_on_admission(
-    tmp_path,
-):
-    """entry_reservations.position_episode_id can only become non-NULL once
-    the reservation is PARTIALLY_FILLED or FILLED
-    (trg_position_episode_opening_evidence_insert_validation requires it) —
-    mutually exclusive with RESERVED/CLAIMED, the only states this operation
-    ever admits or replays. A genuine two-sided non-NULL position_episode_id
-    mismatch is therefore schema-unreachable for any reservation this
-    operation can act on. This proves the "only compare when both sides are
-    non-NULL" skip logic is correct on the RESERVED path, rather than
-    asserting a real conflict that cannot be constructed."""
-    db_path = _migrated_db(tmp_path)
-    entry_reservation_id = "er-episode-reserved"
-    trigger_key = "trg-episode-reserved"
-    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
-
+def _create_position_episode(
+    db_path: Path, *, position_episode_id: str, opened_at: datetime
+) -> None:
+    """Directly seeded: no production code anywhere creates position_episodes
+    rows (position-episode opening is explicitly deferred beyond Slice 3,
+    PROJECT.md §16) — this is the one narrowly-scoped fixture exception for
+    this table, distinct from entry_reservations/contingent_protective_
+    authorizations, both of which are created through real T1 in every test
+    in this file."""
     conn = open_connection(db_path)
     conn.execute(
         "INSERT INTO position_episodes "
         "(position_episode_id, symbol, strategy_id, opened_at, state, quantity_scale) "
-        "VALUES ('pe-reserved', ?, ?, ?, 'OPEN', 0)",
-        (SYMBOL, STRATEGY_ID, datetime.now(UTC).isoformat()),
+        "VALUES (?, ?, ?, ?, 'OPEN', 0)",
+        (position_episode_id, SYMBOL, STRATEGY_ID, opened_at.isoformat()),
     )
+    conn.commit()
+    conn.close()
+
+
+def test_cpa_position_episode_id_mismatch_on_reserved_admission_conflicts_and_rolls_back(
+    tmp_path,
+):
+    """Genuine two-sided mismatch — not schema-unreachable. Verified
+    directly: trg_entry_reservation_insert_shape does not constrain
+    position_episode_id at all, and AdmissionStore.t1_decision_and_initial_
+    reservation's real INSERT passes a caller-supplied position_episode_id
+    straight through to both entry_reservations and its linked
+    contingent_protective_authorizations row, atomically. The reservation
+    and its authorization are created together, correctly linked to episode
+    A through real T1; only the authorization is then moved to episode B,
+    producing a genuine basis conflict admit_entry_reservation must catch."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-basis-episode-reserved"
+    trigger_key = "trg-basis-episode-reserved"
+    _create_position_episode(
+        db_path, position_episode_id="pe-a-reserved", opened_at=datetime(2026, 7, 1, tzinfo=UTC)
+    )
+    _create_position_episode(
+        db_path, position_episode_id="pe-b-reserved", opened_at=datetime(2026, 7, 2, tzinfo=UTC)
+    )
+    _create_reserved(
+        db_path,
+        entry_reservation_id=entry_reservation_id,
+        trigger_key=trigger_key,
+        position_episode_id="pe-a-reserved",
+    )
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
     conn.execute(
-        "UPDATE contingent_protective_authorizations SET position_episode_id = 'pe-reserved' "
+        "UPDATE contingent_protective_authorizations SET position_episode_id = 'pe-b-reserved' "
         "WHERE entry_reservation_id = ?",
         (entry_reservation_id,),
     )
@@ -713,34 +754,61 @@ def test_cpa_position_episode_id_set_while_reservation_null_is_not_a_conflict_on
     conn.close()
 
     conn = open_connection(db_path)
+    with pytest.raises(ContingentAuthorizationConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    conn.close()
+
+    conn = open_connection(db_path)
+    reservation_row = conn.execute(
+        "SELECT state, expected_client_order_id FROM entry_reservations "
+        "WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    assert reservation_row["state"] == "RESERVED"
+    assert reservation_row["expected_client_order_id"] is None
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+def test_cpa_position_episode_id_mismatch_on_claimed_replay_conflicts(tmp_path):
+    """Same genuine mismatch, on the CLAIMED replay path: both rows start
+    correctly linked to episode A (a real, successful admission proves
+    this), then only the authorization is moved to episode B, and a replay
+    must detect the resulting conflict."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-basis-episode-replay"
+    trigger_key = "trg-basis-episode-replay"
+    _create_position_episode(
+        db_path, position_episode_id="pe-a-replay", opened_at=datetime(2026, 7, 1, tzinfo=UTC)
+    )
+    _create_position_episode(
+        db_path, position_episode_id="pe-b-replay", opened_at=datetime(2026, 7, 2, tzinfo=UTC)
+    )
+    _create_reserved(
+        db_path,
+        entry_reservation_id=entry_reservation_id,
+        trigger_key=trigger_key,
+        position_episode_id="pe-a-replay",
+    )
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
     record = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
     assert record.state == "CLAIMED"
     conn.close()
 
-
-def test_cpa_position_episode_id_set_while_reservation_null_is_not_a_conflict_on_replay(admitted):
-    """Same schema-unreachability reasoning as the RESERVED-path case above,
-    proven on the CLAIMED replay path instead."""
-    conn = open_connection(admitted["db_path"])
+    conn = open_connection(db_path)
     conn.execute(
-        "INSERT INTO position_episodes "
-        "(position_episode_id, symbol, strategy_id, opened_at, state, quantity_scale) "
-        "VALUES ('pe-replay', ?, ?, ?, 'OPEN', 0)",
-        (SYMBOL, STRATEGY_ID, datetime.now(UTC).isoformat()),
-    )
-    conn.execute(
-        "UPDATE contingent_protective_authorizations SET position_episode_id = 'pe-replay' "
+        "UPDATE contingent_protective_authorizations SET position_episode_id = 'pe-b-replay' "
         "WHERE entry_reservation_id = ?",
-        (admitted["entry_reservation_id"],),
+        (entry_reservation_id,),
     )
     conn.commit()
     conn.close()
 
-    conn = open_connection(admitted["db_path"])
-    record = Phase7BEntryReservationStore(conn).admit_entry_reservation(
-        admitted["entry_reservation_id"]
-    )
-    assert record.claimed_client_order_id == admitted["client_order_id"]
+    conn = open_connection(db_path)
+    with pytest.raises(ContingentAuthorizationConflictError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
     conn.close()
 
 
