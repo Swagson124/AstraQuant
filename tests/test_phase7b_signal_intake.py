@@ -1,0 +1,1010 @@
+"""Phase 7B Slice 4 — Strategy Signal Intake and Evidence Capture.
+
+Tests for `phase7b_signal_intake_store.Phase7BSignalIntakeStore.
+record_strategy_signal()`, the one public operation that durably records a
+strategy Signal's evidence — `triggers`, `trigger_signal_envelopes`, and
+`risk_policy_snapshots` — inside exactly one Phase7BUnitOfWork transaction
+(PROJECT.md §16, PHASE_7B_SLICE_4_FINAL_PLAN.txt).
+
+All prerequisite rows are built through real production functions —
+`phase7b_schema.migrate_phase7b_schema` (schema migration), this slice's own
+`record_strategy_signal` (trigger/envelope/snapshot creation), `AdmissionStore.
+t1_decision_and_initial_reservation`, `Phase7BEntryReservationStore.
+admit_entry_reservation`, and `Phase7BAttemptStore.claim_attempt` for the
+integration tests — never hand-built rows imitating their output. Where a
+replay-conflict test needs a corrupted or schema-unreachable persisted row,
+that row is fixture-mutated directly via raw SQL against an already
+real-production-created row, with a comment explaining why (mirroring
+test_phase7b_entry_reservation_admission.py's own convention).
+"""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+import subprocess
+import sys
+import textwrap
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from tradebot.core.config import DEFAULT_CONFIG_DIR, RiskConfig, load_risk_config
+from tradebot.core.identity import build_trigger_key_for_signal
+from tradebot.core.models import Bar, Signal, SignalAction
+from tradebot.core.sqlite_util import open_connection
+from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+from tradebot.execution.admission.phase7b_attempt_store import Phase7BAttemptStore
+from tradebot.execution.admission.phase7b_entry_reservation_store import (
+    Phase7BEntryReservationStore,
+)
+from tradebot.execution.admission.phase7b_models import AttemptBlockedByHoldError
+from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema, now_epoch_us
+from tradebot.execution.admission.phase7b_signal_intake_models import (
+    EconomicExpiryNotAfterDecisionTimeError,
+    EnvelopeConflictError,
+    NonFiniteBarValueError,
+    NonFinitePolicyValueError,
+    PartialSourceBarRejectedError,
+    PolicySnapshotConflictError,
+    RiskPolicySnapshotInput,
+    SignalBarDecisionTimeMismatchError,
+    SignalBarSymbolMismatchError,
+    SignalBarTimeframeMismatchError,
+    SignalIntakePersistenceInvariantError,
+    TriggerConflictError,
+)
+from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
+from tradebot.execution.admission.schema import init_schema
+from tradebot.execution.admission.store import AdmissionStore
+
+STRATEGY_ID = "spy_mean_reversion"
+SYMBOL = "SPY"
+TIMEFRAME = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
+BAR_START = datetime(2026, 7, 20, 14, 15, 0, tzinfo=UTC)
+BAR_END = datetime(2026, 7, 20, 14, 30, 0, tzinfo=UTC)
+
+
+def _migrated_db(tmp_path: Path) -> Path:
+    """A fresh Phase 7A schema, migrated to Phase 7B — no legacy rows."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+    return db_path
+
+
+def _bar(**overrides) -> Bar:
+    fields = dict(
+        symbol=SYMBOL,
+        timeframe=TIMEFRAME,
+        start=BAR_START,
+        end=BAR_END,
+        open=450.0,
+        high=451.0,
+        low=449.5,
+        close=450.5,
+        volume=10_000.0,
+        is_partial=False,
+    )
+    fields.update(overrides)
+    return Bar(**fields)
+
+
+def _nonfinite_bar(field: str, value: float) -> Bar:
+    """A single-field NaN is always safe against Bar's own ordering
+    validators (any comparison against NaN is False). A single-field +inf
+    on open/low/close would violate Bar's own high>=max(...)/low<=min(...)
+    checks unless every OHLC field is +inf together — so +inf on an OHLC
+    field sets all four together; +inf on volume alone is always safe
+    (Bar only checks volume >= 0)."""
+    base = dict(
+        symbol=SYMBOL,
+        timeframe=TIMEFRAME,
+        start=BAR_START,
+        end=BAR_END,
+        open=450.0,
+        high=451.0,
+        low=449.5,
+        close=450.5,
+        volume=10_000.0,
+        is_partial=False,
+    )
+    if field == "volume" or math.isnan(value):
+        base[field] = value
+    else:
+        base["open"] = base["high"] = base["low"] = base["close"] = value
+    return Bar(**base)
+
+
+def _signal(**overrides) -> Signal:
+    fields = dict(
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        timeframe=TIMEFRAME,
+        action=SignalAction.ENTER_LONG,
+        decision_time=BAR_END,
+        reason="close > mean + 1.5 sigma",
+    )
+    fields.update(overrides)
+    return Signal(**fields)
+
+
+def _real_risk_config(**overrides) -> RiskConfig:
+    base = load_risk_config(DEFAULT_CONFIG_DIR).model_dump()
+    base.update(overrides)
+    return RiskConfig(**base)
+
+
+def _policy_snapshot(**overrides) -> RiskPolicySnapshotInput:
+    fields = dict(evaluator_version=1, policy=_real_risk_config())
+    fields.update(overrides)
+    return RiskPolicySnapshotInput(**fields)
+
+
+def _economic_expiry() -> datetime:
+    return BAR_END + timedelta(hours=1)
+
+
+def _seeded(tmp_path: Path):
+    """A real, already-recorded signal intake — connection left open for
+    the caller to mutate/replay against and responsible for closing."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    signal = _signal()
+    bar = _bar()
+    policy_snapshot = _policy_snapshot()
+    expiry = _economic_expiry()
+    record = store.record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+    return conn, store, signal, bar, policy_snapshot, expiry, record
+
+
+def _row_counts(conn: sqlite3.Connection) -> tuple[int, int, int]:
+    triggers = conn.execute("SELECT COUNT(*) AS n FROM triggers").fetchone()["n"]
+    envelopes = conn.execute("SELECT COUNT(*) AS n FROM trigger_signal_envelopes").fetchone()["n"]
+    snapshots = conn.execute("SELECT COUNT(*) AS n FROM risk_policy_snapshots").fetchone()["n"]
+    return triggers, envelopes, snapshots
+
+
+# --------------------------------------------------------------------------
+# 1-2: happy path / exact replay
+# --------------------------------------------------------------------------
+
+
+def test_happy_path_creates_all_three_rows(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    record = store.record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+
+    trigger_row = conn.execute(
+        "SELECT * FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()
+    envelope_row = conn.execute(
+        "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()
+    snapshot_row = conn.execute(
+        "SELECT * FROM risk_policy_snapshots WHERE policy_hash = ?", (record.policy_hash,)
+    ).fetchone()
+
+    assert trigger_row is not None
+    assert envelope_row is not None
+    assert snapshot_row is not None
+    assert record.trigger_id == trigger_row["trigger_id"] == f"trg-id-{record.trigger_key}"
+    assert trigger_row["trigger_type"] == "strategy_signal"
+    assert trigger_row["source_signal_key"] is None
+    assert trigger_row["control_epoch_id"] is None
+    assert trigger_row["liquidation_batch_id"] is None
+    assert envelope_row["strategy_id"] == STRATEGY_ID
+    assert envelope_row["symbol"] == SYMBOL
+    assert envelope_row["action"] == "enter_long"
+    assert envelope_row["timeframe"] == "15minute:session_open"
+    assert record.timeframe == "15minute:session_open"
+    assert envelope_row["policy_hash"] == record.policy_hash == snapshot_row["policy_hash"]
+    assert snapshot_row["evaluator_version"] == 1
+    conn.close()
+
+
+def test_exact_replay_is_a_zero_write_noop(tmp_path):
+    conn, store, signal, bar, policy_snapshot, expiry, first = _seeded(tmp_path)
+    before = _row_counts(conn)
+
+    second = store.record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+
+    assert second == first
+    assert _row_counts(conn) == before
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 3-6: input validation
+# --------------------------------------------------------------------------
+
+
+def test_symbol_mismatch_rejected(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(SignalBarSymbolMismatchError):
+        store.record_strategy_signal(
+            signal=_signal(symbol="QQQ"),
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+def test_timeframe_mismatch_rejected(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    other_timeframe = Timeframe(
+        amount=30, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN
+    )
+    with pytest.raises(SignalBarTimeframeMismatchError):
+        store.record_strategy_signal(
+            signal=_signal(timeframe=other_timeframe),
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+def test_decision_time_mismatch_rejected(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(SignalBarDecisionTimeMismatchError):
+        store.record_strategy_signal(
+            signal=_signal(decision_time=BAR_END + timedelta(minutes=1)),
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+def test_partial_bar_rejected(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(PartialSourceBarRejectedError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(is_partial=True),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 7-9: non-finite / expiry validation
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["open", "high", "low", "close", "volume"])
+@pytest.mark.parametrize("kind", ["nan", "inf"])
+def test_nonfinite_bar_value_rejected(tmp_path, field, kind):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    value = float("nan") if kind == "nan" else float("inf")
+    with pytest.raises(NonFiniteBarValueError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_nonfinite_bar(field, value),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+@pytest.mark.parametrize("kind", ["nan", "inf"])
+def test_nonfinite_policy_value_rejected(tmp_path, kind):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    value = float("nan") if kind == "nan" else float("inf")
+    bad_policy = RiskPolicySnapshotInput(
+        evaluator_version=1, policy=_real_risk_config(risk_per_trade_pct=value)
+    )
+    with pytest.raises(NonFinitePolicyValueError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(),
+            policy_snapshot=bad_policy,
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+@pytest.mark.parametrize("delta", [timedelta(0), -timedelta(minutes=1)])
+def test_economic_expiry_not_after_decision_time_rejected(tmp_path, delta):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(EconomicExpiryNotAfterDecisionTimeError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=BAR_END + delta,
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+def test_economic_expiry_naive_rejected(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(EconomicExpiryNotAfterDecisionTimeError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=datetime(2026, 7, 20, 15, 30, 0),  # naive
+        )
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 10-11: existence-matrix invariant states
+# --------------------------------------------------------------------------
+
+
+def test_t1_first_ordering_is_prohibited(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    signal = _signal()
+    trigger_key = build_trigger_key_for_signal(
+        signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
+    )
+    AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+        trigger_key=trigger_key, trigger_type="strategy_signal", decision_state="ADMITTED"
+    )
+
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(SignalIntakePersistenceInvariantError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) AS n FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (trigger_key,),
+        ).fetchone()["n"]
+        == 0
+    )
+    conn.close()
+
+
+def test_envelope_only_state_rejected(tmp_path):
+    """Schema-unreachable under normal FK enforcement
+    (trigger_signal_envelopes.trigger_key REFERENCES triggers(trigger_key))
+    — reached here only via an explicit, labeled FK bypass, exactly as
+    Slice 3's own equivalent fixtures do."""
+    db_path = _migrated_db(tmp_path)
+    signal = _signal()
+    trigger_key = build_trigger_key_for_signal(
+        signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
+    )
+    conn = open_connection(db_path)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots (policy_hash, schema_version, canonical_policy_json, "
+        "evaluator_version, first_recorded_at) VALUES ('pol-orphan', 1, '{}', 1, ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, symbol, "
+        "action, decision_time, timeframe, source_bar_identity, payload_json, payload_hash, "
+        "policy_hash, economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, ?, ?, ?, 'bar-x', '{}', 'hash-x', 'pol-orphan', ?, ?)",
+        (
+            trigger_key,
+            signal.strategy_id,
+            signal.symbol,
+            signal.action.value,
+            signal.decision_time.isoformat(),
+            "15minute:session_open",
+            _economic_expiry().isoformat(),
+            now,
+        ),
+    )
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = ON")
+
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(SignalIntakePersistenceInvariantError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 12-14: trigger replay checks
+# --------------------------------------------------------------------------
+
+
+def test_trigger_replay_wrong_trigger_type_conflict(tmp_path):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    # A wrong-but-schema-valid trigger_type is production-reachable: T1
+    # accepts trigger_type from its caller and does not cross-validate it
+    # against trigger_key.
+    conn.execute(
+        "UPDATE triggers SET trigger_type = 'protective_stop_breach' WHERE trigger_key = ?",
+        (record.trigger_key,),
+    )
+    conn.commit()
+    with pytest.raises(TriggerConflictError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "column", ["source_signal_key", "control_epoch_id", "liquidation_batch_id"]
+)
+def test_trigger_replay_nonnull_linkage_column_conflict(tmp_path, column):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    value = "some-value"
+    if column == "control_epoch_id":
+        conn.execute(
+            "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at) "
+            "VALUES ('ce-1', 'kill_switch', ?)",
+            (datetime.now(UTC).isoformat(),),
+        )
+        value = "ce-1"
+    elif column == "liquidation_batch_id":
+        conn.execute(
+            "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at) "
+            "VALUES ('ce-2', 'kill_switch', ?)",
+            (datetime.now(UTC).isoformat(),),
+        )
+        conn.execute(
+            "INSERT INTO liquidation_batches (liquidation_batch_id, control_epoch_id, created_at, "
+            "state) VALUES ('lb-1', 'ce-2', ?, 'OPEN')",
+            (datetime.now(UTC).isoformat(),),
+        )
+        value = "lb-1"
+    conn.execute(
+        f"UPDATE triggers SET {column} = ? " "WHERE trigger_key = ?",
+        (value, record.trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(TriggerConflictError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+def test_trigger_created_at_not_compared_only_parsed(tmp_path):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    different_but_valid = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    conn.execute(
+        "UPDATE triggers SET created_at = ? WHERE trigger_key = ?",
+        (different_but_valid, record.trigger_key),
+    )
+    conn.commit()
+    replayed = store.record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+    assert replayed.created_at.isoformat() == different_but_valid
+    conn.close()
+
+
+@pytest.mark.parametrize("bad_value", ["not-a-timestamp", datetime(2026, 1, 1).isoformat()])
+def test_trigger_created_at_invalid_rejected(tmp_path, bad_value):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE triggers SET created_at = ? WHERE trigger_key = ?", (bad_value, record.trigger_key)
+    )
+    conn.commit()
+    with pytest.raises(SignalIntakePersistenceInvariantError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 15-16: envelope replay checks
+# --------------------------------------------------------------------------
+
+
+def _dummy_snapshot(conn: sqlite3.Connection, policy_hash: str) -> None:
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots (policy_hash, schema_version, canonical_policy_json, "
+        "evaluator_version, first_recorded_at) VALUES (?, 1, '{}', 1, ?)",
+        (policy_hash, datetime.now(UTC).isoformat()),
+    )
+
+
+_ENVELOPE_COLUMN_CORRUPTIONS = {
+    "schema_version": 2,
+    "strategy_id": "different_strategy",
+    "symbol": "QQQ",
+    "action": "exit_long",
+    "decision_time": (BAR_END + timedelta(minutes=1)).isoformat(),
+    "timeframe": "30minute:session_open",
+    "source_bar_identity": "bar-different",
+    "payload_json": '{"different":true}',
+    "payload_hash": "different-hash",
+    "policy_hash": "different-policy-hash",
+    "economic_expiry_at": (BAR_END + timedelta(hours=2)).isoformat(),
+}
+
+
+@pytest.mark.parametrize("column", sorted(_ENVELOPE_COLUMN_CORRUPTIONS))
+def test_envelope_replay_column_mismatch_conflict(tmp_path, column):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    new_value = _ENVELOPE_COLUMN_CORRUPTIONS[column]
+    if column == "policy_hash":
+        _dummy_snapshot(conn, new_value)
+    conn.execute(
+        f"UPDATE trigger_signal_envelopes SET {column} = ? " "WHERE trigger_key = ?",
+        (new_value, record.trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(EnvelopeConflictError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+@pytest.mark.parametrize("bad_value", ["not-a-timestamp", datetime(2026, 1, 1).isoformat()])
+def test_envelope_recorded_at_invalid_rejected(tmp_path, bad_value):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET recorded_at = ? WHERE trigger_key = ?",
+        (bad_value, record.trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(SignalIntakePersistenceInvariantError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 17-21: policy-snapshot content-addressing and re-verification
+# --------------------------------------------------------------------------
+
+
+def test_same_trigger_changed_policy_conflict_zero_new_snapshot(tmp_path):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    before = _row_counts(conn)
+    changed_policy = _policy_snapshot(evaluator_version=2)
+    with pytest.raises(EnvelopeConflictError):
+        store.record_strategy_signal(
+            signal=signal, source_bar=bar, policy_snapshot=changed_policy, economic_expiry_at=expiry
+        )
+    assert _row_counts(conn) == before
+    conn.close()
+
+
+def test_different_trigger_changed_policy_creates_independent_snapshot(tmp_path):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    other_record = store.record_strategy_signal(
+        signal=_signal(strategy_id="qqq_mean_reversion", symbol="QQQ"),
+        source_bar=_bar(symbol="QQQ"),
+        policy_snapshot=_policy_snapshot(evaluator_version=2),
+        economic_expiry_at=expiry,
+    )
+    assert other_record.policy_hash != record.policy_hash
+    policy_hashes = {
+        row["policy_hash"] for row in conn.execute("SELECT policy_hash FROM risk_policy_snapshots")
+    }
+    assert policy_hashes == {record.policy_hash, other_record.policy_hash}
+    conn.close()
+
+
+def test_corrupted_snapshot_row_detected_on_exact_replay(tmp_path):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET canonical_policy_json = '{\"tampered\":true}' "
+        "WHERE policy_hash = ?",
+        (record.policy_hash,),
+    )
+    conn.commit()
+    with pytest.raises(PolicySnapshotConflictError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+def test_missing_policy_snapshot_row_rejected(tmp_path):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("DELETE FROM risk_policy_snapshots WHERE policy_hash = ?", (record.policy_hash,))
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = ON")
+    with pytest.raises(SignalIntakePersistenceInvariantError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+@pytest.mark.parametrize("bad_value", ["not-a-timestamp", datetime(2026, 1, 1).isoformat()])
+def test_snapshot_first_recorded_at_invalid_rejected(tmp_path, bad_value):
+    conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET first_recorded_at = ? WHERE policy_hash = ?",
+        (bad_value, record.policy_hash),
+    )
+    conn.commit()
+    with pytest.raises(SignalIntakePersistenceInvariantError):
+        store.record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=policy_snapshot,
+            economic_expiry_at=expiry,
+        )
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 22-27: transaction/connection mechanics
+# --------------------------------------------------------------------------
+
+
+def test_real_rollback_proof(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "CREATE TRIGGER test_only_abort_envelope_insert BEFORE INSERT ON trigger_signal_envelopes "
+        "BEGIN SELECT RAISE(ABORT, 'test-only forced failure'); END"
+    )
+    conn.commit()
+    store = Phase7BSignalIntakeStore(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+def test_foreign_keys_pragma_restored_after_success_and_failure(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    store = Phase7BSignalIntakeStore(conn)
+
+    store.record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+
+    conn.execute("PRAGMA foreign_keys = OFF")
+    with pytest.raises(EnvelopeConflictError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(),
+            policy_snapshot=_policy_snapshot(evaluator_version=99),
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+    conn.close()
+
+
+def test_replay_survives_reconnect(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    signal, bar, policy_snapshot, expiry = _signal(), _bar(), _policy_snapshot(), _economic_expiry()
+
+    conn_a = open_connection(db_path)
+    first = Phase7BSignalIntakeStore(conn_a).record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+    conn_a.close()
+
+    conn_b = open_connection(db_path)
+    second = Phase7BSignalIntakeStore(conn_b).record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+    assert second == first
+    conn_b.close()
+
+
+def test_two_connection_sequential_replay_no_duplicate_rows(tmp_path):
+    """Sequential only: connection A fully commits and closes before
+    connection B opens — no genuine concurrent-writer contention is
+    exercised here (PROJECT.md's own deferral of multiprocess concurrency;
+    busy_timeout=5000 makes that impractical and not representative of
+    this slice's API)."""
+    db_path = _migrated_db(tmp_path)
+    signal, bar, policy_snapshot, expiry = _signal(), _bar(), _policy_snapshot(), _economic_expiry()
+
+    conn_a = open_connection(db_path)
+    Phase7BSignalIntakeStore(conn_a).record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+    conn_a.close()
+
+    conn_b = open_connection(db_path)
+    Phase7BSignalIntakeStore(conn_b).record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+    assert _row_counts(conn_b) == (1, 1, 1)
+    conn_b.close()
+
+
+# --------------------------------------------------------------------------
+# 25: python -O
+# --------------------------------------------------------------------------
+
+
+def test_domain_exceptions_survive_python_dash_o(tmp_path):
+    script = textwrap.dedent("""
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, {src!r})
+        from tradebot.execution.admission.phase7b_signal_intake_models import (
+            SignalBarSymbolMismatchError,
+            SignalIntakeError,
+        )
+        assert issubclass(SignalBarSymbolMismatchError, SignalIntakeError)
+
+        from datetime import UTC, datetime, timedelta
+        from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config
+        from tradebot.core.models import Bar, Signal, SignalAction
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.phase7b_signal_intake_models import (
+            RiskPolicySnapshotInput,
+        )
+        from tradebot.execution.admission.phase7b_signal_intake_store import (
+            Phase7BSignalIntakeStore,
+        )
+        from tradebot.execution.admission.schema import init_schema
+
+        db_path = Path({db_path!r})
+        conn = open_connection(db_path)
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+
+        timeframe = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
+        end = datetime(2026, 7, 20, 14, 30, 0, tzinfo=UTC)
+        start = end - timedelta(minutes=15)
+        bar = Bar(symbol="SPY", timeframe=timeframe, start=start, end=end, open=1.0, high=1.0,
+                   low=1.0, close=1.0, volume=1.0, is_partial=False)
+        signal = Signal(strategy_id="s", symbol="QQQ", timeframe=timeframe,
+                         action=SignalAction.ENTER_LONG, decision_time=end)
+        policy_snapshot = RiskPolicySnapshotInput(
+            evaluator_version=1, policy=load_risk_config(DEFAULT_CONFIG_DIR)
+        )
+        store = Phase7BSignalIntakeStore(conn)
+        try:
+            store.record_strategy_signal(
+                signal=signal, source_bar=bar, policy_snapshot=policy_snapshot,
+                economic_expiry_at=end + timedelta(hours=1),
+            )
+        except SignalBarSymbolMismatchError:
+            pass
+        else:
+            raise SystemExit("expected SignalBarSymbolMismatchError")
+        conn.close()
+        print("OK")
+        """).format(
+        src=str(Path(__file__).resolve().parents[1] / "src"),
+        db_path=str(tmp_path / "opt_journal.sqlite3"),
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+# --------------------------------------------------------------------------
+# 26: hold interaction
+# --------------------------------------------------------------------------
+
+
+def test_active_hold_does_not_block_signal_intake_but_blocks_claim(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    signal = _signal()
+    store = Phase7BSignalIntakeStore(conn)
+    record = store.record_strategy_signal(
+        signal=signal,
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    trigger_key = record.trigger_key
+
+    # MIGRATION_ANOMALY (rather than PROVENANCE_CONFLICT) needs no
+    # pre-existing risk_evaluation_attempts/risk_decision_evaluation_log
+    # rows to satisfy its own CHECK — trg_attempt_insert_blocked_by_hold
+    # blocks on any ACTIVE hold for the trigger_key regardless of hold_type,
+    # and only gates INSERT on risk_evaluation_attempts, never
+    # record_strategy_signal's own tables. The hold's own trigger_key FK
+    # requires the trigger to already exist, hence created above first.
+    conn.execute(
+        "INSERT INTO trigger_integrity_holds (hold_id, hold_type, trigger_key, reason, "
+        "detail_json, created_at, state) VALUES ('hold-1', 'MIGRATION_ANOMALY', ?, "
+        "'trigger_relationship_unresolvable', '{}', ?, 'ACTIVE')",
+        (trigger_key, now_epoch_us()),
+    )
+    conn.commit()
+
+    replayed = store.record_strategy_signal(
+        signal=signal,
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    assert replayed == record
+
+    with pytest.raises(AttemptBlockedByHoldError):
+        Phase7BAttemptStore(conn).claim_attempt(
+            trigger_key=trigger_key, ownership_token="owner-1", lease_duration_us=60_000_000
+        )
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# 28-29: integration, zero fixture-seeding of the tables this slice owns
+# --------------------------------------------------------------------------
+
+
+def test_integration_claim_attempt_with_real_trigger(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    attempt = Phase7BAttemptStore(conn).claim_attempt(
+        trigger_key=record.trigger_key, ownership_token="owner-1", lease_duration_us=60_000_000
+    )
+    assert attempt.trigger_key == record.trigger_key
+    conn.close()
+
+
+def test_integration_full_admission_pipeline_with_real_envelope(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    trigger_count_before = conn.execute(
+        "SELECT COUNT(*) AS n FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()["n"]
+    assert trigger_count_before == 1
+    conn.close()
+
+    entry_reservation_id = "er-signal-1"
+    AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+        trigger_key=record.trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": STRATEGY_ID,
+            "symbol": SYMBOL,
+            "quantity_scale": 0,
+            "price_scale": 2,
+            "money_scale": 2,
+            "original_quantity": 10,
+            "max_limit_price": 45000,
+            "original_notional": 450000,
+            "original_risk_amount": 4500,
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        },
+    )
+
+    conn2 = open_connection(db_path)
+    trigger_count_after = conn2.execute(
+        "SELECT COUNT(*) AS n FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()["n"]
+    # T1's own INSERT OR IGNORE became a verified no-op: the trigger already
+    # existed from record_strategy_signal.
+    assert trigger_count_after == 1
+
+    admitted = Phase7BEntryReservationStore(conn2).admit_entry_reservation(entry_reservation_id)
+    assert admitted.state == "CLAIMED"
+    assert admitted.identity_source_id == record.trigger_key
+    conn2.close()
+
+
+# --------------------------------------------------------------------------
+# 30 + file-boundary constraints
+# --------------------------------------------------------------------------
+
+
+def test_signal_intake_modules_do_not_import_brokers():
+    src_root = Path(__file__).resolve().parents[1] / "src" / "tradebot" / "execution" / "admission"
+    for filename in ("phase7b_signal_intake_models.py", "phase7b_signal_intake_store.py"):
+        text = (src_root / filename).read_text(encoding="utf-8")
+        assert "tradebot.brokers" not in text
+        assert "import alpaca" not in text
+        assert "from alpaca" not in text
+
+
+def test_signal_intake_store_has_no_hidden_configuration_io():
+    src_root = Path(__file__).resolve().parents[1] / "src" / "tradebot" / "execution" / "admission"
+    text = (src_root / "phase7b_signal_intake_store.py").read_text(encoding="utf-8")
+    assert "load_risk_config" not in text
+    assert "load_settings" not in text
+
+
+# Item 31 (plan §8): scaled quantity/price/money — not applicable. Signal
+# carries no such field (core/models.py); this is a documented non-test,
+# not a gap.

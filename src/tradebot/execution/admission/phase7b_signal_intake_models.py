@@ -1,0 +1,139 @@
+"""Typed inputs/outputs and domain exceptions for
+tradebot.execution.admission.phase7b_signal_intake_store.
+
+Phase 7B Slice 4 — Strategy Signal Intake and Evidence Capture (PROJECT.md
+§16). Plain typed containers only, mirroring phase7b_entry_reservation_models.
+py's convention: no custom cross-field validators here beyond what pydantic
+gives for free — Phase 7B's architecture is explicit that invariants "are
+enforced by the database itself, not by application code discipline"
+(PHASE_7B_ARCHITECTURE.md).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from tradebot.core.config import RiskConfig
+
+
+class RiskPolicySnapshotInput(BaseModel):
+    """The caller-supplied risk policy content to be content-addressed and
+    persisted (or re-verified on replay) alongside a signal's evidence.
+    RiskConfig is reused directly, not duplicated into a new DTO — the
+    snapshot is authoritative only over RiskConfig's modeled fields.
+    evaluator_version is an explicit runtime deferral (no RiskContextService
+    exists yet to give it real authority): accepted, structurally validated,
+    persisted, and compared faithfully, but not asserted correct."""
+
+    model_config = ConfigDict(frozen=True)
+
+    evaluator_version: int = Field(gt=0)
+    policy: RiskConfig
+
+
+class SignalIntakeRecord(BaseModel):
+    """Typed mirror of the evidence `record_strategy_signal` durably wrote
+    (or, on replay, already durably held) across `triggers`,
+    `trigger_signal_envelopes`, and `risk_policy_snapshots`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    trigger_key: str
+    trigger_id: str
+    strategy_id: str
+    symbol: str
+    action: str
+    decision_time: datetime
+    timeframe: str
+    source_bar_identity: str
+    payload_hash: str
+    policy_hash: str
+    economic_expiry_at: datetime
+    recorded_at: datetime
+    created_at: datetime
+
+
+class SignalIntakeError(Exception):
+    """Base class for every domain exception this module raises. Never
+    raised directly."""
+
+
+class SignalBarSymbolMismatchError(SignalIntakeError):
+    """Raised when signal.symbol and source_bar.symbol disagree."""
+
+
+class SignalBarTimeframeMismatchError(SignalIntakeError):
+    """Raised when signal.timeframe and source_bar.timeframe disagree."""
+
+
+class SignalBarDecisionTimeMismatchError(SignalIntakeError):
+    """Raised when signal.decision_time != source_bar.end — decision_time
+    is defined as the triggering bar's close."""
+
+
+class PartialSourceBarRejectedError(SignalIntakeError):
+    """Raised when source_bar.is_partial is True. A partial bar's evidence
+    is not a stable, replay-safe fingerprint of "the bar that closed"."""
+
+
+class NonFiniteBarValueError(SignalIntakeError):
+    """Raised when any of source_bar's open/high/low/close/volume is NaN or
+    +/-infinity — the real Bar model's own validators do not reject these
+    (empirically confirmed), so this store must, before touching the
+    database."""
+
+
+class EconomicExpiryNotAfterDecisionTimeError(SignalIntakeError):
+    """Raised when economic_expiry_at is not strictly after decision_time,
+    or is not a timezone-aware UTC timestamp."""
+
+
+class NonFinitePolicyValueError(SignalIntakeError):
+    """Raised when any float field of the supplied RiskConfig is NaN or
+    +/-infinity, discovered by an explicit math.isfinite() sweep before
+    serialization (allow_nan=False on json.dumps is a generic backstop,
+    not the primary defense)."""
+
+
+class PolicySnapshotConflictError(SignalIntakeError):
+    """Raised when a risk_policy_snapshots row addressed by policy_hash
+    disagrees, on replay, with the freshly re-derived content it should
+    contain — either because the caller supplied different policy content
+    under an existing trigger_key (via the envelope's own policy_hash
+    column disagreeing), or because the persisted snapshot row itself has
+    been corrupted since it was written (via direct re-verification against
+    the row read back at replay time). Never rewritten either way."""
+
+
+class TriggerConflictError(SignalIntakeError):
+    """Raised on replay when the existing `triggers` row disagrees with
+    what this trigger_key's strategy_signal shape requires: trigger_id,
+    trigger_type, or any of source_signal_key/control_epoch_id/
+    liquidation_batch_id being non-NULL."""
+
+
+class EnvelopeConflictError(SignalIntakeError):
+    """Raised on replay when the existing `trigger_signal_envelopes` row
+    disagrees with this call's freshly-derived values on any compared
+    column (including schema_version, payload_hash, and policy_hash) —
+    covers both a changed Signal/Bar/policy for the same trigger_key and a
+    changed Signal.reason, which is replay-authoritative audit evidence
+    even though it is never branched on."""
+
+
+class SignalIntakePersistenceInvariantError(SignalIntakeError):
+    """Raised when persisted evidence this store depends on is not in a
+    state application logic can safely reconcile: a trigger-only or
+    envelope-only existence-matrix state (PHASE_7B_ARCHITECTURE.md:117
+    requires atomic co-creation, and neither state is adoptable/
+    backfillable after the fact); a persisted timestamp (triggers.
+    created_at, trigger_signal_envelopes.recorded_at, or
+    risk_policy_snapshots.first_recorded_at) that fails to parse as
+    timezone-aware UTC; a risk_policy_snapshots row referenced by
+    policy_hash that is missing entirely; or a row this store just wrote
+    inside the current transaction that cannot be read back by its own
+    primary key. Under correct semantics none of these should happen; this
+    exists so any of them surfaces as a typed exception rather than a raw
+    sqlite3 error or an unguarded assumption."""
