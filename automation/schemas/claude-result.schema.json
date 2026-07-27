@@ -72,7 +72,7 @@
     "requested_next_state": {
       "enum": [
         "VERIFYING",
-        "HUMAN_REQUIRED",
+        "NEEDS_HUMAN",
         "BLOCKED"
       ],
       "title": "Requested Next State",

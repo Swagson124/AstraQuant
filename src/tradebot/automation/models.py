@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID
@@ -22,6 +23,7 @@ class RunPhase(StrEnum):
     """Lifecycle state of one slice run, from preflight through a terminal state."""
 
     PREFLIGHT = "PREFLIGHT"
+    PLANNING = "PLANNING"
     IMPLEMENTING = "IMPLEMENTING"
     VERIFYING = "VERIFYING"
     REVIEWING = "REVIEWING"
@@ -29,8 +31,8 @@ class RunPhase(StrEnum):
     COMMITTING = "COMMITTING"
     AWAITING_COWORK = "AWAITING_COWORK"
     APPROVED = "APPROVED"
-    HUMAN_REQUIRED = "HUMAN_REQUIRED"
-    BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
+    NEEDS_HUMAN = "NEEDS_HUMAN"
+    WAITING_FOR_QUOTA = "WAITING_FOR_QUOTA"
     BLOCKED = "BLOCKED"
 
 
@@ -111,14 +113,98 @@ class AdoptedChange(StrictModel):
 
 
 class ModelRouting(StrictModel):
-    """Which model and effort tier each participant in the loop must use."""
+    """Which model and effort tier each participant in the loop must use.
+
+    Effort tiers are provider-specific: Codex is planning/review work and only
+    runs at its two highest tiers, Claude is the bounded implementer and never
+    runs above ``high``, and Cowork is the independent auditor and always runs
+    at its ceiling.
+    """
 
     codex_coordinator: str = Field(min_length=1)
-    codex_effort: Literal["low", "medium", "high", "xhigh", "max"]
+    codex_effort: Literal["xhigh", "ultra"]
     claude_implementer: str = Field(min_length=1)
-    claude_effort: Literal["low", "medium", "high", "xhigh", "max"]
+    claude_effort: Literal["medium", "high"]
     cowork_auditor: str = Field(min_length=1)
-    cowork_effort: Literal["low", "medium", "high", "xhigh", "max"]
+    cowork_effort: Literal["max"]
+
+
+class ContextSource(StrictModel):
+    """One named excerpt source a compact context packet is built from."""
+
+    path: str
+    headings: tuple[str, ...]
+    max_bytes: int = Field(gt=0)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        return _validate_relative_path(value)
+
+
+class ModelBudget(StrictModel):
+    """The turn, cost, and context ceilings one bounded model call must respect."""
+
+    max_turns: int = Field(gt=0)
+    max_budget_usd: Decimal = Field(gt=Decimal("0"))
+    max_context_bytes: int = Field(gt=0)
+
+
+class UsageRecord(StrictModel):
+    """One participant's reported/measured usage for a single bounded call."""
+
+    participant: Literal["claude", "codex", "cowork"]
+    model: str = Field(min_length=1)
+    effort: str = Field(min_length=1)
+    turns: int = Field(ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    cache_read_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_tokens: int | None = Field(default=None, ge=0)
+    cost_usd: Decimal | None = Field(default=None, ge=Decimal("0"))
+    started_at: datetime
+    completed_at: datetime
+    packet_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    result_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("started_at", "completed_at")
+    @classmethod
+    def _validate_utc(cls, value: datetime) -> datetime:
+        return _require_utc(value)
+
+    @model_validator(mode="after")
+    def _validate_interval(self) -> UsageRecord:
+        if self.completed_at < self.started_at:
+            raise ValueError("completed_at must not precede started_at")
+        return self
+
+
+class ProjectRecord(StrictModel):
+    """The persisted, project-wide position of the autonomous loop across slices."""
+
+    schema_version: Literal[1]
+    current_phase: int = Field(ge=0)
+    current_slice_id: str | None = Field(default=None, min_length=1)
+    latest_audited_commit: str = Field(pattern=r"^[0-9a-f]{7,40}$")
+    required_gate: Literal["NONE", "GATE_A", "GATE_B"]
+
+
+class HumanRequest(StrictModel):
+    """One complete, phone-friendly request for genuinely human-only input."""
+
+    blocker: str = Field(min_length=1)
+    recommendation: str = Field(min_length=1)
+    alternative: str = Field(min_length=1)
+    recommendation_risk: str = Field(min_length=1)
+    alternative_risk: str = Field(min_length=1)
+    target: str = Field(min_length=1)
+    accepted_responses: tuple[str, ...] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def _validate_responses(self) -> HumanRequest:
+        if len(set(self.accepted_responses)) != len(self.accepted_responses):
+            raise ValueError("accepted_responses must be distinct")
+        return self
 
 
 class SliceManifest(StrictModel):
@@ -138,11 +224,14 @@ class SliceManifest(StrictModel):
     adopted_changes: tuple[AdoptedChange, ...] = ()
     preserved_changes: tuple[AdoptedChange, ...] = ()
     reviewer_criteria: tuple[str, ...] = Field(min_length=1)
-    max_claude_passes: int = Field(default=6, ge=1, le=12)
-    repeated_finding_limit: int = Field(default=3, ge=1, le=6)
     cowork_required: bool
     human_only_actions: tuple[str, ...] = Field(min_length=1)
     model_routing: ModelRouting
+    context_sources: tuple[ContextSource, ...] = Field(min_length=1)
+    implementation_budget: ModelBudget
+    remediation_budget: ModelBudget
+    max_remediation_passes: int = Field(default=2, ge=1, le=10)
+    same_finding_limit: int = Field(default=2, ge=1, le=6)
 
     @field_validator("requirement_sources", "allowed_paths", "forbidden_paths", "artifact_paths")
     @classmethod
@@ -178,8 +267,6 @@ class SliceManifest(StrictModel):
             raise ValueError("preserved_changes and artifact_paths must not overlap")
         if preserved & adopted:
             raise ValueError("preserved_changes and adopted_changes must not overlap")
-        if self.repeated_finding_limit > self.max_claude_passes:
-            raise ValueError("repeated_finding_limit must not exceed max_claude_passes")
         expected_audit = f"reports/agent-loop/{self.slice_id}/cowork-audit.json"
         expected_final = f"reports/agent-loop/{self.slice_id}/final-result.json"
         if len(self.artifact_paths) != 2 or set(self.artifact_paths) != {
@@ -249,7 +336,7 @@ class ClaudeResult(StrictModel):
     unresolved_issues: tuple[str, ...]
     requested_next_state: Literal[
         RunPhase.VERIFYING,
-        RunPhase.HUMAN_REQUIRED,
+        RunPhase.NEEDS_HUMAN,
         RunPhase.BLOCKED,
     ]
 
@@ -314,6 +401,16 @@ class RunRecord(StrictModel):
     created_at: datetime
     updated_at: datetime
     events: tuple[TransitionEvent, ...]
+    resume_state: RunPhase | None = None
+    next_attempt_at: datetime | None = None
+    usage_records: tuple[UsageRecord, ...] = ()
+
+    @field_validator("next_attempt_at")
+    @classmethod
+    def _validate_next_attempt_at_utc(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _require_utc(value)
 
     @field_validator("created_at", "updated_at")
     @classmethod
@@ -387,8 +484,7 @@ class FinalResult(StrictModel):
     manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     terminal_state: Literal[
         RunPhase.APPROVED,
-        RunPhase.HUMAN_REQUIRED,
-        RunPhase.BUDGET_EXHAUSTED,
+        RunPhase.NEEDS_HUMAN,
         RunPhase.BLOCKED,
     ]
     candidate_commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{7,40}$")

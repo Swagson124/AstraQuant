@@ -4,6 +4,7 @@
       "description": "Lifecycle state of one slice run, from preflight through a terminal state.",
       "enum": [
         "PREFLIGHT",
+        "PLANNING",
         "IMPLEMENTING",
         "VERIFYING",
         "REVIEWING",
@@ -11,8 +12,8 @@
         "COMMITTING",
         "AWAITING_COWORK",
         "APPROVED",
-        "HUMAN_REQUIRED",
-        "BUDGET_EXHAUSTED",
+        "NEEDS_HUMAN",
+        "WAITING_FOR_QUOTA",
         "BLOCKED"
       ],
       "title": "RunPhase",
@@ -85,6 +86,137 @@
       ],
       "title": "TransitionEvent",
       "type": "object"
+    },
+    "UsageRecord": {
+      "additionalProperties": false,
+      "description": "One participant's reported/measured usage for a single bounded call.",
+      "properties": {
+        "cache_creation_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Creation Tokens"
+        },
+        "cache_read_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Read Tokens"
+        },
+        "completed_at": {
+          "format": "date-time",
+          "title": "Completed At",
+          "type": "string"
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Usd"
+        },
+        "effort": {
+          "minLength": 1,
+          "title": "Effort",
+          "type": "string"
+        },
+        "input_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Tokens"
+        },
+        "model": {
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Tokens"
+        },
+        "packet_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Packet Sha256",
+          "type": "string"
+        },
+        "participant": {
+          "enum": [
+            "claude",
+            "codex",
+            "cowork"
+          ],
+          "title": "Participant",
+          "type": "string"
+        },
+        "result_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Result Sha256",
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "title": "Started At",
+          "type": "string"
+        },
+        "turns": {
+          "minimum": 0,
+          "title": "Turns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "participant",
+        "model",
+        "effort",
+        "turns",
+        "started_at",
+        "completed_at",
+        "packet_sha256",
+        "result_sha256"
+      ],
+      "title": "UsageRecord",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -137,6 +269,30 @@
       "title": "Manifest Sha256",
       "type": "string"
     },
+    "next_attempt_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Attempt At"
+    },
+    "resume_state": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunPhase"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "run_id": {
       "format": "uuid",
       "title": "Run Id",
@@ -155,6 +311,14 @@
       "format": "date-time",
       "title": "Updated At",
       "type": "string"
+    },
+    "usage_records": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/UsageRecord"
+      },
+      "title": "Usage Records",
+      "type": "array"
     }
   },
   "required": [

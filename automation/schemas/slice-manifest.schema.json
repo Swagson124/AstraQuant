@@ -22,6 +22,35 @@
       "title": "AdoptedChange",
       "type": "object"
     },
+    "ContextSource": {
+      "additionalProperties": false,
+      "description": "One named excerpt source a compact context packet is built from.",
+      "properties": {
+        "headings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Headings",
+          "type": "array"
+        },
+        "max_bytes": {
+          "exclusiveMinimum": 0,
+          "title": "Max Bytes",
+          "type": "integer"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "headings",
+        "max_bytes"
+      ],
+      "title": "ContextSource",
+      "type": "object"
+    },
     "GateSpec": {
       "additionalProperties": false,
       "description": "One command a run must pass, e.g. a focused pytest invocation.",
@@ -60,17 +89,50 @@
       "title": "GateSpec",
       "type": "object"
     },
+    "ModelBudget": {
+      "additionalProperties": false,
+      "description": "The turn, cost, and context ceilings one bounded model call must respect.",
+      "properties": {
+        "max_budget_usd": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+              "type": "string"
+            }
+          ],
+          "title": "Max Budget Usd"
+        },
+        "max_context_bytes": {
+          "exclusiveMinimum": 0,
+          "title": "Max Context Bytes",
+          "type": "integer"
+        },
+        "max_turns": {
+          "exclusiveMinimum": 0,
+          "title": "Max Turns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_turns",
+        "max_budget_usd",
+        "max_context_bytes"
+      ],
+      "title": "ModelBudget",
+      "type": "object"
+    },
     "ModelRouting": {
       "additionalProperties": false,
-      "description": "Which model and effort tier each participant in the loop must use.",
+      "description": "Which model and effort tier each participant in the loop must use.\n\nEffort tiers are provider-specific: Codex is planning/review work and only\nruns at its two highest tiers, Claude is the bounded implementer and never\nruns above ``high``, and Cowork is the independent auditor and always runs\nat its ceiling.",
       "properties": {
         "claude_effort": {
           "enum": [
-            "low",
             "medium",
-            "high",
-            "xhigh",
-            "max"
+            "high"
           ],
           "title": "Claude Effort",
           "type": "string"
@@ -87,11 +149,8 @@
         },
         "codex_effort": {
           "enum": [
-            "low",
-            "medium",
-            "high",
             "xhigh",
-            "max"
+            "ultra"
           ],
           "title": "Codex Effort",
           "type": "string"
@@ -102,13 +161,7 @@
           "type": "string"
         },
         "cowork_effort": {
-          "enum": [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-          ],
+          "const": "max",
           "title": "Cowork Effort",
           "type": "string"
         }
@@ -170,6 +223,14 @@
       "default": null,
       "title": "Candidate Commit"
     },
+    "context_sources": {
+      "items": {
+        "$ref": "#/$defs/ContextSource"
+      },
+      "minItems": 1,
+      "title": "Context Sources",
+      "type": "array"
+    },
     "cowork_required": {
       "title": "Cowork Required",
       "type": "boolean"
@@ -198,6 +259,9 @@
       "title": "Human Only Actions",
       "type": "array"
     },
+    "implementation_budget": {
+      "$ref": "#/$defs/ModelBudget"
+    },
     "invariants": {
       "items": {
         "type": "string"
@@ -206,11 +270,11 @@
       "title": "Invariants",
       "type": "array"
     },
-    "max_claude_passes": {
-      "default": 6,
-      "maximum": 12,
+    "max_remediation_passes": {
+      "default": 2,
+      "maximum": 10,
       "minimum": 1,
-      "title": "Max Claude Passes",
+      "title": "Max Remediation Passes",
       "type": "integer"
     },
     "model_routing": {
@@ -229,12 +293,8 @@
       "title": "Preserved Changes",
       "type": "array"
     },
-    "repeated_finding_limit": {
-      "default": 3,
-      "maximum": 6,
-      "minimum": 1,
-      "title": "Repeated Finding Limit",
-      "type": "integer"
+    "remediation_budget": {
+      "$ref": "#/$defs/ModelBudget"
     },
     "requirement_sources": {
       "items": {
@@ -251,6 +311,13 @@
       "minItems": 1,
       "title": "Reviewer Criteria",
       "type": "array"
+    },
+    "same_finding_limit": {
+      "default": 2,
+      "maximum": 6,
+      "minimum": 1,
+      "title": "Same Finding Limit",
+      "type": "integer"
     },
     "schema_version": {
       "const": 1,
@@ -278,7 +345,10 @@
     "reviewer_criteria",
     "cowork_required",
     "human_only_actions",
-    "model_routing"
+    "model_routing",
+    "context_sources",
+    "implementation_budget",
+    "remediation_budget"
   ],
   "title": "SliceManifest",
   "type": "object"

@@ -16,17 +16,19 @@ import os
 import re
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
 from pydantic import ValidationError
 
 from tradebot.automation.models import (
+    HumanRequest,
     RunPhase,
     RunRecord,
     SliceManifest,
     TransitionEvent,
+    UsageRecord,
     canonical_json_bytes,
     sha256_hex,
 )
@@ -48,19 +50,38 @@ _FINDING_EDGES = frozenset(
 )
 _CANDIDATE_COMMIT_EDGE = (RunPhase.COMMITTING, RunPhase.AWAITING_COWORK)
 
+#: States a run may pause from while waiting on provider quota, and to which
+#: it may resume. A pause always targets ``WAITING_FOR_QUOTA``; a resume
+#: always targets the exact state the run paused from (``resume_state``).
+_QUOTA_PAUSE_SOURCES = frozenset(
+    {RunPhase.PLANNING, RunPhase.IMPLEMENTING, RunPhase.REMEDIATING, RunPhase.REVIEWING}
+)
+
 #: The only edges a run may advance along. Terminal states (``APPROVED``,
-#: ``HUMAN_REQUIRED``, ``BUDGET_EXHAUSTED``, ``BLOCKED``) have no outgoing
-#: edges and are absent as keys, so any transition attempted from one is
-#: rejected as an unknown edge.
+#: ``NEEDS_HUMAN``, ``BLOCKED``) have no outgoing edges and are absent as
+#: keys, so any transition attempted from one is rejected as an unknown edge.
 ALLOWED_TRANSITIONS: Mapping[RunPhase, frozenset[RunPhase]] = {
     RunPhase.PREFLIGHT: frozenset(
-        {RunPhase.IMPLEMENTING, RunPhase.HUMAN_REQUIRED, RunPhase.BLOCKED}
+        {
+            RunPhase.PLANNING,
+            RunPhase.IMPLEMENTING,
+            RunPhase.NEEDS_HUMAN,
+            RunPhase.BLOCKED,
+        }
+    ),
+    RunPhase.PLANNING: frozenset(
+        {
+            RunPhase.IMPLEMENTING,
+            RunPhase.WAITING_FOR_QUOTA,
+            RunPhase.NEEDS_HUMAN,
+            RunPhase.BLOCKED,
+        }
     ),
     RunPhase.IMPLEMENTING: frozenset(
         {
             RunPhase.VERIFYING,
-            RunPhase.HUMAN_REQUIRED,
-            RunPhase.BUDGET_EXHAUSTED,
+            RunPhase.WAITING_FOR_QUOTA,
+            RunPhase.NEEDS_HUMAN,
             RunPhase.BLOCKED,
         }
     ),
@@ -68,24 +89,37 @@ ALLOWED_TRANSITIONS: Mapping[RunPhase, frozenset[RunPhase]] = {
         {
             RunPhase.REVIEWING,
             RunPhase.REMEDIATING,
-            RunPhase.HUMAN_REQUIRED,
+            RunPhase.NEEDS_HUMAN,
             RunPhase.BLOCKED,
         }
     ),
     RunPhase.REVIEWING: frozenset(
-        {RunPhase.COMMITTING, RunPhase.REMEDIATING, RunPhase.HUMAN_REQUIRED}
+        {
+            RunPhase.COMMITTING,
+            RunPhase.REMEDIATING,
+            RunPhase.WAITING_FOR_QUOTA,
+            RunPhase.NEEDS_HUMAN,
+        }
     ),
     RunPhase.REMEDIATING: frozenset(
         {
             RunPhase.VERIFYING,
-            RunPhase.HUMAN_REQUIRED,
-            RunPhase.BUDGET_EXHAUSTED,
+            RunPhase.WAITING_FOR_QUOTA,
+            RunPhase.NEEDS_HUMAN,
             RunPhase.BLOCKED,
         }
     ),
     RunPhase.COMMITTING: frozenset({RunPhase.AWAITING_COWORK, RunPhase.BLOCKED}),
     RunPhase.AWAITING_COWORK: frozenset(
-        {RunPhase.APPROVED, RunPhase.REMEDIATING, RunPhase.HUMAN_REQUIRED}
+        {RunPhase.APPROVED, RunPhase.REMEDIATING, RunPhase.NEEDS_HUMAN}
+    ),
+    RunPhase.WAITING_FOR_QUOTA: frozenset(
+        {
+            RunPhase.PLANNING,
+            RunPhase.IMPLEMENTING,
+            RunPhase.REMEDIATING,
+            RunPhase.REVIEWING,
+        }
     ),
 }
 
@@ -151,6 +185,8 @@ def _compute_request_sha256(
     claude_pass_increment: int,
     finding_fingerprints: Sequence[str],
     candidate_commit: str | None,
+    retry_at: datetime | None,
+    usage: UsageRecord | None,
 ) -> str:
     """Hash the full requested transition, independent of any ceiling override.
 
@@ -168,6 +204,8 @@ def _compute_request_sha256(
         "claude_pass_increment": claude_pass_increment,
         "finding_fingerprints": sorted(finding_fingerprints),
         "candidate_commit": candidate_commit,
+        "retry_at": retry_at.isoformat() if retry_at is not None else None,
+        "usage_sha256": sha256_hex(canonical_json_bytes(usage)) if usage is not None else None,
     }
     data = json.dumps(
         payload,
@@ -225,6 +263,20 @@ class RunStateStore:
         if current != expected:
             _write_atomic(events_path, expected)
 
+    def _validate_human_request_evidence(self, slice_id: str, evidence_path: str | None) -> None:
+        expected = f".agent-loop/{slice_id}/human-request.json"
+        if evidence_path != expected:
+            raise InvalidRunTransitionError(
+                f"NEEDS_HUMAN requires canonical evidence path {expected!r}"
+            )
+        artifact_path = self._run_dir(slice_id) / "human-request.json"
+        try:
+            HumanRequest.model_validate_json(artifact_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise InvalidRunTransitionError(
+                "NEEDS_HUMAN requires a present, schema-valid human-request artifact"
+            ) from exc
+
     def initialize(self, manifest: SliceManifest, *, now: datetime, run_id: UUID) -> RunRecord:
         """Create the initial ``PREFLIGHT`` run record for a slice.
 
@@ -253,6 +305,8 @@ class RunStateStore:
             claude_pass_increment=0,
             finding_fingerprints=(),
             candidate_commit=None,
+            retry_at=None,
+            usage=None,
         )
         initial_event = TransitionEvent(
             sequence=1,
@@ -305,17 +359,29 @@ class RunStateStore:
         claude_pass_increment: int = 0,
         finding_fingerprints: Sequence[str] = (),
         candidate_commit: str | None = None,
+        retry_at: datetime | None = None,
+        usage: UsageRecord | None = None,
     ) -> RunRecord:
         """Apply one validated, idempotently-replayable transition.
 
         Replaying the same ``event_id`` with identical transition content
         returns the current record without appending a duplicate event;
-        reusing an ``event_id`` with different content is rejected. A
-        seventh Claude pass or a third repeated finding fingerprint is
-        recorded as an actual transition to ``HUMAN_REQUIRED`` instead of
-        the requested target.
+        reusing an ``event_id`` with different content is rejected. The
+        initial implementation plus ``manifest.max_remediation_passes`` is
+        the maximum Claude pass count; exceeding it records an actual
+        transition to ``NEEDS_HUMAN``. A finding reaching
+        ``manifest.same_finding_limit`` does the same. Every actual
+        ``NEEDS_HUMAN`` result, whether requested or ceiling-derived, requires
+        the canonical schema-valid human-request artifact. A transition into
+        ``WAITING_FOR_QUOTA`` requires
+        ``retry_at`` and records ``expected`` as ``resume_state``; the
+        matching resume transition out of ``WAITING_FOR_QUOTA`` must target
+        that exact ``resume_state`` and clears it.
         """
         record = self._read_state(slice_id)
+
+        if now.tzinfo is None or now.utcoffset() != timedelta(0):
+            raise InvalidRunTransitionError("transition timestamp must be timezone-aware UTC")
 
         manifest_hash = sha256_hex(canonical_json_bytes(manifest))
         if record.manifest_sha256 != manifest_hash:
@@ -331,6 +397,8 @@ class RunStateStore:
             claude_pass_increment=claude_pass_increment,
             finding_fingerprints=finding_fingerprints,
             candidate_commit=candidate_commit,
+            retry_at=retry_at,
+            usage=usage,
         )
 
         replay = _find_event(record.events, event_id)
@@ -350,6 +418,36 @@ class RunStateStore:
         allowed_targets = ALLOWED_TRANSITIONS.get(expected, frozenset())
         if target not in allowed_targets:
             raise InvalidRunTransitionError(f"transition {expected!r} -> {target!r} is not allowed")
+
+        if expected == RunPhase.WAITING_FOR_QUOTA and target != record.resume_state:
+            raise InvalidRunTransitionError(
+                "resuming from WAITING_FOR_QUOTA must target the stored resume_state"
+            )
+        if (
+            expected == RunPhase.WAITING_FOR_QUOTA
+            and record.next_attempt_at is not None
+            and now < record.next_attempt_at
+        ):
+            raise InvalidRunTransitionError("quota retry time has not arrived")
+
+        if target == RunPhase.WAITING_FOR_QUOTA:
+            if expected not in _QUOTA_PAUSE_SOURCES:
+                raise InvalidRunTransitionError(
+                    "WAITING_FOR_QUOTA is only reachable from "
+                    "PLANNING|IMPLEMENTING|REMEDIATING|REVIEWING"
+                )
+            if retry_at is None:
+                raise InvalidRunTransitionError(
+                    "retry_at is required when transitioning to WAITING_FOR_QUOTA"
+                )
+            if retry_at.tzinfo is None or retry_at.utcoffset() != timedelta(0):
+                raise InvalidRunTransitionError("retry_at must be timezone-aware UTC")
+            if retry_at <= now:
+                raise InvalidRunTransitionError("retry_at must be later than the transition time")
+        elif retry_at is not None:
+            raise InvalidRunTransitionError(
+                "retry_at may only be set when transitioning to WAITING_FOR_QUOTA"
+            )
 
         if now <= record.updated_at:
             raise InvalidRunTransitionError(
@@ -396,17 +494,33 @@ class RunStateStore:
             new_finding_counts[fingerprint] = new_finding_counts.get(fingerprint, 0) + 1
 
         actual_target = target
-        if claude_pass_increment == 1 and new_claude_passes > manifest.max_claude_passes:
-            actual_target = RunPhase.HUMAN_REQUIRED
+        max_total_claude_passes = 1 + manifest.max_remediation_passes
+        if claude_pass_increment == 1 and new_claude_passes > max_total_claude_passes:
+            actual_target = RunPhase.NEEDS_HUMAN
         if finding_fingerprints and any(
-            new_finding_counts[fingerprint] >= manifest.repeated_finding_limit
+            new_finding_counts[fingerprint] >= manifest.same_finding_limit
             for fingerprint in finding_fingerprints
         ):
-            actual_target = RunPhase.HUMAN_REQUIRED
+            actual_target = RunPhase.NEEDS_HUMAN
+        if actual_target == RunPhase.NEEDS_HUMAN:
+            self._validate_human_request_evidence(slice_id, evidence_path)
 
         new_candidate_commit = record.candidate_commit
         if candidate_commit is not None:
             new_candidate_commit = candidate_commit
+
+        new_resume_state = record.resume_state
+        new_next_attempt_at = record.next_attempt_at
+        if actual_target == RunPhase.WAITING_FOR_QUOTA:
+            new_resume_state = expected
+            new_next_attempt_at = retry_at
+        elif expected == RunPhase.WAITING_FOR_QUOTA:
+            new_resume_state = None
+            new_next_attempt_at = None
+
+        new_usage_records = record.usage_records
+        if usage is not None:
+            new_usage_records = record.usage_records + (usage,)
 
         new_event = TransitionEvent(
             sequence=len(record.events) + 1,
@@ -425,6 +539,9 @@ class RunStateStore:
                 "candidate_commit": new_candidate_commit,
                 "claude_passes": new_claude_passes,
                 "finding_counts": new_finding_counts,
+                "resume_state": new_resume_state,
+                "next_attempt_at": new_next_attempt_at,
+                "usage_records": new_usage_records,
                 "updated_at": now,
                 "events": record.events + (new_event,),
             }

@@ -1,13 +1,23 @@
 import importlib.util
 import sys
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 import tradebot.automation as automation_pkg
-from tradebot.automation.models import RunPhase, SliceManifest, TransitionEvent
+from tradebot.automation.models import (
+    ContextSource,
+    HumanRequest,
+    ModelBudget,
+    ModelRouting,
+    ProjectRecord,
+    RunPhase,
+    SliceManifest,
+    TransitionEvent,
+    UsageRecord,
+)
 
 from .factories import valid_manifest_dict
 
@@ -66,6 +76,109 @@ def test_transition_event_requires_utc() -> None:
             reason="manifest verified",
             request_sha256="a" * 64,
         )
+
+
+def test_model_budget_rejects_zero_max_turns() -> None:
+    with pytest.raises(ValidationError):
+        ModelBudget(max_turns=0, max_budget_usd="2.00", max_context_bytes=65536)
+
+
+def test_model_budget_rejects_zero_budget() -> None:
+    with pytest.raises(ValidationError):
+        ModelBudget(max_turns=20, max_budget_usd="0", max_context_bytes=65536)
+
+
+def test_model_budget_accepts_valid_values() -> None:
+    budget = ModelBudget(max_turns=20, max_budget_usd="2.00", max_context_bytes=65536)
+    assert budget.max_turns == 20
+
+
+def test_context_source_rejects_path_traversal() -> None:
+    with pytest.raises(ValidationError):
+        ContextSource(path="../PROJECT.md", headings=("## 8. Roadmap",), max_bytes=4096)
+
+
+def test_context_source_accepts_valid_path() -> None:
+    source = ContextSource(path="PROJECT.md", headings=("## 8. Roadmap",), max_bytes=4096)
+    assert source.path == "PROJECT.md"
+
+
+def test_model_routing_rejects_generic_codex_effort() -> None:
+    raw = valid_manifest_dict()["model_routing"]
+    raw["codex_effort"] = "max"
+    with pytest.raises(ValidationError):
+        ModelRouting.model_validate(raw)
+
+
+def test_model_routing_rejects_claude_effort_above_high() -> None:
+    raw = valid_manifest_dict()["model_routing"]
+    raw["claude_effort"] = "xhigh"
+    with pytest.raises(ValidationError):
+        ModelRouting.model_validate(raw)
+
+
+def test_model_routing_rejects_cowork_effort_below_max() -> None:
+    raw = valid_manifest_dict()["model_routing"]
+    raw["cowork_effort"] = "high"
+    with pytest.raises(ValidationError):
+        ModelRouting.model_validate(raw)
+
+
+def test_project_record_accepts_valid_values() -> None:
+    record = ProjectRecord(
+        schema_version=1,
+        current_phase=7,
+        current_slice_id="phase-7b-slice-4",
+        latest_audited_commit="9b628d5",
+        required_gate="NONE",
+    )
+    assert record.required_gate == "NONE"
+
+
+def test_manifest_rejects_stale_six_pass_fields() -> None:
+    raw = valid_manifest_dict()
+    raw["max_claude_passes"] = 6
+    with pytest.raises(ValidationError):
+        SliceManifest.model_validate(raw)
+
+
+def test_usage_record_rejects_non_utc_and_reversed_interval() -> None:
+    valid = {
+        "participant": "claude",
+        "model": "sonnet",
+        "effort": "medium",
+        "turns": 2,
+        "started_at": datetime(2026, 7, 26, 12, tzinfo=UTC),
+        "completed_at": datetime(2026, 7, 26, 12, 1, tzinfo=UTC),
+        "packet_sha256": "a" * 64,
+        "result_sha256": "b" * 64,
+    }
+    UsageRecord.model_validate(valid)
+
+    non_utc = dict(valid, started_at=datetime(2026, 7, 26, 12))
+    with pytest.raises(ValidationError):
+        UsageRecord.model_validate(non_utc)
+
+    reversed_interval = dict(
+        valid,
+        completed_at=valid["started_at"] - timedelta(seconds=1),
+    )
+    with pytest.raises(ValidationError):
+        UsageRecord.model_validate(reversed_interval)
+
+
+def test_human_request_requires_distinct_accepted_responses() -> None:
+    raw = {
+        "blocker": "VPS credentials are required.",
+        "recommendation": "Create a restricted deployment account.",
+        "alternative": "Deploy with the root account.",
+        "recommendation_risk": "Requires one-time setup.",
+        "alternative_risk": "Grants excessive privileges.",
+        "target": "VPS deployment account",
+        "accepted_responses": ("APPROVE", "APPROVE"),
+    }
+    with pytest.raises(ValidationError):
+        HumanRequest.model_validate(raw)
 
 
 def test_exported_schemas_match_committed_schemas(tmp_path: Path) -> None:

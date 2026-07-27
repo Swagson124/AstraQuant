@@ -49,8 +49,6 @@ def valid_manifest_dict() -> dict[str, Any]:
         ],
         "adopted_changes": [],
         "reviewer_criteria": ["Every rejection finding is closed with evidence."],
-        "max_claude_passes": 6,
-        "repeated_finding_limit": 3,
         "cowork_required": True,
         "human_only_actions": [
             "Start another slice or phase.",
@@ -59,10 +57,29 @@ def valid_manifest_dict() -> dict[str, Any]:
         ],
         "model_routing": {
             "codex_coordinator": "gpt-5.6-sol",
-            "codex_effort": "max",
+            "codex_effort": "xhigh",
             "claude_implementer": "sonnet",
             "claude_effort": "high",
             "cowork_auditor": "opus",
             "cowork_effort": "max",
         },
+        "context_sources": [
+            {
+                "path": "PROJECT.md",
+                "headings": ["## 8. Roadmap (13 phases)"],
+                "max_bytes": 16384,
+            }
+        ],
+        "implementation_budget": {
+            "max_turns": 20,
+            "max_budget_usd": "2.00",
+            "max_context_bytes": 65536,
+        },
+        "remediation_budget": {
+            "max_turns": 10,
+            "max_budget_usd": "1.00",
+            "max_context_bytes": 65536,
+        },
+        "max_remediation_passes": 2,
+        "same_finding_limit": 2,
     }

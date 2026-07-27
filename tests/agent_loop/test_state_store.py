@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 
-from tradebot.automation.models import RunPhase, SliceManifest
+from tradebot.automation.models import HumanRequest, RunPhase, SliceManifest, UsageRecord
 from tradebot.automation.state_store import (
     CorruptRunStateError,
     DuplicateEventError,
@@ -23,6 +23,35 @@ FINGERPRINT = "a" * 64
 @pytest.fixture
 def state_store(tmp_path: Path) -> RunStateStore:
     return RunStateStore(tmp_path / ".agent-loop")
+
+
+def _write_human_request(state_store: RunStateStore, manifest: SliceManifest) -> str:
+    request = HumanRequest(
+        blocker="Autonomous remediation ceiling reached.",
+        recommendation="Use one Codex Ultra adjudication.",
+        alternative="Stop the project loop.",
+        recommendation_risk="Consumes one high-reasoning review call.",
+        alternative_risk="Delays the project without resolving the finding.",
+        target="automation remediation decision",
+        accepted_responses=("APPROVE ADJUDICATION", "STOP"),
+    )
+    path = state_store._run_dir(manifest.slice_id) / "human-request.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(request.model_dump_json(), encoding="utf-8")
+    return f".agent-loop/{manifest.slice_id}/human-request.json"
+
+
+def _usage(utc_now, *, turns: int = 2) -> UsageRecord:
+    return UsageRecord(
+        participant="claude",
+        model="sonnet",
+        effort="medium",
+        turns=turns,
+        started_at=utc_now,
+        completed_at=utc_now + timedelta(seconds=30),
+        packet_sha256="a" * 64,
+        result_sha256="b" * 64,
+    )
 
 
 def test_forbidden_transition_does_not_mutate_files(
@@ -207,7 +236,7 @@ def test_load_rejects_invalid_json(
         state_store.load(manifest.slice_id, manifest=manifest)
 
 
-def test_seventh_claude_pass_becomes_human_required(
+def test_third_remediation_pass_becomes_needs_human(
     state_store: RunStateStore,
     manifest: SliceManifest,
     utc_now,
@@ -224,7 +253,9 @@ def test_seventh_claude_pass_becomes_human_required(
         event_id=uuid4(),
     )
     tick += 1
-    for pass_number in range(1, manifest.max_claude_passes + 2):
+    max_total_passes = 1 + manifest.max_remediation_passes
+    evidence_path = _write_human_request(state_store, manifest)
+    for pass_number in range(1, max_total_passes + 2):
         source = RunPhase.IMPLEMENTING if pass_number == 1 else RunPhase.REMEDIATING
         record = state_store.transition(
             manifest.slice_id,
@@ -235,9 +266,10 @@ def test_seventh_claude_pass_becomes_human_required(
             now=utc_now + timedelta(seconds=tick),
             event_id=uuid4(),
             claude_pass_increment=1,
+            evidence_path=evidence_path if pass_number > max_total_passes else None,
         )
         tick += 1
-        if pass_number <= manifest.max_claude_passes:
+        if pass_number <= max_total_passes:
             assert record.current_state == RunPhase.VERIFYING
             assert record.claude_passes == pass_number
             record = state_store.transition(
@@ -251,11 +283,11 @@ def test_seventh_claude_pass_becomes_human_required(
             )
             tick += 1
         else:
-            assert record.current_state == RunPhase.HUMAN_REQUIRED
-            assert record.claude_passes == manifest.max_claude_passes + 1
+            assert record.current_state == RunPhase.NEEDS_HUMAN
+            assert record.claude_passes == max_total_passes + 1
 
 
-def test_third_repeated_finding_becomes_human_required(
+def test_second_repeated_finding_becomes_needs_human(
     state_store: RunStateStore,
     manifest: SliceManifest,
     utc_now,
@@ -283,7 +315,8 @@ def test_third_repeated_finding_becomes_human_required(
         claude_pass_increment=1,
     )
     tick += 1
-    for occurrence in range(1, manifest.repeated_finding_limit + 1):
+    evidence_path = _write_human_request(state_store, manifest)
+    for occurrence in range(1, manifest.same_finding_limit + 1):
         record = state_store.transition(
             manifest.slice_id,
             manifest=manifest,
@@ -303,9 +336,10 @@ def test_third_repeated_finding_becomes_human_required(
             now=utc_now + timedelta(seconds=tick),
             event_id=uuid4(),
             finding_fingerprints=(FINGERPRINT,),
+            evidence_path=evidence_path if occurrence == manifest.same_finding_limit else None,
         )
         tick += 1
-        if occurrence < manifest.repeated_finding_limit:
+        if occurrence < manifest.same_finding_limit:
             assert record.current_state == RunPhase.REMEDIATING
             record = state_store.transition(
                 manifest.slice_id,
@@ -319,8 +353,8 @@ def test_third_repeated_finding_becomes_human_required(
             )
             tick += 1
         else:
-            assert record.current_state == RunPhase.HUMAN_REQUIRED
-            assert record.finding_counts[FINGERPRINT] == manifest.repeated_finding_limit
+            assert record.current_state == RunPhase.NEEDS_HUMAN
+            assert record.finding_counts[FINGERPRINT] == manifest.same_finding_limit
 
 
 def test_candidate_commit_preserves_identical_manifest_candidate(
@@ -364,7 +398,7 @@ def test_exact_replay_of_ceiling_overridden_transition_is_idempotent(
     manifest: SliceManifest,
     utc_now,
 ) -> None:
-    ceiling_manifest = manifest.model_copy(update={"max_claude_passes": 1})
+    ceiling_manifest = manifest.model_copy(update={"max_remediation_passes": 1})
     state_store.initialize(ceiling_manifest, now=utc_now, run_id=RUN_ID)
     tick = 1
     state_store.transition(
@@ -398,29 +432,53 @@ def test_exact_replay_of_ceiling_overridden_transition_is_idempotent(
         event_id=uuid4(),
     )
     tick += 1
-    ceiling_event_id = uuid4()
-    ceiling_now = utc_now + timedelta(seconds=tick)
-    first = state_store.transition(
+    state_store.transition(
         ceiling_manifest.slice_id,
         manifest=ceiling_manifest,
         expected=RunPhase.REMEDIATING,
         target=RunPhase.VERIFYING,
         reason="pass 2 complete",
+        now=utc_now + timedelta(seconds=tick),
+        event_id=uuid4(),
+        claude_pass_increment=1,
+    )
+    tick += 1
+    state_store.transition(
+        ceiling_manifest.slice_id,
+        manifest=ceiling_manifest,
+        expected=RunPhase.VERIFYING,
+        target=RunPhase.REMEDIATING,
+        reason="findings still outstanding",
+        now=utc_now + timedelta(seconds=tick),
+        event_id=uuid4(),
+    )
+    tick += 1
+    ceiling_event_id = uuid4()
+    ceiling_now = utc_now + timedelta(seconds=tick)
+    evidence_path = _write_human_request(state_store, ceiling_manifest)
+    first = state_store.transition(
+        ceiling_manifest.slice_id,
+        manifest=ceiling_manifest,
+        expected=RunPhase.REMEDIATING,
+        target=RunPhase.VERIFYING,
+        reason="pass 3 complete",
         now=ceiling_now,
         event_id=ceiling_event_id,
         claude_pass_increment=1,
+        evidence_path=evidence_path,
     )
-    assert first.current_state == RunPhase.HUMAN_REQUIRED
+    assert first.current_state == RunPhase.NEEDS_HUMAN
 
     replay = state_store.transition(
         ceiling_manifest.slice_id,
         manifest=ceiling_manifest,
         expected=RunPhase.REMEDIATING,
         target=RunPhase.VERIFYING,
-        reason="pass 2 complete",
+        reason="pass 3 complete",
         now=ceiling_now,
         event_id=ceiling_event_id,
         claude_pass_increment=1,
+        evidence_path=evidence_path,
     )
     assert replay == first
     assert len(replay.events) == len(first.events)
@@ -742,6 +800,333 @@ def test_committing_transition_rejects_none_candidate_commit(
             event_id=uuid4(),
         )
     assert state_store.load(manifest.slice_id, manifest=manifest) == before
+
+
+def test_quota_pause_stores_resume_state_and_retry_at(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    retry_at = utc_now + timedelta(minutes=30)
+    record = state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="preflight passed",
+        now=utc_now + timedelta(seconds=1),
+        event_id=uuid4(),
+    )
+    quota_event_id = uuid4()
+    usage = _usage(utc_now)
+    record = state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.IMPLEMENTING,
+        target=RunPhase.WAITING_FOR_QUOTA,
+        reason="provider quota exhausted",
+        now=utc_now + timedelta(seconds=2),
+        event_id=quota_event_id,
+        retry_at=retry_at,
+        usage=usage,
+    )
+    assert record.current_state == RunPhase.WAITING_FOR_QUOTA
+    assert record.resume_state == RunPhase.IMPLEMENTING
+    assert record.next_attempt_at == retry_at
+    replay = state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.IMPLEMENTING,
+        target=RunPhase.WAITING_FOR_QUOTA,
+        reason="provider quota exhausted",
+        now=utc_now + timedelta(seconds=2),
+        event_id=quota_event_id,
+        retry_at=retry_at,
+        usage=usage,
+    )
+    assert replay == record
+    assert replay.usage_records == (usage,)
+
+
+def test_quota_pause_without_retry_at_rejected(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="preflight passed",
+        now=utc_now + timedelta(seconds=1),
+        event_id=uuid4(),
+    )
+    with pytest.raises(InvalidRunTransitionError):
+        state_store.transition(
+            manifest.slice_id,
+            manifest=manifest,
+            expected=RunPhase.IMPLEMENTING,
+            target=RunPhase.WAITING_FOR_QUOTA,
+            reason="provider quota exhausted",
+            now=utc_now + timedelta(seconds=2),
+            event_id=uuid4(),
+        )
+
+
+@pytest.mark.parametrize(
+    "retry_at",
+    [
+        datetime(2026, 7, 26, 12),
+        datetime(2026, 7, 26, 12, tzinfo=UTC),
+    ],
+)
+def test_quota_pause_rejects_non_utc_or_non_future_retry(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+    retry_at: datetime,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="preflight passed",
+        now=utc_now + timedelta(seconds=1),
+        event_id=uuid4(),
+    )
+    with pytest.raises(InvalidRunTransitionError):
+        state_store.transition(
+            manifest.slice_id,
+            manifest=manifest,
+            expected=RunPhase.IMPLEMENTING,
+            target=RunPhase.WAITING_FOR_QUOTA,
+            reason="invalid retry timestamp",
+            now=utc_now + timedelta(seconds=2),
+            event_id=uuid4(),
+            retry_at=retry_at,
+        )
+
+
+def test_quota_resume_before_retry_time_is_rejected(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    retry_at = utc_now + timedelta(minutes=30)
+    state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="preflight passed",
+        now=utc_now + timedelta(seconds=1),
+        event_id=uuid4(),
+    )
+    state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.IMPLEMENTING,
+        target=RunPhase.WAITING_FOR_QUOTA,
+        reason="provider quota exhausted",
+        now=utc_now + timedelta(seconds=2),
+        event_id=uuid4(),
+        retry_at=retry_at,
+    )
+    with pytest.raises(InvalidRunTransitionError):
+        state_store.transition(
+            manifest.slice_id,
+            manifest=manifest,
+            expected=RunPhase.WAITING_FOR_QUOTA,
+            target=RunPhase.IMPLEMENTING,
+            reason="premature resume",
+            now=utc_now + timedelta(seconds=3),
+            event_id=uuid4(),
+        )
+
+
+def test_quota_resume_clears_resume_state_and_requires_matching_target(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    retry_at = utc_now + timedelta(minutes=30)
+    state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="preflight passed",
+        now=utc_now + timedelta(seconds=1),
+        event_id=uuid4(),
+    )
+    state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.IMPLEMENTING,
+        target=RunPhase.WAITING_FOR_QUOTA,
+        reason="provider quota exhausted",
+        now=utc_now + timedelta(seconds=2),
+        event_id=uuid4(),
+        retry_at=retry_at,
+    )
+    with pytest.raises(InvalidRunTransitionError):
+        state_store.transition(
+            manifest.slice_id,
+            manifest=manifest,
+            expected=RunPhase.WAITING_FOR_QUOTA,
+            target=RunPhase.REVIEWING,
+            reason="resume attempt targets wrong state",
+            now=utc_now + timedelta(seconds=3),
+            event_id=uuid4(),
+        )
+    record = state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.WAITING_FOR_QUOTA,
+        target=RunPhase.IMPLEMENTING,
+        reason="quota restored",
+        now=retry_at + timedelta(seconds=1),
+        event_id=uuid4(),
+    )
+    assert record.current_state == RunPhase.IMPLEMENTING
+    assert record.resume_state is None
+    assert record.next_attempt_at is None
+
+
+def test_usage_record_replay_is_idempotent_and_drift_is_rejected(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    event_id = uuid4()
+    transition_now = utc_now + timedelta(minutes=1)
+    usage = _usage(utc_now)
+    first = state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="bounded planning complete",
+        now=transition_now,
+        event_id=event_id,
+        usage=usage,
+    )
+    replay = state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="bounded planning complete",
+        now=transition_now,
+        event_id=event_id,
+        usage=usage,
+    )
+    assert replay == first
+    assert replay.usage_records == (usage,)
+    assert state_store.load(manifest.slice_id, manifest=manifest) == first
+
+    with pytest.raises(DuplicateEventError):
+        state_store.transition(
+            manifest.slice_id,
+            manifest=manifest,
+            expected=RunPhase.PREFLIGHT,
+            target=RunPhase.IMPLEMENTING,
+            reason="bounded planning complete",
+            now=transition_now,
+            event_id=event_id,
+            usage=_usage(utc_now, turns=3),
+        )
+    assert state_store.load(manifest.slice_id, manifest=manifest) == first
+
+
+def test_needs_human_requires_evidence_path(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    with pytest.raises(InvalidRunTransitionError):
+        state_store.transition(
+            manifest.slice_id,
+            manifest=manifest,
+            expected=RunPhase.PREFLIGHT,
+            target=RunPhase.NEEDS_HUMAN,
+            reason="ambiguous requirement",
+            now=utc_now + timedelta(seconds=1),
+            event_id=uuid4(),
+        )
+
+
+def test_needs_human_rejects_missing_or_noncanonical_artifact(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    for evidence_path in (
+        f".agent-loop/{manifest.slice_id}/missing.json",
+        "../human-request.json",
+    ):
+        with pytest.raises(InvalidRunTransitionError):
+            state_store.transition(
+                manifest.slice_id,
+                manifest=manifest,
+                expected=RunPhase.PREFLIGHT,
+                target=RunPhase.NEEDS_HUMAN,
+                reason="invalid human artifact",
+                now=utc_now + timedelta(seconds=1),
+                event_id=uuid4(),
+                evidence_path=evidence_path,
+            )
+
+
+def test_needs_human_rejects_malformed_canonical_artifact(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    artifact = state_store._run_dir(manifest.slice_id) / "human-request.json"
+    artifact.write_text('{"blocker":"incomplete"}', encoding="utf-8")
+    with pytest.raises(InvalidRunTransitionError):
+        state_store.transition(
+            manifest.slice_id,
+            manifest=manifest,
+            expected=RunPhase.PREFLIGHT,
+            target=RunPhase.NEEDS_HUMAN,
+            reason="malformed human artifact",
+            now=utc_now + timedelta(seconds=1),
+            event_id=uuid4(),
+            evidence_path=f".agent-loop/{manifest.slice_id}/human-request.json",
+        )
+
+
+def test_needs_human_with_evidence_path_succeeds(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    state_store.initialize(manifest, now=utc_now, run_id=RUN_ID)
+    evidence_path = _write_human_request(state_store, manifest)
+    record = state_store.transition(
+        manifest.slice_id,
+        manifest=manifest,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.NEEDS_HUMAN,
+        reason="ambiguous requirement",
+        now=utc_now + timedelta(seconds=1),
+        event_id=uuid4(),
+        evidence_path=evidence_path,
+    )
+    assert record.current_state == RunPhase.NEEDS_HUMAN
 
 
 def test_malformed_finding_fingerprint_rejected_without_mutation(
