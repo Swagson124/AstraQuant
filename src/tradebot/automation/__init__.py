@@ -9,6 +9,15 @@ does not participate in it.
 
 from __future__ import annotations
 
+from tradebot.automation.context import (
+    ContextExcerpt,
+    ContextLimitError,
+    ContextPacket,
+    ContextPacketError,
+    StaleContextSourceError,
+    build_context_packet,
+    validate_context_packet,
+)
 from tradebot.automation.git_guard import (
     AdoptedChangeMismatchError,
     CommitEligibilityError,
@@ -72,6 +81,10 @@ __all__ = [
     "ClaudeResult",
     "CommandEvidence",
     "CommitEligibilityError",
+    "ContextExcerpt",
+    "ContextLimitError",
+    "ContextPacket",
+    "ContextPacketError",
     "ContextSource",
     "CorruptRunStateError",
     "CoworkAuditBundle",
@@ -102,11 +115,14 @@ __all__ = [
     "RunStateStore",
     "SliceManifest",
     "StateStoreError",
+    "StaleContextSourceError",
     "TransitionEvent",
     "UnexpectedWorktreeChangeError",
     "UsageRecord",
     "WorktreeSnapshot",
     "canonical_json_bytes",
+    "build_context_packet",
     "scrub_broker_environment",
     "sha256_hex",
+    "validate_context_packet",
 ]
