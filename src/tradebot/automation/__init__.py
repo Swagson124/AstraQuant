@@ -28,6 +28,16 @@ from tradebot.automation.git_guard import (
     UnexpectedWorktreeChangeError,
     WorktreeSnapshot,
 )
+from tradebot.automation.model_runner import (
+    ClaudeRunner,
+    ModelCallEvidence,
+    ModelEvidenceError,
+    ModelQuotaError,
+    ModelResultError,
+    ModelRunnerError,
+    ModelTurnLimitError,
+    validate_model_evidence,
+)
 from tradebot.automation.models import (
     AdoptedChange,
     ClaudeOutcome,
@@ -79,6 +89,7 @@ __all__ = [
     "AdoptedChangeMismatchError",
     "ClaudeOutcome",
     "ClaudeResult",
+    "ClaudeRunner",
     "CommandEvidence",
     "CommitEligibilityError",
     "ContextExcerpt",
@@ -104,7 +115,13 @@ __all__ = [
     "HumanRequest",
     "InvalidRunTransitionError",
     "ModelBudget",
+    "ModelCallEvidence",
+    "ModelEvidenceError",
+    "ModelQuotaError",
+    "ModelResultError",
     "ModelRouting",
+    "ModelRunnerError",
+    "ModelTurnLimitError",
     "PreservedChangeMismatchError",
     "ProjectRecord",
     "ReportedCommand",
@@ -125,4 +142,5 @@ __all__ = [
     "scrub_broker_environment",
     "sha256_hex",
     "validate_context_packet",
+    "validate_model_evidence",
 ]
