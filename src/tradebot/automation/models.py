@@ -136,6 +136,7 @@ class SliceManifest(StrictModel):
     gates: tuple[GateSpec, ...] = Field(min_length=1)
     invariants: tuple[str, ...] = Field(min_length=1)
     adopted_changes: tuple[AdoptedChange, ...] = ()
+    preserved_changes: tuple[AdoptedChange, ...] = ()
     reviewer_criteria: tuple[str, ...] = Field(min_length=1)
     max_claude_passes: int = Field(default=6, ge=1, le=12)
     repeated_finding_limit: int = Field(default=3, ge=1, le=6)
@@ -164,6 +165,19 @@ class SliceManifest(StrictModel):
             raise ValueError("allowed_paths and artifact_paths must not overlap")
         if forbidden & artifact:
             raise ValueError("forbidden_paths and artifact_paths must not overlap")
+        preserved_paths = [change.path for change in self.preserved_changes]
+        if len(set(preserved_paths)) != len(preserved_paths):
+            raise ValueError("preserved_changes paths must not contain duplicates")
+        preserved = set(preserved_paths)
+        adopted = {change.path for change in self.adopted_changes}
+        if preserved & allowed:
+            raise ValueError("preserved_changes and allowed_paths must not overlap")
+        if preserved & forbidden:
+            raise ValueError("preserved_changes and forbidden_paths must not overlap")
+        if preserved & artifact:
+            raise ValueError("preserved_changes and artifact_paths must not overlap")
+        if preserved & adopted:
+            raise ValueError("preserved_changes and adopted_changes must not overlap")
         if self.repeated_finding_limit > self.max_claude_passes:
             raise ValueError("repeated_finding_limit must not exceed max_claude_passes")
         expected_audit = f"reports/agent-loop/{self.slice_id}/cowork-audit.json"

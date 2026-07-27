@@ -9,6 +9,16 @@ does not participate in it.
 
 from __future__ import annotations
 
+from tradebot.automation.git_guard import (
+    AdoptedChangeMismatchError,
+    CommitEligibilityError,
+    GitGuard,
+    GitGuardError,
+    GitOperationError,
+    PreservedChangeMismatchError,
+    UnexpectedWorktreeChangeError,
+    WorktreeSnapshot,
+)
 from tradebot.automation.models import (
     AdoptedChange,
     ClaudeOutcome,
@@ -40,24 +50,41 @@ from tradebot.automation.state_store import (
     RunStateStore,
     StateStoreError,
 )
+from tradebot.automation.verification import (
+    ALPACA_ENV_KEYS,
+    FORBIDDEN_GATE_SCRIPTS,
+    ForbiddenGateCommandError,
+    GateRunner,
+    scrub_broker_environment,
+)
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "ALPACA_ENV_KEYS",
     "AdoptedChange",
+    "AdoptedChangeMismatchError",
     "ClaudeOutcome",
     "ClaudeResult",
     "CommandEvidence",
+    "CommitEligibilityError",
     "CorruptRunStateError",
     "CoworkAuditBundle",
     "CoworkDecision",
     "CoworkVerdict",
     "DuplicateEventError",
+    "FORBIDDEN_GATE_SCRIPTS",
     "Finding",
     "FinalResult",
+    "ForbiddenGateCommandError",
     "GateReport",
+    "GateRunner",
     "GateSpec",
+    "GitGuard",
+    "GitGuardError",
+    "GitOperationError",
     "InvalidRunTransitionError",
     "ModelRouting",
+    "PreservedChangeMismatchError",
     "ReportedCommand",
     "ReviewDecision",
     "ReviewVerdict",
@@ -67,6 +94,9 @@ __all__ = [
     "SliceManifest",
     "StateStoreError",
     "TransitionEvent",
+    "UnexpectedWorktreeChangeError",
+    "WorktreeSnapshot",
     "canonical_json_bytes",
+    "scrub_broker_environment",
     "sha256_hex",
 ]

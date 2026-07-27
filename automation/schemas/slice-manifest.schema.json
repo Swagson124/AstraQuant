@@ -221,6 +221,14 @@
       "title": "Objective",
       "type": "string"
     },
+    "preserved_changes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AdoptedChange"
+      },
+      "title": "Preserved Changes",
+      "type": "array"
+    },
     "repeated_finding_limit": {
       "default": 3,
       "maximum": 6,
