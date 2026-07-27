@@ -9,6 +9,16 @@ does not participate in it.
 
 from __future__ import annotations
 
+from tradebot.automation.artifacts import (
+    ArtifactConflictError,
+    ArtifactContentError,
+    ArtifactError,
+    append_usage_record,
+    build_human_request,
+    write_cowork_audit_bundle,
+    write_final_result,
+    write_human_request,
+)
 from tradebot.automation.context import (
     ContextExcerpt,
     ContextLimitError,
@@ -85,6 +95,9 @@ from tradebot.automation.verification import (
 __all__ = [
     "ALLOWED_TRANSITIONS",
     "ALPACA_ENV_KEYS",
+    "ArtifactConflictError",
+    "ArtifactContentError",
+    "ArtifactError",
     "AdoptedChange",
     "AdoptedChangeMismatchError",
     "ClaudeOutcome",
@@ -137,10 +150,15 @@ __all__ = [
     "UnexpectedWorktreeChangeError",
     "UsageRecord",
     "WorktreeSnapshot",
+    "append_usage_record",
+    "build_human_request",
     "canonical_json_bytes",
     "build_context_packet",
     "scrub_broker_environment",
     "sha256_hex",
     "validate_context_packet",
     "validate_model_evidence",
+    "write_cowork_audit_bundle",
+    "write_final_result",
+    "write_human_request",
 ]

@@ -1,0 +1,102 @@
+# Autonomous Project Loop
+
+This is the durable operating contract for the local, deterministic TradingBot
+supervisor. The supervisor owns state, scope, verification, Git actions,
+budgets, retries, and automatic progression. Model workers propose or edit;
+they do not control the loop.
+
+## State machine
+
+The normal path is:
+
+`PREFLIGHT -> PLANNING -> IMPLEMENTING -> VERIFYING -> REVIEWING -> COMMITTING`
+
+An approved risk-sensitive slice continues to `AWAITING_COWORK`, then
+`APPROVED`. Review findings take `REVIEWING -> REMEDIATING -> VERIFYING`.
+Provider exhaustion takes the active model state to `WAITING_FOR_QUOTA`; the
+supervisor records the UTC reset time and resumes the exact prior state without
+human involvement. `NEEDS_HUMAN` and `BLOCKED` are fail-closed terminal
+handoffs. Every transition is append-only, hash-bound, and idempotent.
+
+## Model routing and budgets
+
+The local supervisor uses no model tokens. It builds compact packets with a
+64 KiB absolute ceiling and runs local tests, lint, formatting, diff, Git, and
+hash checks.
+
+- Claude Sonnet Medium is the default writer: 20 turns and USD 2.00 maximum.
+- A remediation call is limited to 12 turns and USD 1.50 maximum.
+- At most 2 remediation calls are allowed, and the same finding may recur only
+  twice before Codex Ultra adjudication or `NEEDS_HUMAN`.
+- Codex Extra High handles routine planning and independent review.
+- Codex Ultra handles architecture, risk policy, safety disputes, Gate A, and
+  Gate B.
+- Cowork Opus audits only the boundaries listed below.
+
+Raw model streams and bounded usage are stored locally with SHA-256 evidence.
+Workers use customization-free, empty-MCP, no-session invocations and never
+receive Alpaca credentials.
+
+## Deterministic gates and Git ownership
+
+The supervisor runs every manifest gate itself with broker credentials scrubbed.
+Claude-reported commands are informational. A candidate can be committed only
+when allowed paths, preserved/adopted hashes, immutable preflight tests, focused
+tests, the required full suite, lint, formatting, and diff checks are green and
+an independent Codex review says `APPROVE`.
+
+Only the supervisor stages exact approved blobs, commits, and pushes. A changed
+HEAD, staged path, staged blob, candidate digest, or authoritative packet source
+invalidates approval.
+
+## Automatic phase transition policy
+
+Mark's standing delegation covers ordinary architecture, implementation,
+testing, remediation, sequencing, and quality decisions. Therefore an
+automatic phase transition occurs without a routine confirmation when:
+
+1. all slice acceptance gates pass;
+2. independent Codex review approves the exact candidate;
+3. every required Cowork audit approves;
+4. PROJECT.md and the project record agree on the next roadmap position; and
+5. no Gate A, Gate B, live authorization, or human-only action is pending.
+
+Phase 7 requires Cowork for every slice. Cowork is also required for changes to
+risk, execution, brokers, reconciliation, or live controls; for major phase
+milestones; and for Gate A and Gate B. Other low-risk slices do not consume
+Cowork calls.
+
+Gate A still controls validation-to-paper progression after Phase 9. Gate B
+still controls paper-to-live progression in Phase 13. Live trading always
+requires explicit live-trading authorization from Mark in that same session;
+standing delegation never supplies it.
+
+## Human boundary and mobile notification
+
+Routine progress, technical choices, successful commits, quota waits, and
+automatic phase changes do not notify Mark. One `NEEDS_HUMAN` request is emitted
+only for:
+
+- a Cowork audit Mark must submit or return;
+- VPS, Alpaca/account, credentials, billing, or permissions;
+- Gate A, Gate B, or explicit live-trading authorization;
+- a destructive or irreversible external action outside existing scope;
+- an unresolved consequential safety dispute; or
+- a genuinely subjective design choice not resolvable from authoritative
+  project sources.
+
+The phone notification is a single concise request containing: blocker, recommendation, alternative,
+recommendation risk, alternative risk, exact target, and the exact
+approve/disapprove responses accepted. The same request is
+written to `.agent-loop/<slice-id>/human-request.json`.
+
+## Structured artifacts
+
+- `.agent-loop/<slice-id>/context/`: immutable compact context.
+- `.agent-loop/<slice-id>/usage.jsonl`: bounded participant usage.
+- `.agent-loop/<slice-id>/human-request.json`: the sole human request.
+- `reports/agent-loop/<slice-id>/cowork-audit.json`: Cowork audit bundle.
+- `reports/agent-loop/<slice-id>/final-result.json`: terminal result.
+
+Artifacts contain summaries and hashes, never raw reasoning, credentials,
+secrets, `.env` content, or unbounded command output.

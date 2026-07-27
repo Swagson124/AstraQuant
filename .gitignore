@@ -18,6 +18,12 @@ __pycache__/
 /logs/
 /reports/*
 !/reports/.gitkeep
+!/reports/agent-loop/
+!/reports/agent-loop/**/*.json
+!/reports/agent-loop/.gitkeep
+
+# Local autonomous-loop state and raw model evidence
+/.agent-loop/
 
 # Editor/OS
 .vscode/
