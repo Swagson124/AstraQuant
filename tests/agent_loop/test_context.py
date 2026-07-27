@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -267,3 +268,26 @@ def test_validate_rejects_coherently_hashed_oversized_packet(tmp_path: Path) -> 
 
     with pytest.raises(ContextLimitError):
         validate_context_packet(tmp_path, oversized)
+
+
+def test_atomic_write_retries_transient_windows_file_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "PROJECT.md").write_text("## Current phase\ntext\n", encoding="utf-8")
+    manifest = _manifest()
+    real_replace = os.replace
+    attempts = 0
+
+    def flaky_replace(source: Path, destination: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError(32, "injected transient lock")
+        real_replace(source, destination)
+
+    monkeypatch.setattr("tradebot.automation.context.os.replace", flaky_replace)
+
+    build_context_packet(tmp_path, manifest, output_root=_output_root(tmp_path, manifest))
+
+    assert attempts >= 2
