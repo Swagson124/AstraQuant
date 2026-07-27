@@ -1,256 +1,173 @@
-# Autonomous Slice Loop Implementation Plan
+# Token-Efficient Autonomous Project Loop Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use
+> `superpowers:executing-plans` to implement this plan task-by-task. Steps use
+> checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build a Codex-coordinated, resumable, one-slice automation loop that launches Claude Code, independently verifies and reviews its work, safely commits and pushes approved changes, and emits a structured Cowork audit bundle.
+**Goal:** Build a deterministic, resumable project supervisor that spends model
+tokens only on bounded Claude implementation calls, bounded Codex planning or
+review calls, and required Cowork audits.
 
-**Architecture:** Codex remains the only coordinator and uses a small deterministic Python support package for contracts, state transitions, verification, Git guards, and artifact generation. A narrow PowerShell launcher invokes one headless Claude writer at a time with structured output and stripped broker credentials; versioned prompts and manifests keep model work bounded and reproducible.
+**Architecture:** A standard-library Python package owns manifests, compact
+context generation, state, verification, Git safety, artifacts, and project
+progression. Claude Code is a restricted writer. Codex is invoked only when the
+supervisor emits a planning or review action. Cowork remains the independent
+milestone auditor.
 
-**Tech Stack:** Python 3.11, Pydantic 2, pytest, PowerShell, Claude Code CLI, Git, JSON/JSON Schema, Ruff, Black
+**Tech Stack:** Python 3.11, Pydantic 2, pytest, PowerShell, Claude Code CLI,
+Git, JSON/JSON Schema, Ruff, Black
 
 ## Global Constraints
 
-- Read `PROJECT.md`, `AGENTS.md`, `CLAUDE.md`, and `docs/superpowers/specs/2026-07-26-autonomous-slice-loop-design.md` before changing files.
-- One run covers exactly one already-approved slice and never starts another slice or phase.
-- Codex is the only coordinator; there is never more than one active writer.
-- Claude Code is the primary implementer and cannot approve, commit, push, waive gates, or expand scope.
-- Use only Python's standard library and the already-required Pydantic dependency; do not add a runtime dependency.
-- All subprocess calls use argument arrays with `shell=False`; never interpolate a model response into a shell command.
-- Remove Alpaca credential variables from every model and gate subprocess environment.
-- Never call a broker, place a paper/live order, load `.env`, or run `scripts/run_live.py`, `scripts/run_paper.py`, `scripts/smoke_test_broker.py`, or `scripts/verify_alpaca.py`.
-- Automatic commit and push require green declared gates, fresh-context Codex `APPROVE`, exact-path staging, and a fast-forward push.
-- Never amend, force-push, rewrite history, tag, or publish a release.
-- Phase 7 slices require a fresh Opus Cowork audit.
-- Runtime state belongs under ignored `.agent-loop/`; Cowork and terminal artifacts are JSON under tracked `reports/agent-loop/`.
-- Python code has full type hints and public-interface docstrings and passes Ruff and Black.
-- Each task is committed and pushed only after its focused tests and formatting checks pass.
-- Model routing is Codex GPT-5.6 Sol/Max, Claude Sonnet/High, and Cowork Opus/Max.
+- Preserve the approved design in
+  `docs/superpowers/specs/2026-07-26-autonomous-slice-loop-design.md`.
+- Preserve all green Task 1-3 behavior; do not rebuild working safeguards.
+- Exactly one writer may run at a time.
+- Automated workers consume a generated context packet, not all of
+  `PROJECT.md`.
+- No model output may directly execute a shell command or mutate state.
+- All subprocesses use argument arrays and `shell=False`.
+- Every model and gate environment removes all Alpaca credential variables.
+- Never load `.env` or run broker, paper, or live scripts.
+- Claude runs focused tests only; the deterministic verifier owns full gates.
+- Commit and push require green gates, independent Codex approval, exact-path
+  staging, and fast-forward ancestry.
+- Never amend, force-push, reset, rebase, tag, release, or broadly stage.
+- Phase 7 and consequential risk/execution/broker/live work require Cowork.
+- Gate A and Gate B remain mandatory. Live trading requires Mark's explicit
+  in-session authorization.
+- Runtime dependencies remain unchanged.
+- Every task uses TDD, then a focused gate, then an exact green commit and push.
+- Preserve the untracked `AGENTS.md` byte-for-byte through Task 1.
 
 ---
 
 ## File map
 
-### Python support package
+### Existing components retained
 
-- Create `src/tradebot/automation/__init__.py`: public automation exports only; no import from the TradingBot runtime.
-- Create `src/tradebot/automation/models.py`: Pydantic contracts and enums for manifests, state, gates, model results, reviews, and audit artifacts.
-- Create `src/tradebot/automation/state_store.py`: atomic local state and event-history persistence with the allowed transition table.
-- Create `src/tradebot/automation/verification.py`: safe gate execution with credential scrubbing and structured evidence.
-- Create `src/tradebot/automation/git_guard.py`: worktree snapshots, adopted-change checks, exact staging, safe commit, and fast-forward push guards.
-- Create `src/tradebot/automation/artifacts.py`: Cowork bundle and terminal-result construction.
-- Create `src/tradebot/automation/cli.py`: deterministic subcommands used by the Codex coordinator.
+- `src/tradebot/automation/models.py`: strict exchange contracts.
+- `src/tradebot/automation/state_store.py`: atomic per-slice state.
+- `src/tradebot/automation/verification.py`: deterministic gate execution.
+- `src/tradebot/automation/git_guard.py`: exact-scope Git mutations.
 
-### Project automation assets
+### New focused components
 
-- Create `automation/AUTONOMOUS_SLICE_LOOP.md`: authoritative operating and resumption protocol.
-- Create `automation/prompts/claude-implement.md`: initial implementer contract.
-- Create `automation/prompts/claude-remediate.md`: remediation contract.
-- Create `automation/prompts/codex-review.md`: fresh-context review contract.
-- Create `automation/schemas/*.schema.json`: generated schemas for all exchanged JSON objects.
-- Create `automation/manifests/phase-7b-slice-4.json`: first pilot manifest.
-- Create `.claude/loop.md`: optional one-step Claude fallback, never an approval engine.
+- `src/tradebot/automation/context.py`: hash-bound compact context packets.
+- `src/tradebot/automation/model_runner.py`: bounded Claude process adapter and
+  usage parsing.
+- `src/tradebot/automation/artifacts.py`: Cowork, final, usage, and human-request
+  artifacts.
+- `src/tradebot/automation/supervisor.py`: deterministic per-slice and outer
+  project decisions.
+- `src/tradebot/automation/cli.py`: one-transition commands and `step`.
+- `tools/run_claude_step.ps1`: thin PowerShell entry point to the Python runner.
 
-### Tools, tests, and repository policy
+### Protocol and policy assets
 
-- Create `tools/export_agent_loop_schemas.py`: deterministic schema exporter.
-- Create `tools/run_claude_step.ps1`: safe headless Claude launcher.
-- Create `tests/agent_loop/__init__.py`: make shared test helpers importable without importing a top-level `conftest` module.
-- Create `tests/agent_loop/factories.py`: reusable valid manifest construction.
-- Create `tests/agent_loop/conftest.py`: timestamps, validated manifests, and temporary Git fixtures.
-- Create `tests/agent_loop/test_models.py`: strict contract and schema tests.
-- Create `tests/agent_loop/test_state_store.py`: transition, interruption, and resume tests.
-- Create `tests/agent_loop/test_verification.py`: gate safety and evidence tests.
-- Create `tests/agent_loop/test_git_guard.py`: worktree and Git mutation safety tests.
-- Create `tests/agent_loop/test_claude_launcher.py`: PowerShell launcher tests using a fake executable.
-- Create `tests/agent_loop/test_artifacts.py`: Cowork and terminal-artifact tests.
-- Create `tests/agent_loop/test_protocol_assets.py`: versioned prompt, protocol, and manifest tests.
-- Create `tests/agent_loop/test_cli.py`: dry-run end-to-end tests.
-- Create `tests/agent_loop/fixtures/*.json`: token-free Claude, gate, review, and Cowork results.
-- Modify `.gitignore`: ignore local run state and allow tracked JSON audit artifacts.
-- Modify `PROJECT.md`: record the automation milestone and Slice 4 pilot status after all gates pass.
-- Create `reports/agent-loop/.gitkeep`: retain the tracked artifact root.
+- `automation/AUTONOMOUS_PROJECT_LOOP.md`: authoritative operating protocol.
+- `automation/prompts/*.md`: bounded Claude/Codex contracts.
+- `automation/manifests/phase-7b-slice-4.json`: pilot manifest.
+- `automation/schemas/*.json`: generated contract schemas.
+- `.gitignore`: ignores `.agent-loop/`, permits structured audit JSON.
+- `CLAUDE.md`: permits context-packet mode for safe-mode workers.
+- `AGENTS.md`: adopted only in a separate documentation commit after its
+  preserved Task 3 hash is no longer active.
 
 ---
 
-### Task 1: Strict contracts and deterministic JSON Schemas
+### Task 1: Preserve and commit the green Task 3 safety checkpoint
 
 **Files:**
 
-- Create: `src/tradebot/automation/__init__.py`
-- Create: `src/tradebot/automation/models.py`
-- Create: `tools/export_agent_loop_schemas.py`
-- Create: `automation/schemas/slice-manifest.schema.json`
-- Create: `automation/schemas/run-state.schema.json`
-- Create: `automation/schemas/claude-result.schema.json`
-- Create: `automation/schemas/review-verdict.schema.json`
-- Create: `automation/schemas/cowork-audit.schema.json`
-- Create: `tests/agent_loop/__init__.py`
-- Create: `tests/agent_loop/factories.py`
-- Create: `tests/agent_loop/conftest.py`
-- Create: `tests/agent_loop/test_models.py`
+- Modify: `automation/schemas/slice-manifest.schema.json`
+- Modify: `src/tradebot/automation/__init__.py`
+- Modify: `src/tradebot/automation/models.py`
+- Create: `src/tradebot/automation/git_guard.py`
+- Create: `src/tradebot/automation/verification.py`
+- Create: `tests/agent_loop/test_git_guard.py`
+- Create: `tests/agent_loop/test_verification.py`
 
 **Interfaces:**
 
-- Produces: `RunPhase`, `GateSpec`, `AdoptedChange`, `ModelRouting`, `SliceManifest`, `ReportedCommand`, `CommandEvidence`, `GateReport`, `Finding`, `ClaudeResult`, `ReviewVerdict`, `TransitionEvent`, `RunRecord`, `CoworkVerdict`, `CoworkAuditBundle`, and `FinalResult`.
-- Produces: `canonical_json_bytes(model: BaseModel) -> bytes` and `sha256_hex(data: bytes) -> str`.
-- Consumers: every later task imports these types; no later task defines a duplicate string state or verdict.
+- Produces the existing `GateRunner`, `GitGuard`, `WorktreeSnapshot`, and
+  `preserved_changes` contracts.
+- Does not implement redesigned budgets or states; those belong to Task 2.
 
-- [ ] **Step 1: Create strict failing contract tests**
+- [ ] **Step 1: Independently review the exact Task 3 candidate**
 
-Create `tests/agent_loop/factories.py` with a `valid_manifest_dict()` helper
-returning this minimum valid shape:
+Review only the seven paths above against
+`.superpowers/sdd/2026-07-26-autonomous-slice-loop/task-3-brief.md`, the six
+recorded remediation findings in
+`.superpowers/sdd/2026-07-26-autonomous-slice-loop/task-3-report.md`, and the
+current tests. Require:
 
-```python
-from __future__ import annotations
-
-from typing import Any
-
-
-def valid_manifest_dict() -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "slice_id": "phase-7b-slice-4",
-        "objective": "Verify and independently audit the Slice 4 remediation.",
-        "baseline_commit": "9b628d5",
-        "candidate_commit": "fbee3da",
-        "requirement_sources": [
-            "PROJECT.md",
-            "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
-        ],
-        "allowed_paths": [
-            "PROJECT.md",
-            "src/tradebot/execution/admission/phase7b_signal_intake_models.py",
-            "src/tradebot/execution/admission/phase7b_signal_intake_store.py",
-            "tests/test_phase7b_signal_intake.py",
-        ],
-        "forbidden_paths": [
-            ".env",
-            "config/",
-            "src/tradebot/risk/",
-            "src/tradebot/brokers/",
-        ],
-        "artifact_paths": [
-            "reports/agent-loop/phase-7b-slice-4/cowork-audit.json",
-            "reports/agent-loop/phase-7b-slice-4/final-result.json",
-        ],
-        "gates": [
-            {
-                "name": "focused",
-                "argv": [
-                    ".venv/Scripts/python.exe",
-                    "-m",
-                    "pytest",
-                    "-q",
-                    "tests/test_phase7b_signal_intake.py",
-                ],
-                "timeout_seconds": 300,
-            }
-        ],
-        "invariants": [
-            "No broker or trading-API operation occurs.",
-            "The candidate remains within Phase 7B Slice 4.",
-        ],
-        "adopted_changes": [],
-        "reviewer_criteria": ["Every rejection finding is closed with evidence."],
-        "max_claude_passes": 6,
-        "repeated_finding_limit": 3,
-        "cowork_required": True,
-        "human_only_actions": [
-            "Start another slice or phase.",
-            "Change risk policy or schema.",
-            "Perform a live-trading or broker action.",
-        ],
-        "model_routing": {
-            "codex_coordinator": "gpt-5.6-sol",
-            "codex_effort": "max",
-            "claude_implementer": "sonnet",
-            "claude_effort": "high",
-            "cowork_auditor": "opus",
-            "cowork_effort": "max",
-        },
-    }
+```text
+APPROVE_TASK_3_SAFETY
 ```
 
-Create `tests/agent_loop/conftest.py` with only dependency-safe fixtures at this
-stage:
+or a structured finding with exact path, line, violated invariant, and
+reproduction.
 
-```python
-from datetime import UTC, datetime
-
-import pytest
-
-from tradebot.automation.models import SliceManifest
-
-from .factories import valid_manifest_dict
-
-
-@pytest.fixture
-def utc_now() -> datetime:
-    return datetime(2026, 7, 26, 16, 0, tzinfo=UTC)
-
-
-@pytest.fixture
-def manifest() -> SliceManifest:
-    return SliceManifest.model_validate(valid_manifest_dict())
-```
-
-Create tests that assert:
-
-```python
-from datetime import UTC, datetime
-
-import pytest
-from pydantic import ValidationError
-
-from tradebot.automation.models import RunPhase, SliceManifest, TransitionEvent
-
-from .factories import valid_manifest_dict
-
-
-def test_manifest_rejects_unknown_fields() -> None:
-    raw = valid_manifest_dict()
-    raw["unreviewed_scope"] = True
-    with pytest.raises(ValidationError):
-        SliceManifest.model_validate(raw)
-
-
-def test_manifest_rejects_phase_advance_in_slice_id() -> None:
-    raw = valid_manifest_dict()
-    raw["slice_id"] = "../phase-8"
-    with pytest.raises(ValidationError):
-        SliceManifest.model_validate(raw)
-
-
-def test_transition_event_requires_utc() -> None:
-    with pytest.raises(ValidationError):
-        TransitionEvent(
-            sequence=1,
-            event_id="11111111-1111-4111-8111-111111111111",
-            from_state=RunPhase.PREFLIGHT,
-            to_state=RunPhase.IMPLEMENTING,
-            occurred_at=datetime(2026, 7, 26),
-            reason="manifest verified",
-        )
-```
-
-- [ ] **Step 2: Run the focused tests and confirm the expected import failure**
-
-Run:
+- [ ] **Step 2: Run the focused checkpoint**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_models.py
+.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop
+.\.venv\Scripts\python.exe -m ruff check src\tradebot\automation tests\agent_loop
+.\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop
+git diff --check
 ```
 
-Expected: collection fails because `tradebot.automation.models` does not exist.
+Expected: 113 automation tests pass; all other commands exit `0`.
 
-- [ ] **Step 3: Implement the shared Pydantic contracts**
+- [ ] **Step 3: Run the project gate once**
 
-Use `ConfigDict(extra="forbid", frozen=True)` on every exchanged model. Define
-`RunPhase` with exactly:
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+Expected: 1064 tests pass with only the recorded `websockets.legacy` warning.
+
+- [ ] **Step 4: Commit only the checkpoint**
+
+```powershell
+git add -- automation/schemas/slice-manifest.schema.json `
+  src/tradebot/automation/__init__.py `
+  src/tradebot/automation/models.py `
+  src/tradebot/automation/git_guard.py `
+  src/tradebot/automation/verification.py `
+  tests/agent_loop/test_git_guard.py `
+  tests/agent_loop/test_verification.py
+git diff --cached --check
+git commit -m "feat: enforce slice verification and git safety"
+git push origin master
+```
+
+Expected: `AGENTS.md` remains untracked and unstaged.
+
+---
+
+### Task 2: Version-two contracts, quota recovery, and project state
+
+**Files:**
+
+- Modify: `src/tradebot/automation/models.py`
+- Modify: `src/tradebot/automation/state_store.py`
+- Modify: `src/tradebot/automation/__init__.py`
+- Modify: `tools/export_agent_loop_schemas.py`
+- Modify: `automation/schemas/*.json`
+- Modify: `tests/agent_loop/factories.py`
+- Modify: `tests/agent_loop/test_models.py`
+- Modify: `tests/agent_loop/test_state_store.py`
+
+**Interfaces:**
+
+- Produces:
 
 ```python
 class RunPhase(StrEnum):
     PREFLIGHT = "PREFLIGHT"
+    PLANNING = "PLANNING"
     IMPLEMENTING = "IMPLEMENTING"
     VERIFYING = "VERIFYING"
     REVIEWING = "REVIEWING"
@@ -258,785 +175,391 @@ class RunPhase(StrEnum):
     COMMITTING = "COMMITTING"
     AWAITING_COWORK = "AWAITING_COWORK"
     APPROVED = "APPROVED"
-    HUMAN_REQUIRED = "HUMAN_REQUIRED"
-    BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
-    BLOCKED = "BLOCKED"
-```
-
-Define verdict enums with exact values:
-
-```python
-class ReviewDecision(StrEnum):
-    APPROVE = "APPROVE"
-    REVISE = "REVISE"
-    HUMAN_REQUIRED = "HUMAN_REQUIRED"
-
-
-class ClaudeOutcome(StrEnum):
-    IMPLEMENTED = "IMPLEMENTED"
-    REMEDIATED = "REMEDIATED"
-    HUMAN_REQUIRED = "HUMAN_REQUIRED"
+    NEEDS_HUMAN = "NEEDS_HUMAN"
+    WAITING_FOR_QUOTA = "WAITING_FOR_QUOTA"
     BLOCKED = "BLOCKED"
 
-
-class CoworkDecision(StrEnum):
-    APPROVE = "APPROVE"
-    REVISE = "REVISE"
-    HUMAN_REQUIRED = "HUMAN_REQUIRED"
-```
-
-Use these exact field contracts:
-
-```python
-class GateSpec(StrictModel):
-    name: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
-    argv: tuple[str, ...] = Field(min_length=1)
-    timeout_seconds: int = Field(default=600, ge=1, le=3600)
-    expected_exit_code: int = 0
-
-
-class AdoptedChange(StrictModel):
-    path: str = Field(min_length=1)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
-class ModelRouting(StrictModel):
-    codex_coordinator: str = Field(min_length=1)
-    codex_effort: Literal["low", "medium", "high", "xhigh", "max"]
-    claude_implementer: str = Field(min_length=1)
-    claude_effort: Literal["low", "medium", "high", "xhigh", "max"]
-    cowork_auditor: str = Field(min_length=1)
-    cowork_effort: Literal["low", "medium", "high", "xhigh", "max"]
-
-
-class SliceManifest(StrictModel):
-    schema_version: Literal[1]
-    slice_id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
-    objective: str = Field(min_length=1)
-    baseline_commit: str = Field(pattern=r"^[0-9a-f]{7,40}$")
-    candidate_commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{7,40}$")
-    requirement_sources: tuple[str, ...] = Field(min_length=1)
-    allowed_paths: tuple[str, ...] = Field(min_length=1)
-    forbidden_paths: tuple[str, ...] = Field(min_length=1)
-    artifact_paths: tuple[str, ...] = Field(min_length=2)
-    gates: tuple[GateSpec, ...] = Field(min_length=1)
-    invariants: tuple[str, ...] = Field(min_length=1)
-    adopted_changes: tuple[AdoptedChange, ...] = ()
-    reviewer_criteria: tuple[str, ...] = Field(min_length=1)
-    max_claude_passes: int = Field(default=6, ge=1, le=12)
-    repeated_finding_limit: int = Field(default=3, ge=1, le=6)
-    cowork_required: bool
-    human_only_actions: tuple[str, ...] = Field(min_length=1)
-    model_routing: ModelRouting
-```
-
-Add field validators that reject absolute paths, backslashes, empty path
-segments, `.` segments, and `..` segments in every manifest path field. Add a
-model validator that rejects duplicate allowed paths, duplicate gate names,
-overlap between exact allowed and forbidden paths, and
-`repeated_finding_limit > max_claude_passes`. Require exactly one Cowork audit
-path and one final-result path under `reports/agent-loop/<slice-id>/`, and reject
-overlap among implementation, forbidden, and artifact paths.
-
-Define evidence and state fields exactly:
-
-```python
-class ReportedCommand(StrictModel):
-    argv: tuple[str, ...] = Field(min_length=1)
-    exit_code: int
-    summary: str = Field(min_length=1)
-
-
-class CommandEvidence(StrictModel):
-    argv: tuple[str, ...]
-    exit_code: int
-    started_at: datetime
-    finished_at: datetime
-    stdout_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    stderr_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    raw_stdout_path: str
-    raw_stderr_path: str
-
-
-class GateReport(StrictModel):
-    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    passed: bool
-    commands: tuple[CommandEvidence, ...]
-
-
-class Finding(StrictModel):
-    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    severity: Literal["critical", "important", "minor"]
-    requirement: str
+class ContextSource(StrictModel):
     path: str
-    line: int | None = Field(default=None, ge=1)
-    explanation: str
-    remediation_criteria: str
+    headings: tuple[str, ...]
+    max_bytes: int
 
+class ModelBudget(StrictModel):
+    max_turns: int
+    max_budget_usd: Decimal
+    max_context_bytes: int
 
-class ClaudeResult(StrictModel):
-    outcome: ClaudeOutcome
-    changed_files: tuple[str, ...]
-    commands: tuple[ReportedCommand, ...]
-    assumptions: tuple[str, ...]
-    unresolved_issues: tuple[str, ...]
-    requested_next_state: Literal[
-        RunPhase.VERIFYING,
-        RunPhase.HUMAN_REQUIRED,
-        RunPhase.BLOCKED,
-    ]
-
-
-class ReviewVerdict(StrictModel):
-    decision: ReviewDecision
-    candidate_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    findings: tuple[Finding, ...]
-
-
-class TransitionEvent(StrictModel):
-    sequence: int = Field(ge=1)
-    event_id: UUID
-    from_state: RunPhase | None
-    to_state: RunPhase
-    occurred_at: datetime
-    reason: str = Field(min_length=1)
-    evidence_path: str | None = None
-
-
-class RunRecord(StrictModel):
-    schema_version: Literal[1]
-    run_id: UUID
-    slice_id: str
-    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    current_state: RunPhase
-    baseline_commit: str
-    candidate_commit: str | None
-    claude_passes: int = Field(ge=0)
-    finding_counts: dict[str, int]
-    created_at: datetime
-    updated_at: datetime
-    events: tuple[TransitionEvent, ...]
-
-
-class CoworkVerdict(StrictModel):
-    decision: CoworkDecision
-    candidate_commit: str = Field(pattern=r"^[0-9a-f]{7,40}$")
-    findings: tuple[Finding, ...]
-
-
-class CoworkAuditBundle(StrictModel):
-    schema_version: Literal[1]
-    slice_id: str
-    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    baseline_commit: str = Field(pattern=r"^[0-9a-f]{7,40}$")
-    candidate_commit: str = Field(pattern=r"^[0-9a-f]{7,40}$")
-    requirements: tuple[str, ...]
-    invariants: tuple[str, ...]
-    changed_files: tuple[str, ...]
-    gate_report: GateReport
-    codex_reviews: tuple[ReviewVerdict, ...]
-    prior_rejections: tuple[Finding, ...]
-    carry_forwards: tuple[str, ...]
-    requested_verdicts: tuple[
-        Literal["APPROVE"],
-        Literal["REVISE"],
-        Literal["HUMAN_REQUIRED"],
-    ]
-    cowork_verdict_schema: dict[str, Any]
-    generated_at: datetime
-
-
-class FinalResult(StrictModel):
-    schema_version: Literal[1]
-    slice_id: str
-    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    terminal_state: Literal[
-        RunPhase.APPROVED,
-        RunPhase.HUMAN_REQUIRED,
-        RunPhase.BUDGET_EXHAUSTED,
-        RunPhase.BLOCKED,
-    ]
-    candidate_commit: str | None = Field(default=None, pattern=r"^[0-9a-f]{7,40}$")
-    cowork_verdict: CoworkVerdict | None
+class UsageRecord(StrictModel):
+    participant: Literal["claude", "codex", "cowork"]
+    model: str
+    effort: str
+    turns: int
+    input_tokens: int | None
+    output_tokens: int | None
+    cache_read_tokens: int | None
+    cache_creation_tokens: int | None
+    cost_usd: Decimal | None
+    started_at: datetime
     completed_at: datetime
+    packet_sha256: str
+    result_sha256: str
+
+class ProjectRecord(StrictModel):
+    schema_version: Literal[1]
+    current_phase: int
+    current_slice_id: str | None
+    latest_audited_commit: str
+    required_gate: Literal["NONE", "GATE_A", "GATE_B"]
 ```
 
-All datetime validators require timezone-aware UTC and normalize no values.
-Require `CoworkAuditBundle.requested_verdicts` to equal
-`("APPROVE", "REVISE", "HUMAN_REQUIRED")`. Cross-field validators require
-`APPROVE` verdicts to have no findings and `REVISE` verdicts to have at least one
-finding. `cowork_verdict_schema` must equal
-`CoworkVerdict.model_json_schema(mode="validation")`.
+- Extends `SliceManifest` with `context_sources`,
+  `implementation_budget`, `remediation_budget`, `max_remediation_passes=2`,
+  and `same_finding_limit=2`.
+- Extends `RunRecord` with `resume_state`, `next_attempt_at`, and
+  `usage_records`.
+- Provider-specific validation permits Codex `xhigh|ultra`, Claude
+  `medium|high`, and Cowork `max`.
 
-Canonical serialization is exactly:
+- [ ] **Step 1: Write failing contract tests**
+
+Add tests that reject:
 
 ```python
-def canonical_json_bytes(model: BaseModel) -> bytes:
-    payload = json.dumps(
-        model.model_dump(mode="json"),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    return (payload + "\n").encode("utf-8")
-
-
-def sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+ModelBudget(max_turns=0, max_budget_usd="2.00", max_context_bytes=65536)
+ModelBudget(max_turns=20, max_budget_usd="0", max_context_bytes=65536)
+ContextSource(path="../PROJECT.md", headings=("## 8. Roadmap",), max_bytes=4096)
 ```
 
-- [ ] **Step 4: Generate and pin the five schemas**
+Add tests proving `WAITING_FOR_QUOTA` stores the prior state and a UTC retry
+time, and proving `NEEDS_HUMAN` requires a structured human-request artifact.
 
-Implement `tools/export_agent_loop_schemas.py` to call
-`model_json_schema(mode="validation")` for the five root models, serialize with
-`sort_keys=True`, `indent=2`, a final newline, and write only when bytes differ.
-Expose `--output-dir`, defaulting to `automation/schemas`, so tests can export to
-`tmp_path` without modifying the worktree.
+- [ ] **Step 2: Verify RED**
 
-Run:
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_models.py tests\agent_loop\test_state_store.py
+```
+
+Expected: failures identify the missing v2 contracts and transitions.
+
+- [ ] **Step 3: Implement minimal contracts and transitions**
+
+Add these quota edges:
+
+```text
+PLANNING|IMPLEMENTING|REMEDIATING|REVIEWING -> WAITING_FOR_QUOTA
+WAITING_FOR_QUOTA -> PLANNING|IMPLEMENTING|REMEDIATING|REVIEWING
+```
+
+Persist `resume_state` on entry and clear it on successful resume. A replay with
+the same event UUID and payload remains byte-identical and does not duplicate
+usage.
+
+- [ ] **Step 4: Regenerate schemas and run GREEN**
 
 ```powershell
 .\.venv\Scripts\python.exe tools\export_agent_loop_schemas.py
-```
-
-Add a test that regenerates into `tmp_path` and asserts byte-for-byte equality
-with every committed schema.
-
-- [ ] **Step 5: Run contract, format, and lint checks**
-
-Run:
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_models.py
-.\.venv\Scripts\python.exe -m ruff check src\tradebot\automation tests\agent_loop tools\export_agent_loop_schemas.py
-.\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop tools\export_agent_loop_schemas.py
-git diff --check
-```
-
-Expected: all commands exit `0`.
-
-- [ ] **Step 6: Commit and push the contract milestone**
-
-Codex stages only the files listed in this task, verifies
-`git diff --cached --name-only`, then runs:
-
-```powershell
-git commit -m "feat: define autonomous slice loop contracts"
-git push origin master
-```
-
----
-
-### Task 2: Atomic state machine and resumable event history
-
-**Files:**
-
-- Create: `src/tradebot/automation/state_store.py`
-- Create: `tests/agent_loop/test_state_store.py`
-- Modify: `src/tradebot/automation/__init__.py`
-
-**Interfaces:**
-
-- Consumes: `RunPhase`, `RunRecord`, `SliceManifest`, and `TransitionEvent`.
-- Produces: `ALLOWED_TRANSITIONS: Mapping[RunPhase, frozenset[RunPhase]]`.
-- Produces: `RunStateStore(root: Path)`.
-- Produces: `initialize(manifest: SliceManifest, *, now: datetime, run_id: UUID) -> RunRecord`.
-- Produces: `load(slice_id: str, *, manifest: SliceManifest) -> RunRecord`.
-- Produces: `transition(slice_id: str, *, manifest: SliceManifest, expected: RunPhase, target: RunPhase, reason: str, now: datetime, event_id: UUID, evidence_path: str | None = None, claude_pass_increment: int = 0, finding_fingerprints: Sequence[str] = (), candidate_commit: str | None = None) -> RunRecord`.
-
-- [ ] **Step 1: Write failing transition and resume tests**
-
-Pin the transition table with parametrized tests. Include these focused cases:
-
-```python
-@pytest.fixture
-def state_store(tmp_path: Path) -> RunStateStore:
-    return RunStateStore(tmp_path / ".agent-loop")
-
-
-def test_forbidden_transition_does_not_mutate_files(
-    state_store: RunStateStore,
-    manifest: SliceManifest,
-    utc_now: datetime,
-) -> None:
-    before = state_store.initialize(
-        manifest,
-        now=utc_now,
-        run_id=UUID("11111111-1111-4111-8111-111111111111"),
-    )
-    with pytest.raises(InvalidRunTransitionError):
-        state_store.transition(
-            manifest.slice_id,
-            manifest=manifest,
-            expected=RunPhase.PREFLIGHT,
-            target=RunPhase.APPROVED,
-            reason="cannot skip gates",
-            now=utc_now + timedelta(seconds=1),
-            event_id=UUID("22222222-2222-4222-8222-222222222222"),
-        )
-    assert state_store.load(manifest.slice_id, manifest=manifest) == before
-
-
-def test_replayed_event_id_is_idempotent(
-    state_store: RunStateStore,
-    manifest: SliceManifest,
-    utc_now: datetime,
-) -> None:
-    event_id = UUID("22222222-2222-4222-8222-222222222222")
-    first = state_store.transition(
-        manifest.slice_id,
-        manifest=manifest,
-        expected=RunPhase.PREFLIGHT,
-        target=RunPhase.IMPLEMENTING,
-        reason="preflight passed",
-        now=utc_now,
-        event_id=event_id,
-    )
-    replay = state_store.transition(
-        manifest.slice_id,
-        manifest=manifest,
-        expected=RunPhase.PREFLIGHT,
-        target=RunPhase.IMPLEMENTING,
-        reason="preflight passed",
-        now=utc_now,
-        event_id=event_id,
-    )
-    assert replay == first
-    assert len(replay.events) == 2
-```
-
-Also test manifest-hash mismatch, stale `expected` state, non-identical reuse of
-an event ID, recovery when `events.jsonl` is missing, recovery when a stale
-temporary file exists, refusal to load invalid JSON, a seventh Claude pass
-becoming `HUMAN_REQUIRED`, and the third occurrence of one finding fingerprint
-becoming `HUMAN_REQUIRED`.
-
-- [ ] **Step 2: Run focused tests and confirm the missing-module failure**
-
-Run:
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_state_store.py
-```
-
-Expected: collection fails because `state_store.py` does not exist.
-
-- [ ] **Step 3: Implement the exact transition table**
-
-Use this table without additional edges:
-
-```python
-ALLOWED_TRANSITIONS = {
-    RunPhase.PREFLIGHT: frozenset(
-        {RunPhase.IMPLEMENTING, RunPhase.HUMAN_REQUIRED, RunPhase.BLOCKED}
-    ),
-    RunPhase.IMPLEMENTING: frozenset(
-        {
-            RunPhase.VERIFYING,
-            RunPhase.HUMAN_REQUIRED,
-            RunPhase.BUDGET_EXHAUSTED,
-            RunPhase.BLOCKED,
-        }
-    ),
-    RunPhase.VERIFYING: frozenset(
-        {
-            RunPhase.REVIEWING,
-            RunPhase.REMEDIATING,
-            RunPhase.HUMAN_REQUIRED,
-            RunPhase.BLOCKED,
-        }
-    ),
-    RunPhase.REVIEWING: frozenset(
-        {RunPhase.COMMITTING, RunPhase.REMEDIATING, RunPhase.HUMAN_REQUIRED}
-    ),
-    RunPhase.REMEDIATING: frozenset(
-        {
-            RunPhase.VERIFYING,
-            RunPhase.HUMAN_REQUIRED,
-            RunPhase.BUDGET_EXHAUSTED,
-            RunPhase.BLOCKED,
-        }
-    ),
-    RunPhase.COMMITTING: frozenset({RunPhase.AWAITING_COWORK, RunPhase.BLOCKED}),
-    RunPhase.AWAITING_COWORK: frozenset(
-        {RunPhase.APPROVED, RunPhase.REMEDIATING, RunPhase.HUMAN_REQUIRED}
-    ),
-}
-```
-
-`initialize()` creates `.agent-loop/<slice-id>/state.json` with an initial
-`PREFLIGHT` event whose `from_state` is `None`. `transition()` appends the new
-event to the immutable `RunRecord`, writes `state.json.tmp`, calls `flush()` and
-`os.fsync()`, then replaces `state.json` with `os.replace()`. It rewrites
-`events.jsonl` from the authoritative embedded event tuple using the same atomic
-pattern. `load()` repairs a missing or stale `events.jsonl` from `state.json`.
-
-Reject a transition when the manifest hash differs, expected state is stale,
-the edge is absent, a terminal state is being advanced, a timestamp is not
-strictly later than `updated_at`, or counter deltas are supplied on the wrong
-edge. `claude_pass_increment=1` is valid only for
-`IMPLEMENTING|REMEDIATING -> VERIFYING`. Finding fingerprints are valid only for
-`REVIEWING|AWAITING_COWORK -> REMEDIATING`. When the next Claude pass would
-exceed `max_claude_passes`, or a fingerprint's next count would reach
-`repeated_finding_limit`, record an actual transition to `HUMAN_REQUIRED`
-instead of the requested target. `candidate_commit` may be added or replaced only
-on `COMMITTING -> AWAITING_COWORK`, after `GitGuard` returns the exact pushed
-commit; if the manifest already names that same candidate, preserve it.
-
-- [ ] **Step 4: Run state-store and contract tests**
-
-Run:
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_models.py tests\agent_loop\test_state_store.py
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_models.py tests\agent_loop\test_state_store.py
 .\.venv\Scripts\python.exe -m ruff check src\tradebot\automation tests\agent_loop
 .\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop
 git diff --check
 ```
 
-Expected: all commands exit `0`.
-
-- [ ] **Step 5: Commit and push the resumable state milestone**
+- [ ] **Step 5: Commit**
 
 ```powershell
-git add -- src/tradebot/automation/__init__.py src/tradebot/automation/state_store.py tests/agent_loop/test_state_store.py
-git diff --cached --check
-git commit -m "feat: add resumable slice loop state machine"
+git add -- src/tradebot/automation/models.py `
+  src/tradebot/automation/state_store.py `
+  src/tradebot/automation/__init__.py `
+  tools/export_agent_loop_schemas.py `
+  automation/schemas/slice-manifest.schema.json `
+  automation/schemas/run-state.schema.json `
+  automation/schemas/claude-result.schema.json `
+  automation/schemas/review-verdict.schema.json `
+  automation/schemas/cowork-audit.schema.json `
+  tests/agent_loop/factories.py `
+  tests/agent_loop/test_models.py `
+  tests/agent_loop/test_state_store.py
+git commit -m "feat: add bounded model and quota contracts"
 git push origin master
 ```
 
 ---
 
-### Task 3: Safe verification and Git mutation guards
+### Task 3: Hash-bound compact context packets
 
 **Files:**
 
-- Create: `src/tradebot/automation/verification.py`
-- Create: `src/tradebot/automation/git_guard.py`
-- Create: `tests/agent_loop/test_verification.py`
-- Create: `tests/agent_loop/test_git_guard.py`
+- Create: `src/tradebot/automation/context.py`
+- Create: `tests/agent_loop/test_context.py`
 - Modify: `src/tradebot/automation/__init__.py`
 
 **Interfaces:**
 
-- Produces: `scrub_broker_environment(source: Mapping[str, str]) -> dict[str, str]`.
-- Produces: `GateRunner(repo: Path, raw_root: Path).run(manifest: SliceManifest, *, now: Callable[[], datetime]) -> GateReport`.
-- Produces: `GitGuard(repo: Path)`.
-- Produces: `snapshot(manifest: SliceManifest) -> WorktreeSnapshot`.
-- Produces: `assert_candidate_scope(manifest: SliceManifest, *, baseline: str, candidate: str | None) -> tuple[str, ...]`.
-- Produces: `assert_commit_eligible(manifest: SliceManifest, gate_report: GateReport, review: ReviewVerdict) -> None`.
-- Produces: `stage_exact(paths: Sequence[str]) -> None`, `commit(message: str, expected_head: str) -> str`, and `push_fast_forward(remote: str, branch: str, commit_sha: str) -> None`.
-
-- [ ] **Step 1: Write failing credential and forbidden-command tests**
-
-Test that all of these variables are absent from the returned environment:
+- Produces:
 
 ```python
-ALPACA_ENV_KEYS = {
-    "APCA_API_KEY_ID",
-    "APCA_API_SECRET_KEY",
-    "APCA_API_BASE_URL",
-    "ALPACA_API_KEY",
-    "ALPACA_SECRET_KEY",
-    "ALPACA_BASE_URL",
-}
+class ContextPacketError(Exception): ...
+class StaleContextSourceError(ContextPacketError): ...
+class ContextLimitError(ContextPacketError): ...
+
+def build_context_packet(
+    repo: Path,
+    manifest: SliceManifest,
+    *,
+    output_root: Path,
+) -> ContextPacket: ...
+
+def validate_context_packet(
+    repo: Path,
+    packet: ContextPacket,
+) -> None: ...
 ```
 
-Test that a `GateSpec.argv` containing any of these repository-relative scripts
-is rejected before process creation:
+- `ContextPacket` contains ordered excerpts, source Git-blob or content hashes,
+  UTF-8 byte count, estimated tokens `(byte_count + 3) // 4`, and packet hash.
+- Markdown extraction starts at an exact declared heading and stops at the next
+  heading of equal or higher level.
+
+- [ ] **Step 1: Write failing extraction and size tests**
+
+Use temporary Markdown files to prove:
+
+- exact heading extraction excludes historical neighbors;
+- heading absence fails closed;
+- source drift invalidates an existing packet;
+- output bytes are canonical and replay-identical;
+- a packet over 64 KiB raises `ContextLimitError`; and
+- `PROJECT.md` history after the relevant phase heading is not included.
+
+- [ ] **Step 2: Verify RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_context.py
+```
+
+- [ ] **Step 3: Implement deterministic extraction**
+
+Read files as UTF-8, reject symlinks and paths outside the repository, normalize
+line endings to `\n`, sort sources by declared manifest order, and write:
 
 ```text
-scripts/run_live.py
-scripts/run_paper.py
-scripts/smoke_test_broker.py
-scripts/verify_alpaca.py
+.agent-loop/<slice-id>/context/context.json
+.agent-loop/<slice-id>/context/context.md
 ```
 
-Use an injected fake process runner and assert it receives `shell=False` and the
-scrubbed environment.
+Use atomic temp-file replacement and refuse to overwrite different content.
 
-- [ ] **Step 2: Write failing temporary-repository Git tests**
-
-Create a temporary repository and bare `origin`. Test:
-
-- an allowed candidate diff returns the exact POSIX paths;
-- an unexpected path raises `UnexpectedWorktreeChangeError`;
-- an adopted worktree file with the wrong SHA-256 raises
-  `AdoptedChangeMismatchError`;
-- `stage_exact()` stages only named paths;
-- an approved review with a mismatched candidate digest is rejected;
-- `commit()` rejects a moved `HEAD`;
-- `push_fast_forward()` succeeds for a descendant and rejects divergence;
-- no public API accepts `--amend`, `--force`, tag, rebase, reset, or arbitrary
-  user-supplied Git arguments.
-
-- [ ] **Step 3: Run tests to verify missing implementations**
-
-Run:
+- [ ] **Step 4: Run GREEN and commit**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_verification.py tests\agent_loop\test_git_guard.py
-```
-
-Expected: collection fails because both production modules are missing.
-
-- [ ] **Step 4: Implement safe gate execution**
-
-Use `subprocess.run(argv, cwd=repo, env=scrubbed_env, shell=False,
-capture_output=True, timeout=gate.timeout_seconds, check=False)`. Before launch,
-resolve the repository-relative Python script token and reject the four broker
-scripts. Write stdout and stderr atomically to
-`.agent-loop/<slice-id>/raw/gates/<index>-<gate-name>.stdout` and `.stderr`.
-Store hashes and paths in `CommandEvidence`; do not place raw command output in
-the durable audit bundle.
-
-The report passes only when every command exits with its declared expected
-code. A timeout is represented as exit code `124` with a deterministic stderr
-message and still produces evidence.
-
-- [ ] **Step 5: Implement exact-scope and safe Git operations**
-
-All Git calls use:
-
-```python
-subprocess.run(
-    ["git", *args],
-    cwd=self._repo,
-    text=True,
-    capture_output=True,
-    check=False,
-    shell=False,
-)
-```
-
-`assert_candidate_scope()` uses `git diff --name-only <baseline>..<candidate>`
-for committed candidates and `git status --porcelain=v1 -z` plus file hashes for
-worktree candidates. Normalize to POSIX paths, reject absolute and parent paths,
-reject every forbidden prefix, and require the changed set to be a subset of
-`allowed_paths`.
-
-`assert_commit_eligible()` requires `gate_report.passed`,
-`review.decision is APPROVE`, an empty finding list, matching manifest hash, and
-a candidate digest recomputed from the exact diff.
-
-`stage_exact()` runs one `git add -- <path>` argument array, then requires
-`git diff --cached --name-only` to equal the requested changed-path set.
-`commit()` runs only `git commit -m <message>` after verifying `HEAD`.
-`push_fast_forward()` fetches the named remote, verifies the remote branch is an
-ancestor of the candidate with `git merge-base --is-ancestor`, and runs only
-`git push <remote> <commit_sha>:refs/heads/<branch>`.
-
-- [ ] **Step 6: Run focused safety checks**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_verification.py tests\agent_loop\test_git_guard.py
-.\.venv\Scripts\python.exe -m ruff check src\tradebot\automation tests\agent_loop
-.\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop
+.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_context.py
+.\.venv\Scripts\python.exe -m ruff check src\tradebot\automation\context.py `
+  tests\agent_loop\test_context.py
+.\.venv\Scripts\python.exe -m black --check src\tradebot\automation\context.py `
+  tests\agent_loop\test_context.py
 git diff --check
-```
-
-Expected: all commands exit `0`.
-
-- [ ] **Step 7: Commit and push the verification milestone**
-
-```powershell
-git add -- src/tradebot/automation/__init__.py src/tradebot/automation/verification.py src/tradebot/automation/git_guard.py tests/agent_loop/test_verification.py tests/agent_loop/test_git_guard.py
-git diff --cached --check
-git commit -m "feat: enforce slice verification and git safety"
+git add -- src/tradebot/automation/context.py src/tradebot/automation/__init__.py `
+  tests/agent_loop/test_context.py
+git commit -m "feat: generate bounded project context packets"
 git push origin master
 ```
 
 ---
 
-### Task 4: Headless Claude launcher with structured output
+### Task 4: Bounded Claude runner with customizations disabled
 
 **Files:**
 
+- Create: `src/tradebot/automation/model_runner.py`
 - Create: `tools/run_claude_step.ps1`
+- Create: `tests/agent_loop/test_model_runner.py`
 - Create: `tests/agent_loop/test_claude_launcher.py`
+- Modify: `src/tradebot/automation/__init__.py`
 
 **Interfaces:**
 
-- Produces PowerShell parameters: `-PromptPath`, `-SchemaPath`, `-OutputPath`,
-  optional `-ClaudeExecutable`, `-Model sonnet`, `-Effort high`, and
-  `-MaxBudgetUsd`.
-- Produces exit `0` only when Claude exits `0` and the JSON envelope contains a
-  non-null `structured_output`.
-- Writes the raw Claude JSON atomically to `OutputPath`; writes stderr beside it
-  as `<OutputPath>.stderr`.
+- Produces:
 
-- [ ] **Step 1: Write failing launcher tests with a fake executable**
+```python
+class ModelQuotaError(Exception):
+    retry_at: datetime | None
 
-The test creates a fake executable that records argv and selected environment
-variables, then prints:
+class ModelTurnLimitError(Exception): ...
+class ModelResultError(Exception): ...
 
-```json
-{
-  "type": "result",
-  "subtype": "success",
-  "structured_output": {
-    "outcome": "IMPLEMENTED",
-    "changed_files": [],
-    "commands": [],
-    "assumptions": [],
-    "unresolved_issues": [],
-    "requested_next_state": "VERIFYING"
-  }
-}
+class ClaudeRunner:
+    def run(
+        self,
+        *,
+        prompt_path: Path,
+        schema_path: Path,
+        output_path: Path,
+        model: str,
+        effort: Literal["medium", "high"],
+        budget: ModelBudget,
+    ) -> tuple[ClaudeResult, UsageRecord]: ...
 ```
 
-Assert the recorded invocation includes:
+- Invokes this fixed CLI shape:
 
 ```text
--p
---model sonnet
---effort high
---permission-mode auto
---output-format json
---json-schema <exact schema JSON>
---no-session-persistence
+claude -p
+  --model <sonnet>
+  --effort <medium|high>
+  --permission-mode auto
+  --safe-mode
+  --strict-mcp-config
+  --mcp-config {"mcpServers":{}}
+  --disable-slash-commands
+  --no-chrome
+  --tools Read,Edit,Write,Bash,Glob,Grep
+  --output-format stream-json
+  --json-schema <schema-json>
+  --no-session-persistence
+  --max-budget-usd <budget>
 ```
 
-Assert it never includes `--dangerously-skip-permissions`. Assert the disallowed
-tool list blocks Git commit, push, tag, reset, rebase, and the four broker
-scripts. Assert Alpaca environment variables are absent in the fake process.
-Test nonzero Claude exit, missing `structured_output`, malformed JSON, existing
-output refusal, and optional budget argument forwarding.
+- The Python runner counts distinct streamed assistant message IDs and
+  terminates the child before accepting a result beyond `max_turns`.
 
-- [ ] **Step 2: Run the launcher tests and verify the missing-script failure**
+- [ ] **Step 1: Write fake-process RED tests**
+
+The fake executable must record argv/environment and emit JSONL fixtures for:
+
+- success with schema-valid `structured_output`;
+- twenty assistant messages followed by success;
+- twenty-one assistant messages;
+- provider quota response;
+- malformed JSON;
+- success without structured output;
+- nonzero exit; and
+- attempted overwrite.
+
+Assert `--safe-mode`, empty strict MCP configuration, explicit tools,
+`--max-budget-usd`, and no session persistence are present. Assert Alpaca
+variables are absent. Assert no Git/broker command capability is granted by
+the generated worker prompt.
+
+- [ ] **Step 2: Verify RED**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_claude_launcher.py
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_model_runner.py tests\agent_loop\test_claude_launcher.py
 ```
 
-Expected: tests fail because `tools/run_claude_step.ps1` does not exist.
+- [ ] **Step 3: Implement streaming enforcement**
 
-- [ ] **Step 3: Implement the PowerShell launcher**
+Use `subprocess.Popen(..., shell=False, text=True)` with redirected streams.
+Hash raw JSONL/stderr on disk, extract the final result event, and parse usage
+fields when supplied. On limit, terminate then kill after a five-second grace
+period. Never return partial structured output as success.
 
-Use an advanced `param()` block with `ValidateSet("sonnet")` and
-`ValidateSet("high")`. Resolve every input with `Resolve-Path -LiteralPath`.
-Resolve `claude` with `Get-Command` only when `-ClaudeExecutable` is omitted.
-Refuse to overwrite `OutputPath`.
-
-Read prompt and schema with `Get-Content -Raw -LiteralPath`. Save then remove the
-six Alpaca environment variables listed in Task 3, invoke Claude, and restore
-the parent process environment in `finally`.
-
-Pass the prompt through standard input to avoid the Windows command-line length
-limit. Redirect stdout and stderr to unique temporary files in the destination
-directory. Parse stdout with `ConvertFrom-Json`, require
-`structured_output -ne $null`, then move both temporary files atomically.
-Return Claude's nonzero exit code unchanged; return `65` for malformed or
-schema-less result JSON.
-
-The disallowed tools are literal launcher arguments, not prompt text:
-
-```text
-Bash(git commit *)
-Bash(git push *)
-Bash(git tag *)
-Bash(git reset *)
-Bash(git rebase *)
-Bash(*scripts/run_live.py*)
-Bash(*scripts/run_paper.py*)
-Bash(*scripts/smoke_test_broker.py*)
-Bash(*scripts/verify_alpaca.py*)
-```
-
-- [ ] **Step 4: Run launcher, lint, and diff checks**
+`tools/run_claude_step.ps1` resolves literal paths and delegates to:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_claude_launcher.py
-.\.venv\Scripts\python.exe -m ruff check tests\agent_loop\test_claude_launcher.py
-.\.venv\Scripts\python.exe -m black --check tests\agent_loop\test_claude_launcher.py
+.\.venv\Scripts\python.exe -m tradebot.automation.cli run-claude @args
+```
+
+- [ ] **Step 4: Run GREEN and commit**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_model_runner.py tests\agent_loop\test_claude_launcher.py
+.\.venv\Scripts\python.exe -m ruff check src\tradebot\automation tests\agent_loop tools
+.\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop
 git diff --check
-```
-
-Expected: all commands exit `0`.
-
-- [ ] **Step 5: Commit and push the launcher milestone**
-
-```powershell
-git add -- tools/run_claude_step.ps1 tests/agent_loop/test_claude_launcher.py
-git diff --cached --check
-git commit -m "feat: add safe headless Claude launcher"
+git add -- src/tradebot/automation/model_runner.py `
+  src/tradebot/automation/__init__.py tools/run_claude_step.ps1 `
+  tests/agent_loop/test_model_runner.py tests/agent_loop/test_claude_launcher.py
+git commit -m "feat: enforce bounded Claude worker calls"
 git push origin master
 ```
 
 ---
 
-### Task 5: Cowork and terminal artifacts
+### Task 5: Structured artifacts, protocol, and durable delegation policy
 
 **Files:**
 
 - Create: `src/tradebot/automation/artifacts.py`
 - Create: `tests/agent_loop/test_artifacts.py`
-- Create: `reports/agent-loop/.gitkeep`
+- Create: `automation/AUTONOMOUS_PROJECT_LOOP.md`
+- Create: `automation/prompts/claude-implement.md`
+- Create: `automation/prompts/claude-remediate.md`
+- Create: `automation/prompts/codex-plan.md`
+- Create: `automation/prompts/codex-review.md`
+- Create: `tests/agent_loop/test_protocol_assets.py`
 - Modify: `.gitignore`
+- Modify: `CLAUDE.md`
+- Modify: `AGENTS.md`
 - Modify: `src/tradebot/automation/__init__.py`
 
 **Interfaces:**
 
-- Produces: `build_cowork_audit(manifest: SliceManifest, run: RunRecord, gate_report: GateReport, codex_reviews: Sequence[ReviewVerdict], *, changed_files: Sequence[str], carry_forwards: Sequence[str], generated_at: datetime) -> CoworkAuditBundle`.
-- Produces: `write_cowork_audit(bundle: CoworkAuditBundle, repo: Path) -> Path`.
-- Produces: `build_final_result(run: RunRecord, cowork_verdict: CoworkVerdict | None, *, completed_at: datetime) -> FinalResult`.
-- Produces: `write_final_result(result: FinalResult, repo: Path) -> Path`.
-
-- [ ] **Step 1: Write failing artifact completeness tests**
-
-Create a test that builds an audit from a rejected-then-approved Codex history
-and asserts:
-
-```python
-assert bundle.slice_id == "phase-7b-slice-4"
-assert bundle.baseline_commit == "9b628d5"
-assert bundle.candidate_commit == "fbee3da"
-assert bundle.requested_verdicts == ("APPROVE", "REVISE", "HUMAN_REQUIRED")
-assert [review.decision for review in bundle.codex_reviews] == [
-    ReviewDecision.REVISE,
-    ReviewDecision.APPROVE,
-]
-assert bundle.gate_report.passed is True
-assert bundle.changed_files == tuple(sorted(bundle.changed_files))
-assert bundle.cowork_verdict_schema == CoworkVerdict.model_json_schema(
-    mode="validation"
-)
-```
-
-Test that raw stdout, raw stderr, environment values, `.env` content, and model
-chain-of-thought fields have no place in the schema. Test atomic refusal to
-overwrite an audit for a different manifest hash. Test identical replay writes
-identical bytes.
-
-- [ ] **Step 2: Run focused tests and verify the missing-module failure**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_artifacts.py
-```
-
-Expected: collection fails because `artifacts.py` does not exist.
-
-- [ ] **Step 3: Implement deterministic artifact generation**
-
-Sort path and carry-forward collections, preserve review chronology, use
-`canonical_json_bytes()`, write a temporary file with `flush()` and `os.fsync()`,
-embed `CoworkVerdict.model_json_schema(mode="validation")`, and use
-`os.replace()`. The exact output paths are:
+- Produces canonical writers for:
 
 ```text
 reports/agent-loop/<slice-id>/cowork-audit.json
 reports/agent-loop/<slice-id>/final-result.json
+.agent-loop/<slice-id>/usage.jsonl
+.agent-loop/<slice-id>/human-request.json
 ```
 
-Reject a Cowork bundle unless the run is `AWAITING_COWORK`, the gate report
-passed, the last Codex verdict is `APPROVE`, its candidate digest matches, and
-the candidate commit is present. Reject a final result unless its terminal state
-is one of the four approved terminal states.
+- `build_human_request()` requires blocker, recommendation, alternative, risks,
+  exact target, and accepted responses.
+- Audit bundles contain hashes and summaries, never raw model reasoning,
+  credentials, `.env`, or unbounded command output.
 
-- [ ] **Step 4: Update repository ignore policy**
+- [ ] **Step 1: Write failing artifact/protocol tests**
 
-Add:
+Pin these worker clauses:
+
+```text
+Use only the attached context packet.
+Do not read PROJECT.md unless the packet explicitly names an excerpt.
+Do not commit or push.
+Run focused tests only.
+Do not access Alpaca, .env, paper trading, or live trading.
+Return only schema-valid structured output.
+```
+
+Pin Codex review clauses:
+
+```text
+Do not rely on the implementer's reasoning.
+Review the exact candidate bytes bound by the packet hash.
+Return APPROVE, REVISE, or NEEDS_HUMAN.
+```
+
+Test canonical replay, different-manifest overwrite refusal, secret-field
+absence, and phone-friendly human request completeness.
+
+- [ ] **Step 2: Verify RED**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_artifacts.py tests\agent_loop\test_protocol_assets.py
+```
+
+- [ ] **Step 3: Implement artifacts and protocol**
+
+Document the exact state machine, model budgets, gate ownership, quota resume,
+automatic phase policy, Cowork cadence, and mobile notification shape in
+`automation/AUTONOMOUS_PROJECT_LOOP.md`.
+
+Update `CLAUDE.md` and `AGENTS.md` so:
+
+- interactive onboarding still reads `PROJECT.md`;
+- an automation worker marked `CONTEXT_PACKET_MODE=1` reads only the validated
+  packet and exact named sources; and
+- Mark's standing delegation replaces routine per-slice and per-phase prompts
+  while preserving Gate A, Gate B, and live authorization.
+
+- [ ] **Step 4: Update ignore policy**
+
+Ensure:
 
 ```gitignore
 /.agent-loop/
@@ -1045,332 +568,197 @@ Add:
 !/reports/agent-loop/.gitkeep
 ```
 
-Keep `/reports/*` in place. Verify with:
+- [ ] **Step 5: Run GREEN and commit**
 
 ```powershell
-git check-ignore -v .agent-loop/example/state.json
-git check-ignore reports/agent-loop/example/cowork-audit.json
-```
-
-Expected: the first command identifies `/.agent-loop/`; the second exits `1`
-because audit JSON is no longer ignored.
-
-- [ ] **Step 5: Run artifact and policy checks**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_artifacts.py
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_artifacts.py tests\agent_loop\test_protocol_assets.py
 .\.venv\Scripts\python.exe -m ruff check src\tradebot\automation tests\agent_loop
 .\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop
 git diff --check
-```
-
-Expected: all commands exit `0`.
-
-- [ ] **Step 6: Commit and push the artifact milestone**
-
-```powershell
-git add -- .gitignore reports/agent-loop/.gitkeep src/tradebot/automation/__init__.py src/tradebot/automation/artifacts.py tests/agent_loop/test_artifacts.py
-git diff --cached --check
-git commit -m "feat: generate structured slice audit artifacts"
+git add -- .gitignore AGENTS.md CLAUDE.md `
+  automation/AUTONOMOUS_PROJECT_LOOP.md `
+  automation/prompts/claude-implement.md `
+  automation/prompts/claude-remediate.md `
+  automation/prompts/codex-plan.md `
+  automation/prompts/codex-review.md `
+  src/tradebot/automation/artifacts.py `
+  src/tradebot/automation/__init__.py `
+  tests/agent_loop/test_artifacts.py `
+  tests/agent_loop/test_protocol_assets.py `
+  reports/agent-loop/.gitkeep
+git commit -m "feat: define autonomous project protocol and artifacts"
 git push origin master
 ```
 
 ---
 
-### Task 6: Versioned protocol, prompts, and Slice 4 pilot manifest
+### Task 6: Deterministic supervisor and one-transition CLI
 
 **Files:**
 
-- Create: `automation/AUTONOMOUS_SLICE_LOOP.md`
-- Create: `automation/prompts/claude-implement.md`
-- Create: `automation/prompts/claude-remediate.md`
-- Create: `automation/prompts/codex-review.md`
-- Create: `automation/manifests/phase-7b-slice-4.json`
-- Create: `.claude/loop.md`
-- Create: `tests/agent_loop/test_protocol_assets.py`
-
-**Interfaces:**
-
-- The Codex task consumes `automation/AUTONOMOUS_SLICE_LOOP.md` and one manifest.
-- `tools/run_claude_step.ps1` consumes a fully rendered implement/remediate
-  prompt and `automation/schemas/claude-result.schema.json`.
-- A fresh-context reviewer consumes `automation/prompts/codex-review.md`,
-  manifest JSON, candidate diff, gate report, source, and tests.
-
-- [ ] **Step 1: Write failing asset-contract tests**
-
-Test that every required file exists and contains its mandatory clauses. Pin
-these safety strings:
-
-```python
-IMPLEMENTER_REQUIRED = (
-    "Do not commit or push.",
-    "Do not begin another slice or phase.",
-    "Do not read .env or use broker credentials.",
-    "Return only schema-valid structured output.",
-)
-REVIEWER_REQUIRED = (
-    "Do not rely on the implementer's reasoning.",
-    "APPROVE",
-    "REVISE",
-    "HUMAN_REQUIRED",
-)
-LOOP_REQUIRED = (
-    "Execute exactly one implementer step.",
-    "Never approve, commit, push, or advance phases.",
-)
-```
-
-Load the pilot manifest through `SliceManifest.model_validate_json()`. Assert its
-baseline is `9b628d5`, candidate is `fbee3da`, allowed paths exactly equal the
-four files changed by `git diff --name-only 9b628d5..fbee3da`, artifact paths
-equal the Cowork-audit and final-result paths for this slice, and it declares the
-focused, Phase 7B preflight, full-suite, Ruff, Black, diff, and Semgrep gates.
-
-- [ ] **Step 2: Run the asset tests and confirm they fail**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_protocol_assets.py
-```
-
-Expected: required automation assets are missing.
-
-- [ ] **Step 3: Write the authoritative protocol**
-
-`automation/AUTONOMOUS_SLICE_LOOP.md` must include:
-
-1. startup read order;
-2. one-slice scope;
-3. preflight hashing and unexplained-change behavior;
-4. the exact transition table;
-5. sequential writer ownership;
-6. Claude launch command construction;
-7. deterministic verification;
-8. fresh-context review inputs and verdicts;
-9. six-pass and three-repeat ceilings;
-10. automatic exact-path commit and fast-forward push;
-11. Cowork pause and resume behavior;
-12. the four terminal states;
-13. human-only boundaries;
-14. interruption recovery; and
-15. concise state-transition user updates.
-
-Include this invocation phrase:
-
-```text
-Run the autonomous slice loop for automation/manifests/<manifest>.json.
-```
-
-- [ ] **Step 4: Write self-contained model prompts**
-
-Both Claude prompts require the worker to read `PROJECT.md` and `CLAUDE.md`,
-state the exact manifest and evidence paths, preserve user-owned changes, run
-the declared gates relevant to its edits, and return only `ClaudeResult`.
-Its `ReportedCommand` entries are implementation context only and never satisfy
-or replace a `GateReport`.
-
-The remediation prompt includes only verified findings and their remediation
-criteria, not prior conversational persuasion. The reviewer prompt forbids
-writes and implementer-reasoning dependence, requires direct source/test
-inspection, and returns only `ReviewVerdict`.
-
-`.claude/loop.md` tells a manually invoked Claude `/loop` to execute one
-implementer step from the active manifest, write no approval artifact, and stop
-after returning its structured result.
-
-- [ ] **Step 5: Create the exact Slice 4 pilot manifest**
-
-Use `git rev-parse` to expand `9b628d5` and `fbee3da` to full 40-character SHAs.
-Use the four changed files already pinned in `valid_manifest_dict()`. Declare
-the two exact artifact paths already pinned in `valid_manifest_dict()`. Declare
-these gate argv arrays:
-
-```text
-.venv/Scripts/python.exe -m pytest -q tests/test_phase7b_signal_intake.py
-.venv/Scripts/python.exe -m pytest -q tests/preflight/phase7b
-.venv/Scripts/python.exe -m pytest -q
-.venv/Scripts/python.exe -m ruff check .
-.venv/Scripts/python.exe -m black --check .
-git diff --check 9b628d5ef5aeb9f84425c45046a77ee38a2f79f8..fbee3da0cafdbb68fc9add7d527f914194e0c925
-semgrep scan --config p/security-audit --config p/secrets --config p/default src/tradebot/execution/admission/phase7b_signal_intake_models.py src/tradebot/execution/admission/phase7b_signal_intake_store.py tests/test_phase7b_signal_intake.py
-```
-
-The manifest's reviewer criteria must enumerate the rejected commit's payload
-timeframe shape, exact DTO fields/types, base-`RiskConfig` policy hashing,
-application-vs-database authority documentation, and PROJECT scope correction.
-
-- [ ] **Step 6: Run protocol and manifest checks**
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_protocol_assets.py tests\agent_loop\test_models.py
-.\.venv\Scripts\python.exe -m ruff check tests\agent_loop\test_protocol_assets.py
-.\.venv\Scripts\python.exe -m black --check tests\agent_loop\test_protocol_assets.py
-git diff --check
-```
-
-Expected: all commands exit `0`.
-
-- [ ] **Step 7: Commit and push the protocol milestone**
-
-```powershell
-git add -- .claude/loop.md automation/AUTONOMOUS_SLICE_LOOP.md automation/manifests/phase-7b-slice-4.json automation/prompts/claude-implement.md automation/prompts/claude-remediate.md automation/prompts/codex-review.md tests/agent_loop/test_protocol_assets.py
-git diff --cached --check
-git commit -m "docs: define autonomous slice loop protocol"
-git push origin master
-```
-
----
-
-### Task 7: Coordinator CLI and token-free end-to-end dry run
-
-**Files:**
-
+- Create: `src/tradebot/automation/supervisor.py`
 - Create: `src/tradebot/automation/cli.py`
+- Create: `tests/agent_loop/test_supervisor.py`
 - Create: `tests/agent_loop/test_cli.py`
-- Create: `tests/agent_loop/fixtures/claude-initial.json`
-- Create: `tests/agent_loop/fixtures/gates-pass.json`
-- Create: `tests/agent_loop/fixtures/review-revise.json`
-- Create: `tests/agent_loop/fixtures/claude-remediated.json`
-- Create: `tests/agent_loop/fixtures/review-approve.json`
-- Create: `tests/agent_loop/fixtures/cowork-approve.json`
+- Create: `tests/agent_loop/fixtures/two-slice-run.json`
 - Modify: `src/tradebot/automation/__init__.py`
 
 **Interfaces:**
 
-- Produces: `python -m tradebot.automation.cli init --manifest <path> --state-root .agent-loop`.
-- Produces: `... start --manifest <path>`.
-- Produces: `... adopt-candidate --manifest <path>`.
-- Produces: `... ingest-claude --manifest <path> --result <path>`.
-- Produces: `... run-gates --manifest <path>`.
-- Produces: `... request-review --manifest <path> --gate-report <path>`.
-- Produces: `... ingest-review --manifest <path> --verdict <path>`.
-- Produces: `... package-cowork --manifest <path>`.
-- Produces: `... ingest-cowork --manifest <path> --verdict <path>`.
-- Produces: `... status --manifest <path>`.
-- Produces: `... dry-run --manifest <path> --fixtures <directory>`.
-
-- [ ] **Step 1: Write a failing complete dry-run test**
-
-Use fixture Claude results, gate results, Codex `REVISE`, remediated Claude
-result, Codex `APPROVE`, and Cowork `APPROVE`. Assert the phase sequence is:
+- Produces:
 
 ```python
-assert phases == [
-    "PREFLIGHT",
-    "IMPLEMENTING",
-    "VERIFYING",
-    "REVIEWING",
-    "REMEDIATING",
-    "VERIFYING",
-    "REVIEWING",
-    "COMMITTING",
-    "AWAITING_COWORK",
-    "APPROVED",
-]
+class ActionKind(StrEnum):
+    RUN_CLAUDE = "RUN_CLAUDE"
+    RUN_GATES = "RUN_GATES"
+    CODEX_PLAN_REQUIRED = "CODEX_PLAN_REQUIRED"
+    CODEX_REVIEW_REQUIRED = "CODEX_REVIEW_REQUIRED"
+    COWORK_REQUIRED = "COWORK_REQUIRED"
+    HUMAN_REQUIRED = "HUMAN_REQUIRED"
+    WAIT_UNTIL = "WAIT_UNTIL"
+    COMPLETE = "COMPLETE"
+
+class SupervisorAction(StrictModel):
+    kind: ActionKind
+    slice_id: str
+    input_path: str | None
+    output_path: str | None
+    not_before: datetime | None
+
+class ProjectSupervisor:
+    def next_action(self, manifest: SliceManifest) -> SupervisorAction: ...
+    def ingest_claude(self, result_path: Path) -> RunRecord: ...
+    def ingest_codex(self, verdict_path: Path) -> RunRecord: ...
+    def ingest_cowork(self, verdict_path: Path) -> RunRecord: ...
 ```
 
-Assert dry run:
+- CLI:
 
-- invokes no Claude executable;
-- performs no Git commit or push;
-- consumes no network;
-- creates schema-valid `cowork-audit.json` and `final-result.json`;
-- resumes from `REMEDIATING` without duplicating events;
-- stops at six Claude passes;
-- stops when one fingerprint reaches three occurrences; and
-- rejects a Cowork verdict for another candidate commit.
+```text
+python -m tradebot.automation.cli init --manifest PATH
+python -m tradebot.automation.cli step --manifest PATH
+python -m tradebot.automation.cli run-gates --manifest PATH
+python -m tradebot.automation.cli ingest-claude --manifest PATH --result PATH
+python -m tradebot.automation.cli ingest-review --manifest PATH --verdict PATH
+python -m tradebot.automation.cli ingest-cowork --manifest PATH --verdict PATH
+python -m tradebot.automation.cli status --manifest PATH
+python -m tradebot.automation.cli dry-run --fixtures PATH
+```
 
-- [ ] **Step 2: Run the dry-run tests and confirm the missing CLI failure**
+- Every command performs at most one mutation and prints one compact JSON
+  object. The active Codex task executes only `CODEX_*_REQUIRED` actions.
+
+- [ ] **Step 1: Write failing supervisor tests**
+
+Cover:
+
+- initial planning vs pre-approved manifest;
+- writer -> focused gates -> full gates -> review ordering;
+- no Codex review on failed gates;
+- two remediation maximum;
+- repeated finding limit;
+- quota pause/resume;
+- Cowork cadence;
+- automatic next-slice and next-phase selection;
+- Gate A/Gate B refusal to bypass;
+- exact human-only boundaries; and
+- restart after every state with no duplicate external action.
+
+- [ ] **Step 2: Verify RED**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests\agent_loop\test_cli.py
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_supervisor.py tests\agent_loop\test_cli.py
 ```
 
-Expected: collection fails because `tradebot.automation.cli` does not exist.
+- [ ] **Step 3: Implement deterministic decisions**
 
-- [ ] **Step 3: Implement deterministic CLI command handlers**
+`next_action()` reads validated state and evidence only. It never calls a model
+or subprocess. External action results must be ingested through schema-valid,
+hash-bound files before a transition occurs.
 
-Use `argparse` subcommands. Each handler:
-
-1. resolves repository and manifest paths;
-2. validates the manifest;
-3. loads and validates state;
-4. performs no more than one transition;
-5. writes schema-valid evidence atomically; and
-6. prints one compact JSON object to stdout.
-
-The exact state responsibilities are:
+Exit codes:
 
 ```text
-init                 create PREFLIGHT
-start                PREFLIGHT -> IMPLEMENTING
-adopt-candidate      IMPLEMENTING -> VERIFYING for a pre-existing candidate commit
-ingest-claude        IMPLEMENTING|REMEDIATING -> VERIFYING
-run-gates            remain VERIFYING and write GateReport
-request-review       VERIFYING -> REVIEWING after a passing GateReport
-ingest-review        REVIEWING -> COMMITTING|REMEDIATING|HUMAN_REQUIRED
-package-cowork       COMMITTING -> AWAITING_COWORK after safe commit/push evidence
-ingest-cowork        AWAITING_COWORK -> APPROVED|REMEDIATING|HUMAN_REQUIRED
-status               read only
-dry-run              use injected fixtures to exercise the complete state machine
-```
-
-Exit codes are:
-
-```text
-0  successful transition or status
+0  transition/status complete
 2  invalid CLI usage
-3  schema or manifest failure
-4  forbidden transition or retry ceiling
-5  worktree or Git safety failure
+3  schema/manifest failure
+4  forbidden transition
+5  Git safety failure
 6  gate failure
-7  human required
-8  blocked
-9  budget exhausted
+10 Codex action required
+11 Cowork action required
+12 human action required
+13 waiting for quota
+14 blocked
 ```
 
-`dry-run` injects fixture readers, a fake gate runner, and a no-op Git guard. It
-must not import or invoke `subprocess` from the dry-run path.
-
-- [ ] **Step 4: Run focused and aggregate automation tests**
+- [ ] **Step 4: Run GREEN and commit**
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests\agent_loop
 .\.venv\Scripts\python.exe -m ruff check src\tradebot\automation tests\agent_loop tools
-.\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop tools
+.\.venv\Scripts\python.exe -m black --check src\tradebot\automation tests\agent_loop
 git diff --check
-```
-
-Expected: all commands exit `0`.
-
-- [ ] **Step 5: Commit and push the coordinator-support milestone**
-
-```powershell
-git add -- src/tradebot/automation/__init__.py src/tradebot/automation/cli.py tests/agent_loop/test_cli.py tests/agent_loop/fixtures
-git diff --cached --check
-git commit -m "feat: add autonomous slice loop coordinator cli"
+git add -- src/tradebot/automation/supervisor.py `
+  src/tradebot/automation/cli.py `
+  src/tradebot/automation/__init__.py `
+  tests/agent_loop/test_supervisor.py `
+  tests/agent_loop/test_cli.py `
+  tests/agent_loop/fixtures/two-slice-run.json
+git commit -m "feat: add deterministic autonomous project supervisor"
 git push origin master
 ```
 
 ---
 
-### Task 8: Full verification, project milestone, and Slice 4 pilot handoff
+### Task 7: Token-free two-slice rehearsal and project milestone
 
 **Files:**
 
+- Create: `automation/manifests/phase-7b-slice-4.json`
+- Create: `reports/agent-loop/.gitkeep`
+- Modify: `tests/agent_loop/fixtures/two-slice-run.json`
+- Modify: `tests/agent_loop/test_cli.py`
 - Modify: `PROJECT.md`
-- Create: `reports/agent-loop/phase-7b-slice-4/cowork-audit.json`
-- Create after Cowork verdict: `reports/agent-loop/phase-7b-slice-4/final-result.json`
 
 **Interfaces:**
 
-- Consumes: all automation components, the approved pilot manifest, candidate
-  commit `fbee3da`, and a fresh-context Codex verdict.
-- Produces: a pushed automation milestone, a schema-valid Slice 4 Cowork bundle,
-  and an `AWAITING_COWORK` run state.
-- Does not produce `APPROVED` until Mark returns a fresh Opus Cowork verdict.
+- Produces a fixture rehearsal containing:
 
-- [ ] **Step 1: Run the full deterministic automation gate**
+```text
+slice A: implement -> gate fail -> remediate -> review approve -> Cowork approve
+slice B: auto-plan -> implement -> review revise -> remediate -> approve
+project: automatic phase transition only after required phase evidence
+```
+
+- Produces the real Slice 4 manifest with rejected baseline `9b628d5` and
+  candidate `fbee3da`.
+
+- [ ] **Step 1: Add the failing two-slice rehearsal**
+
+Assert:
+
+- zero real model processes;
+- zero network;
+- zero Git mutation;
+- no broker environment;
+- no full project document in either packet;
+- exact expected states and usage ledger;
+- automatic slice/phase progression; and
+- Gate A/Gate B remain blocking gates.
+
+- [ ] **Step 2: Verify RED, then implement fixtures**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q `
+  tests\agent_loop\test_cli.py -k two_slice
+```
+
+Expected RED first, then GREEN after fixture and CLI support are complete.
+
+- [ ] **Step 3: Run all deterministic gates**
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests\agent_loop
@@ -1381,128 +769,88 @@ git push origin master
 git diff --check
 ```
 
-Expected: every command exits `0`; no broker or network command runs.
+- [ ] **Step 4: Record the milestone and commit**
 
-- [ ] **Step 2: Run the token-free end-to-end fixture rehearsal**
-
-```powershell
-.\.venv\Scripts\python.exe -m tradebot.automation.cli dry-run `
-  --manifest automation\manifests\phase-7b-slice-4.json `
-  --fixtures tests\agent_loop\fixtures
-```
-
-Expected: exit `0`, terminal fixture state `APPROVED`, no Claude process, no Git
-mutation, and schema-valid fixture artifacts.
-
-- [ ] **Step 3: Update `PROJECT.md` with the automation milestone**
-
-Record:
-
-- the Codex-coordinated one-slice boundary;
-- sequential Claude writer and fresh-context Codex reviewer;
-- six-pass and three-repeat ceilings;
-- green automation tests and full-suite count;
-- automatic exact-path commit/fast-forward push rule;
-- Phase 7 Cowork cadence;
-- artifact locations;
-- the Slice 4 pilot baseline `9b628d5` and candidate `fbee3da`; and
-- that Slice 4 remains unapproved until fresh Codex and Cowork verdicts pass.
-
-Do not mark Phase 7B or Slice 4 complete at this step.
-
-- [ ] **Step 4: Commit and push the green automation milestone**
-
-After rerunning the Task 8 Step 1 checks with the `PROJECT.md` edit:
+Record model budgets, compact context, quota recovery, automated phase policy,
+human boundaries, test counts, and pilot status in `PROJECT.md`. Do not mark
+Slice 4 or Phase 7B approved.
 
 ```powershell
-git add -- PROJECT.md
-git diff --cached --check
-git commit -m "docs: record autonomous slice loop milestone"
+git add -- PROJECT.md automation/manifests/phase-7b-slice-4.json `
+  reports/agent-loop/.gitkeep `
+  tests/agent_loop/fixtures/two-slice-run.json `
+  tests/agent_loop/test_cli.py
+git commit -m "feat: complete token-efficient autonomous project loop"
 git push origin master
 ```
 
-- [ ] **Step 5: Initialize the real Slice 4 pilot**
+---
+
+### Task 8: Real Slice 4 pilot through Cowork handoff
+
+**Files:**
+
+- Create: `.agent-loop/phase-7b-slice-4/*` (ignored)
+- Create:
+  `reports/agent-loop/phase-7b-slice-4/cowork-audit.json`
+- Create after Cowork:
+  `reports/agent-loop/phase-7b-slice-4/final-result.json`
+- Modify after Cowork: `PROJECT.md`
+
+**Interfaces:**
+
+- Consumes candidate `fbee3da`.
+- Produces a fresh Codex verdict bound to the exact candidate and gate hashes.
+- Produces a phone-friendly `AWAITING_COWORK` request.
+
+- [ ] **Step 1: Initialize and run deterministic Slice 4 gates**
 
 ```powershell
 .\.venv\Scripts\python.exe -m tradebot.automation.cli init `
-  --manifest automation\manifests\phase-7b-slice-4.json `
-  --state-root .agent-loop
-.\.venv\Scripts\python.exe -m tradebot.automation.cli start `
-  --manifest automation\manifests\phase-7b-slice-4.json
-.\.venv\Scripts\python.exe -m tradebot.automation.cli adopt-candidate `
   --manifest automation\manifests\phase-7b-slice-4.json
 .\.venv\Scripts\python.exe -m tradebot.automation.cli run-gates `
   --manifest automation\manifests\phase-7b-slice-4.json
-.\.venv\Scripts\python.exe -m tradebot.automation.cli request-review `
-  --manifest automation\manifests\phase-7b-slice-4.json `
-  --gate-report .agent-loop\phase-7b-slice-4\gate-report.json
 ```
 
-Expected: the manifest validates, the committed candidate scope is exactly the
-four allowed files, all declared gates pass, and state reaches `REVIEWING`.
+- [ ] **Step 2: Perform one fresh Codex review**
 
-- [ ] **Step 6: Assign the fresh-context Codex re-review**
+Use GPT-5.6 Sol Ultra because this is Phase 7 execution/admission work. Supply
+only the manifest, compact context, exact `9b628d5..fbee3da` diff, gate summary,
+and relevant source/tests. Ingest only a schema-valid verdict.
 
-The coordinator gives a fresh GPT-5.6 Sol/Max reviewer only:
+- [ ] **Step 3: Package and commit the Cowork audit**
 
-- `automation/manifests/phase-7b-slice-4.json`;
-- `automation/prompts/codex-review.md`;
-- `git diff 9b628d5..fbee3da`;
-- the gate report;
-- the four changed files;
-- `PROJECT.md`;
-- `docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md`; and
-- relevant tests.
+On Codex approval:
 
-The reviewer is read-only and returns schema-valid `ReviewVerdict`. If it returns
-`REVISE`, the coordinator invokes Claude Sonnet/High through
-`tools/run_claude_step.ps1`, then repeats verification and fresh review. If it
-returns `HUMAN_REQUIRED`, stop and present the exact decision.
-
-- [ ] **Step 7: Package and hand off the Cowork audit**
-
-After Codex `APPROVE`, transition through `COMMITTING` without creating a
-duplicate Slice 4 commit because `fbee3da` is already pushed. Generate:
-
-```text
-reports/agent-loop/phase-7b-slice-4/cowork-audit.json
+```powershell
+.\.venv\Scripts\python.exe -m tradebot.automation.cli package-cowork `
+  --manifest automation\manifests\phase-7b-slice-4.json
 ```
 
-Validate it against `automation/schemas/cowork-audit.schema.json`, commit and
-push only that audit JSON, then stop in `AWAITING_COWORK`.
+Validate the JSON, stage only it, commit, and fast-forward push. Notify Mark's
+phone with the exact Cowork attachment and requested structured verdict.
 
-Give Mark:
+- [ ] **Step 4: Resume automatically after Cowork**
 
-```text
-Open a fresh Cowork chat on Opus/Max, attach
-reports/agent-loop/phase-7b-slice-4/cowork-audit.json, and ask Cowork to return
-only the requested structured verdict.
-```
-
-- [ ] **Step 8: Resume from Cowork's verdict**
-
-On `APPROVE`, ingest the verdict, write `final-result.json`, update `PROJECT.md`
-to mark Slice 4 approved but Phase 7B still open, rerun formatting and full
-tests, then commit and push those exact files.
-
-On `REVISE`, transition to `REMEDIATING`, pass only verified Cowork findings to
-Claude, and repeat the bounded loop.
-
-On `HUMAN_REQUIRED`, stop with the exact unresolved design decision.
+On `APPROVE`, write `final-result.json`, update `PROJECT.md`, run the final
+gates once, commit, and push. On `REVISE`, send only Cowork's verified findings
+through the bounded remediation path. On `NEEDS_HUMAN`, emit one structured
+request and stop.
 
 ---
 
 ## Completion gate
 
-The implementation is complete only when:
+The automation is complete only when:
 
-- all `tests/agent_loop` tests pass;
-- the full TradingBot suite passes;
+- all automation and full-project tests pass;
 - Phase 7B immutable preflight passes;
 - Ruff, Black, and `git diff --check` pass;
-- the dry run proves the rejection/remediation/approval path without a model
-  call;
+- the two-slice fixture rehearsal consumes no model or broker resource;
+- bounded Claude arguments and turn termination are verified with fakes;
+- context packets are size- and hash-bound;
+- the project can resume from quota exhaustion;
+- exact Git safety remains independently approved;
 - `origin/master` equals local `HEAD`;
-- the worktree contains only the pre-existing untracked `AGENTS.md` exception;
-- the real Slice 4 run is at `AWAITING_COWORK` or `APPROVED`; and
-- no broker, paper, or live-trading operation occurred.
+- the worktree has no unexplained change; and
+- the real Slice 4 pilot is `AWAITING_COWORK` or `APPROVED`.
