@@ -223,3 +223,13 @@ def test_exported_schemas_match_committed_schemas(tmp_path: Path) -> None:
     for regenerated_path in regenerated_paths:
         committed_path = _SCHEMAS_DIR / regenerated_path.name
         assert committed_path.read_bytes() == regenerated_path.read_bytes()
+
+
+def test_schema_exporter_rewrites_existing_crlf_bytes_to_canonical_lf(tmp_path: Path) -> None:
+    exporter = _load_exporter()
+    target = exporter.export_schemas(tmp_path)[0]
+    target.write_bytes(target.read_bytes().replace(b"\n", b"\r\n"))
+
+    exporter.export_schemas(tmp_path)
+
+    assert b"\r\n" not in target.read_bytes()

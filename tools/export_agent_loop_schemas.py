@@ -38,10 +38,11 @@ def export_schemas(output_dir: Path) -> list[Path]:
     for filename, model in _SCHEMAS:
         schema = model.model_json_schema(mode="validation")
         payload = json.dumps(schema, sort_keys=True, indent=2) + "\n"
+        payload_bytes = payload.encode("utf-8")
         path = output_dir / filename
-        existing = path.read_text(encoding="utf-8") if path.exists() else None
-        if existing != payload:
-            path.write_text(payload, encoding="utf-8", newline="\n")
+        existing = path.read_bytes() if path.exists() else None
+        if existing != payload_bytes:
+            path.write_bytes(payload_bytes)
         written.append(path)
     return written
 

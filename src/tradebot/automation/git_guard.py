@@ -134,14 +134,12 @@ def _reject_unsafe_segments(path: str, *, raw_for_error: str) -> None:
 def _normalize_git_output_path(raw: str) -> str:
     """Parse one path from ``git status``/``git diff`` output.
 
-    Git always emits ``/``-separated paths internally. The single exception
-    handled here is a wholly untracked directory, which ``git status``
-    reports with exactly one trailing slash (e.g. ``"AGENTS.md/"``); that
-    slash is stripped so a path-identity lookup against a declared
-    preserved/adopted path still matches, and the caller's own
-    ``is_file()``/``is_symlink()`` check is what correctly fails closed on
-    the fact that it isn't a regular file. No other trailing or embedded
-    empty segment is tolerated.
+    Git always emits ``/``-separated paths internally. A trailing slash is
+    accepted defensively for a directory record and stripped before the
+    caller's own regular-file validation fails closed. Normal status reads
+    request ``--untracked-files=all`` so declared files inside a new runtime
+    artifact directory are reported individually. No other trailing or
+    embedded empty segment is tolerated.
     """
     _reject_unsafe_path_forms(raw)
     body = raw[:-1] if raw.endswith("/") and len(raw) > 1 else raw
@@ -273,7 +271,7 @@ class GitGuard:
         return sha
 
     def _read_worktree_status(self) -> list[tuple[str, str]]:
-        result = self._run_git("status", "--porcelain=v1", "-z")
+        result = self._run_git("status", "--porcelain=v1", "-z", "--untracked-files=all")
         if result.returncode != 0:
             raise GitOperationError(f"git status failed: {result.stderr.strip()}")
         entries: list[tuple[str, str]] = []
@@ -317,13 +315,25 @@ class GitGuard:
                 f"expected {change.sha256}, found {actual_sha256}"
             )
 
+    def _verify_artifact_entry(self, path: str, status: str) -> None:
+        """Require a manifest-declared runtime artifact to remain an untracked regular file."""
+        if status != "??":
+            raise UnexpectedWorktreeChangeError(
+                f"runtime artifact {path!r} must be untracked ('??'), found status {status!r}"
+            )
+        full_path = self._repo / path
+        if not full_path.is_file() or full_path.is_symlink():
+            raise UnexpectedWorktreeChangeError(f"runtime artifact {path!r} is not a regular file")
+
     def snapshot(self, manifest: SliceManifest) -> WorktreeSnapshot:
         """Capture and validate the current worktree state against the manifest.
 
         Every declared preserved path is confirmed untracked, regular, and
         exactly hash-matching before being excluded from ``candidate_paths``;
-        every declared adopted path present in the worktree is confirmed
-        exactly hash-matching before being included in ``candidate_paths``.
+        every present runtime artifact is confirmed to be the exact declared
+        path and an untracked regular file before exclusion; every declared
+        adopted path present in the worktree is confirmed exactly
+        hash-matching before being included in ``candidate_paths``.
         A declared preserved or adopted path that is not found at all in the
         worktree status -- e.g. because it is missing, or because it is
         already clean relative to ``HEAD`` -- fails closed rather than being
@@ -332,6 +342,7 @@ class GitGuard:
         entries = self._read_worktree_status()
         preserved_by_path = {change.path: change for change in manifest.preserved_changes}
         adopted_by_path = {change.path: change for change in manifest.adopted_changes}
+        artifact_paths = set(manifest.artifact_paths)
 
         preserved_paths: list[str] = []
         candidate_paths: list[str] = []
@@ -339,6 +350,9 @@ class GitGuard:
         seen_adopted: set[str] = set()
 
         for status, path in entries:
+            if path in artifact_paths:
+                self._verify_artifact_entry(path, status)
+                continue
             if path in preserved_by_path:
                 self._verify_preserved_entry(preserved_by_path[path], status)
                 preserved_paths.append(path)

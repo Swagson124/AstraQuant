@@ -148,6 +148,42 @@ def test_assert_candidate_scope_returns_exact_allowed_paths(repo: Path) -> None:
     assert changed == ("src/allowed.py",)
 
 
+def test_snapshot_ignores_only_exact_declared_runtime_artifact(repo: Path) -> None:
+    artifact = "reports/agent-loop/guard-slice/cowork-audit.json"
+    _write(repo, artifact, "{}\n")
+    manifest = _manifest(
+        allowed_paths=["src/allowed.py"],
+        artifact_paths=[
+            artifact,
+            "reports/agent-loop/guard-slice/final-result.json",
+        ],
+        baseline_commit=_head(repo),
+    )
+
+    snapshot = GitGuard(repo).snapshot(manifest)
+
+    assert snapshot.candidate_paths == ()
+
+
+def test_snapshot_does_not_hide_undeclared_sibling_of_runtime_artifact(repo: Path) -> None:
+    artifact = "reports/agent-loop/guard-slice/cowork-audit.json"
+    _write(repo, artifact, "{}\n")
+    _write(repo, "reports/agent-loop/guard-slice/unexpected.json", "{}\n")
+    manifest = _manifest(
+        allowed_paths=["src/allowed.py"],
+        artifact_paths=[
+            artifact,
+            "reports/agent-loop/guard-slice/final-result.json",
+        ],
+        baseline_commit=_head(repo),
+    )
+
+    with pytest.raises(UnexpectedWorktreeChangeError, match="unexpected.json"):
+        GitGuard(repo).assert_candidate_scope(
+            manifest, baseline=manifest.baseline_commit, candidate=_head(repo)
+        )
+
+
 def test_worktree_remediation_binds_committed_candidate_and_stages_only_new_edits(
     repo: Path,
 ) -> None:
