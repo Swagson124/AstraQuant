@@ -25,6 +25,9 @@ __pycache__/
 # Local autonomous-loop state and raw model evidence
 /.agent-loop/
 
+# Local Git worktrees used for isolated audits and historical-candidate gates
+/.worktrees/
+
 # Editor/OS
 .vscode/
 .idea/
