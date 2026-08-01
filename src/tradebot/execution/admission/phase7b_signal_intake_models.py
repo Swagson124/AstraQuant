@@ -22,11 +22,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from tradebot.core.config import RiskConfig
 from tradebot.core.models import SignalAction
 from tradebot.core.timeframe import Timeframe
+from tradebot.risk.policy_authority import require_supported_evaluator_version
 
 
 class RiskPolicySnapshotInput(BaseModel):
@@ -34,14 +35,21 @@ class RiskPolicySnapshotInput(BaseModel):
     persisted (or re-verified on replay) alongside a signal's evidence.
     RiskConfig is reused directly, not duplicated into a new DTO — the
     snapshot is authoritative only over RiskConfig's modeled fields.
-    evaluator_version is an explicit runtime deferral (no RiskContextService
-    exists yet to give it real authority): accepted, structurally validated,
-    persisted, and compared faithfully, but not asserted correct."""
+    evaluator_version must be exactly risk.policy_authority.
+    SUPPORTED_RISK_EVALUATOR_VERSION (Phase 7B Slice 8). The store repeats
+    evaluator and RiskConfig validation at its pure pre-persistence boundary
+    because Pydantic's model_copy/model_construct APIs intentionally do not
+    validate updates."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
-    evaluator_version: int = Field(gt=0)
+    evaluator_version: int
     policy: RiskConfig
+
+    @field_validator("evaluator_version", mode="before")
+    @classmethod
+    def _evaluator_version_must_be_supported(cls, value: object) -> int:
+        return require_supported_evaluator_version(value)
 
 
 class SignalIntakeRecord(BaseModel):
@@ -96,9 +104,9 @@ class PartialSourceBarRejectedError(SignalIntakeError):
 
 class NonFiniteBarValueError(SignalIntakeError):
     """Raised when any of source_bar's open/high/low/close/volume is NaN or
-    +/-infinity — the real Bar model's own validators do not reject these
-    (empirically confirmed), so this store must, before touching the
-    database."""
+    +/-infinity. Bar rejects these at ordinary construction since Slice 6;
+    this store repeats the check before database access as defense in depth
+    against unsafely constructed inputs."""
 
 
 class EconomicExpiryNotAfterDecisionTimeError(SignalIntakeError):
@@ -111,6 +119,13 @@ class NonFinitePolicyValueError(SignalIntakeError):
     +/-infinity, discovered by an explicit math.isfinite() sweep before
     serialization (allow_nan=False on json.dumps is a generic backstop,
     not the primary defense)."""
+
+
+class InvalidRiskPolicySnapshotError(SignalIntakeError):
+    """Raised when revalidation at the pure pre-persistence boundary finds
+    that a copied/constructed RiskConfig is missing fields or violates the
+    canonical model's semantic constraints. This is distinct from a
+    non-finite value, which retains its more specific error above."""
 
 
 class PolicySnapshotConflictError(SignalIntakeError):

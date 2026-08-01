@@ -1,5 +1,11 @@
 """Tests for tradebot.core.config: the real config/ files must parse and validate."""
 
+import math
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -170,6 +176,121 @@ def test_risk_config_frozen_rejects_mutation():
 def test_risk_config_rejects_unknown_field():
     with pytest.raises(ValidationError):
         RiskConfig.model_validate(_risk_config_dict(extra_unexpected_field=123))
+
+
+_PERCENTAGE_POLICY_FIELDS = (
+    "risk_per_trade_pct",
+    "per_position_max_pct",
+    "gross_exposure_max_pct",
+    "spy_qqq_combined_open_risk_max_pct",
+    "daily_loss_limit_pct",
+    "max_drawdown_circuit_breaker_pct",
+)
+
+
+@pytest.mark.parametrize("field_name", _PERCENTAGE_POLICY_FIELDS)
+@pytest.mark.parametrize("bad_value", [-0.01, 100.01, math.nan, math.inf, -math.inf, True, "1"])
+def test_risk_config_rejects_invalid_percentage_policy_values(field_name, bad_value):
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(**{field_name: bad_value}))
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    (
+        "hard_stop_required",
+        "never_increase_risk_after_loss",
+        "never_scale_up_after_wins",
+        "risk_on_correlation_rule",
+        "kill_switch_enabled",
+    ),
+)
+@pytest.mark.parametrize("bad_value", [False, 0, 1, "true", "false"])
+def test_risk_config_rejects_disabled_or_coercible_hard_policy_control(field_name, bad_value):
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(**{field_name: bad_value}))
+
+
+def test_risk_config_treats_distinct_caps_as_independent_fail_closed_limits():
+    policy = RiskConfig.model_validate(
+        _risk_config_dict(
+            per_position_max_pct=75.0,
+            gross_exposure_max_pct=50.0,
+            risk_per_trade_pct=2.0,
+            spy_qqq_combined_open_risk_max_pct=1.5,
+            daily_loss_limit_pct=11.0,
+            max_drawdown_circuit_breaker_pct=10.0,
+        )
+    )
+    assert policy.gross_exposure_max_pct == 50.0
+    assert policy.spy_qqq_combined_open_risk_max_pct == 1.5
+    assert policy.max_drawdown_circuit_breaker_pct == 10.0
+
+
+def test_risk_config_accepts_exact_upper_and_cross_field_boundaries():
+    policy = RiskConfig.model_validate(
+        _risk_config_dict(
+            risk_per_trade_pct=100.0,
+            per_position_max_pct=100.0,
+            gross_exposure_max_pct=100.0,
+            spy_qqq_combined_open_risk_max_pct=100.0,
+            daily_loss_limit_pct=100.0,
+            max_drawdown_circuit_breaker_pct=100.0,
+        )
+    )
+    assert all(getattr(policy, field_name) == 100.0 for field_name in _PERCENTAGE_POLICY_FIELDS)
+
+
+def test_risk_config_accepts_zero_as_a_fail_closed_percentage_limit():
+    policy = RiskConfig.model_validate(
+        _risk_config_dict(
+            risk_per_trade_pct=0.0,
+            per_position_max_pct=0.0,
+            gross_exposure_max_pct=0.0,
+            spy_qqq_combined_open_risk_max_pct=0.0,
+            daily_loss_limit_pct=0.0,
+            max_drawdown_circuit_breaker_pct=0.0,
+        )
+    )
+    assert all(getattr(policy, field_name) == 0.0 for field_name in _PERCENTAGE_POLICY_FIELDS)
+
+
+def test_risk_config_semantic_validation_survives_python_optimized_mode():
+    script = textwrap.dedent("""
+        import sys
+        sys.path.insert(0, {src!r})
+        from pydantic import ValidationError
+        from tradebot.core.config import RiskConfig
+
+        fields = {fields!r}
+        fields["hard_stop_required"] = False
+        try:
+            RiskConfig.model_validate(fields)
+        except ValidationError:
+            pass
+        else:
+            raise SystemExit("disabled hard stop was accepted")
+
+        fields["hard_stop_required"] = True
+        fields["risk_per_trade_pct"] = 101.0
+        try:
+            RiskConfig.model_validate(fields)
+        except ValidationError:
+            print("OK")
+        else:
+            raise SystemExit("over-100 percentage was accepted")
+        """).format(
+        src=str(Path(__file__).resolve().parents[1] / "src"),
+        fields=_risk_config_dict(),
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
 
 
 # --- StrategyConfig.parameters: explicit per-strategy_type dispatch ---

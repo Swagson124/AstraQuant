@@ -1,6 +1,6 @@
 # Phase 7B Architecture — v5.28 (governing)
 
-**Status: ARCHITECTURE APPROVED (`APPROVE_PHASE_7B_ARCHITECTURE`).** Slices 1–7 are implemented and independently approved. This document records only the final, approved v5.28 architecture and its subsequently approved clarifications — not the 28 conversational drafts (v5 through v5.28) that preceded it. Slice-by-slice implementation evidence lives in `PROJECT.md` §16. The executable proof of the immutable schema architecture lives in `tests/preflight/phase7b/` and is described in `EXECUTABLE_PREFLIGHT.md` in this same directory.
+**Status: ARCHITECTURE APPROVED (`APPROVE_PHASE_7B_ARCHITECTURE`).** Slices 1–7 are implemented and independently approved. Slice 8 (risk-policy authority and semantic validation) is implemented but remains pending exact-candidate Codex and Cowork approval. This document records only the final, approved v5.28 architecture and its subsequently approved clarifications — not the 28 conversational drafts (v5 through v5.28) that preceded it. Slice-by-slice implementation evidence lives in `PROJECT.md` §16. The executable proof of the immutable schema architecture lives in `tests/preflight/phase7b/` and is described in `EXECUTABLE_PREFLIGHT.md` in this same directory.
 
 Phase 7B extends Phase 7A's admission layer with: a risk-evaluation attempt/evidence lifecycle (T0–T3), integrity holds and safety-authorized dispatch, reservation revision/repair verification, and a migration path from Phase 7A's existing schema. All of it is expressed as SQLite schema, `CHECK` constraints, and triggers — enforced by the database itself, not by application code discipline.
 
@@ -122,6 +122,8 @@ Phase 7B Slice 4 established `Phase7BSignalIntakeStore.record_strategy_signal()`
 
 **Account-exclusivity prerequisite (Slice 7).** `PortfolioAdapter` captures broker-open order identities and locally reconstructed signed positions from the same single journal read used for its nonterminal-order merge. The pure `risk.account_exclusivity` gate accepts only that immutable snapshot evidence and blocks new entries when the broker view is incoherent, an open broker order is unknown locally, a position exists on only one side, or quantities disagree beyond the shared `POSITION_QUANTITY_EPSILON`. Duplicate or non-finite position evidence also fails closed. This gate performs no I/O, sizing, exit routing, or runtime wiring; a future `RiskContextService` must invoke it before admitting any entry.
 
+**Risk-policy authority prerequisite (Slice 8).** New `RiskPolicySnapshotInput` values authorize only evaluator version 1 through the pure `risk.policy_authority` gate; arbitrary values and deceptive integer subclasses are not caller-selectable. Signal intake repeats evaluator and canonical `RiskConfig` validation at its pure pre-persistence boundary so unsafe Pydantic copies/constructs cannot bypass the authority. `RiskConfig` rejects non-finite/out-of-range percentages and disabled hard controls while retaining zero as a fail-closed ceiling and keeping differently scoped caps independent. The committed version-1 policy JSON/hash remains stable. This validates policy input only; it does not claim that a `RiskContextService`, sizing evaluator, ExposureLedger, or runtime control exists.
+
 The following are **not** schema-proven by this preflight — they are runtime behaviors of code that does not exist yet, and must become mandatory implementation acceptance tests when `RiskContextService` is built:
 
 - **Single shared service instance per process** — construction must not be repeated per call.
@@ -129,7 +131,7 @@ The following are **not** schema-proven by this preflight — they are runtime b
 - **Evidence-freshness rejection before use** — evidence past `valid_until_at` (or `risk_evaluation_evidence`'s completion/retrieval ordering) must be rejected by the service before use, not merely recorded.
 - **Broker-grounded exposure-ledger retrieval** — `current_open_long_quantity` and related fields must be computed from real broker positions, not derived solely from local reservation rows.
 - **Fail-closed bootstrap** — if the service's own bootstrap (broker connectivity, policy load) fails, it must refuse to admit any attempt, never default to permissive.
-- **Evaluator-version authority** — the service must select and validate the evaluator version used for a decision; the signal-intake persistence layer records the supplied value but does not authorize it.
+- **Evaluator-version selection** — Slice 8's shared authority and signal-intake boundary reject unsupported versions, but the future service must still select that authorized version for each actual decision; storage validation alone does not prove service-side selection.
 
 Do not treat the schema's ability to *store* these values as proof that the service correctly *populates* them.
 

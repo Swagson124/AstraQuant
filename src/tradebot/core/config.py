@@ -8,10 +8,15 @@ and validate what's already declared in the YAML files.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+PercentagePolicyField = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False, strict=True)]
+"""A risk-policy percentage field (Phase 7B Slice 8): finite, nonnegative,
+and no greater than 100 — shared by every RiskConfig field
+expressed as a percent of equity or risk budget."""
 
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
@@ -67,17 +72,17 @@ class RiskConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    risk_per_trade_pct: float
-    hard_stop_required: bool
-    never_increase_risk_after_loss: bool
-    never_scale_up_after_wins: bool
-    per_position_max_pct: float
-    gross_exposure_max_pct: float
-    spy_qqq_combined_open_risk_max_pct: float
-    daily_loss_limit_pct: float
-    max_drawdown_circuit_breaker_pct: float
-    risk_on_correlation_rule: bool
-    kill_switch_enabled: bool
+    risk_per_trade_pct: PercentagePolicyField
+    hard_stop_required: StrictBool
+    never_increase_risk_after_loss: StrictBool
+    never_scale_up_after_wins: StrictBool
+    per_position_max_pct: PercentagePolicyField
+    gross_exposure_max_pct: PercentagePolicyField
+    spy_qqq_combined_open_risk_max_pct: PercentagePolicyField
+    daily_loss_limit_pct: PercentagePolicyField
+    max_drawdown_circuit_breaker_pct: PercentagePolicyField
+    risk_on_correlation_rule: StrictBool
+    kill_switch_enabled: StrictBool
     min_order_notional_usd: float = Field(gt=0)
     """Crypto minimum order notional (Phase 7A audit amendment, item 7).
     Configurable, not an immutable broker constant: the value is an
@@ -90,6 +95,20 @@ class RiskConfig(BaseModel):
     this amendment). It exists now so a future crypto-entry sizing path
     (Phase 7B+) has a config-driven floor to consult rather than needing
     to reintroduce it as a hardcoded literal."""
+
+    @model_validator(mode="after")
+    def _validate_hard_controls(self) -> RiskConfig:
+        hard_controls = (
+            ("hard_stop_required", self.hard_stop_required),
+            ("never_increase_risk_after_loss", self.never_increase_risk_after_loss),
+            ("never_scale_up_after_wins", self.never_scale_up_after_wins),
+            ("risk_on_correlation_rule", self.risk_on_correlation_rule),
+            ("kill_switch_enabled", self.kill_switch_enabled),
+        )
+        disabled = [name for name, enabled in hard_controls if enabled is not True]
+        if disabled:
+            raise ValueError(f"hard risk-policy controls must remain enabled: {disabled}")
+        return self
 
 
 class MeanReversionParameters(BaseModel):

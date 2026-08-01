@@ -31,6 +31,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.config import DEFAULT_CONFIG_DIR, RiskConfig, load_risk_config
@@ -47,6 +48,7 @@ from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema, 
 from tradebot.execution.admission.phase7b_signal_intake_models import (
     EconomicExpiryNotAfterDecisionTimeError,
     EnvelopeConflictError,
+    InvalidRiskPolicySnapshotError,
     NonFiniteBarValueError,
     NonFinitePolicyValueError,
     PartialSourceBarRejectedError,
@@ -69,6 +71,7 @@ from tradebot.execution.admission.store import (
     StrategySignalEntryReservationActionMismatchError,
     StrategySignalEnvelopePrerequisiteError,
 )
+from tradebot.risk.policy_authority import UnsupportedRiskEvaluatorVersionError
 
 STRATEGY_ID = "spy_mean_reversion"
 SYMBOL = "SPY"
@@ -349,9 +352,13 @@ def test_nonfinite_policy_value_rejected(tmp_path, kind):
     conn = open_connection(db_path)
     store = Phase7BSignalIntakeStore(conn)
     value = float("nan") if kind == "nan" else float("inf")
-    bad_policy = RiskPolicySnapshotInput(
-        evaluator_version=1, policy=_real_risk_config(risk_per_trade_pct=value)
-    )
+    fields = load_risk_config(DEFAULT_CONFIG_DIR).model_dump()
+    fields["risk_per_trade_pct"] = value
+    # RiskConfig now rejects non-finite percentages at construction (Slice 8).
+    # Bypass that first boundary deliberately so the intake store's independent
+    # finite sweep remains covered as defense in depth.
+    unsafe_policy = RiskConfig.model_construct(**fields)
+    bad_policy = RiskPolicySnapshotInput.model_construct(evaluator_version=1, policy=unsafe_policy)
     with pytest.raises(NonFinitePolicyValueError):
         store.record_strategy_signal(
             signal=_signal(),
@@ -733,7 +740,7 @@ def test_envelope_recorded_at_invalid_rejected(tmp_path, bad_value):
 def test_same_trigger_changed_policy_conflict_zero_new_snapshot(tmp_path):
     conn, store, signal, bar, policy_snapshot, expiry, record = _seeded(tmp_path)
     before = _row_counts(conn)
-    changed_policy = _policy_snapshot(evaluator_version=2)
+    changed_policy = _policy_snapshot(policy=_real_risk_config(risk_per_trade_pct=0.75))
     with pytest.raises(EnvelopeConflictError):
         store.record_strategy_signal(
             signal=signal, source_bar=bar, policy_snapshot=changed_policy, economic_expiry_at=expiry
@@ -747,7 +754,7 @@ def test_different_trigger_changed_policy_creates_independent_snapshot(tmp_path)
     other_record = store.record_strategy_signal(
         signal=_signal(strategy_id="qqq_mean_reversion", symbol="QQQ"),
         source_bar=_bar(symbol="QQQ"),
-        policy_snapshot=_policy_snapshot(evaluator_version=2),
+        policy_snapshot=_policy_snapshot(policy=_real_risk_config(risk_per_trade_pct=0.75)),
         economic_expiry_at=expiry,
     )
     assert other_record.policy_hash != record.policy_hash
@@ -854,10 +861,67 @@ def test_foreign_keys_pragma_restored_after_success_and_failure(tmp_path):
         store.record_strategy_signal(
             signal=_signal(),
             source_bar=_bar(),
-            policy_snapshot=_policy_snapshot(evaluator_version=99),
+            policy_snapshot=_policy_snapshot(policy=_real_risk_config(risk_per_trade_pct=0.75)),
             economic_expiry_at=_economic_expiry(),
         )
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+    conn.close()
+
+
+@pytest.mark.parametrize("value", [0, -1, 2, 99, True, False, "1", 1.0])
+def test_policy_snapshot_rejects_unauthorized_evaluator_before_store(value):
+    with pytest.raises(UnsupportedRiskEvaluatorVersionError):
+        RiskPolicySnapshotInput(evaluator_version=value, policy=_real_risk_config())
+
+
+def test_policy_snapshot_rejects_unknown_fields():
+    with pytest.raises(ValidationError):
+        RiskPolicySnapshotInput(
+            evaluator_version=1,
+            policy=_real_risk_config(),
+            unexpected="not-authoritative",
+        )
+
+
+def test_policy_snapshot_rejects_deceptive_integer_subclass():
+    class DeceptiveInt(int):
+        def __ne__(self, other):
+            return False
+
+    with pytest.raises(UnsupportedRiskEvaluatorVersionError):
+        RiskPolicySnapshotInput(evaluator_version=DeceptiveInt(2), policy=_real_risk_config())
+
+
+def test_store_revalidates_unsafe_copied_evaluator_before_any_write(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    unsafe_snapshot = _policy_snapshot().model_copy(update={"evaluator_version": 2})
+    with pytest.raises(UnsupportedRiskEvaluatorVersionError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(),
+            policy_snapshot=unsafe_snapshot,
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+
+def test_store_revalidates_unsafe_copied_risk_config_before_any_write(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    unsafe_policy = _real_risk_config().model_copy(update={"hard_stop_required": False})
+    unsafe_snapshot = _policy_snapshot().model_copy(update={"policy": unsafe_policy})
+    with pytest.raises(InvalidRiskPolicySnapshotError):
+        store.record_strategy_signal(
+            signal=_signal(),
+            source_bar=_bar(),
+            policy_snapshot=unsafe_snapshot,
+            economic_expiry_at=_economic_expiry(),
+        )
+    assert _row_counts(conn) == (0, 0, 0)
     conn.close()
 
 
@@ -1479,6 +1543,21 @@ def test_risk_config_subclass_extra_field_excluded_from_policy_hash(tmp_path):
     assert record_base.policy_hash == record_subclass.policy_hash
     snapshot_count = conn.execute("SELECT COUNT(*) AS n FROM risk_policy_snapshots").fetchone()["n"]
     assert snapshot_count == 1
+    conn.close()
+
+
+def test_committed_version_one_policy_hash_is_stable(tmp_path):
+    conn, _, _, _, _, _, record = _seeded(tmp_path)
+    assert record.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    snapshot = conn.execute(
+        "SELECT evaluator_version, canonical_policy_json FROM risk_policy_snapshots "
+        "WHERE policy_hash = ?",
+        (record.policy_hash,),
+    ).fetchone()
+    assert snapshot["evaluator_version"] == 1
+    assert json.loads(snapshot["canonical_policy_json"])["risk_config"] == (
+        load_risk_config(DEFAULT_CONFIG_DIR).model_dump()
+    )
     conn.close()
 
 

@@ -35,6 +35,8 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from pydantic import ValidationError
+
 from tradebot.core.config import RiskConfig
 from tradebot.core.identity import build_trigger_key_for_signal
 from tradebot.core.models import Bar, Signal
@@ -42,6 +44,7 @@ from tradebot.core.timeframe import Timeframe
 from tradebot.execution.admission.phase7b_signal_intake_models import (
     EconomicExpiryNotAfterDecisionTimeError,
     EnvelopeConflictError,
+    InvalidRiskPolicySnapshotError,
     NonFiniteBarValueError,
     NonFinitePolicyValueError,
     PartialSourceBarRejectedError,
@@ -55,6 +58,7 @@ from tradebot.execution.admission.phase7b_signal_intake_models import (
     TriggerConflictError,
 )
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
+from tradebot.risk.policy_authority import require_supported_evaluator_version
 
 _POLICY_CONTENT_SCHEMA_VERSION = 1
 _ENVELOPE_SCHEMA_VERSION = 1
@@ -129,6 +133,7 @@ def _validate_and_derive(
     """Pure computation, no I/O: validates every input and derives every
     identity/hash value this operation needs — before anything touches the
     database (plan §6.1 step 1)."""
+    require_supported_evaluator_version(policy_snapshot.evaluator_version)
     if signal.symbol != source_bar.symbol:
         raise SignalBarSymbolMismatchError(
             f"signal.symbol {signal.symbol!r} != source_bar.symbol {source_bar.symbol!r}"
@@ -162,11 +167,22 @@ def _validate_and_derive(
     # fields — never a subclass's or extra fields — so a RiskConfig subclass
     # (or an extra subclass field) can never affect canonical_policy_json or
     # policy_hash.
-    full_policy_dump = policy_snapshot.policy.model_dump()
-    policy_dump = {name: full_policy_dump[name] for name in RiskConfig.model_fields}
+    try:
+        full_policy_dump = policy_snapshot.policy.model_dump()
+        policy_dump = {name: full_policy_dump[name] for name in RiskConfig.model_fields}
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise InvalidRiskPolicySnapshotError(
+            "policy snapshot does not contain every canonical RiskConfig field"
+        ) from exc
     for field_name, value in policy_dump.items():
         if isinstance(value, float) and not math.isfinite(value):
             raise NonFinitePolicyValueError(f"policy.{field_name} is not finite: {value!r}")
+    try:
+        policy_dump = RiskConfig.model_validate(policy_dump).model_dump()
+    except ValidationError as exc:
+        raise InvalidRiskPolicySnapshotError(
+            "policy snapshot violates canonical RiskConfig semantics"
+        ) from exc
 
     if economic_expiry_at.tzinfo is None or economic_expiry_at.utcoffset() != timedelta(0):
         raise EconomicExpiryNotAfterDecisionTimeError(

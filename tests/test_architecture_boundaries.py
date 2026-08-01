@@ -13,6 +13,7 @@ from broker/order execution (D4). Only the broker abstraction boundary is
 enforced here.
 """
 
+import ast
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "tradebot"
@@ -114,6 +115,29 @@ def test_risk_never_imports_execution_or_brokers():
         if (files := _files_importing_package(py_files, package))
     }
     assert offenders == {}, f"risk/ importing forbidden packages: {offenders}"
+
+
+def test_risk_policy_authority_is_pure_and_has_no_io_surface():
+    path = SRC_ROOT / "risk" / "policy_authority.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules = []
+    open_calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported_modules.append(node.module)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+        ):
+            open_calls.append(node.lineno)
+
+    assert imported_modules == ["__future__"], (
+        "risk policy authority may import only __future__; " f"found {imported_modules}"
+    )
+    assert open_calls == [], f"risk policy authority calls open() on lines {open_calls}"
 
 
 # --- admission/ purity (this implementation round item 8) ---
