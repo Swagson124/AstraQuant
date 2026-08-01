@@ -128,7 +128,7 @@ The Slice 6 manifest must allow only:
 
 Run, in order:
 
-1. Focused Slice 6 tests covering all six touched test modules.
+1. Focused Slice 6 tests covering all five touched test modules.
 2. Immutable Phase 7B preflight: `pytest tests/preflight/phase7b -q`.
 3. Full repository suite: `pytest -q`.
 4. `ruff check .`.
