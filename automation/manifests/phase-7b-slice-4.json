@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-4",
+  "objective": "Independently verify the remediated Phase 7B Slice 4 strategy-signal intake and evidence-capture implementation, preserving the rejection history and advancing only after exact-candidate Codex review and Cowork audit.",
+  "baseline_commit": "9b628d5",
+  "candidate_commit": "fbee3da",
+  "requirement_sources": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md"
+  ],
+  "allowed_paths": [
+    "PROJECT.md",
+    "src/tradebot/execution/admission/phase7b_signal_intake_models.py",
+    "src/tradebot/execution/admission/phase7b_signal_intake_store.py",
+    "tests/test_phase7b_signal_intake.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "docs/architecture/phase7b/",
+    "src/tradebot/brokers/",
+    "src/tradebot/execution/admission/phase7b_schema.py",
+    "src/tradebot/execution/admission/store.py",
+    "src/tradebot/risk/",
+    "tests/preflight/phase7b/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-7b-slice-4/cowork-audit.json",
+    "reports/agent-loop/phase-7b-slice-4/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "slice-4-focused",
+      "argv": [
+        "../../.venv/Scripts/python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_phase7b_signal_intake.py"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "phase-7b-preflight",
+      "argv": [
+        "../../.venv/Scripts/python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/preflight/phase7b"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "full-suite",
+      "argv": [
+        "../../.venv/Scripts/python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": [
+        "../../.venv/Scripts/python.exe",
+        "-m",
+        "ruff",
+        "check",
+        "."
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": [
+        "../../.venv/Scripts/python.exe",
+        "-m",
+        "black",
+        "--check",
+        "."
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "The reviewed candidate is exactly fbee3da on a clean worktree and the audited range is exactly 9b628d5..fbee3da.",
+    "Strategy signal intake writes trigger, signal envelope, and canonical risk-policy evidence atomically before T1 admission.",
+    "Replay is idempotent only for identical authoritative evidence; conflicts fail closed without partial writes.",
+    "payload_json stores a structured timeframe while the envelope timeframe column retains its flat canonical representation.",
+    "SignalIntakeRecord exposes exactly the approved 14-field typed evidence contract.",
+    "Risk-policy hashing is restricted to RiskConfig.model_fields and is unaffected by subclass-only or extra fields.",
+    "No broker, network, paper-trading, or live-trading action is performed by this pilot.",
+    "Phase 7B remains incomplete until later slices and their required audits pass."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify every remediation finding F1-F5 against the exact candidate diff and production behavior.",
+    "Look for replay, transactionality, canonicalization, hash-binding, UTC, and fail-closed integrity defects not covered by the remediation narrative.",
+    "Confirm tests exercise the real SQLite schema and production store without bypassing constraints.",
+    "Confirm the four-file scope is exact and no forbidden architecture, risk, broker, config, schema, or runtime-wiring path changed.",
+    "Reject any conclusion not bound to the supervisor-captured candidate digest and gate evidence."
+  ],
+  "cowork_required": true,
+  "human_only_actions": [
+    "Submit the generated structured audit bundle to Cowork and return Cowork's schema-valid verdict.",
+    "Provide credentials or permissions if a future external service requires them.",
+    "Authorize any future paper-to-live transition explicitly in that session."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "ultra",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+      "headings": [
+        "## T0–T3 attempt lifecycle",
+        "## `trigger_signal_envelopes` producer ownership (deferred, recorded 2026-07-25)"
+      ],
+      "max_bytes": 16384
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": 20,
+    "max_budget_usd": "2.00",
+    "max_context_bytes": 32768
+  },
+  "remediation_budget": {
+    "max_turns": 12,
+    "max_budget_usd": "1.50",
+    "max_context_bytes": 24576
+  },
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
