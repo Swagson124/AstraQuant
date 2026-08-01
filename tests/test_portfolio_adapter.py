@@ -4,6 +4,9 @@ coherent double-read snapshot algorithm (Phase 7 architecture review v5
 
 from datetime import UTC, datetime
 
+import pytest
+from pydantic import ValidationError
+
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.models import (
     AccountInfo,
@@ -14,6 +17,7 @@ from tradebot.core.models import (
     Position,
     TimeInForce,
 )
+from tradebot.core.portfolio_snapshot import AccountExclusivityEvidence, LocalPositionQuantity
 from tradebot.execution.journal import OrderJournal
 from tradebot.execution.portfolio_adapter import PortfolioAdapter
 
@@ -217,3 +221,177 @@ def test_assembly_timestamps_are_recorded_and_ordered(tmp_path):
 
     snapshot = adapter.build_snapshot()
     assert snapshot.assembly_started_at <= snapshot.assembly_completed_at
+
+
+# --- Phase 7B Slice 7 account-exclusivity evidence ---
+
+
+def test_snapshot_captures_sorted_broker_and_journal_known_order_ids(tmp_path):
+    broker_orders = [
+        _order(client_order_id="tb-z", broker_order_id="broker-z"),
+        _order(client_order_id="tb-a", broker_order_id="broker-a"),
+    ]
+    reading = (_account(), [], broker_orders)
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(client_order_id="tb-z", broker_order_id="broker-z"),
+        canonical_identity="known-z",
+        strategy_id="spy_mean_reversion",
+    )
+
+    snapshot = PortfolioAdapter(_FakeBroker([reading, reading]), journal).build_snapshot()
+
+    assert snapshot.account_exclusivity.broker_open_client_order_ids == ("tb-a", "tb-z")
+    assert snapshot.account_exclusivity.journal_known_broker_open_client_order_ids == ("tb-z",)
+
+
+def test_terminal_fills_feed_local_positions_but_are_not_merged_as_open(tmp_path):
+    reading = (_account(), [_position(quantity=6.0)], [])
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(
+            client_order_id="filled-buy",
+            status=OrderStatus.FILLED,
+            filled_quantity=10.0,
+            broker_order_id="broker-buy",
+        ),
+        canonical_identity="filled-buy",
+        strategy_id="spy_mean_reversion",
+    )
+    journal.record_order(
+        _order(
+            client_order_id="filled-sell",
+            status=OrderStatus.FILLED,
+            side=OrderSide.SELL,
+            quantity=4.0,
+            filled_quantity=4.0,
+            broker_order_id="broker-sell",
+        ),
+        canonical_identity="filled-sell",
+        strategy_id="spy_mean_reversion",
+    )
+
+    snapshot = PortfolioAdapter(_FakeBroker([reading, reading]), journal).build_snapshot()
+
+    assert snapshot.nonterminal_orders == ()
+    assert snapshot.account_exclusivity.local_positions == (
+        LocalPositionQuantity(symbol="SPY", quantity=6.0),
+    )
+
+
+def test_journal_only_pending_order_is_merged_but_not_labeled_broker_open(tmp_path):
+    reading = (_account(), [], [])
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(status=OrderStatus.PENDING_SUBMIT, broker_order_id=None),
+        canonical_identity="pending",
+        strategy_id="spy_mean_reversion",
+    )
+
+    snapshot = PortfolioAdapter(_FakeBroker([reading, reading]), journal).build_snapshot()
+
+    assert tuple(order.client_order_id for order in snapshot.nonterminal_orders) == ("tb-1",)
+    assert snapshot.account_exclusivity.broker_open_client_order_ids == ()
+    assert snapshot.account_exclusivity.journal_known_broker_open_client_order_ids == ()
+
+
+def test_local_position_evidence_is_signed_fractional_and_symbol_sorted(tmp_path):
+    reading = (_account(), [], [])
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(
+            client_order_id="btc-sell",
+            symbol="BTC/USD",
+            status=OrderStatus.FILLED,
+            side=OrderSide.SELL,
+            quantity=0.12345678,
+            filled_quantity=0.12345678,
+        ),
+        canonical_identity="btc-sell",
+        strategy_id="btc_momentum_breakout",
+    )
+    journal.record_order(
+        _order(
+            client_order_id="spy-buy",
+            status=OrderStatus.FILLED,
+            filled_quantity=2.5,
+        ),
+        canonical_identity="spy-buy",
+        strategy_id="spy_mean_reversion",
+    )
+
+    snapshot = PortfolioAdapter(_FakeBroker([reading, reading]), journal).build_snapshot()
+
+    assert snapshot.account_exclusivity.local_positions == (
+        LocalPositionQuantity(symbol="BTC/USD", quantity=-0.12345678),
+        LocalPositionQuantity(symbol="SPY", quantity=2.5),
+    )
+
+
+def test_portfolio_adapter_reads_journal_exactly_once(tmp_path, monkeypatch):
+    reading = (_account(), [], [])
+    journal = _journal(tmp_path)
+    original_list_orders = journal.list_orders
+    calls = 0
+
+    def counted_list_orders():
+        nonlocal calls
+        calls += 1
+        return original_list_orders()
+
+    monkeypatch.setattr(journal, "list_orders", counted_list_orders)
+
+    PortfolioAdapter(_FakeBroker([reading, reading]), journal).build_snapshot()
+
+    assert calls == 1
+
+
+def test_account_exclusivity_evidence_is_frozen_and_schema_exact():
+    evidence = AccountExclusivityEvidence(
+        broker_open_client_order_ids=("tb-1",),
+        journal_known_broker_open_client_order_ids=("tb-1",),
+        local_positions=(LocalPositionQuantity(symbol="SPY", quantity=1.0),),
+    )
+    with pytest.raises(ValidationError):
+        evidence.broker_open_client_order_ids = ()
+    with pytest.raises(ValidationError):
+        AccountExclusivityEvidence(
+            broker_open_client_order_ids=("tb-1",),
+            journal_known_broker_open_client_order_ids=("tb-1",),
+            local_positions=(),
+            unexpected=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"broker_open_client_order_ids": ("",)},
+        {"broker_open_client_order_ids": ("tb-1", "tb-1")},
+        {
+            "broker_open_client_order_ids": ("tb-1",),
+            "journal_known_broker_open_client_order_ids": ("tb-2",),
+        },
+        {
+            "local_positions": (
+                LocalPositionQuantity(symbol="SPY", quantity=1.0),
+                LocalPositionQuantity(symbol="SPY", quantity=2.0),
+            )
+        },
+    ],
+)
+def test_account_exclusivity_evidence_rejects_invalid_shape(kwargs):
+    defaults = {
+        "broker_open_client_order_ids": (),
+        "journal_known_broker_open_client_order_ids": (),
+        "local_positions": (),
+    }
+    defaults.update(kwargs)
+    with pytest.raises(ValidationError):
+        AccountExclusivityEvidence(**defaults)
+
+
+@pytest.mark.parametrize("quantity", [float("nan"), float("inf"), float("-inf"), 0.0])
+def test_local_position_quantity_rejects_nonfinite_or_flat_quantity(quantity):
+    with pytest.raises(ValidationError):
+        LocalPositionQuantity(symbol="SPY", quantity=quantity)

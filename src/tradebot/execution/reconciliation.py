@@ -84,14 +84,16 @@ from pydantic import BaseModel, ConfigDict
 from tradebot.brokers.base import BrokerInterface
 from tradebot.core.logging_config import get_logger
 from tradebot.core.models import OrderStatus
-from tradebot.core.position_reconstruction import compute_local_positions
+from tradebot.core.position_reconstruction import (
+    POSITION_QUANTITY_EPSILON,
+    compute_local_positions,
+)
 from tradebot.execution.journal import OrderJournal
 from tradebot.execution.order_manager import OrderManager
 
 logger = get_logger("execution.reconciliation")
 
 _OPEN_ORDER_STATUSES = frozenset(status for status in OrderStatus if not status.is_terminal)
-_POSITION_EPSILON = 1e-8
 
 
 class DiscrepancyType(StrEnum):
@@ -351,7 +353,7 @@ class Reconciler:
                     "Journal implies a position the broker does not report",
                     extra={"symbol": symbol, "local_quantity": local_qty},
                 )
-            elif abs(local_qty) <= _POSITION_EPSILON:
+            elif abs(local_qty) <= POSITION_QUANTITY_EPSILON:
                 discrepancies.append(
                     Discrepancy(
                         type=DiscrepancyType.POSITION_UNKNOWN_LOCALLY,
@@ -367,7 +369,7 @@ class Reconciler:
                     "Broker reports a position the local journal cannot explain",
                     extra={"symbol": symbol, "broker_quantity": broker_qty},
                 )
-            elif abs(local_qty - broker_qty) > _POSITION_EPSILON:
+            elif abs(local_qty - broker_qty) > POSITION_QUANTITY_EPSILON:
                 discrepancies.append(
                     Discrepancy(
                         type=DiscrepancyType.POSITION_QUANTITY_MISMATCH,

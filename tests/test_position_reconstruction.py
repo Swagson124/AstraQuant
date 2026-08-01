@@ -5,8 +5,13 @@ Mirrors the position-computation scenarios test_reconciliation.py already
 covers indirectly through Reconciler, exercised directly against the
 extracted function here."""
 
+import pytest
+
 from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
-from tradebot.core.position_reconstruction import compute_local_positions
+from tradebot.core.position_reconstruction import (
+    POSITION_QUANTITY_EPSILON,
+    compute_local_positions,
+)
 
 
 def _order(**overrides) -> Order:
@@ -78,3 +83,33 @@ def test_multiple_symbols_are_tracked_independently():
         _order(client_order_id="o2", symbol="QQQ", filled_quantity=5.0, side=OrderSide.SELL),
     ]
     assert compute_local_positions(orders) == {"SPY": 10.0, "QQQ": -5.0}
+
+
+def test_position_quantity_epsilon_is_the_documented_tolerance():
+    assert POSITION_QUANTITY_EPSILON == 1e-8
+
+
+def test_quantity_at_the_epsilon_tolerance_nets_to_flat():
+    orders = [
+        _order(client_order_id="o1", filled_quantity=10.0, side=OrderSide.BUY),
+        _order(
+            client_order_id="o2",
+            filled_quantity=10.0 - POSITION_QUANTITY_EPSILON / 2,
+            side=OrderSide.SELL,
+        ),
+    ]
+    assert compute_local_positions(orders) == {}
+
+
+def test_quantity_beyond_the_epsilon_tolerance_remains_present():
+    orders = [
+        _order(client_order_id="o1", filled_quantity=10.0, side=OrderSide.BUY),
+        _order(
+            client_order_id="o2",
+            filled_quantity=10.0 - POSITION_QUANTITY_EPSILON * 100,
+            side=OrderSide.SELL,
+        ),
+    ]
+    result = compute_local_positions(orders)
+    assert "SPY" in result
+    assert result["SPY"] == pytest.approx(POSITION_QUANTITY_EPSILON * 100)

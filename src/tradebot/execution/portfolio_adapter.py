@@ -25,7 +25,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from tradebot.brokers.base import BrokerInterface
-from tradebot.core.portfolio_snapshot import PortfolioSnapshot
+from tradebot.core.portfolio_snapshot import (
+    AccountExclusivityEvidence,
+    LocalPositionQuantity,
+    PortfolioSnapshot,
+)
+from tradebot.core.position_reconstruction import compute_local_positions
 from tradebot.execution.journal import OrderJournal
 
 DEFAULT_MAX_SNAPSHOT_RETRIES = 3
@@ -64,7 +69,8 @@ class PortfolioAdapter:
             # Unstable — retry the whole broker-side sequence from scratch.
             account, positions, open_orders = account_b, positions_b, orders_b
 
-        journal_nonterminal = [o for o in self._journal.list_orders() if not o.status.is_terminal]
+        journal_orders = self._journal.list_orders()
+        journal_nonterminal = [o for o in journal_orders if not o.status.is_terminal]
         merged_by_id = {o.client_order_id: o for o in open_orders}
         integrity_flags: list[str] = []
         for jo in journal_nonterminal:
@@ -78,6 +84,20 @@ class PortfolioAdapter:
         if not is_coherent:
             integrity_flags.append(f"snapshot did not stabilize after {self._max_retries} attempts")
 
+        broker_open_ids = tuple(sorted(order.client_order_id for order in open_orders))
+        journal_ids = {order.client_order_id for order in journal_orders}
+        local_positions = compute_local_positions(journal_orders)
+        account_exclusivity = AccountExclusivityEvidence(
+            broker_open_client_order_ids=broker_open_ids,
+            journal_known_broker_open_client_order_ids=tuple(
+                identifier for identifier in broker_open_ids if identifier in journal_ids
+            ),
+            local_positions=tuple(
+                LocalPositionQuantity(symbol=symbol, quantity=quantity)
+                for symbol, quantity in sorted(local_positions.items())
+            ),
+        )
+
         return PortfolioSnapshot(
             assembly_started_at=started_at,
             assembly_completed_at=datetime.now(UTC),
@@ -87,6 +107,7 @@ class PortfolioAdapter:
             positions=tuple(positions),
             nonterminal_orders=tuple(merged_by_id.values()),
             integrity_flags=tuple(integrity_flags),
+            account_exclusivity=account_exclusivity,
         )
 
     def _read_once(self):
