@@ -45,8 +45,25 @@ def _manifest(path: Path) -> SliceManifest:
     return SliceManifest.model_validate_json(path.read_text(encoding="utf-8"))
 
 
+def _is_reparse_point(path: Path) -> bool:
+    """Return whether ``path`` is a Windows reparse point, including junctions.
+
+    ``Path.is_junction`` is unavailable on Python 3.11, which this project
+    supports. ``st_file_attributes`` is exposed by Windows ``lstat`` on all
+    supported Python versions; 0x400 is ``FILE_ATTRIBUTE_REPARSE_POINT``.
+    """
+    try:
+        attributes = path.lstat().st_file_attributes
+    except (AttributeError, OSError):
+        return False
+    return bool(attributes & 0x400)
+
+
 def _supervisor(args: argparse.Namespace) -> ProjectSupervisor:
-    return ProjectSupervisor(Path(args.repo), _manifest(Path(args.manifest)))
+    raw_repo = Path(args.repo)
+    if raw_repo.is_symlink() or _is_reparse_point(raw_repo) or not raw_repo.is_dir():
+        raise ValueError(f"repository path must be a real directory: {raw_repo}")
+    return ProjectSupervisor(raw_repo.resolve(strict=True), _manifest(Path(args.manifest)))
 
 
 def _add_manifest(parser: argparse.ArgumentParser) -> None:
@@ -123,6 +140,7 @@ def _run(args: argparse.Namespace) -> tuple[Any, int]:
         spec = supervisor.prepare_claude_call()
         try:
             _, usage = ClaudeRunner().run(
+                cwd=supervisor.repo,
                 prompt_path=spec.prompt_path,
                 schema_path=spec.schema_path,
                 output_path=spec.output_path,

@@ -187,6 +187,7 @@ def test_success_uses_locked_down_cli_and_returns_usage(tmp_path: Path) -> None:
     runner = ClaudeRunner(executable="fake-claude", popen_factory=factory)
 
     result, usage = runner.run(
+        cwd=tmp_path,
         prompt_path=prompt,
         schema_path=schema,
         output_path=output,
@@ -224,11 +225,78 @@ def test_success_uses_locked_down_cli_and_returns_usage(tmp_path: Path) -> None:
     assert factory.mcp_config == {"mcpServers": {}}
     assert factory.kwargs is not None
     assert factory.kwargs["shell"] is False
+    assert factory.kwargs["cwd"] == tmp_path
     environment = factory.kwargs["env"]
     assert not any(key.startswith("ALPACA_") for key in environment)
     submitted_prompt = factory.process.stdin.value
     assert "Do not run Git commands" in submitted_prompt
     assert "Do not access brokers or trading APIs" in submitted_prompt
+
+
+def test_default_worker_cwd_is_prompt_directory(tmp_path: Path) -> None:
+    prompt_dir = tmp_path / "prompt-root"
+    prompt_dir.mkdir()
+    prompt, schema, output = _paths(prompt_dir)
+    factory = _PopenFactory([_assistant("msg-default-cwd"), _success()])
+
+    ClaudeRunner(popen_factory=factory).run(
+        prompt_path=prompt,
+        schema_path=schema,
+        output_path=output,
+        model="sonnet",
+        effort="medium",
+        budget=_budget(),
+    )
+
+    assert factory.kwargs is not None
+    assert factory.kwargs["cwd"] == prompt_dir
+
+
+@pytest.mark.parametrize("invalid_kind", ["file", "missing"])
+def test_invalid_worker_cwd_is_rejected_before_popen(tmp_path: Path, invalid_kind: str) -> None:
+    prompt, schema, output = _paths(tmp_path)
+    invalid = tmp_path / invalid_kind
+    if invalid_kind == "file":
+        invalid.write_text("not a directory\n", encoding="utf-8")
+    factory = _PopenFactory([_success()])
+
+    with pytest.raises(ModelResultError, match="worker cwd must be a real directory"):
+        ClaudeRunner(popen_factory=factory).run(
+            cwd=invalid,
+            prompt_path=prompt,
+            schema_path=schema,
+            output_path=output,
+            model="sonnet",
+            effort="medium",
+            budget=_budget(),
+        )
+
+    assert factory.argv is None
+
+
+def test_symlink_worker_cwd_is_rejected_before_popen(tmp_path: Path) -> None:
+    prompt, schema, output = _paths(tmp_path)
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+    factory = _PopenFactory([_success()])
+
+    with pytest.raises(ModelResultError, match="worker cwd must be a real directory"):
+        ClaudeRunner(popen_factory=factory).run(
+            cwd=link,
+            prompt_path=prompt,
+            schema_path=schema,
+            output_path=output,
+            model="sonnet",
+            effort="medium",
+            budget=_budget(),
+        )
+
+    assert factory.argv is None
 
 
 def test_twenty_distinct_assistant_messages_are_accepted(tmp_path: Path) -> None:

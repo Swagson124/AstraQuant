@@ -231,6 +231,7 @@ class ClaudeRunner:
     def run(
         self,
         *,
+        cwd: Path | None = None,
         prompt_path: Path,
         schema_path: Path,
         output_path: Path,
@@ -241,6 +242,10 @@ class ClaudeRunner:
         """Execute one worker and persist only a complete schema-valid result."""
         if effort not in ("medium", "high"):
             raise ModelResultError(f"unsupported Claude effort: {effort}")
+        worker_cwd = cwd if cwd is not None else prompt_path.parent
+        if worker_cwd.is_symlink() or not worker_cwd.is_dir():
+            raise ModelResultError(f"worker cwd must be a real directory: {worker_cwd}")
+        worker_cwd = worker_cwd.resolve()
         for label, path in (("prompt", prompt_path), ("schema", schema_path)):
             if path.is_symlink() or not path.is_file():
                 raise ModelResultError(f"{label} path must be a regular file: {path}")
@@ -314,6 +319,7 @@ class ClaudeRunner:
                     try:
                         process = self._popen(
                             argv,
+                            cwd=worker_cwd,
                             shell=False,
                             text=True,
                             encoding="utf-8",
