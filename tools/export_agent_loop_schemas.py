@@ -41,7 +41,7 @@ def export_schemas(output_dir: Path) -> list[Path]:
         path = output_dir / filename
         existing = path.read_text(encoding="utf-8") if path.exists() else None
         if existing != payload:
-            path.write_text(payload, encoding="utf-8")
+            path.write_text(payload, encoding="utf-8", newline="\n")
         written.append(path)
     return written
 
