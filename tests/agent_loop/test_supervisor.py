@@ -13,6 +13,7 @@ from tradebot.automation.models import (
     ClaudeOutcome,
     ClaudeResult,
     CoworkVerdict,
+    FinalResult,
     GateReport,
     ProjectObjective,
     ProjectRecord,
@@ -25,6 +26,7 @@ from tradebot.automation.models import (
 )
 from tradebot.automation.supervisor import (
     ActionKind,
+    EvidenceIngestError,
     ProjectSupervisor,
     advance_project_record,
     ingest_project_plan,
@@ -396,7 +398,81 @@ def test_cowork_cadence_and_approval(tmp_path: Path) -> None:
     supervisor.ingest_cowork(_write(tmp_path / "cowork.json", verdict))
 
     assert supervisor.status().current_state == RunPhase.APPROVED
+    result_path = tmp_path / "reports/agent-loop/phase-7b-slice-4/final-result.json"
+    result = FinalResult.model_validate_json(result_path.read_text(encoding="utf-8"))
+    assert result.terminal_state == RunPhase.APPROVED
+    assert result.candidate_commit == "fbee3da"
+    assert result.cowork_verdict == verdict
     assert supervisor.next_action().kind == ActionKind.COMPLETE
+
+
+def test_approved_restart_recreates_missing_final_result(tmp_path: Path) -> None:
+    manifest = _manifest(candidate="fbee3da", cowork=True)
+    supervisor = _supervisor(tmp_path, manifest)
+    supervisor.initialize()
+    supervisor.advance_once()
+    supervisor.advance_once()
+    supervisor.run_gates()
+    supervisor.ingest_codex(
+        _write(
+            tmp_path / "approve.json",
+            ReviewVerdict(decision="APPROVE", candidate_digest=HASH, findings=()),
+        )
+    )
+    supervisor.advance_once()
+    verdict = CoworkVerdict(
+        decision="APPROVE",
+        candidate_commit="fbee3da",
+        findings=(),
+    )
+    supervisor.ingest_cowork(_write(tmp_path / "cowork.json", verdict))
+    result_path = tmp_path / "reports/agent-loop/phase-7b-slice-4/final-result.json"
+    result_path.unlink(missing_ok=True)
+
+    restarted = _supervisor(tmp_path, manifest)
+    action = restarted.next_action()
+
+    assert action.kind == ActionKind.COMPLETE
+    result = FinalResult.model_validate_json(result_path.read_text(encoding="utf-8"))
+    assert result.candidate_commit == "fbee3da"
+    assert result.cowork_verdict == verdict
+
+
+def test_approved_restart_rejects_mismatched_cowork_candidate(tmp_path: Path) -> None:
+    manifest = _manifest(candidate="fbee3da", cowork=True)
+    supervisor = _supervisor(tmp_path, manifest)
+    supervisor.initialize()
+    supervisor.advance_once()
+    supervisor.advance_once()
+    supervisor.run_gates()
+    supervisor.ingest_codex(
+        _write(
+            tmp_path / "approve.json",
+            ReviewVerdict(decision="APPROVE", candidate_digest=HASH, findings=()),
+        )
+    )
+    supervisor.advance_once()
+    supervisor.ingest_cowork(
+        _write(
+            tmp_path / "cowork.json",
+            CoworkVerdict(decision="APPROVE", candidate_commit="fbee3da", findings=()),
+        )
+    )
+    result_path = tmp_path / "reports/agent-loop/phase-7b-slice-4/final-result.json"
+    result_path.unlink()
+    mismatched = CoworkVerdict(
+        decision="APPROVE",
+        candidate_commit="abcdef0",
+        findings=(),
+    )
+    canonical_verdict = tmp_path / ".agent-loop/phase-7b-slice-4/cowork-verdict-fbee3da.json"
+    canonical_verdict.write_bytes(canonical_json_bytes(mismatched))
+
+    restarted = _supervisor(tmp_path, manifest)
+    with pytest.raises(EvidenceIngestError, match="different commit"):
+        restarted.next_action()
+
+    assert not result_path.exists()
 
 
 def test_restart_returns_same_external_action_without_duplicate_event(

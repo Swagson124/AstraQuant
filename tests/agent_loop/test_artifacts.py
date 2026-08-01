@@ -9,10 +9,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from tradebot.automation.artifacts import (
     ArtifactConflictError,
     ArtifactContentError,
+    ArtifactError,
     append_usage_record,
     build_human_request,
     write_cowork_audit_bundle,
@@ -127,6 +129,51 @@ def test_final_result_uses_exact_tracked_path(tmp_path: Path) -> None:
     path = write_final_result(tmp_path, result)
 
     assert path == (tmp_path / "reports/agent-loop/phase-7b-slice-4/final-result.json")
+
+
+def test_final_result_atomic_publish_failure_leaves_no_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = FinalResult(
+        schema_version=1,
+        slice_id="phase-7b-slice-4",
+        manifest_sha256=HASH_A,
+        terminal_state="APPROVED",
+        candidate_commit="fbee3da",
+        cowork_verdict=None,
+        completed_at=UTC_NOW,
+    )
+    path = tmp_path / "reports/agent-loop/phase-7b-slice-4/final-result.json"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "tradebot.automation.artifacts.os.link",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("publish interrupted")),
+        )
+        with pytest.raises(ArtifactError, match="atomically publish"):
+            write_final_result(tmp_path, result)
+
+    assert not path.exists()
+    assert write_final_result(tmp_path, result) == path
+
+
+def test_final_result_rejects_cowork_candidate_mismatch() -> None:
+    verdict = CoworkVerdict(
+        decision="APPROVE",
+        candidate_commit="abcdef0",
+        findings=(),
+    )
+
+    with pytest.raises(ValidationError, match="candidate"):
+        FinalResult(
+            schema_version=1,
+            slice_id="phase-7b-slice-4",
+            manifest_sha256=HASH_A,
+            terminal_state="APPROVED",
+            candidate_commit="fbee3da",
+            cowork_verdict=verdict,
+            completed_at=UTC_NOW,
+        )
 
 
 def test_usage_jsonl_append_is_idempotent(tmp_path: Path) -> None:

@@ -110,18 +110,23 @@ def _write_once(path: Path, model: BaseModel) -> Path:
             )
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary = Path(temporary_name)
     try:
-        with path.open("xb") as stream:
+        with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        os.link(temporary, path)
     except FileExistsError:
-        if path.is_symlink() or path.read_bytes() != content:
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != content:
             raise ArtifactConflictError(
                 f"refusing to overwrite different structured artifact: {path}"
             ) from None
     except OSError as exc:
-        raise ArtifactError(f"could not persist structured artifact: {path}") from exc
+        raise ArtifactError(f"could not atomically publish structured artifact: {path}") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
     return path
 
 

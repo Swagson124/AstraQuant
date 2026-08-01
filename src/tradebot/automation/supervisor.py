@@ -16,6 +16,7 @@ from pydantic import ValidationError, field_validator
 from tradebot.automation.artifacts import (
     build_human_request,
     write_cowork_audit_bundle,
+    write_final_result,
     write_human_request,
 )
 from tradebot.automation.context import (
@@ -31,6 +32,7 @@ from tradebot.automation.models import (
     CoworkAuditBundle,
     CoworkDecision,
     CoworkVerdict,
+    FinalResult,
     GateReport,
     ModelBudget,
     ProjectRecord,
@@ -586,6 +588,30 @@ class ProjectSupervisor:
             canonical_path.unlink()
         return write_cowork_audit_bundle(self.repo, bundle)
 
+    def _write_approved_result(self, record: RunRecord) -> Path:
+        """Persist the exact terminal artifact for an approved run."""
+        if record.current_state != RunPhase.APPROVED or record.candidate_commit is None:
+            raise EvidenceIngestError("approved result requires an approved committed candidate")
+        cowork_verdict = None
+        if self.manifest.cowork_required:
+            cowork_verdict = self._load_model(self._cowork_verdict_path(record), CoworkVerdict)
+            if cowork_verdict.candidate_commit != record.candidate_commit:
+                raise EvidenceIngestError("Cowork verdict targets a different commit")
+            if cowork_verdict.decision != CoworkDecision.APPROVE:
+                raise EvidenceIngestError("approved result requires a Cowork approval")
+        return write_final_result(
+            self.repo,
+            FinalResult(
+                schema_version=1,
+                slice_id=self.manifest.slice_id,
+                manifest_sha256=self._manifest_hash(),
+                terminal_state=RunPhase.APPROVED,
+                candidate_commit=record.candidate_commit,
+                cowork_verdict=cowork_verdict,
+                completed_at=record.updated_at,
+            ),
+        )
+
     def _human_evidence(self, blocker: str) -> str:
         path = self._run_dir / "human-request.json"
         if not path.exists():
@@ -804,6 +830,8 @@ class ProjectSupervisor:
     def next_action(self) -> SupervisorAction:
         record = self.status()
         state = record.current_state
+        if state == RunPhase.APPROVED:
+            self._write_approved_result(record)
         if state == RunPhase.PLANNING:
             return SupervisorAction(
                 kind=ActionKind.CODEX_PLAN_REQUIRED,
@@ -1088,11 +1116,13 @@ class ProjectSupervisor:
         canonical_path = self._cowork_verdict_path(record)
         _write_runtime_once(canonical_path, verdict)
         if verdict.decision == CoworkDecision.APPROVE:
-            return self._transition(
+            approved = self._transition(
                 target=RunPhase.APPROVED,
                 reason="Cowork approved candidate",
                 evidence_path=self._relative(canonical_path),
             )
+            self._write_approved_result(approved)
+            return approved
         if verdict.decision == CoworkDecision.HUMAN_REQUIRED:
             evidence = self._human_evidence("Cowork identified a human-only boundary.")
             return self._transition(

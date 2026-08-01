@@ -550,6 +550,15 @@ class FinalResult(StrictModel):
     def _validate_utc(cls, value: datetime) -> datetime:
         return _require_utc(value)
 
+    @model_validator(mode="after")
+    def _validate_candidate_binding(self) -> FinalResult:
+        if (
+            self.cowork_verdict is not None
+            and self.candidate_commit != self.cowork_verdict.candidate_commit
+        ):
+            raise ValueError("final result candidate must match the Cowork verdict candidate")
+        return self
+
 
 def canonical_json_bytes(model: BaseModel) -> bytes:
     """Serialize a model to deterministic, sorted-key, newline-terminated JSON bytes."""
