@@ -192,6 +192,30 @@ def validate_model_evidence(output_path: Path) -> ModelCallEvidence:
     return evidence
 
 
+def _archive_prior_attempt(output_path: Path) -> None:
+    """Preserve a complete failed-attempt transcript before a bounded retry."""
+    stdout_path, stderr_path, evidence_path = _evidence_paths(output_path)
+    paths = (stdout_path, stderr_path, evidence_path)
+    if output_path.exists() or not any(path.exists() for path in paths):
+        return
+    if not all(path.is_file() and not path.is_symlink() for path in paths):
+        raise ModelResultError("prior model attempt evidence is incomplete or unsafe")
+    validate_model_evidence(output_path)
+    attempts_root = output_path.parent / "attempts"
+    attempts_root.mkdir(parents=True, exist_ok=True)
+    attempt = 1
+    while (attempts_root / f"{output_path.stem}-attempt-{attempt}").exists():
+        attempt += 1
+    destination = attempts_root / f"{output_path.stem}-attempt-{attempt}"
+    destination.mkdir()
+    try:
+        for path in paths:
+            os.replace(path, destination / path.name)
+    except OSError as exc:
+        raise ModelResultError("could not archive prior model attempt evidence") from exc
+    validate_model_evidence(destination / output_path.name)
+
+
 class ClaudeRunner:
     """Run one Claude worker with hard turn, cost, context, and environment bounds."""
 
@@ -230,6 +254,7 @@ class ClaudeRunner:
             raise ModelResultError("submitted worker prompt exceeds context byte budget")
 
         raw_stdout_path, raw_stderr_path, evidence_path = _evidence_paths(output_path)
+        _archive_prior_attempt(output_path)
         _exclusive_paths((output_path, raw_stdout_path, raw_stderr_path, evidence_path))
         output_path.parent.mkdir(parents=True, exist_ok=True)
 

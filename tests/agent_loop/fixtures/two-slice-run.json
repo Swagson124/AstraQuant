@@ -1,0 +1,34 @@
+{
+  "fixture": "two-slice-run",
+  "slices": [
+    {
+      "cowork_required": true,
+      "id": "rehearsal-slice-1",
+      "review": "GATE_FAIL_THEN_APPROVE"
+    },
+    {
+      "cowork_required": false,
+      "id": "rehearsal-slice-2",
+      "review": "REVISE_THEN_APPROVE"
+    }
+  ],
+  "expected_trace": [
+    "rehearsal-slice-1:PREFLIGHT",
+    "rehearsal-slice-1:RUN_CLAUDE",
+    "rehearsal-slice-1:RUN_GATES",
+    "rehearsal-slice-1:RUN_CLAUDE",
+    "rehearsal-slice-1:RUN_GATES",
+    "rehearsal-slice-1:CODEX_REVIEW_REQUIRED",
+    "rehearsal-slice-1:COWORK_REQUIRED",
+    "rehearsal-slice-1:COMPLETE",
+    "rehearsal-slice-2:PREFLIGHT",
+    "rehearsal-slice-2:RUN_CLAUDE",
+    "rehearsal-slice-2:RUN_GATES",
+    "rehearsal-slice-2:CODEX_REVIEW_REQUIRED",
+    "rehearsal-slice-2:RUN_CLAUDE",
+    "rehearsal-slice-2:RUN_GATES",
+    "rehearsal-slice-2:CODEX_REVIEW_REQUIRED",
+    "rehearsal-slice-2:COMPLETE",
+    "project:COMPLETE"
+  ]
+}

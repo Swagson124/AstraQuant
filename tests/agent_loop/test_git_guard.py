@@ -148,6 +148,49 @@ def test_assert_candidate_scope_returns_exact_allowed_paths(repo: Path) -> None:
     assert changed == ("src/allowed.py",)
 
 
+def test_worktree_remediation_binds_committed_candidate_and_stages_only_new_edits(
+    repo: Path,
+) -> None:
+    baseline = _head(repo)
+    _write(repo, "PROJECT.md", "candidate milestone\n")
+    candidate = _commit_all(repo, "candidate")
+    _write(repo, "src/allowed.py", "x = 2\n")
+    manifest = _manifest(
+        allowed_paths=["PROJECT.md", "src/allowed.py"],
+        baseline_commit=baseline,
+        candidate_commit=candidate,
+    )
+    guard = GitGuard(repo)
+
+    paths, digest = guard.candidate_digest(manifest, worktree=True)
+    gate_report = GateReport(
+        manifest_sha256=sha256_hex(canonical_json_bytes(manifest)),
+        passed=True,
+        commands=(),
+    )
+    guard.assert_commit_eligible(manifest, gate_report, _approved_review(digest), worktree=True)
+    guard.stage_exact(("src/allowed.py",))
+    remediated = guard.commit("fix: remediate candidate", candidate)
+
+    assert paths == ("PROJECT.md", "src/allowed.py")
+    assert remediated == _head(repo)
+
+
+def test_committed_candidate_scope_requires_candidate_to_be_current_head(repo: Path) -> None:
+    baseline = _head(repo)
+    _write(repo, "src/allowed.py", "x = 2\n")
+    candidate = _commit_all(repo, "candidate")
+    _git(repo, "switch", "--detach", baseline)
+    manifest = _manifest(
+        allowed_paths=["src/allowed.py"],
+        baseline_commit=baseline,
+        candidate_commit=candidate,
+    )
+
+    with pytest.raises(UnexpectedWorktreeChangeError, match="current clean HEAD"):
+        GitGuard(repo).candidate_digest(manifest)
+
+
 def test_assert_candidate_scope_rejects_unexpected_path(repo: Path) -> None:
     _write(repo, "src/unexpected.py", "y = 1\n")
     guard = GitGuard(repo)
@@ -955,6 +998,12 @@ def test_git_guard_public_api_is_narrow_and_has_no_dangerous_operations(tmp_path
         "stage_exact",
         "commit",
         "push_fast_forward",
+        "candidate_digest",
+        "current_head",
+        "commit_parent",
+        "commit_tree",
+        "staged_tree",
+        "remote_branch_head",
     }
     forbidden_words = {"amend", "force", "tag", "rebase", "reset"}
     for name in public_methods:

@@ -179,6 +179,21 @@ class UsageRecord(StrictModel):
         return self
 
 
+class ProjectObjective(StrictModel):
+    """One coordinator-approved, ordered roadmap objective."""
+
+    phase: int = Field(ge=1, le=13)
+    slice_id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    manifest_path: str
+    manifest_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    required_gate: Literal["NONE", "GATE_A", "GATE_B"] = "NONE"
+
+    @field_validator("manifest_path")
+    @classmethod
+    def _validate_manifest_path(cls, value: str) -> str:
+        return _validate_relative_path(value)
+
+
 class ProjectRecord(StrictModel):
     """The persisted, project-wide position of the autonomous loop across slices."""
 
@@ -187,6 +202,45 @@ class ProjectRecord(StrictModel):
     current_slice_id: str | None = Field(default=None, min_length=1)
     latest_audited_commit: str = Field(pattern=r"^[0-9a-f]{7,40}$")
     required_gate: Literal["NONE", "GATE_A", "GATE_B"]
+    approved_roadmap: tuple[ProjectObjective, ...] = ()
+    objective_index: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_roadmap_position(self) -> ProjectRecord:
+        if not self.approved_roadmap:
+            if self.objective_index != 0:
+                raise ValueError("objective_index requires an approved roadmap")
+            return self
+        if self.objective_index >= len(self.approved_roadmap):
+            raise ValueError("objective_index is outside the approved roadmap")
+        current = self.approved_roadmap[self.objective_index]
+        if self.current_phase != current.phase or self.current_slice_id != current.slice_id:
+            raise ValueError("project position must match the indexed roadmap objective")
+        for index, objective in enumerate(self.approved_roadmap):
+            prior = self.approved_roadmap[index - 1] if index > 0 else None
+            if prior is not None and objective.phase not in (
+                prior.phase,
+                prior.phase + 1,
+            ):
+                raise ValueError("approved roadmap phases must be ordered without skips")
+            first_in_phase = prior is None or objective.phase != prior.phase
+            expected_gate = (
+                "GATE_A"
+                if first_in_phase and objective.phase == 10
+                else "GATE_B" if first_in_phase and objective.phase == 13 else "NONE"
+            )
+            if objective.required_gate != expected_gate:
+                raise ValueError(
+                    f"roadmap objective {objective.slice_id!r} must require {expected_gate}"
+                )
+        if self.required_gate != "NONE":
+            next_index = self.objective_index + 1
+            if (
+                next_index >= len(self.approved_roadmap)
+                or self.approved_roadmap[next_index].required_gate != self.required_gate
+            ):
+                raise ValueError("required_gate must bind the exact next roadmap objective")
+        return self
 
 
 class HumanRequest(StrictModel):

@@ -340,6 +340,47 @@ def test_structured_nested_quota_error_is_recognized(tmp_path: Path) -> None:
     assert raised.value.retry_at == datetime(2026, 7, 27, 4, tzinfo=UTC)
 
 
+def test_quota_evidence_is_archived_before_same_pass_retry(tmp_path: Path) -> None:
+    prompt, schema, output = _paths(tmp_path)
+    quota = ClaudeRunner(
+        popen_factory=_PopenFactory(
+            [
+                json.dumps(
+                    {
+                        "type": "result",
+                        "is_error": True,
+                        "subtype": "rate_limit_error",
+                    }
+                )
+            ]
+        )
+    )
+    with pytest.raises(ModelQuotaError):
+        quota.run(
+            prompt_path=prompt,
+            schema_path=schema,
+            output_path=output,
+            model="sonnet",
+            effort="medium",
+            budget=_budget(),
+        )
+
+    success = ClaudeRunner(popen_factory=_PopenFactory([_assistant("retry"), _success()]))
+    result, _ = success.run(
+        prompt_path=prompt,
+        schema_path=schema,
+        output_path=output,
+        model="sonnet",
+        effort="medium",
+        budget=_budget(),
+    )
+
+    assert result.outcome.value == "IMPLEMENTED"
+    archived = tmp_path / "attempts/result-attempt-1"
+    assert (archived / "result.json.evidence.json").is_file()
+    validate_model_evidence(archived / "result.json")
+
+
 def test_non_quota_error_result_is_never_accepted(tmp_path: Path) -> None:
     prompt, schema, output = _paths(tmp_path)
     runner = ClaudeRunner(popen_factory=_PopenFactory([_success(is_error=True, subtype="error")]))

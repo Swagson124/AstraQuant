@@ -12,6 +12,7 @@ from tradebot.automation.models import (
     HumanRequest,
     ModelBudget,
     ModelRouting,
+    ProjectObjective,
     ProjectRecord,
     RunPhase,
     SliceManifest,
@@ -133,6 +134,40 @@ def test_project_record_accepts_valid_values() -> None:
         required_gate="NONE",
     )
     assert record.required_gate == "NONE"
+
+
+@pytest.mark.parametrize(
+    "roadmap",
+    [
+        (
+            ProjectObjective(phase=8, slice_id="phase-8", manifest_path="eight.json"),
+            ProjectObjective(phase=10, slice_id="phase-10", manifest_path="ten.json"),
+        ),
+        (
+            ProjectObjective(phase=9, slice_id="phase-9", manifest_path="nine.json"),
+            ProjectObjective(phase=10, slice_id="phase-10", manifest_path="ten.json"),
+        ),
+        (
+            ProjectObjective(phase=12, slice_id="phase-12", manifest_path="twelve.json"),
+            ProjectObjective(
+                phase=13,
+                slice_id="phase-13",
+                manifest_path="thirteen.json",
+                required_gate="GATE_A",
+            ),
+        ),
+    ],
+)
+def test_project_roadmap_rejects_phase_skips_and_gate_bypasses(roadmap) -> None:
+    with pytest.raises(ValidationError):
+        ProjectRecord(
+            schema_version=1,
+            current_phase=roadmap[0].phase,
+            current_slice_id=roadmap[0].slice_id,
+            latest_audited_commit="9b628d5",
+            required_gate="NONE",
+            approved_roadmap=roadmap,
+        )
 
 
 def test_manifest_rejects_stale_six_pass_fields() -> None:

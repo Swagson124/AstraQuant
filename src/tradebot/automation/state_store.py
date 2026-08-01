@@ -48,7 +48,12 @@ _FINDING_EDGES = frozenset(
         (RunPhase.AWAITING_COWORK, RunPhase.REMEDIATING),
     }
 )
-_CANDIDATE_COMMIT_EDGE = (RunPhase.COMMITTING, RunPhase.AWAITING_COWORK)
+_CANDIDATE_COMMIT_EDGES = frozenset(
+    {
+        (RunPhase.COMMITTING, RunPhase.AWAITING_COWORK),
+        (RunPhase.COMMITTING, RunPhase.APPROVED),
+    }
+)
 
 #: States a run may pause from while waiting on provider quota, and to which
 #: it may resume. A pause always targets ``WAITING_FOR_QUOTA``; a resume
@@ -109,7 +114,7 @@ ALLOWED_TRANSITIONS: Mapping[RunPhase, frozenset[RunPhase]] = {
             RunPhase.BLOCKED,
         }
     ),
-    RunPhase.COMMITTING: frozenset({RunPhase.AWAITING_COWORK, RunPhase.BLOCKED}),
+    RunPhase.COMMITTING: frozenset({RunPhase.AWAITING_COWORK, RunPhase.APPROVED, RunPhase.BLOCKED}),
     RunPhase.AWAITING_COWORK: frozenset(
         {RunPhase.APPROVED, RunPhase.REMEDIATING, RunPhase.NEEDS_HUMAN}
     ),
@@ -474,18 +479,18 @@ class RunStateStore:
                     "64-character lowercase hex digest"
                 )
 
-        candidate_edge = (expected, target) == _CANDIDATE_COMMIT_EDGE
+        candidate_edge = (expected, target) in _CANDIDATE_COMMIT_EDGES
         if candidate_edge:
             if candidate_commit is None or not _CANDIDATE_COMMIT_PATTERN.fullmatch(
                 candidate_commit
             ):
                 raise InvalidRunTransitionError(
-                    "candidate_commit is required on COMMITTING -> AWAITING_COWORK and "
+                    "candidate_commit is required on a COMMITTING terminal/audit edge and "
                     "must be a 7-40 character lowercase hex SHA"
                 )
         elif candidate_commit is not None:
             raise InvalidRunTransitionError(
-                "candidate_commit may only be set on " "COMMITTING -> AWAITING_COWORK"
+                "candidate_commit may only be set on a COMMITTING terminal/audit edge"
             )
 
         new_claude_passes = record.claude_passes + claude_pass_increment

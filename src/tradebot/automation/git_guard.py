@@ -77,6 +77,7 @@ class _ScopeRecord:
     baseline: str
     candidate: str | None
     candidate_paths: tuple[str, ...]
+    worktree_paths: tuple[str, ...]
     preserved_paths: tuple[str, ...]
     head_commit: str
 
@@ -94,6 +95,7 @@ class _ApprovedEligibility:
     mode: str
     baseline: str
     candidate_paths: tuple[str, ...]
+    stage_paths: tuple[str, ...]
     preserved_paths: tuple[str, ...]
     head_commit: str
     digest: str
@@ -232,6 +234,44 @@ class GitGuard:
             raise GitOperationError(f"git rev-parse HEAD failed: {result.stderr.strip()}")
         return result.stdout.strip()
 
+    def current_head(self) -> str:
+        """Return the exact current ``HEAD`` commit SHA."""
+        return self._rev_parse_head()
+
+    def commit_parent(self, commit: str) -> str:
+        """Return the sole first parent of ``commit`` for recovery checks."""
+        return self._resolve_commit(f"{commit}^")
+
+    def commit_tree(self, commit: str) -> str:
+        """Return the tree object SHA recorded by ``commit``."""
+        result = self._run_git("rev-parse", f"{commit}^{{tree}}")
+        if result.returncode != 0:
+            raise GitOperationError(f"failed to resolve commit tree for {commit!r}")
+        return result.stdout.strip()
+
+    def staged_tree(self) -> str:
+        """Write and return the index tree SHA without changing a ref."""
+        result = self._run_git("write-tree")
+        if result.returncode != 0:
+            raise GitOperationError(f"git write-tree failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    def remote_branch_head(self, remote: str, branch: str) -> str | None:
+        """Return the exact remote branch SHA, or ``None`` when it is absent."""
+        _validate_remote_name(remote)
+        self._validate_branch_name(branch)
+        result = self._run_git("ls-remote", "--heads", remote, f"refs/heads/{branch}")
+        if result.returncode != 0:
+            raise GitOperationError(f"git ls-remote failed: {result.stderr.strip()}")
+        line = result.stdout.strip()
+        if not line:
+            return None
+        sha, separator, ref = line.partition("\t")
+        if separator != "\t" or ref != f"refs/heads/{branch}":
+            raise GitOperationError("git ls-remote returned an unexpected branch record")
+        _validate_commit_sha(sha)
+        return sha
+
     def _read_worktree_status(self) -> list[tuple[str, str]]:
         result = self._run_git("status", "--porcelain=v1", "-z")
         if result.returncode != 0:
@@ -360,12 +400,18 @@ class GitGuard:
         worktree = self.snapshot(manifest)
 
         if candidate is None:
-            changed = worktree.candidate_paths
+            committed_paths = self._diff_name_only(baseline, worktree.head_commit)
+            changed = tuple(set(committed_paths) | set(worktree.candidate_paths))
         else:
             if worktree.candidate_paths:
                 raise UnexpectedWorktreeChangeError(
                     "worktree contains unexplained changes while reviewing committed "
                     f"candidate {candidate}: {worktree.candidate_paths}"
+                )
+            candidate_sha = self._resolve_commit(candidate)
+            if worktree.head_commit != candidate_sha:
+                raise UnexpectedWorktreeChangeError(
+                    "committed candidate must be the current clean HEAD before gates run"
                 )
             changed = self._diff_name_only(baseline, candidate)
 
@@ -378,6 +424,7 @@ class GitGuard:
             baseline=baseline,
             candidate=candidate,
             candidate_paths=changed,
+            worktree_paths=worktree.candidate_paths,
             preserved_paths=worktree.preserved_paths,
             head_commit=worktree.head_commit,
         )
@@ -468,6 +515,28 @@ class GitGuard:
                 parts.append(b"\x00")
         return sha256_hex(b"".join(parts))
 
+    def candidate_digest(
+        self, manifest: SliceManifest, *, worktree: bool = False
+    ) -> tuple[tuple[str, ...], str]:
+        """Return the freshly scoped paths and exact digest for one candidate.
+
+        This is the public, read-only binding used by the supervisor before and
+        after verification.  It deliberately performs the complete scope check
+        on every call so stale gate evidence cannot survive candidate drift.
+        """
+        selected = None if worktree else manifest.candidate_commit
+        changed_paths = self.assert_candidate_scope(
+            manifest,
+            baseline=manifest.baseline_commit,
+            candidate=selected,
+        )
+        digest = self._compute_candidate_digest(
+            baseline=manifest.baseline_commit,
+            candidate=selected,
+            changed_paths=changed_paths,
+        )
+        return changed_paths, digest
+
     def _read_staged_paths(self) -> tuple[str, ...]:
         result = self._run_git("diff", "--cached", "--name-only", "-z")
         if result.returncode != 0:
@@ -502,7 +571,12 @@ class GitGuard:
         return sha256_hex(b"".join(parts))
 
     def assert_commit_eligible(
-        self, manifest: SliceManifest, gate_report: GateReport, review: ReviewVerdict
+        self,
+        manifest: SliceManifest,
+        gate_report: GateReport,
+        review: ReviewVerdict,
+        *,
+        worktree: bool = False,
     ) -> None:
         """Raise unless gates, review, and the exact candidate digest all agree.
 
@@ -528,11 +602,13 @@ class GitGuard:
             raise CommitEligibilityError("review is not an unconditional APPROVE")
 
         changed_paths = self.assert_candidate_scope(
-            manifest, baseline=manifest.baseline_commit, candidate=manifest.candidate_commit
+            manifest,
+            baseline=manifest.baseline_commit,
+            candidate=None if worktree else manifest.candidate_commit,
         )
         actual_digest = self._compute_candidate_digest(
             baseline=manifest.baseline_commit,
-            candidate=manifest.candidate_commit,
+            candidate=None if worktree else manifest.candidate_commit,
             changed_paths=changed_paths,
         )
         if review.candidate_digest != actual_digest:
@@ -548,6 +624,7 @@ class GitGuard:
             mode=scope.mode,
             baseline=scope.baseline,
             candidate_paths=scope.candidate_paths,
+            stage_paths=scope.worktree_paths,
             preserved_paths=scope.preserved_paths,
             head_commit=scope.head_commit,
             digest=actual_digest,
@@ -580,10 +657,10 @@ class GitGuard:
                 "stage_exact requires a worktree-candidate eligibility check "
                 "(manifest.candidate_commit must be None)"
             )
-        if requested != approved.candidate_paths:
+        if requested != approved.stage_paths:
             raise CommitEligibilityError(
                 f"requested paths {list(requested)} do not exactly match the approved "
-                f"candidate path set {list(approved.candidate_paths)}"
+                f"stageable path set {list(approved.stage_paths)}"
             )
 
         fresh_candidate_paths = self.assert_candidate_scope(
@@ -597,6 +674,10 @@ class GitGuard:
         if fresh_scope is None or fresh_scope.preserved_paths != approved.preserved_paths:
             raise CommitEligibilityError(
                 "preserved-path set drifted since the approved eligibility check"
+            )
+        if fresh_scope.worktree_paths != approved.stage_paths:
+            raise CommitEligibilityError(
+                "stageable worktree path set drifted since the approved eligibility check"
             )
         if fresh_scope.head_commit != approved.head_commit:
             raise CommitEligibilityError("HEAD moved since the approved eligibility check")
@@ -652,10 +733,10 @@ class GitGuard:
                 f"HEAD moved before commit: expected {approved.head_commit}, found {head}"
             )
         staged_paths = self._read_staged_paths()
-        if staged_paths != approved.candidate_paths:
+        if staged_paths != approved.stage_paths:
             raise CommitEligibilityError(
                 f"staged path set drifted after approval: expected "
-                f"{list(approved.candidate_paths)}, found {list(staged_paths)}"
+                f"{list(approved.stage_paths)}, found {list(staged_paths)}"
             )
         staged_digest = self._compute_staged_candidate_digest(
             baseline=approved.baseline, changed_paths=approved.candidate_paths
