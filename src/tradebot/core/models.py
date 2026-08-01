@@ -19,6 +19,7 @@ Signal would have nowhere to put it; the field doesn't exist here.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta
 from enum import StrEnum
 
@@ -57,6 +58,15 @@ class Bar(BaseModel):
                 raise ValueError(f"Bar.{field_name} must be timezone-aware UTC, got {value!r}")
         if self.end <= self.start:
             raise ValueError(f"Bar.end ({self.end}) must be after Bar.start ({self.start})")
+        for field_name, numeric_value in (
+            ("open", self.open),
+            ("high", self.high),
+            ("low", self.low),
+            ("close", self.close),
+            ("volume", self.volume),
+        ):
+            if not math.isfinite(numeric_value):
+                raise ValueError(f"Bar.{field_name} must be finite, got {numeric_value!r}")
         if self.high < max(self.open, self.close, self.low):
             raise ValueError(f"Bar.high ({self.high}) must be >= open/close/low")
         if self.low > min(self.open, self.close, self.high):

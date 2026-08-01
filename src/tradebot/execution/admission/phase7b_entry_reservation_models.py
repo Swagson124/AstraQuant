@@ -84,6 +84,13 @@ class EnvelopeMismatchError(Phase7BReservationError):
     mismatched persisted evidence, never reported as merely "not found"."""
 
 
+class EntryReservationSignalActionMismatchError(Phase7BReservationError):
+    """Raised when an entry reservation's authoritative signal envelope is
+    not exactly ``enter_long``. The entry-admission operation always derives
+    a BUY identity, so exit, short, and corrupt actions must fail closed
+    before identity derivation, replay, or mutation."""
+
+
 class EnvelopeEvidenceInvalidError(Phase7BReservationError):
     """Raised when the envelope's own persisted decision_time cannot be
     parsed as a valid timezone-aware UTC timestamp (missing, malformed, naive,

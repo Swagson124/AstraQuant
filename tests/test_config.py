@@ -161,6 +161,17 @@ def test_risk_config_requires_all_fields():
         RiskConfig.model_validate({"risk_per_trade_pct": 1.0})
 
 
+def test_risk_config_frozen_rejects_mutation():
+    risk = RiskConfig.model_validate(_risk_config_dict())
+    with pytest.raises(ValidationError):
+        risk.risk_per_trade_pct = 2.0
+
+
+def test_risk_config_rejects_unknown_field():
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(extra_unexpected_field=123))
+
+
 # --- StrategyConfig.parameters: explicit per-strategy_type dispatch ---
 
 

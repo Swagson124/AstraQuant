@@ -93,6 +93,15 @@ def test_bar_is_immutable():
         bar.close = 999.0
 
 
+@pytest.mark.parametrize("field", ["open", "high", "low", "close", "volume"])
+@pytest.mark.parametrize(
+    "value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"]
+)
+def test_rejects_non_finite_ohlcv_field(field, value):
+    with pytest.raises(ValidationError, match=field):
+        _bar(**{field: value})
+
+
 # --- OrderStatus ---
 
 

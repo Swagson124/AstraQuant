@@ -65,6 +65,8 @@ class Settings(BaseModel):
 class RiskConfig(BaseModel):
     """Risk policy parameters (config/risk.yaml). See PROJECT.md §6."""
 
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     risk_per_trade_pct: float
     hard_stop_required: bool
     never_increase_risk_after_loss: bool

@@ -30,6 +30,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from tradebot.core.identity import build_expected_child_spec_id
+from tradebot.core.models import SignalAction
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.models import (
@@ -138,6 +139,17 @@ class StrategySignalEnvelopePrerequisiteError(AdmissionRowMissingError):
     migrated in) is treated the same way: fail closed, never adopt."""
 
 
+class StrategySignalEntryReservationActionMismatchError(Exception):
+    """Raised when T1 is asked to create an entry reservation for a
+    strategy_signal trigger whose authoritative envelope action is not
+    SignalAction.ENTER_LONG (Phase 7B Slice 6). Only an ENTER_LONG signal
+    may reserve entry capacity — EXIT_LONG, ENTER_SHORT, EXIT_SHORT, or any
+    other persisted action must never be allowed to claim one, whether on
+    first admission or on replay. This check runs before the risk-decision
+    replay query and before every T1 write, so it can never be bypassed by
+    a prior risk_decisions row for the same trigger_key."""
+
+
 class AdmissionStore:
     def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
         self._db_path = db_path
@@ -236,7 +248,10 @@ class AdmissionStore:
 
     @staticmethod
     def _guard_strategy_signal_envelope_prerequisite(
-        conn: sqlite3.Connection, trigger_key: str, trigger_type: str
+        conn: sqlite3.Connection,
+        trigger_key: str,
+        trigger_type: str,
+        entry_reservation: dict | None,
     ) -> None:
         """Phase 7B Slice 5: fail-closed T1 prerequisite. Never lets T1
         create or adopt a strategy_signal trigger — that trigger and its
@@ -247,7 +262,13 @@ class AdmissionStore:
         caught even when a prior risk_decisions row would otherwise let a
         replay shortcut past it. Does not parse or duplicate-check Slice 4
         payload/hash/policy contents — only proves the envelope exists and
-        agrees about trigger_type."""
+        agrees about trigger_type.
+
+        Phase 7B Slice 6: also reads the same envelope row's authoritative
+        `action`. When entry_reservation is requested, only an ENTER_LONG
+        envelope may proceed — every other action raises
+        StrategySignalEntryReservationActionMismatchError here, before the
+        risk_decisions replay lookup and before any T1 write."""
         existing_trigger = conn.execute(
             "SELECT trigger_type FROM triggers WHERE trigger_key = ?", (trigger_key,)
         ).fetchone()
@@ -265,7 +286,7 @@ class AdmissionStore:
                 "Phase 7B trigger_signal_envelopes evidence table is not present"
             )
         envelope_row = conn.execute(
-            "SELECT 1 FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+            "SELECT action FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
         ).fetchone()
 
         if (
@@ -280,6 +301,15 @@ class AdmissionStore:
                 f"recorded both the triggers row and its trigger_signal_envelopes row "
                 f"(requested trigger_type={trigger_type!r}, persisted trigger_type="
                 f"{persisted_type!r}, envelope present={envelope_row is not None})"
+            )
+
+        if (
+            entry_reservation is not None
+            and envelope_row["action"] != SignalAction.ENTER_LONG.value
+        ):
+            raise StrategySignalEntryReservationActionMismatchError(
+                f"trigger_key {trigger_key!r}: entry_reservation requires an ENTER_LONG "
+                f"strategy_signal envelope, got action={envelope_row['action']!r}"
             )
 
     def t1_decision_and_initial_reservation(
@@ -302,7 +332,9 @@ class AdmissionStore:
         write of whatever decision it is given.
         """
         with self._unit_of_work() as conn:
-            self._guard_strategy_signal_envelope_prerequisite(conn, trigger_key, trigger_type)
+            self._guard_strategy_signal_envelope_prerequisite(
+                conn, trigger_key, trigger_type, entry_reservation
+            )
 
             existing = conn.execute(
                 "SELECT state FROM risk_decisions WHERE trigger_key = ?", (trigger_key,)

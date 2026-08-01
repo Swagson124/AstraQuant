@@ -14,10 +14,10 @@ using the existing, live-Alpaca-verified `execution.idempotency.
 generate_client_order_id`.
 
 Entry-reservation creation remains `AdmissionStore.t1_decision_and_initial_
-reservation`'s job, unmodified. This module never inserts `entry_reservations`
-rows, never writes `trigger_signal_envelopes` (no production writer for that
-table exists anywhere — PROJECT.md §16, PHASE_7B_ARCHITECTURE.md), and never
-touches `close_reservations`, holds, safety authorizations, or the broker.
+reservation`'s job. This module never inserts `entry_reservations` rows and
+never writes `trigger_signal_envelopes`; Slice 4's signal-intake store is the
+production envelope writer. It never touches `close_reservations`, holds,
+safety authorizations, or the broker.
 
 `order_type`/`time_in_force` have no column on `entry_reservations` at all —
 mirroring `AdmissionStore.t2a_presubmit_admission`'s own precedent of taking
@@ -49,7 +49,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
-from tradebot.core.models import OrderSide
+from tradebot.core.models import OrderSide, SignalAction
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.execution.admission.phase7b_entry_reservation_models import (
     ContingentAuthorizationConflictError,
@@ -57,6 +57,7 @@ from tradebot.execution.admission.phase7b_entry_reservation_models import (
     EntryReservationBlockedByHoldError,
     EntryReservationNotFoundError,
     EntryReservationRecord,
+    EntryReservationSignalActionMismatchError,
     EnvelopeEvidenceInvalidError,
     EnvelopeMismatchError,
     EnvelopeNotFoundError,
@@ -302,6 +303,11 @@ class Phase7BEntryReservationStore:
                     f"({envelope_row['strategy_id']!r}, {envelope_row['symbol']!r}) disagreeing "
                     f"with entry_reservation {entry_reservation_id!r}'s own "
                     f"({reservation_row['strategy_id']!r}, {reservation_row['symbol']!r})"
+                )
+            if envelope_row["action"] != SignalAction.ENTER_LONG.value:
+                raise EntryReservationSignalActionMismatchError(
+                    f"entry_reservation {entry_reservation_id!r} requires an ENTER_LONG "
+                    f"strategy_signal envelope, got action={envelope_row['action']!r}"
                 )
 
             decision_time = _parse_decision_time(envelope_row["decision_time"])

@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pytest
 
+import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.config import DEFAULT_CONFIG_DIR, RiskConfig, load_risk_config
 from tradebot.core.identity import build_trigger_key_for_signal
 from tradebot.core.models import Bar, Signal, SignalAction
@@ -65,6 +66,7 @@ from tradebot.execution.admission.phase7b_signal_intake_store import (
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import (
     AdmissionStore,
+    StrategySignalEntryReservationActionMismatchError,
     StrategySignalEnvelopePrerequisiteError,
 )
 
@@ -127,7 +129,11 @@ def _nonfinite_bar(field: str, value: float) -> Bar:
         base[field] = value
     else:
         base["open"] = base["high"] = base["low"] = base["close"] = value
-    return Bar(**base)
+    # Bar itself now rejects non-finite fields (Phase 7B Slice 6); use
+    # pydantic's explicit unsafe construction to bypass that validator so
+    # the intake store's own finite sweep remains exercised as a second,
+    # independent defensive boundary.
+    return Bar.model_construct(**base)
 
 
 def _signal(**overrides) -> Signal:
@@ -1102,6 +1108,234 @@ def test_integration_full_admission_pipeline_with_real_envelope(tmp_path):
     ).fetchone()
     assert tuple(counts) == (1, 1, 1, 1, 1)
     conn2.close()
+
+
+# --------------------------------------------------------------------------
+# Slice 6, Task 3: T1 entry-reservation admission is action-safe
+# --------------------------------------------------------------------------
+
+
+def _t1_row_counts(conn: sqlite3.Connection) -> tuple[int, int, int, int]:
+    decisions = conn.execute("SELECT COUNT(*) AS n FROM risk_decisions").fetchone()["n"]
+    evaluations = conn.execute("SELECT COUNT(*) AS n FROM risk_decision_evaluation_log").fetchone()[
+        "n"
+    ]
+    reservations = conn.execute("SELECT COUNT(*) AS n FROM entry_reservations").fetchone()["n"]
+    contingent = conn.execute(
+        "SELECT COUNT(*) AS n FROM contingent_protective_authorizations"
+    ).fetchone()["n"]
+    return decisions, evaluations, reservations, contingent
+
+
+def _entry_reservation(entry_reservation_id: str) -> dict:
+    return {
+        "entry_reservation_id": entry_reservation_id,
+        "position_episode_id": None,
+        "strategy_id": STRATEGY_ID,
+        "symbol": SYMBOL,
+        "quantity_scale": 0,
+        "price_scale": 2,
+        "money_scale": 2,
+        "original_quantity": 10,
+        "max_limit_price": 45000,
+        "original_notional": 450000,
+        "original_risk_amount": 4500,
+        "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+    }
+
+
+@pytest.mark.parametrize(
+    "action", [SignalAction.EXIT_LONG, SignalAction.ENTER_SHORT, SignalAction.EXIT_SHORT]
+)
+def test_t1_rejects_entry_reservation_for_non_enter_long_envelope(tmp_path, action):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(action=action),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    conn.close()
+
+    admission_store = AdmissionStore(db_path=db_path)
+    with pytest.raises(StrategySignalEntryReservationActionMismatchError):
+        admission_store.t1_decision_and_initial_reservation(
+            trigger_key=record.trigger_key,
+            trigger_type="strategy_signal",
+            decision_state="ADMITTED",
+            entry_reservation=_entry_reservation(f"er-{action.value}"),
+        )
+
+    conn2 = open_connection(db_path)
+    assert _t1_row_counts(conn2) == (0, 0, 0, 0)
+    conn2.close()
+
+
+@pytest.mark.parametrize(
+    "action", [SignalAction.EXIT_LONG, SignalAction.ENTER_SHORT, SignalAction.EXIT_SHORT]
+)
+def test_t1_rejects_entry_reservation_for_non_enter_long_envelope_before_replay(
+    tmp_path, action, monkeypatch
+):
+    """Even when a risk_decisions row already exists for this trigger_key
+    (a prior, valid non-entry T1 call), a later T1 call that now supplies
+    an entry_reservation for the same mismatched-action envelope must still
+    be rejected before the existing-decision replay return and before any
+    T1 DML — the action-mismatch guard runs first, every time."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(action=action),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    conn.close()
+
+    admission_store = AdmissionStore(db_path=db_path)
+    first_state = admission_store.t1_decision_and_initial_reservation(
+        trigger_key=record.trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation=None,
+    )
+    assert first_state == "ADMITTED"
+
+    statements: list[str] = []
+
+    def traced_open_connection(path):
+        traced = open_connection(path)
+        traced.set_trace_callback(statements.append)
+        return traced
+
+    monkeypatch.setattr(admission_store_module, "open_connection", traced_open_connection)
+    with pytest.raises(StrategySignalEntryReservationActionMismatchError):
+        AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+            trigger_key=record.trigger_key,
+            trigger_type="strategy_signal",
+            decision_state="ADMITTED",
+            entry_reservation=_entry_reservation(f"er-replay-{action.value}"),
+        )
+
+    dml_prefixes = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")
+    assert [
+        statement for statement in statements if statement.lstrip().upper().startswith(dml_prefixes)
+    ] == []
+
+    conn2 = open_connection(db_path)
+    # Only the earlier, valid non-entry decision exists — nothing from the
+    # rejected reservation attempt was ever written.
+    assert _t1_row_counts(conn2) == (1, 1, 0, 0)
+    conn2.close()
+
+
+def test_t1_records_non_entry_strategy_signal_without_reservation(tmp_path):
+    """A non-entry strategy signal (e.g. EXIT_LONG) with entry_reservation=
+    None remains recordable — the action-mismatch guard only applies when
+    an entry_reservation is actually being requested."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(action=SignalAction.EXIT_LONG),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    conn.close()
+
+    admission_store = AdmissionStore(db_path=db_path)
+    state = admission_store.t1_decision_and_initial_reservation(
+        trigger_key=record.trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation=None,
+    )
+    assert state == "ADMITTED"
+
+
+def test_t1_entry_reservation_action_guard_active_under_python_dash_o(tmp_path):
+    """assert-based guards can be stripped by -O — this guard is a plain
+    raise, so it must remain active regardless."""
+    db_path = tmp_path / "opt_journal.sqlite3"
+    script = textwrap.dedent("""
+        import sys
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+        sys.path.insert(0, {src!r})
+        from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config
+        from tradebot.core.models import Bar, Signal, SignalAction
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.phase7b_signal_intake_models import (
+            RiskPolicySnapshotInput,
+        )
+        from tradebot.execution.admission.phase7b_signal_intake_store import (
+            Phase7BSignalIntakeStore,
+        )
+        from tradebot.execution.admission.schema import init_schema
+        from tradebot.execution.admission.store import (
+            AdmissionStore,
+            StrategySignalEntryReservationActionMismatchError,
+        )
+
+        db_path = Path({db_path!r})
+        conn = open_connection(db_path)
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+
+        timeframe = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
+        end = datetime(2026, 7, 20, 14, 30, 0, tzinfo=UTC)
+        start = end - timedelta(minutes=15)
+        bar = Bar(symbol="SPY", timeframe=timeframe, start=start, end=end, open=1.0, high=1.0,
+                   low=1.0, close=1.0, volume=1.0, is_partial=False)
+        signal = Signal(strategy_id="s", symbol="SPY", timeframe=timeframe,
+                         action=SignalAction.EXIT_LONG, decision_time=end)
+        policy_snapshot = RiskPolicySnapshotInput(
+            evaluator_version=1, policy=load_risk_config(DEFAULT_CONFIG_DIR)
+        )
+        record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+            signal=signal, source_bar=bar, policy_snapshot=policy_snapshot,
+            economic_expiry_at=end + timedelta(hours=1),
+        )
+        conn.close()
+
+        admission_store = AdmissionStore(db_path=db_path)
+        try:
+            admission_store.t1_decision_and_initial_reservation(
+                trigger_key=record.trigger_key,
+                trigger_type="strategy_signal",
+                decision_state="ADMITTED",
+                entry_reservation={{
+                    "entry_reservation_id": "er-opt",
+                    "position_episode_id": None,
+                    "strategy_id": "s",
+                    "symbol": "SPY",
+                    "quantity_scale": 0,
+                    "price_scale": 2,
+                    "money_scale": 2,
+                    "original_quantity": 10,
+                    "max_limit_price": 45000,
+                    "original_notional": 450000,
+                    "original_risk_amount": 4500,
+                    "expires_at": (end + timedelta(days=1)).isoformat(),
+                }},
+            )
+        except StrategySignalEntryReservationActionMismatchError:
+            pass
+        else:
+            raise SystemExit("expected StrategySignalEntryReservationActionMismatchError")
+        print("OK")
+        """).format(
+        src=str(Path(__file__).resolve().parents[1] / "src"),
+        db_path=str(db_path),
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert "OK" in result.stdout
 
 
 # --------------------------------------------------------------------------

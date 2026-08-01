@@ -33,7 +33,14 @@ from pathlib import Path
 import pytest
 
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
-from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
+from tradebot.core.models import (
+    Order,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    SignalAction,
+    TimeInForce,
+)
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.models import ExpectedChildSpec
@@ -42,6 +49,7 @@ from tradebot.execution.admission.phase7b_entry_reservation_models import (
     ContingentAuthorizationNotFoundError,
     EntryReservationBlockedByHoldError,
     EntryReservationNotFoundError,
+    EntryReservationSignalActionMismatchError,
     EnvelopeEvidenceInvalidError,
     EnvelopeMismatchError,
     EnvelopeNotFoundError,
@@ -100,7 +108,7 @@ def _seed_envelope(
     strategy_id: str = STRATEGY_ID,
     symbol: str = SYMBOL,
     decision_time_text: str | None = None,
-    action: str = "ENTER_LONG",
+    action: str = SignalAction.ENTER_LONG.value,
 ) -> None:
     """Seed or deliberately replace Slice 3's isolated signal evidence.
 
@@ -178,7 +186,7 @@ def _create_reserved(
     envelope_strategy_id: str | None = None,
     envelope_symbol: str | None = None,
     envelope_decision_time_text: str | None = None,
-    envelope_action: str = "ENTER_LONG",
+    envelope_action: str = SignalAction.ENTER_LONG.value,
 ) -> str:
     """Real production creation via T1, against the already-migrated schema
     at db_path. Returns the contingent_authorization_id T1 created.
@@ -927,21 +935,97 @@ def test_unparseable_decision_time_on_claimed_replay_raises_evidence_invalid(adm
     conn.close()
 
 
-def test_action_value_never_inspected(tmp_path):
-    """action is opaque evidence — any string is accepted, never branched on."""
+def _entry_admission_snapshot(conn, entry_reservation_id: str) -> tuple:
+    reservation = conn.execute(
+        "SELECT state, expected_client_order_id, claimed_client_order_id, "
+        "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
+        "identity_source_id, validation_revision FROM entry_reservations "
+        "WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    authorization = conn.execute(
+        "SELECT state, parent_client_order_id FROM contingent_protective_authorizations "
+        "WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    orders = conn.execute(
+        "SELECT client_order_id, status FROM orders ORDER BY client_order_id"
+    ).fetchall()
+    return tuple(reservation), tuple(authorization), tuple(tuple(row) for row in orders)
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        SignalAction.EXIT_LONG.value,
+        SignalAction.ENTER_SHORT.value,
+        SignalAction.EXIT_SHORT.value,
+        "corrupt_action",
+    ],
+)
+def test_reserved_entry_rejects_non_enter_long_envelope_before_mutation(tmp_path, action):
     db_path = _migrated_db(tmp_path)
     entry_reservation_id = "er-action"
     trigger_key = "trg-action"
-    _create_reserved(
-        db_path,
-        entry_reservation_id=entry_reservation_id,
-        trigger_key=trigger_key,
-        envelope_action="some_unrecognized_action_string",
-    )
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
-    record = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
-    assert record.state == "CLAIMED"
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET action = ? WHERE trigger_key = ?",
+        (action, trigger_key),
+    )
+    conn.commit()
+    before = _entry_admission_snapshot(conn, entry_reservation_id)
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+
+    with pytest.raises(EntryReservationSignalActionMismatchError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+
+    assert _entry_admission_snapshot(conn, entry_reservation_id) == before
+    dml_prefixes = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")
+    assert [
+        statement for statement in statements if statement.lstrip().upper().startswith(dml_prefixes)
+    ] == []
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        SignalAction.EXIT_LONG.value,
+        SignalAction.ENTER_SHORT.value,
+        SignalAction.EXIT_SHORT.value,
+        "corrupt_action",
+    ],
+)
+def test_claimed_replay_rejects_non_enter_long_envelope_before_replay(tmp_path, action):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-action-replay"
+    trigger_key = "trg-action-replay"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    first = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    assert first.state == "CLAIMED"
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET action = ?, decision_time = 'garbage' "
+        "WHERE trigger_key = ?",
+        (action, trigger_key),
+    )
+    conn.commit()
+    before = _entry_admission_snapshot(conn, entry_reservation_id)
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+
+    with pytest.raises(EntryReservationSignalActionMismatchError):
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+
+    assert _entry_admission_snapshot(conn, entry_reservation_id) == before
+    dml_prefixes = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")
+    assert [
+        statement for statement in statements if statement.lstrip().upper().startswith(dml_prefixes)
+    ] == []
     conn.close()
 
 
