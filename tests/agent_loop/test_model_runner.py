@@ -210,6 +210,7 @@ def test_success_uses_locked_down_cli_and_returns_usage(tmp_path: Path) -> None:
     assert factory.argv is not None
     assert factory.argv[:2] == ["fake-claude", "-p"]
     for required in (
+        "--verbose",
         "--safe-mode",
         "--strict-mcp-config",
         "--disable-slash-commands",

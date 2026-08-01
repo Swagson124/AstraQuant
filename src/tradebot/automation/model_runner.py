@@ -290,6 +290,7 @@ class ClaudeRunner:
                 "Read,Edit,Write,Bash,Glob,Grep",
                 "--output-format",
                 "stream-json",
+                "--verbose",
                 "--json-schema",
                 json.dumps(schema, sort_keys=True, separators=(",", ":")),
                 "--no-session-persistence",
