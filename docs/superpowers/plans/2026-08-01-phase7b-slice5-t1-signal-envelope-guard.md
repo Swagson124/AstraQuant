@@ -133,4 +133,3 @@
 - No `RiskConfig` or repository-wide `Bar` validation change.
 - No evaluator-version authority or `SignalAction` entry/exit interpretation.
 - No RiskContextService, exposure ledger, reservation release, holds, safety authorization, quarantine, repair, position-episode opening, OTO production change, broker submission, fills, cancellations, protective-stop workflow, runtime wiring, paper trading, or live trading.
-
