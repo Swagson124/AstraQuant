@@ -2,8 +2,15 @@
 T5/T7 transaction primitives, contingent-authorization state transitions,
 and unit-of-work rollback (Phase 7A, architecture review items 2-4, 6-9)."""
 
+import subprocess
+import sys
+import textwrap
+from datetime import UTC, datetime
+from pathlib import Path
+
 import pytest
 
+import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.identity import build_expected_child_spec_id
 from tradebot.core.models import OrderStatus
 from tradebot.core.sqlite_util import open_connection
@@ -12,12 +19,15 @@ from tradebot.execution.admission.models import (
     ResolvedChildEvidence,
     T2bIngestionOutcome,
 )
+from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import (
     CONTINGENT_AUTHORIZATION_TRANSITIONS,
     AdmissionRowMissingError,
     AdmissionStore,
     InvalidStateTransitionError,
     ReservationConflictError,
+    StrategySignalEnvelopePrerequisiteError,
 )
 from tradebot.execution.journal import OrderJournal
 
@@ -40,7 +50,7 @@ def _store(tmp_path) -> AdmissionStore:
 def _admit_decision_with_entry_reservation(store: AdmissionStore, trigger_key="trg-1") -> str:
     store.t1_decision_and_initial_reservation(
         trigger_key=trigger_key,
-        trigger_type="strategy_signal",
+        trigger_type="startup_protection_sweep",
         decision_state="ADMITTED",
         entry_reservation={
             "entry_reservation_id": f"er-{trigger_key}",
@@ -96,7 +106,7 @@ def test_t1_is_idempotent_on_trigger_key(tmp_path):
     # reservation or a second risk_decisions row.
     result = store.t1_decision_and_initial_reservation(
         trigger_key="trg-1",
-        trigger_type="strategy_signal",
+        trigger_type="kill_switch",  # deliberately different — must be ignored
         decision_state="FINAL_POLICY_REJECTED",  # deliberately different — must be ignored
         entry_reservation=None,
     )
@@ -942,3 +952,238 @@ def test_t7_rejects_regression_from_every_terminal_state(
             resolved_state=regression_target,
             evidence="attempted regression",
         )
+
+
+# --- Phase 7B Slice 5: T1 fail-closed strategy-signal envelope guard ---
+
+
+def _admission_row_counts(conn) -> tuple[int, int, int, int, int]:
+    triggers = conn.execute("SELECT COUNT(*) AS c FROM triggers").fetchone()["c"]
+    eval_log = conn.execute("SELECT COUNT(*) AS c FROM risk_decision_evaluation_log").fetchone()[
+        "c"
+    ]
+    decisions = conn.execute("SELECT COUNT(*) AS c FROM risk_decisions").fetchone()["c"]
+    reservations = conn.execute("SELECT COUNT(*) AS c FROM entry_reservations").fetchone()["c"]
+    authorizations = conn.execute(
+        "SELECT COUNT(*) AS c FROM contingent_protective_authorizations"
+    ).fetchone()["c"]
+    return triggers, eval_log, decisions, reservations, authorizations
+
+
+def test_t1_rejects_strategy_signal_when_evidence_table_absent(tmp_path):
+    """T1-first on a schema that has never been migrated to Phase 7B: the
+    Phase 7B evidence table itself is absent — fail closed rather than
+    silently creating a bare trigger, and leave every Phase 7A admission
+    table exactly as it was."""
+    store = _store(tmp_path)
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+    finally:
+        conn.close()
+
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        store.t1_decision_and_initial_reservation(
+            trigger_key="trg-signal-1",
+            trigger_type="strategy_signal",
+            decision_state="ADMITTED",
+        )
+
+    conn = open_connection(db_path)
+    try:
+        assert _admission_row_counts(conn) == (0, 0, 0, 0, 0)
+    finally:
+        conn.close()
+
+
+def test_t1_rejects_strategy_signal_when_trigger_and_envelope_both_absent(tmp_path):
+    """Same T1-first failure mode, but on a fully Phase 7B-migrated schema
+    where the evidence table exists and is simply empty for this
+    trigger_key — proves the guard is about the missing row, not merely
+    the missing table."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+
+    store = AdmissionStore(db_path=db_path)
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        store.t1_decision_and_initial_reservation(
+            trigger_key="trg-signal-1",
+            trigger_type="strategy_signal",
+            decision_state="ADMITTED",
+        )
+
+    conn = open_connection(db_path)
+    try:
+        assert _admission_row_counts(conn) == (0, 0, 0, 0, 0)
+    finally:
+        conn.close()
+
+
+def test_t1_strategy_signal_guard_runs_before_first_dml(tmp_path, monkeypatch):
+    """Rollback-only assertions cannot prove ordering: trace real SQLite and
+    require the rejected T1 call to issue no INSERT, UPDATE, DELETE, or
+    REPLACE statement at all."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+
+    statements: list[str] = []
+
+    def traced_open_connection(path):
+        traced = open_connection(path)
+        traced.set_trace_callback(statements.append)
+        return traced
+
+    monkeypatch.setattr(admission_store_module, "open_connection", traced_open_connection)
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+            trigger_key="trg-trace",
+            trigger_type="strategy_signal",
+            decision_state="ADMITTED",
+        )
+
+    dml_prefixes = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")
+    assert [
+        statement for statement in statements if statement.lstrip().upper().startswith(dml_prefixes)
+    ] == []
+
+
+def test_t1_rejects_preexisting_bare_strategy_signal_trigger_without_adopting(tmp_path):
+    """A bare strategy_signal trigger row that exists with no matching
+    envelope (produced here directly, since T1 itself can no longer create
+    one) must be rejected — never silently adopted as if it had gone
+    through record_strategy_signal."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+            "VALUES ('trg-id-trg-bare', 'trg-bare', 'strategy_signal', ?)",
+            (datetime.now(UTC).isoformat(),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = AdmissionStore(db_path=db_path)
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        store.t1_decision_and_initial_reservation(
+            trigger_key="trg-bare",
+            trigger_type="strategy_signal",
+            decision_state="ADMITTED",
+        )
+
+    conn = open_connection(db_path)
+    try:
+        # The pre-existing bare trigger is unchanged — no adoption, and no
+        # risk_decisions/evaluation-log row was ever created for it.
+        assert _admission_row_counts(conn) == (1, 0, 0, 0, 0)
+        envelope = conn.execute(
+            "SELECT 1 FROM trigger_signal_envelopes WHERE trigger_key = 'trg-bare'"
+        ).fetchone()
+        assert envelope is None
+    finally:
+        conn.close()
+
+
+def test_t1_rejects_trigger_type_disagreement_persisted_non_strategy_requested_strategy(
+    tmp_path,
+):
+    """A trigger already persisted as a non-strategy type, but requested
+    here as strategy_signal, must be rejected rather than silently
+    reinterpreted."""
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+
+    store = AdmissionStore(db_path=db_path)
+    store.t1_decision_and_initial_reservation(
+        trigger_key="trg-disagree",
+        trigger_type="kill_switch",
+        decision_state="ADMITTED",
+    )
+
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        store.t1_decision_and_initial_reservation(
+            trigger_key="trg-disagree",
+            trigger_type="strategy_signal",
+            decision_state="ADMITTED",
+        )
+
+    conn = open_connection(db_path)
+    try:
+        # The original kill_switch trigger and its decision are untouched.
+        trigger_type = conn.execute(
+            "SELECT trigger_type FROM triggers WHERE trigger_key = 'trg-disagree'"
+        ).fetchone()["trigger_type"]
+        assert trigger_type == "kill_switch"
+        decision_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM risk_decisions WHERE trigger_key = 'trg-disagree'"
+        ).fetchone()["c"]
+        assert decision_count == 1
+    finally:
+        conn.close()
+
+
+def test_t1_strategy_signal_guard_active_under_python_dash_o(tmp_path):
+    """assert-based guards can be stripped by -O — this guard is a plain
+    raise, so it must remain active regardless."""
+    db_path = tmp_path / "opt_journal.sqlite3"
+    script = textwrap.dedent("""
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, {src!r})
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.schema import init_schema
+        from tradebot.execution.admission.store import (
+            AdmissionStore,
+            StrategySignalEnvelopePrerequisiteError,
+        )
+
+        db_path = Path({db_path!r})
+        conn = open_connection(db_path)
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+        conn.close()
+
+        store = AdmissionStore(db_path=db_path)
+        try:
+            store.t1_decision_and_initial_reservation(
+                trigger_key="trg-opt",
+                trigger_type="strategy_signal",
+                decision_state="ADMITTED",
+            )
+        except StrategySignalEnvelopePrerequisiteError:
+            pass
+        else:
+            raise SystemExit("expected StrategySignalEnvelopePrerequisiteError")
+        print("OK")
+        """).format(
+        src=str(Path(__file__).resolve().parents[1] / "src"),
+        db_path=str(db_path),
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout

@@ -12,11 +12,10 @@ there is no caller-supplied identity, hash, or database key of any kind.
 
 Mandatory production ordering: this operation must run strictly before
 AdmissionStore.t1_decision_and_initial_reservation for every strategy_signal
-trigger_key. T1 is production-capable of creating a bare trigger (via its
-own `INSERT OR IGNORE INTO triggers`) with no envelope; once created, that
-state cannot be adopted or backfilled because contemporaneity cannot be
-proven after the fact — record_strategy_signal fails closed on it
-(SignalIntakePersistenceInvariantError) rather than silently reconciling.
+trigger_key. Phase 7B Slice 5 makes T1 enforce that ordering itself: T1
+fails closed before any write or replay unless this operation has already
+created the matching trigger and envelope. This store still rejects a bare
+trigger as a persistence invariant rather than adopting or backfilling it.
 
 A replay (an identical or near-identical call for a trigger_key that
 already has both rows) never rewrites anything: every persisted column is

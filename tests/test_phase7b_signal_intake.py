@@ -63,7 +63,10 @@ from tradebot.execution.admission.phase7b_signal_intake_store import (
     _dumps_or_raise,
 )
 from tradebot.execution.admission.schema import init_schema
-from tradebot.execution.admission.store import AdmissionStore
+from tradebot.execution.admission.store import (
+    AdmissionStore,
+    StrategySignalEnvelopePrerequisiteError,
+)
 
 STRATEGY_ID = "spy_mean_reversion"
 SYMBOL = "SPY"
@@ -390,27 +393,107 @@ def test_economic_expiry_naive_rejected(tmp_path):
 
 
 def test_t1_first_ordering_is_prohibited(tmp_path):
+    """Phase 7B Slice 5: T1 itself now fails closed on a strategy_signal
+    trigger_key with no prior envelope — it never creates the bare trigger
+    that record_strategy_signal would otherwise have to reject after the
+    fact. Zero writes of any kind land in triggers/trigger_signal_envelopes/
+    risk_policy_snapshots."""
     db_path = _migrated_db(tmp_path)
     signal = _signal()
     trigger_key = build_trigger_key_for_signal(
         signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
     )
-    AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
-        trigger_key=trigger_key, trigger_type="strategy_signal", decision_state="ADMITTED"
-    )
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+            trigger_key=trigger_key, trigger_type="strategy_signal", decision_state="ADMITTED"
+        )
 
     conn = open_connection(db_path)
+    assert _row_counts(conn) == (0, 0, 0)
+    conn.close()
+
+    # record_strategy_signal, run afterward against the untouched database,
+    # succeeds normally — T1's rejected attempt left nothing to conflict with.
+    conn = open_connection(db_path)
     store = Phase7BSignalIntakeStore(conn)
-    with pytest.raises(SignalIntakePersistenceInvariantError):
-        store.record_strategy_signal(
-            signal=signal,
-            source_bar=_bar(),
-            policy_snapshot=_policy_snapshot(),
-            economic_expiry_at=_economic_expiry(),
+    record = store.record_strategy_signal(
+        signal=signal,
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    assert record.trigger_key == trigger_key
+    conn.close()
+
+
+def test_t1_rejects_deleted_envelope_even_with_prior_risk_decision(tmp_path):
+    """Once T1 has admitted a real signal envelope, deleting the envelope
+    row and calling T1 again must be rejected — the guard runs before the
+    risk_decisions replay lookup, so a pre-existing decision row can never
+    let a now-unproven trigger through."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    conn.close()
+
+    trigger_key = record.trigger_key
+    admission_store = AdmissionStore(db_path=db_path)
+    first_state = admission_store.t1_decision_and_initial_reservation(
+        trigger_key=trigger_key, trigger_type="strategy_signal", decision_state="ADMITTED"
+    )
+    assert first_state == "ADMITTED"
+
+    conn = open_connection(db_path)
+    conn.execute("DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,))
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        admission_store.t1_decision_and_initial_reservation(
+            trigger_key=trigger_key, trigger_type="strategy_signal", decision_state="ADMITTED"
         )
-    # T1 already created the bare trigger row; this call must perform zero
-    # Slice 4 writes of its own (no envelope, no snapshot).
-    assert _row_counts(conn) == (1, 0, 0)
+
+    # The prior risk_decisions row (from before the envelope was deleted)
+    # is untouched — never re-decided, never blocked, never duplicated.
+    conn = open_connection(db_path)
+    decision = conn.execute(
+        "SELECT state FROM risk_decisions WHERE trigger_key = ?", (trigger_key,)
+    ).fetchone()
+    assert decision["state"] == "ADMITTED"
+    count = conn.execute(
+        "SELECT COUNT(*) AS c FROM risk_decisions WHERE trigger_key = ?", (trigger_key,)
+    ).fetchone()["c"]
+    assert count == 1
+    conn.close()
+
+
+def test_t1_rejects_persisted_strategy_signal_requested_as_non_strategy(tmp_path):
+    """A caller cannot bypass the guard by relabeling a persisted signal."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    conn.close()
+
+    with pytest.raises(StrategySignalEnvelopePrerequisiteError):
+        AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+            trigger_key=record.trigger_key,
+            trigger_type="kill_switch",
+            decision_state="ADMITTED",
+        )
+
+    conn = open_connection(db_path)
+    assert conn.execute("SELECT COUNT(*) AS n FROM risk_decisions").fetchone()["n"] == 0
+    assert _row_counts(conn) == (1, 1, 1)
     conn.close()
 
 
@@ -969,37 +1052,55 @@ def test_integration_full_admission_pipeline_with_real_envelope(tmp_path):
     conn.close()
 
     entry_reservation_id = "er-signal-1"
-    AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+    entry_reservation = {
+        "entry_reservation_id": entry_reservation_id,
+        "position_episode_id": None,
+        "strategy_id": STRATEGY_ID,
+        "symbol": SYMBOL,
+        "quantity_scale": 0,
+        "price_scale": 2,
+        "money_scale": 2,
+        "original_quantity": 10,
+        "max_limit_price": 45000,
+        "original_notional": 450000,
+        "original_risk_amount": 4500,
+        "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+    }
+    admission_store = AdmissionStore(db_path=db_path)
+    first_state = admission_store.t1_decision_and_initial_reservation(
         trigger_key=record.trigger_key,
         trigger_type="strategy_signal",
         decision_state="ADMITTED",
-        entry_reservation={
-            "entry_reservation_id": entry_reservation_id,
-            "position_episode_id": None,
-            "strategy_id": STRATEGY_ID,
-            "symbol": SYMBOL,
-            "quantity_scale": 0,
-            "price_scale": 2,
-            "money_scale": 2,
-            "original_quantity": 10,
-            "max_limit_price": 45000,
-            "original_notional": 450000,
-            "original_risk_amount": 4500,
-            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
-        },
+        entry_reservation=entry_reservation,
     )
+    assert first_state == "ADMITTED"
+    replayed_state = admission_store.t1_decision_and_initial_reservation(
+        trigger_key=record.trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation=entry_reservation,
+    )
+    assert replayed_state == "ADMITTED"
 
     conn2 = open_connection(db_path)
     trigger_count_after = conn2.execute(
         "SELECT COUNT(*) AS n FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
     ).fetchone()["n"]
-    # T1's own INSERT OR IGNORE became a verified no-op: the trigger already
-    # existed from record_strategy_signal.
+    # The Slice 5 guard proved the trigger/envelope prerequisite before T1;
+    # the existing trigger was neither recreated nor adopted.
     assert trigger_count_after == 1
 
     admitted = Phase7BEntryReservationStore(conn2).admit_entry_reservation(entry_reservation_id)
     assert admitted.state == "CLAIMED"
     assert admitted.identity_source_id == record.trigger_key
+    counts = conn2.execute(
+        "SELECT (SELECT COUNT(*) FROM triggers) AS triggers_n, "
+        "(SELECT COUNT(*) FROM trigger_signal_envelopes) AS envelopes_n, "
+        "(SELECT COUNT(*) FROM risk_policy_snapshots) AS snapshots_n, "
+        "(SELECT COUNT(*) FROM risk_decisions) AS decisions_n, "
+        "(SELECT COUNT(*) FROM entry_reservations) AS reservations_n"
+    ).fetchone()
+    assert tuple(counts) == (1, 1, 1, 1, 1)
     conn2.close()
 
 

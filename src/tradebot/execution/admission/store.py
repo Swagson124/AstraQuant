@@ -125,6 +125,19 @@ class AdmissionRowMissingError(Exception):
     argument (Phase 7A audit amendment, items 2 and 4)."""
 
 
+class StrategySignalEnvelopePrerequisiteError(AdmissionRowMissingError):
+    """Raised when T1 cannot prove its required strategy-signal envelope
+    (Phase 7B Slice 5). Phase7BSignalIntakeStore.record_strategy_signal
+    must run strictly before T1 for every strategy_signal trigger_key,
+    atomically co-creating the triggers row and its trigger_signal_
+    envelopes row — T1 itself never creates or adopts a strategy_signal
+    trigger, whether the trigger row is entirely absent, the envelope row
+    is absent while a bare trigger already exists, or the requested and
+    already-persisted trigger types disagree about being strategy_signal.
+    A missing Phase 7B evidence table (trigger_signal_envelopes not yet
+    migrated in) is treated the same way: fail closed, never adopt."""
+
+
 class AdmissionStore:
     def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
         self._db_path = db_path
@@ -221,6 +234,54 @@ class AdmissionStore:
 
     # --- T1: decision_and_initial_reservation (Phase 7A primitive) ---
 
+    @staticmethod
+    def _guard_strategy_signal_envelope_prerequisite(
+        conn: sqlite3.Connection, trigger_key: str, trigger_type: str
+    ) -> None:
+        """Phase 7B Slice 5: fail-closed T1 prerequisite. Never lets T1
+        create or adopt a strategy_signal trigger — that trigger and its
+        trigger_signal_envelopes row must already exist together, written
+        atomically by Phase7BSignalIntakeStore.record_strategy_signal.
+        Runs before T1's risk_decisions replay lookup and before its own
+        `INSERT OR IGNORE INTO triggers`, so a missing/deleted envelope is
+        caught even when a prior risk_decisions row would otherwise let a
+        replay shortcut past it. Does not parse or duplicate-check Slice 4
+        payload/hash/policy contents — only proves the envelope exists and
+        agrees about trigger_type."""
+        existing_trigger = conn.execute(
+            "SELECT trigger_type FROM triggers WHERE trigger_key = ?", (trigger_key,)
+        ).fetchone()
+        persisted_type = existing_trigger["trigger_type"] if existing_trigger is not None else None
+        if trigger_type != "strategy_signal" and persisted_type != "strategy_signal":
+            return
+
+        evidence_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'trigger_signal_envelopes'"
+        ).fetchone()
+        if evidence_table is None:
+            raise StrategySignalEnvelopePrerequisiteError(
+                f"trigger_key {trigger_key!r} requires a strategy_signal envelope but the "
+                "Phase 7B trigger_signal_envelopes evidence table is not present"
+            )
+        envelope_row = conn.execute(
+            "SELECT 1 FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+        ).fetchone()
+
+        if (
+            existing_trigger is None
+            or envelope_row is None
+            or persisted_type != "strategy_signal"
+            or trigger_type != "strategy_signal"
+        ):
+            raise StrategySignalEnvelopePrerequisiteError(
+                f"trigger_key {trigger_key!r}: T1 cannot create or adopt a strategy_signal "
+                "trigger — Phase7BSignalIntakeStore.record_strategy_signal must already have "
+                f"recorded both the triggers row and its trigger_signal_envelopes row "
+                f"(requested trigger_type={trigger_type!r}, persisted trigger_type="
+                f"{persisted_type!r}, envelope present={envelope_row is not None})"
+            )
+
     def t1_decision_and_initial_reservation(
         self,
         *,
@@ -241,6 +302,8 @@ class AdmissionStore:
         write of whatever decision it is given.
         """
         with self._unit_of_work() as conn:
+            self._guard_strategy_signal_envelope_prerequisite(conn, trigger_key, trigger_type)
+
             existing = conn.execute(
                 "SELECT state FROM risk_decisions WHERE trigger_key = ?", (trigger_key,)
             ).fetchone()

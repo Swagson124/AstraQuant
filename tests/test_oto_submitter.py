@@ -66,7 +66,7 @@ def _store(tmp_path) -> AdmissionStore:
 def _admit(store: AdmissionStore, trigger_key="trg-1") -> None:
     store.t1_decision_and_initial_reservation(
         trigger_key=trigger_key,
-        trigger_type="strategy_signal",
+        trigger_type="startup_protection_sweep",
         decision_state="ADMITTED",
         entry_reservation={
             "entry_reservation_id": f"er-{trigger_key}",

@@ -5,7 +5,7 @@ admit_entry_reservation()`, the one public operation that reconciles Phase 7A's
 `AdmissionStore.t2a_presubmit_admission` atomic pattern (order-journal + claim)
 with the Phase 7B identity model, for entry reservations only (PROJECT.md §16).
 
-All prerequisite rows are built through real production functions —
+All runtime-owned prerequisite rows are built through real production functions —
 `AdmissionStore.t1_decision_and_initial_reservation` (trigger/reservation/
 contingent-authorization creation, including a caller-supplied
 `position_episode_id` where a test needs one — T1's real INSERT passes it
@@ -13,14 +13,13 @@ straight through unconstrained; see `_create_reserved`), `phase7b_schema.
 migrate_phase7b_schema` (schema migration), `AdmissionStore.
 t2a_presubmit_admission` (the legacy-claim fixture), and `execution.journal.
 OrderJournal.record_order` (the colliding-order fixture) — never hand-built
-rows imitating their output. The rows this file seeds directly are
-`risk_policy_snapshots` and `trigger_signal_envelopes` (no production writer
-for either exists anywhere in the repository — PROJECT.md §16,
-PHASE_7B_ARCHITECTURE.md) and `position_episodes` (position-episode opening
-is explicitly deferred beyond Slice 3; no production writer exists for it
-either, so any test needing a real, pre-existing episode to link a
-reservation/authorization to creates one directly via
-`_create_position_episode`).
+rows imitating their output. The narrow fixture helper `_seed_envelope`
+creates trigger/policy/envelope evidence before T1 because these Slice 3
+tests isolate entry-reservation reconciliation rather than retesting Slice
+4 canonicalization; the real Slice 4 writer is covered by its own integration
+suite. `position_episodes` are also seeded directly because episode opening
+remains deferred, so any test needing a pre-existing episode creates one via
+`_create_position_episode`.
 """
 
 from __future__ import annotations
@@ -103,15 +102,32 @@ def _seed_envelope(
     decision_time_text: str | None = None,
     action: str = "ENTER_LONG",
 ) -> None:
-    """The one legitimate fixture-seeded prerequisite: no production writer
-    exists for `risk_policy_snapshots` or `trigger_signal_envelopes`
-    (PROJECT.md §16)."""
+    """Seed or deliberately replace Slice 3's isolated signal evidence.
+
+    Ordinary setup invokes this before T1. A later identical call is a
+    no-op; tests that intentionally exercise mismatched/malformed evidence
+    may replace the envelope after T1 without pretending that mutation is a
+    production writer.
+    """
     if decision_time_text is None:
         decision_time_text = DECISION_TIME.isoformat()
     conn = open_connection(db_path)
     try:
+        existing = conn.execute(
+            "SELECT strategy_id, symbol, action, decision_time FROM "
+            "trigger_signal_envelopes WHERE trigger_key = ?",
+            (trigger_key,),
+        ).fetchone()
+        expected = (strategy_id, symbol, action, decision_time_text)
+        if existing is not None and tuple(existing) == expected:
+            return
         policy_hash = new_id("pol")
         now = datetime.now(UTC).isoformat()
+        conn.execute(
+            "INSERT OR IGNORE INTO triggers "
+            "(trigger_id, trigger_key, trigger_type, created_at) VALUES (?, ?, ?, ?)",
+            (f"trg-id-{trigger_key}", trigger_key, "strategy_signal", now),
+        )
         conn.execute(
             "INSERT INTO risk_policy_snapshots "
             "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
@@ -123,7 +139,11 @@ def _seed_envelope(
             "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
             "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
             "economic_expiry_at, recorded_at) "
-            "VALUES (?, 1, ?, ?, ?, ?, '15Min', 'bar-1', '{}', 'hash', ?, ?, ?)",
+            "VALUES (?, 1, ?, ?, ?, ?, '15Min', 'bar-1', '{}', 'hash', ?, ?, ?) "
+            "ON CONFLICT(trigger_key) DO UPDATE SET "
+            "strategy_id = excluded.strategy_id, symbol = excluded.symbol, "
+            "action = excluded.action, decision_time = excluded.decision_time, "
+            "policy_hash = excluded.policy_hash, recorded_at = excluded.recorded_at",
             (
                 trigger_key,
                 strategy_id,
@@ -155,6 +175,10 @@ def _create_reserved(
     original_notional: int = 450000,
     original_risk_amount: int = 4500,
     position_episode_id: str | None = None,
+    envelope_strategy_id: str | None = None,
+    envelope_symbol: str | None = None,
+    envelope_decision_time_text: str | None = None,
+    envelope_action: str = "ENTER_LONG",
 ) -> str:
     """Real production creation via T1, against the already-migrated schema
     at db_path. Returns the contingent_authorization_id T1 created.
@@ -166,11 +190,32 @@ def _create_reserved(
     same `entry_reservation.get("position_episode_id")`), unconstrained by
     `trg_entry_reservation_insert_shape`, which does not reference this
     column at all. Confirmed by direct inspection of both, not assumed."""
+    conn = open_connection(db_path)
+    try:
+        phase7b_migrated = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'trigger_signal_envelopes'"
+            ).fetchone()
+            is not None
+        )
+    finally:
+        conn.close()
+    if phase7b_migrated:
+        _seed_envelope(
+            db_path,
+            trigger_key=trigger_key,
+            strategy_id=envelope_strategy_id or strategy_id,
+            symbol=envelope_symbol or symbol,
+            decision_time_text=envelope_decision_time_text,
+            action=envelope_action,
+        )
+
     store = AdmissionStore(db_path=db_path)
     contingent_authorization_id = f"cpa-{entry_reservation_id}"
     store.t1_decision_and_initial_reservation(
         trigger_key=trigger_key,
-        trigger_type="strategy_signal",
+        trigger_type=("strategy_signal" if phase7b_migrated else "startup_protection_sweep"),
         decision_state="ADMITTED",
         entry_reservation={
             "entry_reservation_id": entry_reservation_id,
@@ -202,7 +247,6 @@ def admitted(tmp_path):
     entry_reservation_id = "er-1"
     trigger_key = "trg-1"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     store = Phase7BEntryReservationStore(conn)
@@ -227,7 +271,6 @@ def test_admit_entry_reservation_success(tmp_path):
     entry_reservation_id = "er-1"
     trigger_key = "trg-1"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     store = Phase7BEntryReservationStore(conn)
@@ -282,7 +325,6 @@ def test_admit_entry_reservation_nontrivial_scaled_values(tmp_path):
         original_quantity=123456789,
         max_limit_price=1234567,
     )
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     store = Phase7BEntryReservationStore(conn)
@@ -527,7 +569,6 @@ def test_quarantined_reservation_raises_invalid_state(tmp_path):
     entry_reservation_id = "er-quarantined"
     trigger_key = "trg-quarantined"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     conn.execute(
@@ -558,7 +599,6 @@ def test_reserved_with_identity_already_assigned_raises_persistence_invariant(tm
     entry_reservation_id = "er-preassigned"
     trigger_key = "trg-preassigned"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     conn.execute(
@@ -601,9 +641,6 @@ def test_btc_usd_reservation_fails_closed_with_no_mutation(tmp_path):
         strategy_id=CRYPTO_STRATEGY_ID,
         symbol=CRYPTO_SYMBOL,
         quantity_scale=8,
-    )
-    _seed_envelope(
-        db_path, trigger_key=trigger_key, strategy_id=CRYPTO_STRATEGY_ID, symbol=CRYPTO_SYMBOL
     )
 
     conn = open_connection(db_path)
@@ -650,7 +687,6 @@ def test_cpa_basis_mismatch_on_reserved_admission_conflicts_and_rolls_back(
     entry_reservation_id = "er-basis-reserved"
     trigger_key = "trg-basis-reserved"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     conn.execute(
@@ -742,7 +778,6 @@ def test_cpa_position_episode_id_mismatch_on_reserved_admission_conflicts_and_ro
         trigger_key=trigger_key,
         position_episode_id="pe-a-reserved",
     )
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     conn.execute(
@@ -790,7 +825,6 @@ def test_cpa_position_episode_id_mismatch_on_claimed_replay_conflicts(tmp_path):
         trigger_key=trigger_key,
         position_episode_id="pe-a-replay",
     )
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     record = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
@@ -822,7 +856,10 @@ def test_missing_envelope_raises_not_found(tmp_path):
     entry_reservation_id = "er-no-envelope"
     trigger_key = "trg-no-envelope"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    # deliberately not seeding an envelope
+    conn = open_connection(db_path)
+    conn.execute("DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,))
+    conn.commit()
+    conn.close()
 
     conn = open_connection(db_path)
     with pytest.raises(EnvelopeNotFoundError):
@@ -834,8 +871,12 @@ def test_mismatched_envelope_strategy_raises_mismatch(tmp_path):
     db_path = _migrated_db(tmp_path)
     entry_reservation_id = "er-mismatch"
     trigger_key = "trg-mismatch"
-    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key, strategy_id="qqq_mean_reversion")
+    _create_reserved(
+        db_path,
+        entry_reservation_id=entry_reservation_id,
+        trigger_key=trigger_key,
+        envelope_strategy_id="qqq_mean_reversion",
+    )
 
     conn = open_connection(db_path)
     with pytest.raises(EnvelopeMismatchError):
@@ -855,8 +896,12 @@ def test_unparseable_decision_time_raises_evidence_invalid(tmp_path, decision_ti
     db_path = _migrated_db(tmp_path)
     entry_reservation_id = "er-bad-time"
     trigger_key = "trg-bad-time"
-    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key, decision_time_text=decision_time_text)
+    _create_reserved(
+        db_path,
+        entry_reservation_id=entry_reservation_id,
+        trigger_key=trigger_key,
+        envelope_decision_time_text=decision_time_text,
+    )
 
     conn = open_connection(db_path)
     with pytest.raises(EnvelopeEvidenceInvalidError):
@@ -887,8 +932,12 @@ def test_action_value_never_inspected(tmp_path):
     db_path = _migrated_db(tmp_path)
     entry_reservation_id = "er-action"
     trigger_key = "trg-action"
-    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key, action="some_unrecognized_action_string")
+    _create_reserved(
+        db_path,
+        entry_reservation_id=entry_reservation_id,
+        trigger_key=trigger_key,
+        envelope_action="some_unrecognized_action_string",
+    )
 
     conn = open_connection(db_path)
     record = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
@@ -906,7 +955,6 @@ def test_preexisting_pending_submit_order_on_reserved_reservation_conflicts(tmp_
     entry_reservation_id = "er-preexisting"
     trigger_key = "trg-preexisting"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
     journal = OrderJournal(db_path=db_path)
@@ -947,7 +995,6 @@ def test_preexisting_order_progressed_past_pending_submit_raises_bypass_error(tm
     entry_reservation_id = "er-bypass"
     trigger_key = "trg-bypass"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     client_order_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
     journal = OrderJournal(db_path=db_path)
@@ -990,7 +1037,6 @@ def test_invalid_authorization_state_conflicts_and_rolls_back(tmp_path, bad_stat
     entry_reservation_id = "er-auth-state"
     trigger_key = "trg-auth-state"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     conn.execute(
@@ -1034,7 +1080,6 @@ def test_pending_entry_authorization_with_parent_id_already_set_conflicts(tmp_pa
     entry_reservation_id = "er-auth-inconsistent"
     trigger_key = "trg-auth-inconsistent"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     stale_client_order_id = "tb-" + "1" * 32
     journal = OrderJournal(db_path=db_path)
@@ -1073,7 +1118,6 @@ def test_missing_authorization_raises_not_found(tmp_path):
     entry_reservation_id = "er-no-auth"
     trigger_key = "trg-no-auth"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     conn.execute(
@@ -1099,7 +1143,6 @@ def test_active_hold_blocks_claim_and_rolls_back(tmp_path):
     entry_reservation_id = "er-held"
     trigger_key = "trg-held"
     _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
-    _seed_envelope(db_path, trigger_key=trigger_key)
 
     conn = open_connection(db_path)
     hold_id = new_id("hold")
