@@ -163,8 +163,10 @@ def resolve_stop_atr_multiple(
             if canonical is None:
                 break
             if isinstance(canonical, MeanReversionParameters):
-                return Decimal(str(canonical.stop_atr_multiple))
-            return Decimal(str(canonical.atr_trail_multiple))
+                raw_multiple = canonical.stop_atr_multiple
+            else:
+                raw_multiple = canonical.atr_trail_multiple
+            return _require_bounded_positive_decimal("atr_multiple", Decimal(str(raw_multiple)))
     raise AtrStopSizingInputError(
         "parameters must be a canonical MeanReversionParameters, "
         f"MomentumBreakoutParameters, or TrendFollowingParameters instance, got {parameters!r}"

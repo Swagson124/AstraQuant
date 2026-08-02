@@ -21,8 +21,12 @@ production orchestration path that would actually invoke this module.
 from __future__ import annotations
 
 import decimal
+import subprocess
+import sys
+import textwrap
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -217,6 +221,92 @@ def test_resolve_stop_atr_multiple_rejects_extra_field_bypass():
     object.__setattr__(valid, "__dict__", {**vars(valid), "sneaky": 1})
     with pytest.raises(AtrStopSizingInputError):
         resolve_stop_atr_multiple(valid)
+
+
+# --- resolve_stop_atr_multiple: positive infinity fails closed (Independent
+# Codex High review, Phase 7B Slice 16 remediation). Every ordinary
+# construction path already rejects float('inf') at the Field level
+# (allow_inf_nan=False); these prove the public resolver itself also fails
+# closed for an unsafely bypassed instance, rather than relying solely on
+# that Field constraint. ---
+
+
+def test_resolve_stop_atr_multiple_rejects_infinite_stop_atr_multiple_bypass():
+    tampered = MeanReversionParameters.model_construct(
+        moving_average_period=20,
+        entry_threshold_sigma=1.5,
+        exit_target="mean",
+        stop_atr_multiple=float("inf"),
+        stop_atr_period=14,
+    )
+    with pytest.raises(AtrStopSizingInputError):
+        resolve_stop_atr_multiple(tampered)
+
+
+def test_resolve_stop_atr_multiple_rejects_infinite_momentum_atr_trail_multiple_bypass():
+    tampered = MomentumBreakoutParameters.model_construct(
+        breakout_period=20,
+        volume_multiple=1.5,
+        volume_period=20,
+        atr_trail_multiple=float("inf"),
+        atr_period=14,
+    )
+    with pytest.raises(AtrStopSizingInputError):
+        resolve_stop_atr_multiple(tampered)
+
+
+def test_resolve_stop_atr_multiple_rejects_infinite_trend_atr_trail_multiple_bypass():
+    tampered = TrendFollowingParameters.model_construct(
+        fast_ema_period=50,
+        slow_ema_period=200,
+        atr_trail_multiple=float("inf"),
+        atr_period=14,
+    )
+    with pytest.raises(AtrStopSizingInputError):
+        resolve_stop_atr_multiple(tampered)
+
+
+def test_resolve_stop_atr_multiple_rejects_infinity_via_model_copy_bypass():
+    valid = _momentum_breakout_parameters()
+    tampered = valid.model_copy(update={"atr_trail_multiple": float("inf")})
+    with pytest.raises(AtrStopSizingInputError):
+        resolve_stop_atr_multiple(tampered)
+
+
+def test_resolve_stop_atr_multiple_rejects_positive_infinity_in_optimized_mode():
+    script = textwrap.dedent("""
+        import sys
+        sys.path.insert(0, {src!r})
+        from tradebot.core.config import MomentumBreakoutParameters
+        from tradebot.risk.atr_stop_sizing import (
+            AtrStopSizingInputError,
+            resolve_stop_atr_multiple,
+        )
+
+        tampered = MomentumBreakoutParameters.model_construct(
+            breakout_period=20,
+            volume_multiple=1.5,
+            volume_period=20,
+            atr_trail_multiple=float("inf"),
+            atr_period=14,
+        )
+        try:
+            resolve_stop_atr_multiple(tampered)
+        except AtrStopSizingInputError:
+            pass
+        else:
+            raise SystemExit("resolve_stop_atr_multiple accepted positive infinity")
+
+        print("OK")
+        """).format(src=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
 
 
 # --- real committed strategy configs (Phase 7B Slice 16 wiring proof) ---

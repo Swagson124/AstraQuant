@@ -499,6 +499,12 @@ def test_rejects_negative_stop_atr_multiple():
         _strategy_config(parameters=_mean_reversion_parameters(stop_atr_multiple=-2.0))
 
 
+@pytest.mark.parametrize("bad_value", [math.inf, -math.inf, math.nan])
+def test_rejects_non_finite_stop_atr_multiple(bad_value):
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(stop_atr_multiple=bad_value))
+
+
 def test_rejects_zero_stop_atr_period():
     with pytest.raises(ValidationError):
         _strategy_config(parameters=_mean_reversion_parameters(stop_atr_period=0))
@@ -535,6 +541,12 @@ def test_rejects_volume_multiple_of_zero():
 def test_rejects_negative_volume_multiple():
     with pytest.raises(ValidationError):
         _momentum_strategy_config(volume_multiple=-1.5)
+
+
+@pytest.mark.parametrize("bad_value", [math.inf, -math.inf, math.nan])
+def test_rejects_non_finite_atr_trail_multiple_momentum_breakout(bad_value):
+    with pytest.raises(ValidationError):
+        _momentum_strategy_config(atr_trail_multiple=bad_value)
 
 
 def test_rejects_atr_period_of_zero():
@@ -609,3 +621,74 @@ def test_rejects_boolean_for_fast_ema_period():
 def test_trend_following_rejects_atr_trail_multiple_of_zero():
     with pytest.raises(ValidationError):
         _trend_strategy_config(atr_trail_multiple=0)
+
+
+@pytest.mark.parametrize("bad_value", [math.inf, -math.inf, math.nan])
+def test_rejects_non_finite_atr_trail_multiple_trend_following(bad_value):
+    with pytest.raises(ValidationError):
+        _trend_strategy_config(atr_trail_multiple=bad_value)
+
+
+# --- non-finite stop/trail multiples survive python -O (Independent Codex
+# High review, Phase 7B Slice 16 remediation): allow_inf_nan=False is
+# enforced by pydantic-core, not a strippable Python assert, but this proves
+# it end to end in a genuinely optimized subprocess rather than merely
+# asserting that fact. ---
+
+
+def test_strategy_parameter_families_reject_positive_infinity_in_optimized_mode():
+    script = textwrap.dedent("""
+        import math
+        import sys
+        sys.path.insert(0, {src!r})
+        from pydantic import ValidationError
+        from tradebot.core.config import (
+            MeanReversionParameters,
+            MomentumBreakoutParameters,
+            TrendFollowingParameters,
+        )
+
+        try:
+            MeanReversionParameters.model_validate(dict(
+                moving_average_period=20,
+                entry_threshold_sigma=1.5,
+                exit_target="mean",
+                stop_atr_multiple=math.inf,
+            ))
+        except ValidationError:
+            pass
+        else:
+            raise SystemExit("MeanReversionParameters accepted positive infinity")
+
+        try:
+            MomentumBreakoutParameters.model_validate(dict(
+                breakout_period=20,
+                volume_multiple=1.5,
+                atr_trail_multiple=math.inf,
+            ))
+        except ValidationError:
+            pass
+        else:
+            raise SystemExit("MomentumBreakoutParameters accepted positive infinity")
+
+        try:
+            TrendFollowingParameters.model_validate(dict(
+                fast_ema_period=50,
+                slow_ema_period=200,
+                atr_trail_multiple=math.inf,
+            ))
+        except ValidationError:
+            pass
+        else:
+            raise SystemExit("TrendFollowingParameters accepted positive infinity")
+
+        print("OK")
+        """).format(src=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout

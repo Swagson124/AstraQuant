@@ -121,7 +121,7 @@ class MeanReversionParameters(BaseModel):
     exit_target: Literal["mean"]
     """Exact exit rule (touch/partial/opposite band) is an open question
     (PROJECT.md §10) — "mean" is the only value any config declares today."""
-    stop_atr_multiple: float = Field(default=2.0, gt=0)
+    stop_atr_multiple: float = Field(default=2.0, gt=0, allow_inf_nan=False)
     """Hard-stop ATR multiple (Phase 7B Slice 16 — Claude proposal, not in
     SPEC.md, hypothesis pending Phase 9 validation). SPEC.md gives SPY/QQQ
     mean reversion a mean-touch exit target but no ATR trail — unlike
@@ -145,7 +145,7 @@ class MomentumBreakoutParameters(BaseModel):
     volume_multiple: float = Field(gt=0)
     volume_period: int = Field(default=20, ge=1, strict=True)
     """Independent from breakout_period even when their initial values match."""
-    atr_trail_multiple: float = Field(gt=0)
+    atr_trail_multiple: float = Field(gt=0, allow_inf_nan=False)
     atr_period: int = Field(default=14, ge=1, strict=True)
 
 
@@ -156,7 +156,7 @@ class TrendFollowingParameters(BaseModel):
 
     fast_ema_period: int = Field(ge=1, strict=True)
     slow_ema_period: int = Field(ge=1, strict=True)
-    atr_trail_multiple: float = Field(gt=0)
+    atr_trail_multiple: float = Field(gt=0, allow_inf_nan=False)
     atr_period: int = Field(default=14, ge=1, strict=True)
 
     @model_validator(mode="after")
