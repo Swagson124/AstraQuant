@@ -274,6 +274,30 @@ class CloseReservationJournalReadError(Phase7CCloseReservationError):
     `RiskEvidenceComposerJournalReadError`."""
 
 
+class IncoherentBrokerEvidenceError(Phase7CCloseReservationError):
+    """Raised when `BrokerEvidenceAdapter.acquire()` returns
+    `BrokerOnlyEvidence.is_coherent=False` — the bounded double-read retry
+    never observed two consecutive identical broker reads before exhausting
+    its retries (e.g. a position alternating between flat and a real
+    holding on successive reads). The last read is never trusted merely
+    because it is the most recent one: a capital-safety quantity decision
+    must never be based on evidence the broker itself could not confirm was
+    stable. Raised immediately after acquisition, strictly before the
+    caller-owned SQLite transaction ever opens — no `BEGIN`, no order row,
+    no reservation-state mutation."""
+
+
+class SellOrderExposureEvidenceInvalidError(Phase7CCloseReservationError):
+    """Raised when a broker/journal order's own `quantity` or
+    `filled_quantity` fails hardened validation while computing still-live
+    SELL exposure: a non-exact numeric runtime type (including `bool`), a
+    non-finite (NaN/Infinity) value, a negative value, or `filled_quantity`
+    exceeding `quantity`. Live SELL exposure must never be understated by
+    silently accepting corrupt evidence; admission is refused outright
+    (no order, no mutation) rather than computing a smaller-than-real
+    committed quantity from it."""
+
+
 class CloseReservationExpiredError(Phase7CCloseReservationError):
     """Raised when `close_reservations.expires_at` is at or before the
     caller-supplied canonical evaluation time. Evaluated with `>=`: a
