@@ -13,11 +13,18 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
+from tradebot.core.config import DEFAULT_CONFIG_DIR, RiskConfig, load_risk_config
 from tradebot.risk.policy_authority import (
+    POLICY_CONTENT_SCHEMA_VERSION,
     SUPPORTED_RISK_EVALUATOR_VERSION,
+    InvalidRiskPolicyError,
+    PolicyVerificationError,
     UnsupportedRiskEvaluatorVersionError,
+    build_canonical_policy,
     require_supported_evaluator_version,
+    verify_persisted_policy,
 )
 
 
@@ -103,3 +110,95 @@ def test_enforced_under_optimized_mode(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
+
+
+def test_canonical_policy_preserves_committed_version_one_content():
+    evidence = build_canonical_policy(load_risk_config(DEFAULT_CONFIG_DIR), evaluator_version=1)
+
+    assert evidence.schema_version == POLICY_CONTENT_SCHEMA_VERSION == 1
+    assert evidence.evaluator_version == 1
+    assert (
+        evidence.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    )
+    assert '"schema_version":1' in evidence.canonical_policy_json
+    assert '"evaluator_version":1' in evidence.canonical_policy_json
+
+
+def test_canonical_policy_ignores_subclass_only_fields_like_signal_intake_does():
+    class ExtendedRiskConfig(RiskConfig):
+        ignored: str = "not policy"
+
+    base = load_risk_config(DEFAULT_CONFIG_DIR)
+    extended = ExtendedRiskConfig(**base.model_dump())
+
+    assert build_canonical_policy(extended, 1) == build_canonical_policy(base, 1)
+
+
+def test_canonical_policy_revalidates_unsafe_model_construction():
+    base = load_risk_config(DEFAULT_CONFIG_DIR)
+    missing = RiskConfig.model_construct(risk_per_trade_pct=base.risk_per_trade_pct)
+    nonfinite = RiskConfig.model_construct(
+        **(base.model_dump() | {"risk_per_trade_pct": float("nan")})
+    )
+
+    with pytest.raises(InvalidRiskPolicyError):
+        build_canonical_policy(missing, 1)
+    with pytest.raises(InvalidRiskPolicyError):
+        build_canonical_policy(nonfinite, 1)
+
+
+def test_persisted_policy_round_trip_returns_frozen_verified_evidence():
+    expected = build_canonical_policy(load_risk_config(DEFAULT_CONFIG_DIR), 1)
+    actual = verify_persisted_policy(
+        expected.canonical_policy_json,
+        expected.policy_hash,
+        schema_version=1,
+        evaluator_version=1,
+    )
+
+    assert actual == expected
+    with pytest.raises(ValidationError):
+        actual.policy_hash = "0" * 64
+
+
+@pytest.mark.parametrize(
+    ("transform", "match"),
+    [
+        (
+            lambda evidence: (evidence.canonical_policy_json + " ", evidence.policy_hash, 1, 1),
+            "canonical",
+        ),
+        (
+            lambda evidence: (
+                evidence.canonical_policy_json.replace(
+                    '"schema_version":1', '"schema_version":1,"schema_version":1'
+                ),
+                evidence.policy_hash,
+                1,
+                1,
+            ),
+            "duplicate",
+        ),
+        (lambda evidence: (evidence.canonical_policy_json, "0" * 64, 1, 1), "hash"),
+        (lambda evidence: (evidence.canonical_policy_json, evidence.policy_hash, 2, 1), "schema"),
+        (
+            lambda evidence: (evidence.canonical_policy_json, evidence.policy_hash, 1, 2),
+            "evaluator",
+        ),
+        (
+            lambda evidence: (evidence.canonical_policy_json, evidence.policy_hash, True, 1),
+            "schema",
+        ),
+    ],
+)
+def test_persisted_policy_rejects_noncanonical_or_disagreeing_evidence(transform, match):
+    expected = build_canonical_policy(load_risk_config(DEFAULT_CONFIG_DIR), 1)
+    canonical_json, policy_hash, schema_version, evaluator_version = transform(expected)
+
+    with pytest.raises(PolicyVerificationError, match=match):
+        verify_persisted_policy(
+            canonical_json,
+            policy_hash,
+            schema_version=schema_version,
+            evaluator_version=evaluator_version,
+        )

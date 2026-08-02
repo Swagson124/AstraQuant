@@ -134,9 +134,16 @@ def test_risk_policy_authority_is_pure_and_has_no_io_surface():
         ):
             open_calls.append(node.lineno)
 
-    assert imported_modules == ["__future__"], (
-        "risk policy authority may import only __future__; " f"found {imported_modules}"
-    )
+    assert set(imported_modules) == {
+        "__future__",
+        "hashlib",
+        "hmac",
+        "json",
+        "re",
+        "typing",
+        "pydantic",
+        "tradebot.core.config",
+    }, f"risk policy authority has an unexpected import surface: {imported_modules}"
     assert open_calls == [], f"risk policy authority calls open() on lines {open_calls}"
 
 

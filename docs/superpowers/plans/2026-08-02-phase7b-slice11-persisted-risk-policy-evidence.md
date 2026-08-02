@@ -23,11 +23,11 @@ Add one authoritative, read-only production path that retrieves the exact persis
 - Modify `src/tradebot/risk/policy_authority.py`
 - Modify `tests/test_risk_policy_authority.py`
 
-- [ ] Add strict red tests for canonicalization of a real `RiskConfig`, exact version-1 JSON/hash stability, unsupported/coercible evaluator versions, unsafe Pydantic construction, missing/extra fields, and non-finite values.
-- [ ] Add an immutable extra-forbidding DTO for verified policy content, or an equivalently strict pure return type, binding schema version, evaluator version, canonical JSON, hash, and canonical `RiskConfig`.
-- [ ] Move canonical policy serialization/hash derivation into this pure authority. Reconstruct `RiskConfig` through ordinary validation, serialize with sorted compact JSON and `allow_nan=False`, and verify any persisted canonical JSON by duplicate-key-aware parsing plus exact canonical-byte equality.
-- [ ] Keep `risk/` free of SQLite, execution, broker, filesystem, environment, clock, and network I/O.
-- [ ] Run focused authority tests red then green, optimized-mode tests, Ruff, Black, and `git diff --check`.
+- [x] Add strict red tests for canonicalization of a real `RiskConfig`, exact version-1 JSON/hash stability, unsupported/coercible evaluator versions, unsafe Pydantic construction, missing/extra fields, and non-finite values.
+- [x] Add an immutable extra-forbidding DTO for verified policy content, or an equivalently strict pure return type, binding schema version, evaluator version, canonical JSON, hash, and canonical `RiskConfig`.
+- [x] Move canonical policy serialization/hash derivation into this pure authority. Reconstruct `RiskConfig` through ordinary validation, serialize with sorted compact JSON and `allow_nan=False`, and verify any persisted canonical JSON by duplicate-key-aware parsing plus exact canonical-byte equality.
+- [x] Keep `risk/` free of SQLite, execution, broker, filesystem, environment, clock, and network I/O.
+- [x] Run focused authority tests red then green, optimized-mode tests, Ruff, Black, and `git diff --check`.
 
 ## Task 2: Reuse the authority at signal intake
 
