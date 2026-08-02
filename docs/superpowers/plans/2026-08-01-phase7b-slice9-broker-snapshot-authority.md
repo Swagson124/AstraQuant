@@ -31,7 +31,7 @@
 
 Add schema-versioned canonical JSON and SHA-256 helpers in core. Bind the complete broker-only final read and assembly metadata. Test stable order independence, field-by-field tamper sensitivity, duplicate preservation, journal exclusion, non-finite rejection, exact hash shape, and model immutability.
 
-## Task 2: Make PortfolioAdapter the production provenance owner
+## Task 2: Make PortfolioAdapter the production broker-read owner
 
 **Files:**
 
