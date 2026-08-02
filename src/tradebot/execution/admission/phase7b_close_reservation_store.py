@@ -1,0 +1,1134 @@
+"""Phase7BCloseReservationStore: Phase 7C's close-reservation and
+protective-stop lifecycle.
+
+Turns the already-approved v5.28 close_reservations/hold_safety_authorizations/
+safety_consumption_evidence schema mechanics (PHASE_7B_ARCHITECTURE.md,
+"Close-reservation admission") into real production behavior, for exactly the
+two named flows: ordinary strategy-exit closes and safety-authorized
+protective-stop (and other safety-authorized) closes. Unlike entry
+reservations — whose *creation* is already Phase 7A's
+`AdmissionStore.t1_decision_and_initial_reservation` job, with this codebase's
+Phase 7B layer only reconciling admission — no production writer of
+close_reservations exists yet anywhere in this repository, so this module owns
+both creation and admission for close reservations, mirroring
+`phase7b_entry_reservation_store.py`'s conventions throughout (typed
+exceptions, one `Phase7BUnitOfWork` transaction per public operation,
+database triggers as sole enforcement authority, no parallel Python-side
+CHECK-constraint reimplementation).
+
+client_order_id is never caller-supplied for the ordinary path — it is
+deterministically derived from the reservation's own persisted
+`trigger_signal_envelopes` decision evidence via the existing, live-Alpaca-
+verified `execution.idempotency.generate_client_order_id`, exactly as
+`Phase7BEntryReservationStore` already does for entries, with `OrderSide.SELL`
+in place of `OrderSide.BUY`. For the safety-authorized path, the identity is
+not derived here at all: `hold_safety_authorizations.expected_client_order_id`
+is already fixed at authorization-creation time (outside this module's
+scope), and this store only copies it onto the linked close reservation,
+exactly as `trg_close_reservation_expected_client_order_id_assignment`'s
+`safety_authorization_v1` branch requires.
+
+Ordinary strategy-exit admission always submits a plain MARKET order — a
+close reservation carries no price column at all (unlike entry_reservations'
+own `max_limit_price`), so there is no persisted price authority to resolve a
+limit order against, and an immediate exit is the honest, uncomplicated
+default. `time_in_force` is resolved from the committed `config/settings.yaml`
+market_type ("day" for equity, "gtc" for crypto — Alpaca crypto rejects "day",
+PROJECT.md §11), mirroring `_resolve_execution_terms`'s precedent but covering
+both currently-configured market types since a market order needs no
+per-market-type order_type branching the way entry's limit-day mapping did.
+
+**Carried-forward architecture gap — safety-authorized order pricing and
+consumption-evidence computation.** Neither `hold_safety_authorizations` nor
+`close_reservations` carries a protective stop's actual trigger price (no
+ATR/stop-distance authority exists yet, per PHASE_7B_ARCHITECTURE.md's Slice
+13 carry-forward), so `admit_safety_authorized_close_reservation` requires the
+caller to supply `order_type`/`stop_price`/`limit_price` explicitly — this
+module never invents one. Separately, no production component in this
+repository yet computes `safety_consumption_evidence` (that requires a live
+competing-obligations/protective-coverage/safely-closable-quantity analysis
+against a real exposure ledger — squarely future `RiskContextService`
+territory, not a close-reservation-lifecycle concern). This module therefore
+only *consumes* an already-produced, already-VERIFIED
+`safety_consumption_evidence` row at claim time; it never produces one. A
+caller attempting to claim a safety-authorized reservation before any such
+evidence exists gets a typed `ConsumptionEvidenceNotFoundError`, not a
+silently-invented bypass. Likewise, nothing in this module creates
+`trigger_integrity_holds` or `hold_safety_authorizations` rows — those remain
+the future risk-evaluation-attempt/evidence lifecycle's job; this module's
+safety-authorized creation operation requires one to already exist and be
+AUTHORIZED.
+
+Position-episode linkage: both creation operations require the referenced
+`position_episodes` row to already exist, be `OPEN`, and agree with the
+reservation's own `strategy_id`/`symbol` — checked at the application layer
+before any mutation, mirroring `trg_safety_authorization_creation_relationships`'s
+own episode-openness requirement (which the DB already enforces for the
+safety-authorized path at the hold_safety_authorizations layer) and this
+module's own precondition for the ordinary strategy-exit path (which the
+schema does not otherwise constrain at all, since `trg_close_reservation_
+insert_shape` never references `position_episodes`).
+
+Release: `release_close_reservation()` exposes only the one release_reason a
+direct application caller may ever supply — `operator_abandonment`. Every
+other schema-legal RESERVED->RELEASED reason
+(`parent_hold_resolved_authorization_expired`,
+`authorization_expired_before_dispatch`, `verified_safety_quantity_became_
+zero`, `migration_anomaly_quarantined`) is always produced by a reciprocal
+database trigger or the Phase 7B migration, never directly by this API.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
+from tradebot.core.models import OrderSide, OrderType, SignalAction
+from tradebot.core.scaled_decimal import from_scaled_int
+from tradebot.execution.admission.phase7b_close_reservation_models import (
+    AmbiguousEmergencyExitKindError,
+    CloseReservationBasisMismatchError,
+    CloseReservationBlockedByHoldError,
+    CloseReservationKindMismatchError,
+    CloseReservationNotFoundError,
+    CloseReservationRecord,
+    CloseReservationSignalActionMismatchError,
+    ConsumptionEvidenceNotEligibleError,
+    ConsumptionEvidenceNotFoundError,
+    EnvelopeEvidenceInvalidError,
+    EnvelopeMismatchError,
+    EnvelopeNotFoundError,
+    IdentityConflictError,
+    InvalidCloseReservationStateError,
+    OrderJournalConflictError,
+    OrderSpecificationMismatchError,
+    OrderSpecificationRequiredError,
+    PositionEpisodeMismatchError,
+    PositionEpisodeNotFoundError,
+    PositionEpisodeNotOpenError,
+    PreexistingOrderBypassedAdmissionError,
+    PreexistingOrderConflictError,
+    ReleaseReasonNotPermittedError,
+    ReservationPersistenceInvariantError,
+    SafetyAuthorizationNotEligibleError,
+    SafetyAuthorizationNotFoundError,
+    UnsupportedMarketTypeForCloseAdmissionError,
+)
+from tradebot.execution.admission.phase7b_schema import new_id, now_epoch_us
+from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
+
+# trg_close_reservation_claim_gate's exact ordinary-path RAISE(ABORT, ...)
+# message fragment (phase7b_schema.TRIGGER_DDL) — the sole authority for
+# ordinary hold enforcement; no earlier precheck exists, mirroring
+# phase7b_entry_reservation_store's own precedent.
+_ORDINARY_HOLD_BLOCK_MESSAGE_FRAGMENT = "ordinary close reservation blocked"
+
+_ADMITTABLE_STATES = frozenset({"RESERVED", "CLAIMED"})
+_ONLY_RELEASE_REASON = "operator_abandonment"
+
+# Order_type is fixed at 'market' for every ordinary strategy-exit close —
+# see module docstring — so only time_in_force varies by market_type.
+_MARKET_TYPE_TIME_IN_FORCE: dict[str, str] = {
+    "equity": "day",
+    "crypto": "gtc",
+}
+
+_PURPOSE_TO_KINDS: dict[str, frozenset[str]] = {
+    "protective_stop_restoration": frozenset({"protective_stop"}),
+    "emergency_exit": frozenset({"daily_loss_liquidation", "drawdown_liquidation"}),
+}
+
+_ORDER_IDENTITY_FIELDS = (
+    "canonical_identity",
+    "strategy_id",
+    "symbol",
+    "side",
+    "quantity",
+    "order_type",
+    "time_in_force",
+    "limit_price",
+    "stop_price",
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _row_to_record(row: sqlite3.Row) -> CloseReservationRecord:
+    return CloseReservationRecord(
+        close_reservation_id=row["close_reservation_id"],
+        trigger_key=row["trigger_key"],
+        position_episode_id=row["position_episode_id"],
+        reservation_kind=row["reservation_kind"],
+        strategy_id=row["strategy_id"],
+        symbol=row["symbol"],
+        state=row["state"],
+        requested_quantity=row["requested_quantity"],
+        granted_quantity=row["granted_quantity"],
+        remaining_quantity=row["remaining_quantity"],
+        released_quantity=row["released_quantity"],
+        safety_authorization_id=row["safety_authorization_id"],
+        consumption_evidence_id=row["consumption_evidence_id"],
+        expected_client_order_id=row["expected_client_order_id"],
+        claimed_client_order_id=row["claimed_client_order_id"],
+        client_order_id_scheme=row["client_order_id_scheme"],
+        client_order_id_scheme_version=row["client_order_id_scheme_version"],
+        identity_source_type=row["identity_source_type"],
+        identity_source_id=row["identity_source_id"],
+        released_at=row["released_at"],
+        release_reason=row["release_reason"],
+        validation_revision=row["validation_revision"],
+    )
+
+
+def _parse_decision_time(raw_decision_time: str | None) -> datetime:
+    """Parses trigger_signal_envelopes.decision_time as a timezone-aware UTC
+    timestamp. Never lets a raw ValueError/TypeError escape from malformed,
+    missing, naive, or non-UTC-offset persisted evidence."""
+    try:
+        parsed = datetime.fromisoformat(raw_decision_time)
+    except (ValueError, TypeError) as exc:
+        raise EnvelopeEvidenceInvalidError(
+            f"trigger_signal_envelopes.decision_time {raw_decision_time!r} could not be "
+            "parsed as an ISO-8601 timestamp"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise EnvelopeEvidenceInvalidError(
+            f"trigger_signal_envelopes.decision_time {raw_decision_time!r} must be a "
+            "timezone-aware UTC timestamp"
+        )
+    return parsed
+
+
+def _resolve_time_in_force(symbol: str) -> str:
+    """Resolves time_in_force for `symbol`'s ordinary market-order close from
+    the authoritative, committed config/settings.yaml — never a
+    caller-supplied value. A symbol whose market_type this module has no
+    mapping for (currently only "equity"/"crypto" are mapped), including a
+    symbol absent from config/settings.yaml entirely, is a configuration gap
+    this module cannot silently paper over, so it raises a typed
+    UnsupportedMarketTypeForCloseAdmissionError instead."""
+    settings = load_settings(DEFAULT_CONFIG_DIR)
+    market_type = next(
+        (entry.market_type for entry in settings.symbols if entry.symbol == symbol), None
+    )
+    time_in_force = _MARKET_TYPE_TIME_IN_FORCE.get(market_type) if market_type is not None else None
+    if time_in_force is None:
+        raise UnsupportedMarketTypeForCloseAdmissionError(
+            f"symbol {symbol!r} resolves to market_type {market_type!r} in "
+            "config/settings.yaml, which this close-admission operation does not support "
+            f"(supported market types: {sorted(_MARKET_TYPE_TIME_IN_FORCE)})"
+        )
+    return time_in_force
+
+
+class Phase7BCloseReservationStore:
+    """Public API. Owns exactly one Phase7BUnitOfWork per caller-supplied
+    connection; never opens or closes the connection itself."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._uow = Phase7BUnitOfWork(conn)
+
+    def get_close_reservation(self, close_reservation_id: str) -> CloseReservationRecord | None:
+        row = self._uow.conn.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+            (close_reservation_id,),
+        ).fetchone()
+        return _row_to_record(row) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # Creation
+    # ------------------------------------------------------------------
+
+    def create_strategy_exit_reservation(
+        self,
+        *,
+        trigger_key: str,
+        position_episode_id: str,
+        strategy_id: str,
+        symbol: str,
+        quantity_scale: int,
+        granted_quantity: int,
+        requested_quantity: int | None = None,
+        price_scale: int = 2,
+        expires_at: datetime,
+        parent_entry_reservation_id: str | None = None,
+    ) -> CloseReservationRecord:
+        """Creates (or, on an exact-basis retry, idempotently returns) a
+        RESERVED strategy_exit close reservation for `trigger_key`."""
+        if requested_quantity is None:
+            requested_quantity = granted_quantity
+
+        with self._uow.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM close_reservations WHERE trigger_key = ? "
+                "AND reservation_kind = 'strategy_exit' AND safety_authorization_id IS NULL",
+                (trigger_key,),
+            ).fetchone()
+            if existing is not None:
+                mismatches = {
+                    field: (existing[field], expected)
+                    for field, expected in (
+                        ("position_episode_id", position_episode_id),
+                        ("strategy_id", strategy_id),
+                        ("symbol", symbol),
+                        ("quantity_scale", quantity_scale),
+                        ("requested_quantity", requested_quantity),
+                        ("granted_quantity", granted_quantity),
+                    )
+                    if existing[field] != expected
+                }
+                if mismatches:
+                    raise CloseReservationBasisMismatchError(
+                        f"a close_reservations row already exists for trigger_key "
+                        f"{trigger_key!r} with a disagreeing basis: {mismatches!r}"
+                    )
+                return _row_to_record(existing)
+
+            episode_row = conn.execute(
+                "SELECT * FROM position_episodes WHERE position_episode_id = ?",
+                (position_episode_id,),
+            ).fetchone()
+            if episode_row is None:
+                raise PositionEpisodeNotFoundError(
+                    f"no position_episodes row for {position_episode_id!r}"
+                )
+            if episode_row["state"] != "OPEN":
+                raise PositionEpisodeNotOpenError(
+                    f"position_episode {position_episode_id!r} is in state "
+                    f"{episode_row['state']!r}, not OPEN"
+                )
+            if episode_row["strategy_id"] != strategy_id or episode_row["symbol"] != symbol:
+                raise PositionEpisodeMismatchError(
+                    f"position_episode {position_episode_id!r} has strategy_id/symbol "
+                    f"({episode_row['strategy_id']!r}, {episode_row['symbol']!r}) disagreeing "
+                    f"with the requested close reservation's own ({strategy_id!r}, {symbol!r})"
+                )
+
+            envelope_row = conn.execute(
+                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+            ).fetchone()
+            if envelope_row is None:
+                raise EnvelopeNotFoundError(
+                    f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
+                )
+            if envelope_row["strategy_id"] != strategy_id or envelope_row["symbol"] != symbol:
+                raise EnvelopeMismatchError(
+                    f"trigger_signal_envelopes row for trigger_key {trigger_key!r} has "
+                    f"strategy_id/symbol ({envelope_row['strategy_id']!r}, "
+                    f"{envelope_row['symbol']!r}) disagreeing with the requested close "
+                    f"reservation's own ({strategy_id!r}, {symbol!r})"
+                )
+            if envelope_row["action"] != SignalAction.EXIT_LONG.value:
+                raise CloseReservationSignalActionMismatchError(
+                    f"strategy_exit close reservation for trigger_key {trigger_key!r} requires "
+                    f"an EXIT_LONG strategy_signal envelope, got action={envelope_row['action']!r}"
+                )
+
+            close_reservation_id = new_id("cr")
+            now = _now_iso()
+            conn.execute(
+                """
+                INSERT INTO close_reservations (
+                    close_reservation_id, trigger_key, position_episode_id,
+                    parent_entry_reservation_id, reservation_kind, strategy_id, symbol,
+                    quantity_scale, price_scale, requested_quantity, granted_quantity,
+                    remaining_quantity, state, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, 'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+                """,
+                (
+                    close_reservation_id,
+                    trigger_key,
+                    position_episode_id,
+                    parent_entry_reservation_id,
+                    strategy_id,
+                    symbol,
+                    quantity_scale,
+                    price_scale,
+                    requested_quantity,
+                    granted_quantity,
+                    granted_quantity,
+                    now,
+                    expires_at.isoformat(),
+                ),
+            )
+            created_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if created_row is None:
+                raise ReservationPersistenceInvariantError(
+                    f"just-created close_reservation {close_reservation_id!r} could not be "
+                    "read back in the same transaction"
+                )
+            return _row_to_record(created_row)
+
+    def create_safety_authorized_close_reservation(
+        self,
+        *,
+        safety_authorization_id: str,
+        reservation_kind: str,
+        granted_quantity: int,
+        requested_quantity: int | None = None,
+        price_scale: int = 2,
+        expires_at: datetime,
+    ) -> CloseReservationRecord:
+        """Creates (or, if the authorization is already linked, idempotently
+        returns) a RESERVED close reservation backed by an already-AUTHORIZED
+        hold_safety_authorizations row. Never creates the authorization
+        itself — see module docstring's carried-forward gap."""
+        if requested_quantity is None:
+            requested_quantity = granted_quantity
+
+        with self._uow.transaction() as conn:
+            hsa_row = conn.execute(
+                "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
+                (safety_authorization_id,),
+            ).fetchone()
+            if hsa_row is None:
+                raise SafetyAuthorizationNotFoundError(
+                    f"no hold_safety_authorizations row for {safety_authorization_id!r}"
+                )
+
+            allowed_kinds = _PURPOSE_TO_KINDS.get(hsa_row["purpose"])
+            if allowed_kinds is None or reservation_kind not in allowed_kinds:
+                if hsa_row["purpose"] == "emergency_exit" and reservation_kind not in (
+                    allowed_kinds or frozenset()
+                ):
+                    raise AmbiguousEmergencyExitKindError(
+                        f"hold_safety_authorizations {safety_authorization_id!r} has purpose "
+                        "'emergency_exit', which requires an explicit reservation_kind in "
+                        f"{sorted(_PURPOSE_TO_KINDS['emergency_exit'])}, got "
+                        f"{reservation_kind!r}"
+                    )
+                raise CloseReservationKindMismatchError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} has purpose "
+                    f"{hsa_row['purpose']!r}, which does not permit reservation_kind "
+                    f"{reservation_kind!r}"
+                )
+
+            if hsa_row["linked_close_reservation_id"] is not None:
+                linked_row = conn.execute(
+                    "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                    (hsa_row["linked_close_reservation_id"],),
+                ).fetchone()
+                if (
+                    linked_row is not None
+                    and linked_row["safety_authorization_id"] == safety_authorization_id
+                    and linked_row["reservation_kind"] == reservation_kind
+                ):
+                    return _row_to_record(linked_row)
+                raise CloseReservationBasisMismatchError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} is already linked "
+                    f"to close_reservation {hsa_row['linked_close_reservation_id']!r}, which "
+                    "disagrees with this request's own basis"
+                )
+
+            if hsa_row["state"] != "AUTHORIZED":
+                raise SafetyAuthorizationNotEligibleError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} is in state "
+                    f"{hsa_row['state']!r}, not AUTHORIZED"
+                )
+            if hsa_row["expires_at"] is not None and hsa_row["expires_at"] <= now_epoch_us():
+                raise SafetyAuthorizationNotEligibleError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} has already expired"
+                )
+            hold_row = conn.execute(
+                "SELECT state FROM trigger_integrity_holds WHERE hold_id = ?",
+                (hsa_row["hold_id"],),
+            ).fetchone()
+            if hold_row is None or hold_row["state"] != "ACTIVE":
+                raise SafetyAuthorizationNotEligibleError(
+                    f"hold_safety_authorizations {safety_authorization_id!r}'s parent hold "
+                    f"{hsa_row['hold_id']!r} is not ACTIVE"
+                )
+            if granted_quantity <= 0 or granted_quantity > hsa_row["max_authorized_quantity"]:
+                raise SafetyAuthorizationNotEligibleError(
+                    f"granted_quantity {granted_quantity!r} is not in (0, "
+                    f"{hsa_row['max_authorized_quantity']!r}]"
+                )
+            if granted_quantity % hsa_row["quantity_increment_scaled"] != 0:
+                raise SafetyAuthorizationNotEligibleError(
+                    f"granted_quantity {granted_quantity!r} is not a multiple of "
+                    f"quantity_increment_scaled {hsa_row['quantity_increment_scaled']!r}"
+                )
+
+            episode_row = conn.execute(
+                "SELECT * FROM position_episodes WHERE position_episode_id = ?",
+                (hsa_row["position_episode_id"],),
+            ).fetchone()
+            if episode_row is None:
+                raise PositionEpisodeNotFoundError(
+                    f"no position_episodes row for {hsa_row['position_episode_id']!r}"
+                )
+            if episode_row["state"] != "OPEN":
+                raise PositionEpisodeNotOpenError(
+                    f"position_episode {hsa_row['position_episode_id']!r} is in state "
+                    f"{episode_row['state']!r}, not OPEN"
+                )
+
+            close_reservation_id = new_id("cr")
+            now = _now_iso()
+            conn.execute(
+                """
+                INSERT INTO close_reservations (
+                    close_reservation_id, trigger_key, position_episode_id,
+                    reservation_kind, strategy_id, symbol, quantity_scale, price_scale,
+                    requested_quantity, granted_quantity, remaining_quantity, state,
+                    created_at, expires_at, safety_authorization_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?)
+                """,
+                (
+                    close_reservation_id,
+                    hsa_row["trigger_key"],
+                    hsa_row["position_episode_id"],
+                    reservation_kind,
+                    hsa_row["strategy_id"],
+                    hsa_row["symbol"],
+                    hsa_row["quantity_scale"],
+                    price_scale,
+                    requested_quantity,
+                    granted_quantity,
+                    granted_quantity,
+                    now,
+                    expires_at.isoformat(),
+                    safety_authorization_id,
+                ),
+            )
+            created_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if created_row is None:
+                raise ReservationPersistenceInvariantError(
+                    f"just-created close_reservation {close_reservation_id!r} could not be "
+                    "read back in the same transaction"
+                )
+            return _row_to_record(created_row)
+
+    # ------------------------------------------------------------------
+    # Ordinary (strategy_exit) admission
+    # ------------------------------------------------------------------
+
+    def admit_ordinary_close_reservation(self, close_reservation_id: str) -> CloseReservationRecord:
+        with self._uow.transaction() as conn:
+            reservation_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if reservation_row is None:
+                raise CloseReservationNotFoundError(
+                    f"no close_reservations row for {close_reservation_id!r}"
+                )
+            if reservation_row["reservation_kind"] != "strategy_exit" or (
+                reservation_row["safety_authorization_id"] is not None
+            ):
+                raise CloseReservationKindMismatchError(
+                    f"close_reservation {close_reservation_id!r} has reservation_kind "
+                    f"{reservation_row['reservation_kind']!r} "
+                    f"(safety_authorization_id={reservation_row['safety_authorization_id']!r}), "
+                    "not an ordinary strategy_exit reservation"
+                )
+
+            state = reservation_row["state"]
+            if state not in _ADMITTABLE_STATES:
+                raise InvalidCloseReservationStateError(
+                    f"close_reservation {close_reservation_id!r} is in state {state!r}, "
+                    "not RESERVED or CLAIMED"
+                )
+            if reservation_row["permanently_quarantined_at"] is not None:
+                raise InvalidCloseReservationStateError(
+                    f"close_reservation {close_reservation_id!r} is permanently quarantined"
+                )
+            if state == "RESERVED" and reservation_row["expected_client_order_id"] is not None:
+                raise ReservationPersistenceInvariantError(
+                    f"close_reservation {close_reservation_id!r} is RESERVED but already has "
+                    "an expected_client_order_id — a shape this operation's atomic design "
+                    "cannot itself produce"
+                )
+
+            strategy_id = reservation_row["strategy_id"]
+            symbol = reservation_row["symbol"]
+            trigger_key = reservation_row["trigger_key"]
+            time_in_force = _resolve_time_in_force(symbol)
+
+            envelope_row = conn.execute(
+                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+            ).fetchone()
+            if envelope_row is None:
+                raise EnvelopeNotFoundError(
+                    f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
+                )
+            if envelope_row["strategy_id"] != strategy_id or envelope_row["symbol"] != symbol:
+                raise EnvelopeMismatchError(
+                    f"trigger_signal_envelopes row for trigger_key {trigger_key!r} has "
+                    f"strategy_id/symbol ({envelope_row['strategy_id']!r}, "
+                    f"{envelope_row['symbol']!r}) disagreeing with close_reservation "
+                    f"{close_reservation_id!r}'s own ({strategy_id!r}, {symbol!r})"
+                )
+            if envelope_row["action"] != SignalAction.EXIT_LONG.value:
+                raise CloseReservationSignalActionMismatchError(
+                    f"close_reservation {close_reservation_id!r} requires an EXIT_LONG "
+                    f"strategy_signal envelope, got action={envelope_row['action']!r}"
+                )
+
+            decision_time = _parse_decision_time(envelope_row["decision_time"])
+            client_order_id = generate_client_order_id(
+                strategy_id, symbol, OrderSide.SELL, decision_time
+            )
+
+            if state == "CLAIMED":
+                return self._verify_ordinary_replay(
+                    conn, reservation_row, client_order_id, decision_time, time_in_force
+                )
+            return self._admit_ordinary_reserved(
+                conn, reservation_row, client_order_id, decision_time, time_in_force
+            )
+
+    def _verify_ordinary_replay(
+        self,
+        conn: sqlite3.Connection,
+        reservation_row: sqlite3.Row,
+        client_order_id: str,
+        decision_time: datetime,
+        time_in_force: str,
+    ) -> CloseReservationRecord:
+        close_reservation_id = reservation_row["close_reservation_id"]
+        if (
+            reservation_row["expected_client_order_id"] != client_order_id
+            or reservation_row["claimed_client_order_id"] != client_order_id
+            or reservation_row["client_order_id_scheme"] != "strategy_signal_v1"
+            or reservation_row["client_order_id_scheme_version"] != 1
+            or reservation_row["identity_source_type"] != "trigger_signal_envelope"
+            or reservation_row["identity_source_id"] != reservation_row["trigger_key"]
+        ):
+            raise IdentityConflictError(
+                f"close_reservation {close_reservation_id!r} is CLAIMED but its persisted "
+                "identity disagrees with the independently recomputed canonical identity"
+            )
+
+        order_row = conn.execute(
+            "SELECT * FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        if order_row is None:
+            raise ReservationPersistenceInvariantError(
+                f"close_reservation {close_reservation_id!r} is CLAIMED at "
+                f"{client_order_id!r} but no orders row exists"
+            )
+
+        expected_quantity = float(
+            from_scaled_int(
+                reservation_row["remaining_quantity"], reservation_row["quantity_scale"]
+            )
+        )
+        expected_canonical_identity = build_canonical_identity(
+            reservation_row["strategy_id"],
+            reservation_row["symbol"],
+            OrderSide.SELL,
+            decision_time,
+        )
+        expected = {
+            "canonical_identity": expected_canonical_identity,
+            "strategy_id": reservation_row["strategy_id"],
+            "symbol": reservation_row["symbol"],
+            "side": OrderSide.SELL.value,
+            "quantity": expected_quantity,
+            "order_type": OrderType.MARKET.value,
+            "time_in_force": time_in_force,
+            "limit_price": None,
+            "stop_price": None,
+        }
+        mismatches = {
+            field: (order_row[field], expected[field])
+            for field in _ORDER_IDENTITY_FIELDS
+            if order_row[field] != expected[field]
+        }
+        if mismatches:
+            raise OrderJournalConflictError(
+                f"orders row {client_order_id!r} disagrees with close_reservation "
+                f"{close_reservation_id!r}'s recomputed values on: {mismatches!r}"
+            )
+        return _row_to_record(reservation_row)
+
+    def _admit_ordinary_reserved(
+        self,
+        conn: sqlite3.Connection,
+        reservation_row: sqlite3.Row,
+        client_order_id: str,
+        decision_time: datetime,
+        time_in_force: str,
+    ) -> CloseReservationRecord:
+        close_reservation_id = reservation_row["close_reservation_id"]
+        strategy_id = reservation_row["strategy_id"]
+        symbol = reservation_row["symbol"]
+        trigger_key = reservation_row["trigger_key"]
+
+        existing_order = conn.execute(
+            "SELECT status FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        if existing_order is not None:
+            if existing_order["status"] == "pending_submit":
+                raise PreexistingOrderConflictError(
+                    f"an orders row already exists at {client_order_id!r} (status "
+                    f"pending_submit) while close_reservation {close_reservation_id!r} is "
+                    "still RESERVED"
+                )
+            raise PreexistingOrderBypassedAdmissionError(
+                f"an orders row already exists at {client_order_id!r} with status "
+                f"{existing_order['status']!r} (past pending_submit) while close_reservation "
+                f"{close_reservation_id!r} is still RESERVED — this order may have already "
+                "reached the broker without passing through risk admission"
+            )
+
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id = ?, "
+            "client_order_id_scheme = 'strategy_signal_v1', client_order_id_scheme_version = 1, "
+            "identity_source_type = 'trigger_signal_envelope', identity_source_id = ? "
+            "WHERE close_reservation_id = ?",
+            (client_order_id, trigger_key, close_reservation_id),
+        )
+
+        quantity = float(
+            from_scaled_int(
+                reservation_row["remaining_quantity"], reservation_row["quantity_scale"]
+            )
+        )
+        canonical_identity = build_canonical_identity(
+            strategy_id, symbol, OrderSide.SELL, decision_time
+        )
+        now = _now_iso()
+        conn.execute(
+            """
+            INSERT INTO orders (
+                client_order_id, canonical_identity, strategy_id, symbol, side,
+                quantity, order_type, time_in_force, status, limit_price, stop_price,
+                broker_order_id, filled_quantity, filled_avg_price, submitted_at,
+                updated_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'market', ?, 'pending_submit', NULL, NULL, NULL, 0, NULL,
+                      NULL, ?, ?)
+            """,
+            (
+                client_order_id,
+                canonical_identity,
+                strategy_id,
+                symbol,
+                OrderSide.SELL.value,
+                quantity,
+                time_in_force,
+                now,
+                now,
+            ),
+        )
+
+        try:
+            conn.execute(
+                "UPDATE close_reservations SET "
+                "claimed_client_order_id = expected_client_order_id, claimed_at = ?, "
+                "state = 'CLAIMED' WHERE close_reservation_id = ?",
+                (now_epoch_us(), close_reservation_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            if _ORDINARY_HOLD_BLOCK_MESSAGE_FRAGMENT in str(exc):
+                raise CloseReservationBlockedByHoldError(
+                    f"cannot claim close_reservation {close_reservation_id!r}: {exc}"
+                ) from exc
+            raise ReservationPersistenceInvariantError(
+                f"claim of close_reservation {close_reservation_id!r} was rejected despite "
+                f"passing every precondition this module checks: {exc}"
+            ) from exc
+
+        final_row = conn.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+            (close_reservation_id,),
+        ).fetchone()
+        if final_row is None:
+            raise ReservationPersistenceInvariantError(
+                f"just-admitted close_reservation {close_reservation_id!r} could not be read "
+                "back in the same transaction"
+            )
+        return _row_to_record(final_row)
+
+    # ------------------------------------------------------------------
+    # Safety-authorized admission
+    # ------------------------------------------------------------------
+
+    def admit_safety_authorized_close_reservation(
+        self,
+        close_reservation_id: str,
+        *,
+        order_type: OrderType,
+        stop_price: float | None = None,
+        limit_price: float | None = None,
+    ) -> CloseReservationRecord:
+        if order_type not in (OrderType.STOP, OrderType.STOP_LIMIT):
+            raise OrderSpecificationRequiredError(
+                f"order_type must be 'stop' or 'stop_limit' for a safety-authorized close "
+                f"admission, got {order_type!r}"
+            )
+        if stop_price is None:
+            raise OrderSpecificationRequiredError(
+                "stop_price is required for a safety-authorized close admission"
+            )
+        if order_type == OrderType.STOP_LIMIT and limit_price is None:
+            raise OrderSpecificationRequiredError(
+                "limit_price is required when order_type is 'stop_limit'"
+            )
+
+        with self._uow.transaction() as conn:
+            reservation_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if reservation_row is None:
+                raise CloseReservationNotFoundError(
+                    f"no close_reservations row for {close_reservation_id!r}"
+                )
+            if reservation_row["safety_authorization_id"] is None:
+                raise CloseReservationKindMismatchError(
+                    f"close_reservation {close_reservation_id!r} has no safety_authorization_id "
+                    "— not a safety-authorized reservation"
+                )
+
+            state = reservation_row["state"]
+            if state not in _ADMITTABLE_STATES:
+                raise InvalidCloseReservationStateError(
+                    f"close_reservation {close_reservation_id!r} is in state {state!r}, "
+                    "not RESERVED or CLAIMED"
+                )
+            if reservation_row["permanently_quarantined_at"] is not None:
+                raise InvalidCloseReservationStateError(
+                    f"close_reservation {close_reservation_id!r} is permanently quarantined"
+                )
+            if state == "RESERVED" and reservation_row["expected_client_order_id"] is not None:
+                raise ReservationPersistenceInvariantError(
+                    f"close_reservation {close_reservation_id!r} is RESERVED but already has "
+                    "an expected_client_order_id — a shape this operation's atomic design "
+                    "cannot itself produce"
+                )
+
+            safety_authorization_id = reservation_row["safety_authorization_id"]
+            hsa_row = conn.execute(
+                "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
+                (safety_authorization_id,),
+            ).fetchone()
+            if hsa_row is None:
+                raise SafetyAuthorizationNotFoundError(
+                    f"no hold_safety_authorizations row for {safety_authorization_id!r}"
+                )
+            self._validate_authorization_basis(reservation_row, hsa_row)
+            if order_type.value != hsa_row["order_type"]:
+                raise OrderSpecificationMismatchError(
+                    f"order_type {order_type.value!r} disagrees with "
+                    f"hold_safety_authorizations {safety_authorization_id!r}'s own "
+                    f"order_type {hsa_row['order_type']!r}"
+                )
+
+            client_order_id = hsa_row["expected_client_order_id"]
+
+            if state == "CLAIMED":
+                return self._verify_safety_replay(
+                    conn,
+                    reservation_row,
+                    hsa_row,
+                    client_order_id,
+                    order_type,
+                    stop_price,
+                    limit_price,
+                )
+            return self._admit_safety_reserved(
+                conn,
+                reservation_row,
+                hsa_row,
+                client_order_id,
+                order_type,
+                stop_price,
+                limit_price,
+            )
+
+    @staticmethod
+    def _validate_authorization_basis(reservation_row: sqlite3.Row, hsa_row: sqlite3.Row) -> None:
+        close_reservation_id = reservation_row["close_reservation_id"]
+        mismatches: dict[str, tuple[object, object]] = {}
+        basis_fields = (
+            "trigger_key",
+            "position_episode_id",
+            "strategy_id",
+            "symbol",
+            "quantity_scale",
+        )
+        for field in basis_fields:
+            if reservation_row[field] != hsa_row[field]:
+                mismatches[field] = (reservation_row[field], hsa_row[field])
+        if mismatches:
+            raise SafetyAuthorizationNotEligibleError(
+                f"hold_safety_authorizations {hsa_row['safety_authorization_id']!r} linked to "
+                f"close_reservation {close_reservation_id!r} disagrees with it on: "
+                f"{mismatches!r}"
+            )
+
+    def _find_eligible_evidence(
+        self,
+        conn: sqlite3.Connection,
+        reservation_row: sqlite3.Row,
+        hsa_row: sqlite3.Row,
+        evaluated_at_us: int,
+    ) -> sqlite3.Row:
+        close_reservation_id = reservation_row["close_reservation_id"]
+        safety_authorization_id = hsa_row["safety_authorization_id"]
+        evidence_row = conn.execute(
+            "SELECT * FROM safety_consumption_evidence WHERE safety_authorization_id = ? "
+            "AND linked_close_reservation_id = ? AND consumed_by_close_reservation_id IS NULL "
+            "ORDER BY attempt_number DESC LIMIT 1",
+            (safety_authorization_id, close_reservation_id),
+        ).fetchone()
+        if evidence_row is None:
+            raise ConsumptionEvidenceNotFoundError(
+                f"no unconsumed safety_consumption_evidence row for safety_authorization "
+                f"{safety_authorization_id!r} linked to close_reservation "
+                f"{close_reservation_id!r} — production computation of this evidence is not "
+                "yet implemented (see phase7b_close_reservation_store module docstring)"
+            )
+        problems: dict[str, tuple[object, object]] = {}
+        if evidence_row["verifier_status"] != "VERIFIED":
+            problems["verifier_status"] = (evidence_row["verifier_status"], "VERIFIED")
+        if evidence_row["instrument_policy_hash"] != hsa_row["instrument_policy_hash"]:
+            problems["instrument_policy_hash"] = (
+                evidence_row["instrument_policy_hash"],
+                hsa_row["instrument_policy_hash"],
+            )
+        if evidence_row["quantity_scale"] != hsa_row["quantity_scale"]:
+            problems["quantity_scale"] = (evidence_row["quantity_scale"], hsa_row["quantity_scale"])
+        if evidence_row["quantity_increment_scaled"] != hsa_row["quantity_increment_scaled"]:
+            problems["quantity_increment_scaled"] = (
+                evidence_row["quantity_increment_scaled"],
+                hsa_row["quantity_increment_scaled"],
+            )
+        if evidence_row["final_quantized_quantity"] != reservation_row["granted_quantity"]:
+            problems["final_quantized_quantity"] = (
+                evidence_row["final_quantized_quantity"],
+                reservation_row["granted_quantity"],
+            )
+        if evidence_row["computed_at"] > evaluated_at_us:
+            problems["computed_at"] = (evidence_row["computed_at"], evaluated_at_us)
+        if evidence_row["valid_until_at"] <= evaluated_at_us:
+            problems["valid_until_at"] = (evidence_row["valid_until_at"], evaluated_at_us)
+        if problems:
+            raise ConsumptionEvidenceNotEligibleError(
+                f"safety_consumption_evidence {evidence_row['consumption_evidence_id']!r} is "
+                f"not eligible to back this claim: {problems!r}"
+            )
+        return evidence_row
+
+    def _verify_safety_replay(
+        self,
+        conn: sqlite3.Connection,
+        reservation_row: sqlite3.Row,
+        hsa_row: sqlite3.Row,
+        client_order_id: str,
+        order_type: OrderType,
+        stop_price: float,
+        limit_price: float | None,
+    ) -> CloseReservationRecord:
+        close_reservation_id = reservation_row["close_reservation_id"]
+        safety_authorization_id = hsa_row["safety_authorization_id"]
+        if (
+            reservation_row["expected_client_order_id"] != client_order_id
+            or reservation_row["claimed_client_order_id"] != client_order_id
+            or reservation_row["client_order_id_scheme"] != "safety_authorization_v1"
+            or reservation_row["client_order_id_scheme_version"] != 1
+            or reservation_row["identity_source_type"] != "safety_authorization"
+            or reservation_row["identity_source_id"] != safety_authorization_id
+            or reservation_row["consumption_evidence_id"] is None
+        ):
+            raise IdentityConflictError(
+                f"close_reservation {close_reservation_id!r} is CLAIMED but its persisted "
+                "identity disagrees with the independently recomputed canonical identity"
+            )
+
+        order_row = conn.execute(
+            "SELECT * FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        if order_row is None:
+            raise ReservationPersistenceInvariantError(
+                f"close_reservation {close_reservation_id!r} is CLAIMED at "
+                f"{client_order_id!r} but no orders row exists"
+            )
+
+        expected_quantity = float(
+            from_scaled_int(
+                reservation_row["remaining_quantity"], reservation_row["quantity_scale"]
+            )
+        )
+        time_in_force = _resolve_time_in_force(reservation_row["symbol"])
+        expected = {
+            "strategy_id": reservation_row["strategy_id"],
+            "symbol": reservation_row["symbol"],
+            "side": OrderSide.SELL.value,
+            "quantity": expected_quantity,
+            "order_type": order_type.value,
+            "time_in_force": time_in_force,
+            "limit_price": limit_price,
+            "stop_price": stop_price,
+        }
+        mismatches = {
+            field: (order_row[field], expected[field])
+            for field in expected
+            if order_row[field] != expected[field]
+        }
+        if mismatches:
+            raise OrderJournalConflictError(
+                f"orders row {client_order_id!r} disagrees with close_reservation "
+                f"{close_reservation_id!r}'s recomputed values on: {mismatches!r}"
+            )
+        return _row_to_record(reservation_row)
+
+    def _admit_safety_reserved(
+        self,
+        conn: sqlite3.Connection,
+        reservation_row: sqlite3.Row,
+        hsa_row: sqlite3.Row,
+        client_order_id: str,
+        order_type: OrderType,
+        stop_price: float,
+        limit_price: float | None,
+    ) -> CloseReservationRecord:
+        close_reservation_id = reservation_row["close_reservation_id"]
+        safety_authorization_id = hsa_row["safety_authorization_id"]
+        strategy_id = reservation_row["strategy_id"]
+        symbol = reservation_row["symbol"]
+        claimed_at = now_epoch_us()
+
+        evidence_row = self._find_eligible_evidence(conn, reservation_row, hsa_row, claimed_at)
+
+        existing_order = conn.execute(
+            "SELECT status FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        if existing_order is not None:
+            if existing_order["status"] == "pending_submit":
+                raise PreexistingOrderConflictError(
+                    f"an orders row already exists at {client_order_id!r} (status "
+                    f"pending_submit) while close_reservation {close_reservation_id!r} is "
+                    "still RESERVED"
+                )
+            raise PreexistingOrderBypassedAdmissionError(
+                f"an orders row already exists at {client_order_id!r} with status "
+                f"{existing_order['status']!r} (past pending_submit) while close_reservation "
+                f"{close_reservation_id!r} is still RESERVED — this order may have already "
+                "reached the broker without passing through risk admission"
+            )
+
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id = ?, "
+            "client_order_id_scheme = 'safety_authorization_v1', "
+            "client_order_id_scheme_version = 1, "
+            "identity_source_type = 'safety_authorization', identity_source_id = ? "
+            "WHERE close_reservation_id = ?",
+            (client_order_id, safety_authorization_id, close_reservation_id),
+        )
+
+        quantity = float(
+            from_scaled_int(
+                reservation_row["remaining_quantity"], reservation_row["quantity_scale"]
+            )
+        )
+        time_in_force = _resolve_time_in_force(symbol)
+        canonical_identity = build_canonical_identity(
+            strategy_id, symbol, OrderSide.SELL, datetime.now(UTC)
+        )
+        now = _now_iso()
+        conn.execute(
+            """
+            INSERT INTO orders (
+                client_order_id, canonical_identity, strategy_id, symbol, side,
+                quantity, order_type, time_in_force, status, limit_price, stop_price,
+                broker_order_id, filled_quantity, filled_avg_price, submitted_at,
+                updated_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_submit', ?, ?, NULL, 0, NULL, NULL, ?, ?)
+            """,
+            (
+                client_order_id,
+                canonical_identity,
+                strategy_id,
+                symbol,
+                OrderSide.SELL.value,
+                quantity,
+                order_type.value,
+                time_in_force,
+                limit_price,
+                stop_price,
+                now,
+                now,
+            ),
+        )
+
+        try:
+            conn.execute(
+                "UPDATE close_reservations SET "
+                "claimed_client_order_id = expected_client_order_id, claimed_at = ?, "
+                "state = 'CLAIMED', consumption_evidence_id = ? WHERE close_reservation_id = ?",
+                (claimed_at, evidence_row["consumption_evidence_id"], close_reservation_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ReservationPersistenceInvariantError(
+                f"claim of close_reservation {close_reservation_id!r} was rejected despite "
+                f"passing every precondition this module checks: {exc}"
+            ) from exc
+
+        final_row = conn.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+            (close_reservation_id,),
+        ).fetchone()
+        if final_row is None:
+            raise ReservationPersistenceInvariantError(
+                f"just-admitted close_reservation {close_reservation_id!r} could not be read "
+                "back in the same transaction"
+            )
+        return _row_to_record(final_row)
+
+    # ------------------------------------------------------------------
+    # Release
+    # ------------------------------------------------------------------
+
+    def release_close_reservation(
+        self, close_reservation_id: str, *, release_reason: str = _ONLY_RELEASE_REASON
+    ) -> CloseReservationRecord:
+        if release_reason != _ONLY_RELEASE_REASON:
+            raise ReleaseReasonNotPermittedError(
+                f"release_reason must be {_ONLY_RELEASE_REASON!r}, got {release_reason!r} — "
+                "every other schema-legal release reason is produced only by a reciprocal "
+                "database trigger or the Phase 7B migration"
+            )
+
+        with self._uow.transaction() as conn:
+            reservation_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if reservation_row is None:
+                raise CloseReservationNotFoundError(
+                    f"no close_reservations row for {close_reservation_id!r}"
+                )
+            if reservation_row["state"] != "RESERVED":
+                raise InvalidCloseReservationStateError(
+                    f"close_reservation {close_reservation_id!r} is in state "
+                    f"{reservation_row['state']!r}, not RESERVED"
+                )
+
+            conn.execute(
+                "UPDATE close_reservations SET state = 'RELEASED', released_at = ?, "
+                "release_reason = ? WHERE close_reservation_id = ?",
+                (_now_iso(), release_reason, close_reservation_id),
+            )
+            final_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if final_row is None:
+                raise ReservationPersistenceInvariantError(
+                    f"just-released close_reservation {close_reservation_id!r} could not be "
+                    "read back in the same transaction"
+                )
+            return _row_to_record(final_row)
