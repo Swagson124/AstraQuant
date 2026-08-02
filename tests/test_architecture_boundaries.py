@@ -333,3 +333,40 @@ def test_identity_import_surface_is_pure():
         "tradebot.core.timeframe",
     }, f"core/identity.py has an unexpected import surface: {imported_modules}"
     assert open_calls == [], f"core/identity.py calls open() on lines {open_calls}"
+
+
+# --- core/market_context.py purity (Phase 7B Slice 13, Task 3) ---
+#
+# core/market_context.py must remain a pure evidence producer/verifier: no
+# SQLite, execution, broker, strategy, config-file, environment, clock, or
+# network I/O; no import of anything outside its own narrow stdlib +
+# pydantic + core-model surface. Enforced as an exact import allowlist,
+# matching test_identity_import_surface_is_pure above.
+
+
+def test_market_context_import_surface_is_pure():
+    path = SRC_ROOT / "core" / "market_context.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    open_calls: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+        ):
+            open_calls.append(node.lineno)
+
+    assert set(imported_modules) == {
+        "__future__",
+        "datetime",
+        "pydantic",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+    }, f"core/market_context.py has an unexpected import surface: {imported_modules}"
+    assert open_calls == [], f"core/market_context.py calls open() on lines {open_calls}"
