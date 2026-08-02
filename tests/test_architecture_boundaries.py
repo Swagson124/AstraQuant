@@ -652,6 +652,35 @@ def test_drawdown_guard_import_surface_is_pure():
     )
 
 
+def test_spy_qqq_open_risk_guard_import_surface_is_pure():
+    _assert_pure_import_surface(
+        "risk/spy_qqq_open_risk_guard.py",
+        {
+            "__future__",
+            "decimal",
+            "enum",
+            "typing",
+            "pydantic",
+            "tradebot.core.config",
+            "tradebot.core.exposure_ledger",
+        },
+    )
+
+
+def test_risk_on_correlation_guard_import_surface_is_pure():
+    _assert_pure_import_surface(
+        "risk/risk_on_correlation_guard.py",
+        {
+            "__future__",
+            "enum",
+            "typing",
+            "pydantic",
+            "tradebot.core.config",
+            "tradebot.core.models",
+        },
+    )
+
+
 def test_control_state_import_surface_is_pure():
     _assert_pure_import_surface(
         "risk/control_state.py",

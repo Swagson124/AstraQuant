@@ -173,6 +173,10 @@ The following are **not** schema-proven by this preflight — they are remaining
 
 Do not treat the schema's ability to *store* these values as proof that the service correctly *populates* them.
 
+## Addendum (2026-08-02, PROJECT.md §19)
+
+Two of the "remains entirely unaddressed" gaps this document repeatedly flags — SPY/QQQ combined open risk and the risk-on correlation rule — are now resolved as standalone pure evaluators: `risk.spy_qqq_open_risk_guard` and `risk.risk_on_correlation_guard`. Neither composes with `RiskEvidenceComposer`/`CoherentRiskEvidenceBundle`, `risk.position_limits`, or each other; no trusted orchestrator invokes either. See PROJECT.md §19 for the full, current record — this document is not rewritten in place to preserve its own historical accuracy as of Slice 16.
+
 ## Executable proof
 
 See `docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md` for the exact commands, environment, and pytest results that exercise every contract in this document against real SQLite. The durable, executable manifest and test suite live at `tests/preflight/phase7b/`.

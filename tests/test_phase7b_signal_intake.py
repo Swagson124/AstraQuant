@@ -263,7 +263,7 @@ def test_signal_intake_uses_shared_canonical_policy_authority(tmp_path, monkeypa
     )
 
     assert calls == [(policy_snapshot.policy, 1)]
-    assert record.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    assert record.policy_hash == "67ab7d68f1864fb433d7e3e2c6d9a5fef4b995d8c8b3119c4e05766020b8ab90"
     conn.close()
 
 
@@ -1597,15 +1597,15 @@ def test_risk_config_subclass_extra_field_excluded_from_policy_hash(tmp_path):
 
 def test_committed_version_one_policy_hash_is_stable(tmp_path):
     conn, _, _, _, _, _, record = _seeded(tmp_path)
-    assert record.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    assert record.policy_hash == "67ab7d68f1864fb433d7e3e2c6d9a5fef4b995d8c8b3119c4e05766020b8ab90"
     snapshot = conn.execute(
         "SELECT evaluator_version, canonical_policy_json FROM risk_policy_snapshots "
         "WHERE policy_hash = ?",
         (record.policy_hash,),
     ).fetchone()
     assert snapshot["evaluator_version"] == 1
-    assert json.loads(snapshot["canonical_policy_json"])["risk_config"] == (
-        load_risk_config(DEFAULT_CONFIG_DIR).model_dump()
+    assert json.loads(snapshot["canonical_policy_json"])["risk_config"] == json.loads(
+        json.dumps(load_risk_config(DEFAULT_CONFIG_DIR).model_dump())
     )
     conn.close()
 

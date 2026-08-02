@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, model_validator
 
 PercentagePolicyField = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False, strict=True)]
 """A risk-policy percentage field (Phase 7B Slice 8): finite, nonnegative,
@@ -83,6 +83,23 @@ class RiskConfig(BaseModel):
     max_drawdown_circuit_breaker_pct: PercentagePolicyField
     risk_on_correlation_rule: StrictBool
     kill_switch_enabled: StrictBool
+    risk_on_symbols: tuple[StrictStr, ...] = ("BTC/USD",)
+    """The explicit, config-driven "risk-on" instrument set for the
+    correlation rule (PROJECT.md §6's open design question, resolved here):
+    when SPY and QQQ are both long, no *additional* long exposure may be
+    opened in any symbol listed here. SPEC.md's own original concrete
+    target — "no new BTC longs" — is the only member with a real,
+    documented rationale (SPY/QQQ's ~0.9 daily-return correlation makes
+    BTC's own separate risk-on/risk-off behavior the compounding case the
+    rule exists to catch), so it is the sole default. Whether GLD and/or
+    USO also belong in this set is an open Phase 9 hypothesis, not decided
+    here: GLD is traditionally a risk-off/safe-haven hedge (arguably the
+    *opposite* of risk-on) and USO's correlation to SPY/QQQ has not been
+    empirically measured in this codebase yet — adding either would be a
+    future config change backed by that measurement, never a hardcoded
+    guess. SPY/QQQ themselves must never appear here: their own combined
+    exposure is governed separately by
+    `spy_qqq_combined_open_risk_max_pct`, not this set."""
     min_order_notional_usd: float = Field(gt=0)
     """Crypto minimum order notional (Phase 7A audit amendment, item 7).
     Configurable, not an immutable broker constant: the value is an
@@ -108,6 +125,26 @@ class RiskConfig(BaseModel):
         disabled = [name for name, enabled in hard_controls if enabled is not True]
         if disabled:
             raise ValueError(f"hard risk-policy controls must remain enabled: {disabled}")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_risk_on_symbols(self) -> RiskConfig:
+        symbols = self.risk_on_symbols
+        for symbol in symbols:
+            if not symbol.strip() or symbol != symbol.strip():
+                raise ValueError(
+                    f"risk_on_symbols entries must be non-empty, whitespace-trimmed, got {symbol!r}"
+                )
+        if len(set(symbols)) != len(symbols):
+            raise ValueError(f"risk_on_symbols must not contain duplicates, got {symbols!r}")
+        if tuple(sorted(symbols)) != symbols:
+            raise ValueError(f"risk_on_symbols must be sorted canonically, got {symbols!r}")
+        reserved = {"SPY", "QQQ"} & set(symbols)
+        if reserved:
+            raise ValueError(
+                "risk_on_symbols must not contain SPY or QQQ — their combined exposure is "
+                f"governed by spy_qqq_combined_open_risk_max_pct instead, got {sorted(reserved)!r}"
+            )
         return self
 
 
