@@ -128,15 +128,17 @@ concurrently with a writer.
 
 Cowork remains the operational and milestone auditor. Opus is used for:
 
-- every Phase 7 slice;
-- changes touching risk, execution, broker access, live controls, or account
-  reconciliation;
+- one consolidated audit at the completed head of each Phase 7 subphase: 7B,
+  7C, and 7D;
 - Gate A and Gate B;
 - major phase milestones; and
 - unresolved consequential disagreement between Codex and Claude.
 
 Cowork receives a self-contained structured audit bundle. It does not need the
-implementation chat history.
+implementation chat history. A consolidated Phase 7 bundle binds the exact
+commit range since the prior approved boundary and carries every constituent
+slice's manifest, deterministic gate report, independent Codex verdict, and
+unresolved carry-forward. Intermediate Phase 7 slices do not stop for Cowork.
 
 ### 4.5 Mark
 
@@ -204,18 +206,17 @@ instructions by skipping the historical project log.
 Default initial implementation:
 
 - model: Sonnet;
-- effort: Medium;
-- maximum turns: 20;
-- maximum budget: $2.00; and
+- effort: High;
+- maximum turns: 32;
+- maximum budget: $4.00; and
 - focused tests only.
 
 Targeted remediation:
 
 - model: Sonnet;
-- effort: Medium by default, High for risk/execution/schema or a difficult
-  verified finding;
-- maximum turns: 12;
-- maximum budget: $1.50; and
+- effort: High;
+- maximum turns: 16;
+- maximum budget: $2.00; and
 - only the changed finding packet and affected files.
 
 Per slice:
@@ -238,7 +239,9 @@ Per slice:
 ### 6.3 Cowork calls
 
 Cowork is not used for routine coding or repeated progress review. One audit is
-performed only at the boundaries listed in section 4.4.
+performed only at the boundaries listed in section 4.4. During Phase 7, the
+7B, 7C, and 7D completion commits are the audit boundaries; intervening slices
+accumulate structured evidence and continue automatically.
 
 ### 6.4 Usage ledger
 

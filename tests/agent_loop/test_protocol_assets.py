@@ -34,16 +34,19 @@ def test_codex_review_prompt_pins_independence_and_verdicts() -> None:
     assert "Return APPROVE, REVISE, or NEEDS_HUMAN." in prompt
 
 
-def test_protocol_documents_state_machine_and_human_boundary() -> None:
+def test_protocol_documents_state_machine_bounded_routing_and_human_boundary() -> None:
     protocol = Path("automation/AUTONOMOUS_PROJECT_LOOP.md").read_text(encoding="utf-8")
 
     for clause in (
         "WAITING_FOR_QUOTA",
         "NEEDS_HUMAN",
-        "20 turns",
+        "32 turns",
+        "16 turns",
         "2 remediation",
         "automatic phase transition",
         "Cowork",
+        "7B, 7C, and",
+        "full commit range",
         "Gate A",
         "Gate B",
         "explicit live-trading authorization",

@@ -12,7 +12,10 @@ The normal path is:
 `PREFLIGHT -> PLANNING -> IMPLEMENTING -> VERIFYING -> REVIEWING -> COMMITTING`
 
 An approved risk-sensitive slice continues to `AWAITING_COWORK`, then
-`APPROVED`. Review findings take `REVIEWING -> REMEDIATING -> VERIFYING`.
+`APPROVED`, only when its manifest marks a milestone audit as required.
+Intermediate slices terminate after commit and exact-candidate review while
+their evidence accumulates for the next required milestone audit. Review
+findings take `REVIEWING -> REMEDIATING -> VERIFYING`.
 Provider exhaustion takes the active model state to `WAITING_FOR_QUOTA`; the
 supervisor records the UTC reset time and resumes the exact prior state without
 human involvement. `NEEDS_HUMAN` and `BLOCKED` are fail-closed terminal
@@ -24,8 +27,8 @@ The local supervisor uses no model tokens. It builds compact packets with a
 64 KiB absolute ceiling and runs local tests, lint, formatting, diff, Git, and
 hash checks.
 
-- Claude Sonnet Medium is the default writer: 20 turns and USD 2.00 maximum.
-- A remediation call is limited to 12 turns and USD 1.50 maximum.
+- Claude Sonnet High is the default writer: 32 turns and USD 4.00 maximum.
+- A remediation call is limited to 16 turns and USD 2.00 maximum.
 - At most 2 remediation calls are allowed, and the same finding may recur only
   twice before Codex Ultra adjudication or `NEEDS_HUMAN`.
 - Codex Extra High handles routine planning and independent review.
@@ -61,10 +64,16 @@ automatic phase transition occurs without a routine confirmation when:
 4. PROJECT.md and the project record agree on the next roadmap position; and
 5. no Gate A, Gate B, live authorization, or human-only action is pending.
 
-Phase 7 requires Cowork for every slice. Cowork is also required for changes to
-risk, execution, brokers, reconciliation, or live controls; for major phase
-milestones; and for Gate A and Gate B. Other low-risk slices do not consume
-Cowork calls.
+Phase 7 uses consolidated milestone audits. Intermediate slices in 7B, 7C, and
+7D proceed after deterministic gates and exact-candidate Codex approval, even
+when they touch risk, execution, brokers, reconciliation, or live controls.
+Cowork Opus Max is required once at the completed head of 7B, once at the
+completed head of 7C, and once at the completed head of 7D. Each bundle covers
+the full commit range since the prior Cowork-approved boundary and includes the
+per-slice manifests, gate reports, exact-candidate reviews, and carry-forward
+decisions. A rejection reopens every affected slice for bounded remediation.
+Cowork remains required for Gate A, Gate B, and unresolved consequential safety
+disputes. Other routine slices do not consume Cowork calls.
 
 Gate A still controls validation-to-paper progression after Phase 9. Gate B
 still controls paper-to-live progression in Phase 13. Live trading always

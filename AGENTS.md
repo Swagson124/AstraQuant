@@ -54,13 +54,22 @@ Use Codex Extra High for routine coordination and independent review. Use
 Codex Ultra for architecture, risk policy, unresolved safety disputes, Gate A,
 and Gate B. Flag when a fresh task would materially reduce context usage.
 
+For the remaining approved roadmap, use Claude Sonnet High as the bounded
+implementation/remediation worker. The normal ceilings are 32 turns / USD 4.00
+for one implementation call and 16 turns / USD 2.00 for each of at most two
+focused remediation calls. These are ceilings, not targets; compact packets and
+local non-LLM gates remain mandatory.
+
 ## Phase discipline
 
 Build strictly in the 13-phase roadmap in PROJECT.md. In interactive work,
 obtain Mark's direction before expanding scope. In `CONTEXT_PACKET_MODE=1`,
 the supervisor may perform an automatic phase transition only after its
-required tests, independent Codex review, Cowork audits, project-state update,
-and roadmap gates pass. Never skip Gate A (validation-to-paper, after Phase 9)
+required tests, independent Codex review, required milestone Cowork audits,
+project-state update, and roadmap gates pass. During Phase 7, intermediate
+slices progress without Cowork after deterministic gates and exact-candidate
+Codex approval; one consolidated Cowork Opus Max audit is required at the end
+of each subphase (7B, 7C, and 7D). Never skip Gate A (validation-to-paper, after Phase 9)
 or Gate B (paper-to-live, in Phase 13). Live trading always requires Mark's
 explicit confirmation in that session. Do not assume any strategy is
 profitable — the backtester's job is to falsify cheaply. SPEC.md's strategy
