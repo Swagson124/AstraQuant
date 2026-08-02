@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-14",
+  "objective": "Split the broker-only acquisition algorithm out of PortfolioAdapter into a new SQLite-free execution.broker_evidence_adapter.BrokerEvidenceAdapter (PortfolioAdapter's own constructor/behavior stay unchanged and delegate to it), give OrderJournal a connection-accepting read path, repair ExposureLedgerAdapter's incomplete SQLite cursor/error lifecycle, and add a caller-owned-connection execution.risk_evidence_composer.RiskEvidenceComposer plus a pure execution.coherent_risk_evidence_bundle.CoherentRiskEvidenceBundle (with recursive nested-evidence reconstruction defeating model_construct/model_copy bypasses at every nesting level) so a caller can acquire adapter-produced broker evidence via the configured BrokerInterface dependency and then compose coherent, same-transaction persisted trigger evidence (policy, envelope, exposure ledger) for one trigger_key through the real adapters, on a caller-owned connection/transaction the caller can keep open through future evaluation and admission -- with no RiskContextService, singleton, bootstrap, ATR, stop-distance, freshness policy, sizing, cap, or admission decision, and with the composer never opening, beginning, committing, rolling back, or closing the connection itself.",
+  "baseline_commit": "83f872960421c52a59096af06bec297884a52801",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice14-coherent-risk-evidence-composition.md"
+  ],
+  "allowed_paths": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice14-coherent-risk-evidence-composition.md",
+    "automation/manifests/phase-7b-slice-14.json",
+    "src/tradebot/core/portfolio_snapshot.py",
+    "src/tradebot/core/sqlite_util.py",
+    "src/tradebot/execution/journal.py",
+    "src/tradebot/execution/portfolio_adapter.py",
+    "src/tradebot/execution/broker_evidence_adapter.py",
+    "src/tradebot/execution/exposure_ledger_adapter.py",
+    "src/tradebot/execution/coherent_risk_evidence_bundle.py",
+    "src/tradebot/execution/risk_evidence_composer.py",
+    "tests/test_journal.py",
+    "tests/test_portfolio_adapter.py",
+    "tests/test_exposure_ledger.py",
+    "tests/test_broker_evidence_adapter.py",
+    "tests/test_coherent_risk_evidence_bundle.py",
+    "tests/test_risk_evidence_composer.py",
+    "tests/test_architecture_boundaries.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "src/tradebot/brokers/",
+    "src/tradebot/execution/admission/",
+    "src/tradebot/execution/risk_policy_adapter.py",
+    "src/tradebot/execution/signal_envelope_adapter.py",
+    "src/tradebot/core/exposure_ledger.py",
+    "src/tradebot/core/identity.py",
+    "src/tradebot/core/market_context.py",
+    "src/tradebot/risk/",
+    "tests/preflight/phase7b/",
+    "tests/test_account_exclusivity.py"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-7b-slice-14/cowork-audit.json",
+    "reports/agent-loop/phase-7b-slice-14/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "slice-14-focused",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_journal.py",
+        "tests/test_portfolio_adapter.py",
+        "tests/test_account_exclusivity.py",
+        "tests/test_exposure_ledger.py",
+        "tests/test_broker_evidence_adapter.py",
+        "tests/test_coherent_risk_evidence_bundle.py",
+        "tests/test_risk_evidence_composer.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "slice-14-optimized",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-O",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_journal.py",
+        "tests/test_portfolio_adapter.py",
+        "tests/test_account_exclusivity.py",
+        "tests/test_exposure_ledger.py",
+        "tests/test_broker_evidence_adapter.py",
+        "tests/test_coherent_risk_evidence_bundle.py",
+        "tests/test_risk_evidence_composer.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "phase-7b-preflight",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/preflight/phase7b"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "full-suite",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "PortfolioAdapter.__init__(broker, journal, max_retries=...) and build_snapshot()'s existing signature/behavior, and every existing test in tests/test_portfolio_adapter.py and tests/test_account_exclusivity.py, keep passing unmodified; build_snapshot() delegates to BrokerEvidenceAdapter(self._broker, ...).acquire() then core.portfolio_snapshot.merge_broker_and_journal_evidence().",
+    "BrokerEvidenceAdapter has zero SQLite import surface (no sqlite3, no tradebot.core.sqlite_util, no tradebot.execution.journal), proven by an import-allowlist test under normal and optimized Python; it performs only broker calls (get_account, get_positions, list_open_orders) and returns BrokerOnlyEvidence.",
+    "OrderJournal.list_orders() and every existing test in tests/test_journal.py keep passing unmodified; the new list_orders_using_connection(conn, statuses) never opens, commits, rolls back, or closes the connection it is given, remains caller-lifecycle-neutral (raises raw sqlite3.Error, never a typed exception), and uses explicit primary/secondary tracking so an execute() failure (no cursor exists, nothing to close) is never conflated with a body/metadata-or-fetch failure that must win over a distinct, later cursor-close failure; a close-only failure (body succeeded) still propagates.",
+    "ExposureLedgerAdapter.build_snapshot() closes any cursor it creates and translates every raw sqlite3.Error into the existing ExposureLedgerAdapterIntegrityError using the same explicit primary/secondary error tracking as list_orders_using_connection and the composer's own journal-read wrapping -- not a bare try/finally, which would let a finally-block close exception silently replace a real body failure; its SQL, row-to-obligation conversion, and _validate_order_backing logic are otherwise unchanged, and RiskEvidenceComposer lets the resulting typed error propagate unmodified.",
+    "RiskEvidenceComposer.__init__ takes only an already-open sqlite3.Connection; compose_for_trigger() never calls open_connection, BEGIN, commit, rollback, or close on that connection (proven by an import-allowlist test with no tradebot.core.sqlite_util or tradebot.brokers import, and a spy-connection test asserting zero lifecycle calls across every success and failure path), and requires the connection to already have an active transaction before any read, rejecting otherwise via RiskEvidenceComposerNotInTransactionError without mutating connection state.",
+    "RiskEvidenceComposer.compose_for_trigger() reads journal orders and every persisted admission-schema row (trigger, envelope, policy snapshot, entry_reservations) through exactly the one caller-supplied connection inside the caller's own already-active read transaction, proven by a real two-connection sequential SQLite test driving the composer's own ordered public calls directly, showing a second connection's committed unclaimed RESERVED row is not observed by the original transaction's ExposureLedgerAdapter read but is observed by a subsequent, separate compose_for_trigger() call.",
+    "RiskEvidenceComposer never accepts a caller-supplied PortfolioSnapshot or ExposureLedgerSnapshot in place of constructing them itself, and never calls a broker itself; it takes an already-acquired, adapter-produced BrokerOnlyEvidence and constructs and calls the real RiskPolicyAdapter, SignalEnvelopeAdapter, and ExposureLedgerAdapter itself from the caller's connection. RiskEvidenceComposerJournalReadError wraps only sqlite3.Error from the composer's own journal read; RiskPolicyAdapterIntegrityError, SignalEnvelopeAdapterIntegrityError, ExposureLedgerAdapterIntegrityError, and pydantic.ValidationError from CoherentRiskEvidenceBundle all propagate unmodified.",
+    "CoherentRiskEvidenceBundle is a pure, frozen, extra-forbidding, self-verifying DTO with zero SQLite or broker import surface, proven by an exact import-allowlist test under normal and optimized Python; its model_validator recursively reconstructs every nested evidence field (AccountInfo/Position/Order/AccountExclusivityEvidence/LocalPositionQuantity inside portfolio_snapshot, RiskConfig inside policy_evidence, Timeframe inside envelope_evidence, SymbolExposure/EntryExposureObligation inside exposure_ledger_snapshot) through each type's own authoritative model -- via raw model_fields extraction plus strict model_validate on that extracted dict, never ExpectedModel.model_validate(existing_instance, strict=True) alone on an already-instance-typed value, which is insufficient because pydantic's default revalidate_instances='never' skips revalidating an already-typed nested instance -- retains the reconstructed canonical instances in the frozen bundle via object.__setattr__, and only then rejects trigger_key disagreement across policy/envelope evidence, policy_hash disagreement between policy and envelope evidence, account_snapshot_identity disagreement between the portfolio snapshot and the exposure ledger snapshot, and evaluated_at disagreement with the exposure ledger snapshot's computed_at. Its name and docstring state it proves internal coherence only, never provenance or acquisition order.",
+    "No new SQLite table, column, migration, or trigger; no change to RiskPolicyAdapter, SignalEnvelopeAdapter, or ExposureLedgerAdapter's own read contract, SQL, or error types; no change to any immutable tests/preflight/phase7b artifact.",
+    "No RiskContextService, singleton, bootstrap, ATR, stop-distance, freshness/staleness policy, Clock protocol, sizing, cap, correlation, admission, broker mutation, Phase 7C, or Phase 7D behavior is introduced, and no runtime wiring/orchestrator that actually invokes BrokerEvidenceAdapter then RiskEvidenceComposer in production exists.",
+    "No credentials, broker mutation, paper-trading action, or live-trading action occurs, and Phase 7B remains incomplete."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify PortfolioAdapter's constructor and build_snapshot() are unmodified in signature and observable behavior, every pre-existing test in tests/test_portfolio_adapter.py and tests/test_account_exclusivity.py is unmodified, and BrokerEvidenceAdapter performs zero SQLite access with an exact import-allowlist proof.",
+    "Verify list_orders_using_connection never touches the caller connection's lifecycle (no open/commit/rollback/close), remains caller-lifecycle-neutral (raw sqlite3.Error, no typed wrapping), that its execute()-failure, body-failure-with-distinct-close-failure, and close-only-failure tests are three genuinely independent, correctly testable scenarios (never a combined execute-failure-plus-close-failure case, which is impossible because no cursor exists when execute() itself fails), correctly prefers a primary body error over a secondary close error via explicit tracking, and that OrderJournal.list_orders()'s existing behavior and tests are unmodified.",
+    "Verify ExposureLedgerAdapter.build_snapshot() closes its cursor on every path, translates every raw sqlite3.Error into ExposureLedgerAdapterIntegrityError using the same explicit primary/secondary tracking (not bare try/finally), that its execute-failure/body-failure-with-close-failure/close-only-failure tests are correctly independent, that every pre-existing tests/test_exposure_ledger.py test is unmodified, and that its SQL, row-to-obligation conversion, and _validate_order_backing logic are unchanged.",
+    "Verify RiskEvidenceComposer never opens, begins, commits, rolls back, or closes its connection (import-allowlist and spy-connection proofs), requires and checks an already-active caller transaction before any read without mutating connection state, never accepts a caller-supplied PortfolioSnapshot or ExposureLedgerSnapshot in place of constructing them itself, and that its own journal-read error-translation tests mirror the same corrected execute-failure/body-with-close-failure/close-only three-way split, chaining the correct sqlite3.Error as __cause__ in each case -- it must construct and call the real RiskPolicyAdapter/SignalEnvelopeAdapter/ExposureLedgerAdapter itself against the caller's connection, given an already-acquired, adapter-produced BrokerOnlyEvidence.",
+    "Verify the real two-connection sequential SQLite transaction test genuinely proves same-transaction snapshot-isolation coherence across the composer's full ordered read sequence (journal orders, trigger/envelope/policy rows, entry_reservations) by driving the composer's own public building-block calls directly with a realistic unclaimed-RESERVED-row interleave (not a claimed row that would trip the bidirectional order/reservation gate), asserts the correct post-commit non-observation on the original transaction and observation on a subsequent call, and follows this repository's existing deliberate deferral of genuine multiprocess/thread concurrency rather than introducing new concurrency-stress testing.",
+    "Verify CoherentRiskEvidenceBundle's coherence checks are pure (zero SQLite/broker import surface under the import-allowlist test, normal and optimized Python), that its tamper-detection genuinely recurses -- every nested evidence field (not just the four top-level DTOs) is independently re-derived through its own authoritative model via raw model_fields extraction before the parent is reconstructed, with a red test proving a bare ExpectedModel.model_validate(existing_instance, strict=True) alone would miss at least one nested bypass -- that model_construct and model_copy(update=...) bypasses on all four nested fields are covered including type-normalizable tampered values (e.g. bool for a strict int, a numeric string for a strict int, a plain str for an enum), under both normal and optimized Python, and that its name/docstring do not claim provenance beyond internal coherence.",
+    "Verify no ATR/stop-distance/freshness/Clock-protocol/RiskContextService/singleton/bootstrap/sizing/cap/admission/broker/7C/7D scope is introduced, that no production runtime wiring invokes BrokerEvidenceAdapter/RiskEvidenceComposer together, and that the plan's carried-forward invocation-order/provenance limitation is accurately documented, not silently treated as resolved."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Submit the single consolidated Phase 7 audit bundle to Cowork Opus Max only after 7B, 7C, and 7D are technically complete.",
+    "Evaluate Gate A and Gate B at their roadmap boundaries.",
+    "Authorize any future live-trading transition explicitly in that session."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-02-phase7b-slice14-coherent-risk-evidence-composition.md",
+      "headings": ["## Global constraints", "## Task 1: Connection-accepting journal read, with an explicit error contract", "## Task 2: `BrokerEvidenceAdapter` (SQLite-free broker acquisition) and a pure broker/journal merge", "## Task 3: Repair `ExposureLedgerAdapter`'s SQLite lifecycle", "## Task 4: Pure `CoherentRiskEvidenceBundle` coherence DTO, with recursive nested reconstruction", "## Task 5: `RiskEvidenceComposer` — caller-owned-connection, same-transaction coherence", "## Task 6: Documentation, deterministic gates, exact-candidate review, evidence sealing", "## Explicit exclusions"],
+      "max_bytes": 65536
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 65536
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 65536
+  },
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
