@@ -64,21 +64,28 @@ class RiskPolicyAdapter:
         if type(trigger_key) is not str or not trigger_key.strip():
             raise RiskPolicyAdapterIntegrityError("trigger_key must be exact nonempty text")
 
-        cursor = self._conn.execute(
-            "SELECT t.trigger_key AS trigger_key, t.trigger_type AS trigger_type, "
-            "e.trigger_key AS envelope_trigger_key, e.policy_hash AS envelope_policy_hash, "
-            "p.policy_hash AS snapshot_policy_hash, p.schema_version AS policy_schema_version, "
-            "p.canonical_policy_json AS canonical_policy_json, "
-            "p.evaluator_version AS evaluator_version, p.first_recorded_at AS first_recorded_at "
-            "FROM triggers AS t "
-            "LEFT JOIN trigger_signal_envelopes AS e ON e.trigger_key = t.trigger_key "
-            "LEFT JOIN risk_policy_snapshots AS p ON p.policy_hash = e.policy_hash "
-            "WHERE t.trigger_key = ?",
-            (trigger_key,),
-        )
-        columns = tuple(description[0] for description in cursor.description)
-        raw_row = cursor.fetchone()
-        cursor.close()
+        try:
+            cursor = self._conn.execute(
+                "SELECT t.trigger_key AS trigger_key, t.trigger_type AS trigger_type, "
+                "e.trigger_key AS envelope_trigger_key, e.policy_hash AS envelope_policy_hash, "
+                "p.policy_hash AS snapshot_policy_hash, "
+                "p.schema_version AS policy_schema_version, "
+                "p.canonical_policy_json AS canonical_policy_json, "
+                "p.evaluator_version AS evaluator_version, "
+                "p.first_recorded_at AS first_recorded_at "
+                "FROM triggers AS t "
+                "LEFT JOIN trigger_signal_envelopes AS e ON e.trigger_key = t.trigger_key "
+                "LEFT JOIN risk_policy_snapshots AS p ON p.policy_hash = e.policy_hash "
+                "WHERE t.trigger_key = ?",
+                (trigger_key,),
+            )
+            try:
+                columns = tuple(description[0] for description in cursor.description)
+                raw_row = cursor.fetchone()
+            finally:
+                cursor.close()
+        except sqlite3.Error as exc:
+            raise RiskPolicyAdapterIntegrityError("persisted policy SQLite read failed") from exc
         if raw_row is None:
             raise RiskPolicyAdapterIntegrityError("missing persisted trigger evidence")
         row = dict(zip(columns, raw_row, strict=True))

@@ -265,3 +265,30 @@ def test_trigger_key_must_be_exact_nonempty_text_without_query(tmp_path, trigger
         RiskPolicyAdapter(conn).get_for_trigger(trigger_key)
     assert statements == []
     conn.close()
+
+
+def test_unavailable_schema_is_translated_without_writes_or_transaction_ownership():
+    conn = sqlite3.connect(":memory:")
+    before_changes = conn.total_changes
+    before_transaction = conn.in_transaction
+
+    with pytest.raises(RiskPolicyAdapterIntegrityError, match="SQLite read failed") as excinfo:
+        RiskPolicyAdapter(conn).get_for_trigger("trigger")
+
+    assert isinstance(excinfo.value.__cause__, sqlite3.OperationalError)
+    assert conn.total_changes == before_changes
+    assert conn.in_transaction is before_transaction
+    conn.execute("SELECT 1")
+    conn.close()
+
+
+def test_closed_caller_connection_error_is_translated_without_reopening_it():
+    conn = sqlite3.connect(":memory:")
+    conn.close()
+
+    with pytest.raises(RiskPolicyAdapterIntegrityError, match="SQLite read failed") as excinfo:
+        RiskPolicyAdapter(conn).get_for_trigger("trigger")
+
+    assert isinstance(excinfo.value.__cause__, sqlite3.ProgrammingError)
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
