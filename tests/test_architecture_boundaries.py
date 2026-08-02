@@ -672,14 +672,23 @@ def test_control_state_import_surface_is_pure():
 
 
 def test_control_state_adapter_cannot_call_a_broker_or_open_a_connection():
+    """``sqlite3`` is imported only for its ``Connection`` type hint and
+    ``sqlite3.Error``/``sqlite3.IntegrityError`` catches -- the adapter must
+    never itself mint a connection via ``sqlite3.connect(...)``, which
+    would silently violate the caller-owned-connection contract even
+    though the ``sqlite3`` import itself is legitimate and allowed."""
     path = SRC_ROOT / "execution" / "control_state_adapter.py"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     imported_modules: list[str] = []
+    forbidden_calls: list[tuple[str, int]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported_modules.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imported_modules.append(node.module)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"connect", "now", "utcnow", "time"}:
+                forbidden_calls.append((node.func.attr, node.lineno))
 
     assert set(imported_modules) == {
         "__future__",
@@ -698,4 +707,8 @@ def test_control_state_adapter_cannot_call_a_broker_or_open_a_connection():
     assert offenders == [], (
         f"execution/control_state_adapter.py imports forbidden broker/connection surface: "
         f"{offenders}"
+    )
+    assert forbidden_calls == [], (
+        f"execution/control_state_adapter.py must never itself open a connection or read the "
+        f"clock: {forbidden_calls}"
     )

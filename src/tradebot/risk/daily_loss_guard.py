@@ -23,11 +23,14 @@ persists only baseline/high-water-mark *adjustments*
 absolute anchor value, so no adapter here can truthfully assemble a live
 ``daily_baseline_equity`` from a caller-owned connection today.
 
-All arithmetic is exact: it reuses
-``core.exposure_ledger._exact_product`` and compares via cross-
-multiplication (``baseline * (100 - limit) >= 100 * equity``) rather than
-ever dividing, so it can never consult the ambient Decimal context's
-precision, rounding, or traps. Every unsafe nested DTO or config bypass
+All arithmetic is exact: it reuses ``core.exposure_ledger._exact_product``/
+``_exact_sum`` and compares via the algebraically equivalent, subtraction-
+free form ``100 * baseline >= 100 * equity + baseline * limit`` (rather
+than ``baseline * (100 - limit) >= 100 * equity``, whose ``100 - limit``
+step is an ordinary Decimal subtraction that *does* consult the ambient
+context's precision/rounding/traps) so a breach determination can never be
+influenced by, or raise from, the caller's ambient Decimal context. Every
+unsafe nested DTO or config bypass
 (``model_construct``/``model_copy(update=...)``) is reconstructed through
 ordinary validated construction before any capital math runs, reusing
 ``risk.position_limits``'s own canonicalization helpers rather than
@@ -41,8 +44,9 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict
 
 from tradebot.core.config import RiskConfig
-from tradebot.core.exposure_ledger import ExposureLedgerSnapshot, _exact_product
+from tradebot.core.exposure_ledger import ExposureLedgerSnapshot, _exact_product, _exact_sum
 from tradebot.risk.position_limits import (
+    PositionLimitInputError,
     _reconstruct_canonical,
     _reconstruct_canonical_snapshot,
     _require_bounded_exact_money,
@@ -75,6 +79,18 @@ class DailyLossBreachError(Exception):
         super().__init__(result.detail)
 
 
+def _require_bounded_exact_money_translated(name: str, value: Decimal) -> None:
+    """Delegate to ``risk.position_limits._require_bounded_exact_money``,
+    translating its ``PositionLimitInputError`` into
+    :class:`DailyLossGuardInputError` -- a hostile-exponent anchor or
+    snapshot field must never leak the wrong evaluator's exception type
+    across this module's boundary."""
+    try:
+        _require_bounded_exact_money(name, value)
+    except PositionLimitInputError as exc:
+        raise DailyLossGuardInputError(str(exc)) from exc
+
+
 def _require_valid_baseline_equity(value: object) -> Decimal:
     if type(value) is not Decimal or not value.is_finite():
         raise DailyLossGuardInputError(
@@ -84,7 +100,7 @@ def _require_valid_baseline_equity(value: object) -> Decimal:
         raise DailyLossGuardInputError(
             f"daily_baseline_equity must be strictly positive, got {value!r}"
         )
-    _require_bounded_exact_money("daily_baseline_equity", value)
+    _require_bounded_exact_money_translated("daily_baseline_equity", value)
     return value
 
 
@@ -115,12 +131,22 @@ def evaluate_daily_loss(
             f"snapshot.account_equity must be strictly positive, got "
             f"{canonical_snapshot.account_equity!r}"
         )
-    _require_bounded_exact_money("snapshot.account_equity", canonical_snapshot.account_equity)
+    _require_bounded_exact_money_translated(
+        "snapshot.account_equity", canonical_snapshot.account_equity
+    )
     canonical_baseline = _require_valid_baseline_equity(daily_baseline_equity)
 
-    threshold_factor = Decimal(100) - Decimal(str(canonical_config.daily_loss_limit_pct))
-    lhs = _exact_product(canonical_baseline, threshold_factor)
-    rhs = _exact_product(Decimal(100), canonical_snapshot.account_equity)
+    limit_pct = Decimal(str(canonical_config.daily_loss_limit_pct))
+    # Breach iff baseline * (100 - limit) >= 100 * equity, rearranged to
+    # 100 * baseline >= 100 * equity + baseline * limit so no step ever
+    # subtracts a Decimal (which would consult the ambient context).
+    lhs = _exact_product(Decimal(100), canonical_baseline)
+    rhs = _exact_sum(
+        (
+            _exact_product(Decimal(100), canonical_snapshot.account_equity),
+            _exact_product(canonical_baseline, limit_pct),
+        )
+    )
     is_breached = lhs >= rhs
 
     if is_breached:

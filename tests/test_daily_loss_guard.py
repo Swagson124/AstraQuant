@@ -9,6 +9,7 @@ kill switch, sizing, and orchestration are all out of scope.
 
 from __future__ import annotations
 
+import decimal
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -27,6 +28,7 @@ from tradebot.risk.daily_loss_guard import (
     evaluate_daily_loss,
     require_no_daily_loss_breach,
 )
+from tradebot.risk.position_limits import PositionLimitInputError
 
 EVALUATED_AT = datetime(2026, 8, 2, 12, 0, tzinfo=UTC)
 
@@ -218,6 +220,114 @@ def test_hostile_bypassed_risk_config_is_rejected():
             risk_config=bypassed,
             daily_baseline_equity=Decimal("100000.00"),
         )
+
+
+@pytest.mark.parametrize("baseline", [Decimal("1E+1000000000"), Decimal("1E-1000000000")])
+def test_hostile_out_of_bound_baseline_raises_exact_daily_loss_error_type(baseline):
+    """A hostile-exponent anchor must be rejected as
+    DailyLossGuardInputError -- never leak position_limits' own
+    PositionLimitInputError across this module's boundary."""
+    with pytest.raises(DailyLossGuardInputError) as excinfo:
+        evaluate_daily_loss(
+            snapshot=_snapshot(),
+            risk_config=_risk_config(),
+            daily_baseline_equity=baseline,
+        )
+    assert type(excinfo.value) is DailyLossGuardInputError
+    assert isinstance(excinfo.value.__cause__, PositionLimitInputError)
+
+
+# --- ambient Decimal context independence (Phase 7D remediation) ---
+#
+# evaluate_daily_loss's breach comparison must be exact and fully
+# independent of the *caller's* ambient decimal.context -- these
+# regressions directly reproduce the pre-fix defect: under a hostile
+# low-precision, truncating context, `Decimal(100) - Decimal("3")` itself
+# gets rounded (97 -> 90 at prec=1/ROUND_DOWN), silently turning a 3%
+# daily-loss limit into an effective ~10% limit and missing a genuine 5%
+# loss breach.
+
+
+def test_breach_decision_matches_under_default_and_hostile_low_precision_contexts():
+    result_default = evaluate_daily_loss(
+        snapshot=_snapshot(account_equity=Decimal("95000.00")),
+        risk_config=_risk_config(daily_loss_limit_pct=3.0),
+        daily_baseline_equity=Decimal("100000.00"),
+    )
+    assert result_default.is_breached is True
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = decimal.ROUND_DOWN
+        result_hostile = evaluate_daily_loss(
+            snapshot=_snapshot(account_equity=Decimal("95000.00")),
+            risk_config=_risk_config(daily_loss_limit_pct=3.0),
+            daily_baseline_equity=Decimal("100000.00"),
+        )
+    assert result_hostile.is_breached is True
+
+
+def test_breach_decision_is_correct_with_every_decimal_trap_enabled():
+    """Every trap enabled (Inexact, Rounded, Subnormal, etc.) must never
+    raise a raw decimal.* exception out of evaluate_daily_loss for
+    otherwise valid input -- the exact algebra performs no
+    context-consulting operation that could trip a trap."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = decimal.ROUND_DOWN
+        for trap in decimal.getcontext().traps:
+            ctx.traps[trap] = True
+        result = evaluate_daily_loss(
+            snapshot=_snapshot(account_equity=Decimal("95000.00")),
+            risk_config=_risk_config(daily_loss_limit_pct=3.0),
+            daily_baseline_equity=Decimal("100000.00"),
+        )
+    assert result.is_breached is True
+
+
+@pytest.mark.parametrize(
+    "rounding",
+    [
+        decimal.ROUND_DOWN,
+        decimal.ROUND_UP,
+        decimal.ROUND_CEILING,
+        decimal.ROUND_FLOOR,
+        decimal.ROUND_HALF_EVEN,
+        decimal.ROUND_HALF_UP,
+        decimal.ROUND_05UP,
+    ],
+)
+def test_breach_decision_is_identical_across_ambient_rounding_modes_at_low_precision(rounding):
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = rounding
+        result = evaluate_daily_loss(
+            snapshot=_snapshot(account_equity=Decimal("95000.00")),
+            risk_config=_risk_config(daily_loss_limit_pct=3.0),
+            daily_baseline_equity=Decimal("100000.00"),
+        )
+    assert result.is_breached is True
+
+
+def test_fractional_limit_pct_exact_boundary_is_breached():
+    """3.25% of 100000.00 is exactly 3250.00 -- equity exactly at that
+    boundary must be breached, proving the fractional percentage is used
+    exactly rather than rounded by any ambient context."""
+    result = evaluate_daily_loss(
+        snapshot=_snapshot(account_equity=Decimal("96750.00")),
+        risk_config=_risk_config(daily_loss_limit_pct=3.25),
+        daily_baseline_equity=Decimal("100000.00"),
+    )
+    assert result.is_breached is True
+
+
+def test_fractional_limit_pct_one_cent_inside_boundary_is_not_breached():
+    result = evaluate_daily_loss(
+        snapshot=_snapshot(account_equity=Decimal("96750.01")),
+        risk_config=_risk_config(daily_loss_limit_pct=3.25),
+        daily_baseline_equity=Decimal("100000.00"),
+    )
+    assert result.is_breached is False
 
 
 def test_result_is_frozen():
