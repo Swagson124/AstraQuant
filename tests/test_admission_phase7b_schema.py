@@ -555,6 +555,119 @@ def test_position_episodes_gained_opening_evidence_columns(conn):
 
 
 # ---------------------------------------------------------------------------
+# Phase 7C remediation: hold_safety_authorizations.expired_at must be a real
+# INTEGER epoch-microsecond value, never ISO-8601 TEXT (the domain
+# close_reservations.released_at itself uses). See phase7b_schema module
+# docstring, "One deliberate, documented divergence" paragraph.
+# ---------------------------------------------------------------------------
+
+
+def _seed_authorized_safety_row(conn: sqlite3.Connection) -> tuple[str, str]:
+    now_us = now_epoch_us()
+    trigger_key = "trg-hsa-storage-class"
+    episode_id = "ep-hsa-storage-class"
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+        "VALUES (?, ?, 'protective_stop_breach', ?)",
+        (f"trg-id-{trigger_key}", trigger_key, iso_now()),
+    )
+    conn.execute(
+        "INSERT INTO position_episodes "
+        "(position_episode_id, symbol, strategy_id, opened_at, state, quantity_scale) "
+        "VALUES (?, 'SPY', 'spy_mean_reversion', ?, 'OPEN', 6)",
+        (episode_id, iso_now()),
+    )
+    hold_id = new_id("hold")
+    conn.execute(
+        "INSERT INTO trigger_integrity_holds "
+        "(hold_id, hold_type, trigger_key, observing_attempt_id, "
+        "observed_terminal_evaluation_id, reason, detail_json, created_at, state) "
+        "VALUES (?, 'MIGRATION_ANOMALY', ?, NULL, NULL, "
+        "'trigger_relationship_unresolvable', '{}', ?, 'ACTIVE')",
+        (hold_id, trigger_key, now_us),
+    )
+    auth_id = new_id("hsa")
+    conn.execute(
+        "INSERT INTO hold_safety_authorizations "
+        "(safety_authorization_id, hold_id, trigger_key, position_episode_id, strategy_id, "
+        "symbol, side, order_type, purpose, quantity_scale, quantity_increment_scaled, "
+        "instrument_policy_hash, initial_unprotected_quantity, max_authorized_quantity, "
+        "creation_evidence_json, creation_evidence_hash, expected_client_order_id, "
+        "client_order_id_scheme, client_order_id_scheme_version, authorized_at, state) "
+        "VALUES (?, ?, ?, ?, 'spy_mean_reversion', 'SPY', 'sell', 'stop', "
+        "'protective_stop_restoration', 6, 1000000, 'instr-hash-1', 100000000, 100000000, "
+        "'{}', 'ev-hash', 'tbsafe-storage-class', 'safety_authorization_v1', 1, ?, 'AUTHORIZED')",
+        (auth_id, hold_id, trigger_key, episode_id, now_us),
+    )
+    conn.commit()
+    return auth_id, episode_id
+
+
+def test_hold_safety_authorizations_expired_at_rejects_text_storage_class(conn):
+    auth_id, _episode_id = _seed_authorized_safety_row(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE hold_safety_authorizations SET state = 'EXPIRED', "
+            "expired_at = '2026-08-02T00:00:00Z', expiration_reason = 'test' "
+            "WHERE safety_authorization_id = ?",
+            (auth_id,),
+        )
+
+
+def test_hold_safety_authorizations_expired_at_accepts_integer_epoch_microseconds(conn):
+    auth_id, _episode_id = _seed_authorized_safety_row(conn)
+    conn.execute(
+        "UPDATE hold_safety_authorizations SET state = 'EXPIRED', "
+        "expired_at = ?, expiration_reason = 'test' WHERE safety_authorization_id = ?",
+        (now_epoch_us(), auth_id),
+    )
+    row = conn.execute(
+        "SELECT typeof(expired_at) AS t FROM hold_safety_authorizations "
+        "WHERE safety_authorization_id = ?",
+        (auth_id,),
+    ).fetchone()
+    assert row["t"] == "integer"
+
+
+def test_close_reservation_release_converts_released_at_to_hsa_expired_at_epoch_us(conn):
+    """End-to-end reciprocal-state proof at the trigger layer: releasing a
+    linked close_reservations row (TEXT released_at) must leave the
+    authorization's own expired_at as a real INTEGER epoch-microsecond
+    value, converted -- never copied verbatim."""
+    auth_id, episode_id = _seed_authorized_safety_row(conn)
+    cr_id = new_id("cr")
+    trigger_key = "trg-hsa-storage-class"
+    conn.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "created_at, expires_at, safety_authorization_id) "
+        "VALUES (?, ?, ?, 'protective_stop', 'spy_mean_reversion', 'SPY', 6, 2, "
+        "100000000, 100000000, 100000000, 'RESERVED', ?, ?, ?)",
+        (cr_id, trigger_key, episode_id, iso_now(), iso_now(), auth_id),
+    )
+    conn.commit()
+
+    conn.execute(
+        "UPDATE close_reservations SET state = 'RELEASED', released_at = ?, "
+        "release_reason = 'operator_abandonment' WHERE close_reservation_id = ?",
+        (iso_now(), cr_id),
+    )
+    conn.commit()
+
+    hsa_row = conn.execute(
+        "SELECT state, expiration_reason, expired_at, typeof(expired_at) AS expired_at_type "
+        "FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
+        (auth_id,),
+    ).fetchone()
+    assert hsa_row["state"] == "EXPIRED"
+    assert hsa_row["expiration_reason"] == "linked_reservation_released"
+    assert hsa_row["expired_at_type"] == "integer"
+    now_us = now_epoch_us()
+    assert abs(hsa_row["expired_at"] - now_us) < 60_000_000
+
+
+# ---------------------------------------------------------------------------
 # Optimization-safety: schema verification must not depend on `assert`,
 # which `python -O` strips. Runs the production module under `-O` in a
 # subprocess (rather than reimplementing its verification logic here) to
