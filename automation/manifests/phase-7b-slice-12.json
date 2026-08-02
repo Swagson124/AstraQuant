@@ -2,8 +2,8 @@
   "schema_version": 1,
   "slice_id": "phase-7b-slice-12",
   "objective": "Retrieve and verify the exact persisted strategy-signal envelope bound to a trigger_key through one read-only production path, so a caller never re-supplies the original Signal or Bar.",
-  "baseline_commit": "7f4902d",
-  "candidate_commit": null,
+  "baseline_commit": "7f4902dd6f6f816feb196a23a1c767b11eb096f8",
+  "candidate_commit": "4e36d527b4574e511f1ce4a30912c232212de5cc",
   "requirement_sources": [
     "PROJECT.md",
     "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
@@ -98,7 +98,7 @@
   "adopted_changes": [],
   "preserved_changes": [],
   "reviewer_criteria": [
-    "Review the exact baseline_commit..candidate_commit range and independently verify canonical trigger-key/payload/hash recomputation, deterministic trigger_id derivation, and structured timeframe round-trip agreement.",
+    "Review the exact 7f4902d..4e36d52 range and independently verify canonical trigger-key/payload/hash recomputation, deterministic trigger_id derivation, and structured timeframe round-trip agreement.",
     "Verify the adapter issues exactly one explicit-column LEFT JOIN SELECT with strict SQLite storage-class typing, alternate trigger identity NULL checks, canonical bar-/policy-hash shape validation, and complete sqlite3.Error containment across execute/metadata/fetch/cursor-close, with no write, transaction, or connection ownership.",
     "Verify no source-bar OHLCV recomputation claim, no policy-content reread, and no market-context/RiskContextService/sizing/cap/admission/broker/config-mutation/schema/preflight/paper/live/7C/7D scope is introduced, and that the complete guard remains active under python -O."
   ],

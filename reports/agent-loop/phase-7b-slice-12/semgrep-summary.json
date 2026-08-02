@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-12",
+  "engine": "Semgrep OSS 1.171.0",
+  "mode": "run-all",
+  "metrics": "off",
+  "completed_at": "2026-08-02T13:40:00Z",
+  "targets": 3,
+  "rulesets": {
+    "p/security-audit": {"findings": 0, "errors": 0, "targets": 3},
+    "p/secrets": {"findings": 0, "errors": 0, "targets": 3},
+    "p/python": {"findings": 0, "errors": 0, "targets": 3},
+    "p/default": {"findings": 0, "errors": 0, "targets": 3},
+    "trailofbits/semgrep-rules/python": {"findings": 0, "errors": 0, "targets": 3},
+    "elttam/semgrep-rules/rules-audit/python": {"findings": 0, "errors": 0, "targets": 3},
+    "apiiro/malicious-code-ruleset/python": {"findings": 0, "errors": 0, "targets": 3}
+  },
+  "merged_sarif": {
+    "path": ".agent-loop/evidence/phase-7b-slice-12-semgrep/results/results.sarif",
+    "version": "2.1.0",
+    "findings": 0
+  },
+  "remediation": {
+    "finding": "p/default test-only dynamic-SQL pattern match",
+    "classification": "low-confidence test-only dynamic SQL over fixed pytest parameters",
+    "resolution": "Replaced the dynamic assignment fragment with three fixed literal parameterized mutators; p/default rerun returned zero findings and zero errors, and the merged SARIF is zero-finding."
+  }
+}

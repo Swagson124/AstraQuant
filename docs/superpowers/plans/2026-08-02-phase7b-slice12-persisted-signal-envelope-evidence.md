@@ -71,9 +71,9 @@ Claude Sonnet High's read-only dependency pass correctly found that a complete `
 - Add structured evidence under `reports/agent-loop/phase-7b-slice-12/`
 
 - [x] Document only the implemented persisted-envelope guarantees and retain the future market-context producer/authority, shared SQLite snapshot, trusted composition, sizing, cap, and admission obligations.
-- [ ] Run focused Slice 12 tests, immutable `tests/preflight/phase7b`, the full suite, Ruff, Black, `git diff --check`, and the approved scoped security scan process.
-- [ ] Obtain independent Codex High review of the exact candidate. Remediate verified Critical/Important findings with narrow Claude Sonnet High packets and rerun invalidated gates.
-- [ ] Commit and push every meaningful green checkpoint automatically.
+- [x] Run focused Slice 12 tests, immutable `tests/preflight/phase7b`, the full suite, Ruff, Black, `git diff --check`, and the approved scoped security scan process.
+- [x] Obtain independent Codex High review of the exact candidate. Remediate verified Critical/Important findings with narrow Claude Sonnet High packets and rerun invalidated gates.
+- [x] Commit and push every meaningful green checkpoint automatically.
 
 ## Explicit exclusions
 

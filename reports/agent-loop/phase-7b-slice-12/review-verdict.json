@@ -1,0 +1,21 @@
+{
+  "decision": "APPROVE",
+  "candidate_commit": "4e36d527b4574e511f1ce4a30912c232212de5cc",
+  "candidate_digest": "5ef0f0ff04ff816aeccc91ad4e8917d21765a76a7a32b00f63df540cbd62bacf",
+  "reviewed_range": "7f4902dd6f6f816feb196a23a1c767b11eb096f8..4e36d527b4574e511f1ce4a30912c232212de5cc",
+  "findings": [],
+  "verification": {
+    "focused_tests": {"passed": 116, "skipped": 0},
+    "adapter_tests_normal": {"passed": 103, "skipped": 0},
+    "adapter_tests_optimized": {"passed": 103, "skipped": 0},
+    "diff_check": "PASS",
+    "final_test_only_commit": "Final test-only commit made signal corruption mutations explicit while preserving all three alternate-identity corruption cases; no production source changed and no regression was identified.",
+    "verified_guarantees": [
+      "deterministic trigger/payload/timeframe/hash/type/timestamp agreement",
+      "unsafe-DTO rejection",
+      "one-read SQLite boundary",
+      "optimized-mode (-O) guard parity",
+      "honest scope exclusions: no market-context, RiskContextService, sizing, cap, admission, broker, 7C, or 7D behavior"
+    ]
+  }
+}
