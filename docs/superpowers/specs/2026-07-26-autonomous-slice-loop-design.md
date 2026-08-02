@@ -115,9 +115,13 @@ results never satisfy a deterministic gate.
 
 Codex performs bounded planning and independent review:
 
-- routine slice planning and review use GPT-5.6 Sol at Extra High effort;
-- new-phase architecture, risk-sensitive planning, disputed findings, and
-  Gate A/Gate B work use GPT-5.6 Sol at Ultra effort;
+- routine coordination, scoped planning, documentation, and verification use
+  GPT-5.6 Sol at Medium effort;
+- independent review of risk, execution, broker, reconciliation, and other
+  capital-sensitive changes uses GPT-5.6 Sol at High effort;
+- Extra High is used only when High cannot resolve a consequential issue, and
+  Ultra only for unresolved capital-safety or architecture disputes plus Gate
+  A/Gate B work;
 - the reviewer receives the candidate, not the implementer's reasoning; and
 - one green candidate receives one review call.
 

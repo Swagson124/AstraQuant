@@ -27,13 +27,20 @@ The local supervisor uses no model tokens. It builds compact packets with a
 64 KiB absolute ceiling and runs local tests, lint, formatting, diff, Git, and
 hash checks.
 
-- Claude Sonnet High is the default writer: 32 turns and USD 4.00 maximum.
-- A remediation call is limited to 16 turns and USD 2.00 maximum.
+- Claude Sonnet High is the default writer: one coherent packet at a time, with
+  a normal ceiling of 16 turns and USD 2.00.
+- A remediation call is normally limited to 8 turns and USD 1.00 maximum.
 - At most 2 remediation calls are allowed, and the same finding may recur only
-  twice before Codex Ultra adjudication or `NEEDS_HUMAN`.
-- Codex Extra High handles routine planning and independent review.
-- Codex Ultra handles architecture, risk policy, safety disputes, Gate A, and
-  Gate B.
+  twice before Codex High adjudication, escalation, or `NEEDS_HUMAN`.
+- Codex Medium handles routine coordination, scoped planning, documentation,
+  and verification.
+- Codex High handles independent review of risk, execution, broker,
+  reconciliation, and other capital-sensitive changes.
+- Codex Extra High is an escalation only when High cannot resolve a
+  consequential issue. Codex Ultra is reserved for unresolved capital-safety
+  or architecture disputes, Gate A, and Gate B.
+- A manifest may raise a Claude ceiling only when a prior bounded attempt shows
+  the objective cannot be split safely; the reason is recorded in evidence.
 - Cowork Opus audits only the boundaries listed below.
 
 Raw model streams and bounded usage are stored locally with SHA-256 evidence.

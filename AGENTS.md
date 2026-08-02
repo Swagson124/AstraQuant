@@ -50,15 +50,22 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-Use Codex Extra High for routine coordination and independent review. Use
-Codex Ultra for architecture, risk policy, unresolved safety disputes, Gate A,
-and Gate B. Flag when a fresh task would materially reduce context usage.
+Use the cheapest Codex effort that preserves integrity. Default to Medium for
+routine coordination, scoped planning, documentation, and verification. Use
+High for independent review of risk, execution, broker, reconciliation, or
+other capital-sensitive changes. Escalate to Extra High only when High cannot
+resolve a consequential technical issue, and use Ultra only for unresolved
+capital-safety or architecture disputes, Gate A, and Gate B. Flag when a fresh
+task would materially reduce context usage.
 
 For the remaining approved roadmap, use Claude Sonnet High as the bounded
-implementation/remediation worker. The normal ceilings are 32 turns / USD 4.00
-for one implementation call and 16 turns / USD 2.00 for each of at most two
-focused remediation calls. These are ceilings, not targets; compact packets and
-local non-LLM gates remain mandatory.
+implementation/remediation worker. Split work before launch so each packet has
+one coherent objective and the minimum named sources. The normal ceilings are
+16 turns / USD 2.00 for implementation and 8 turns / USD 1.00 for each of at
+most two focused remediation calls. A manifest may raise a ceiling only when a
+prior bounded attempt produced evidence that the task cannot be split safely.
+These are ceilings, not targets; compact packets and local non-LLM gates remain
+mandatory.
 
 ## Phase discipline
 

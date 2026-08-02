@@ -19,7 +19,7 @@
 - Canonical identities use sorted, schema-exact content and lowercase SHA-256. The hash proves content consistency, not trusted provenance.
 - A caller cannot weaken Slice 9's 15-second acquisition or 30-second age limits.
 - No sizing, risk-cap decision, correlation rule, risk-on symbol-set decision, daily loss, drawdown, kill switch, exit policy, reservation release, runtime wiring, paper trading, or live trading.
-- Phase 7B intermediate completion requires deterministic gates and exact-candidate Codex Ultra approval; Cowork is deferred to the consolidated end-of-7B audit.
+- Phase 7B intermediate completion requires deterministic gates and exact-candidate Codex High approval; Cowork is deferred to the consolidated end-of-7B audit. Extra High is an escalation only if High cannot resolve a consequential finding; Ultra is reserved for an unresolved capital-safety or architecture dispute.
 
 ---
 
@@ -259,7 +259,7 @@ git diff --check
 
 Run scoped Semgrep security/default/secrets rules against all changed source and test files. Never expose broker credentials to a gate.
 
-- [ ] **Step 3: Obtain independent Codex Ultra exact-candidate review**
+- [ ] **Step 3: Obtain independent Codex High exact-candidate review**
 
 The reviewer must verify conservative accounting, exact Decimal/scaling behavior, fresh broker authority, account exclusivity, bidirectional order backing, identity completeness, zero I/O in `risk/`, and the explicit lack of admission authority.
 
