@@ -57,6 +57,7 @@ from tradebot.core.config import RiskConfig
 from tradebot.core.exposure_ledger import ExposureLedgerSnapshot, _exact_product, _exact_sum
 from tradebot.risk.position_limits import (
     PositionLimitInputError,
+    _canonical_unsigned_percent,
     _reconstruct_canonical,
     _reconstruct_canonical_snapshot,
     _require_bounded_exact_money,
@@ -154,7 +155,9 @@ def evaluate_drawdown(
             "true high-water mark can never be less than current equity."
         )
 
-    limit_pct = Decimal(str(canonical_config.max_drawdown_circuit_breaker_pct))
+    limit_pct = _canonical_unsigned_percent(
+        Decimal(str(canonical_config.max_drawdown_circuit_breaker_pct))
+    )
     # Breach iff high_water_mark * (100 - limit) >= 100 * equity, rearranged
     # to 100 * high_water_mark >= 100 * equity + high_water_mark * limit so
     # no step ever subtracts a Decimal (which would consult the ambient

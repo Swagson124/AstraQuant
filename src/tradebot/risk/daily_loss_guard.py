@@ -47,6 +47,7 @@ from tradebot.core.config import RiskConfig
 from tradebot.core.exposure_ledger import ExposureLedgerSnapshot, _exact_product, _exact_sum
 from tradebot.risk.position_limits import (
     PositionLimitInputError,
+    _canonical_unsigned_percent,
     _reconstruct_canonical,
     _reconstruct_canonical_snapshot,
     _require_bounded_exact_money,
@@ -136,7 +137,7 @@ def evaluate_daily_loss(
     )
     canonical_baseline = _require_valid_baseline_equity(daily_baseline_equity)
 
-    limit_pct = Decimal(str(canonical_config.daily_loss_limit_pct))
+    limit_pct = _canonical_unsigned_percent(Decimal(str(canonical_config.daily_loss_limit_pct)))
     # Breach iff baseline * (100 - limit) >= 100 * equity, rearranged to
     # 100 * baseline >= 100 * equity + baseline * limit so no step ever
     # subtracts a Decimal (which would consult the ambient context).
