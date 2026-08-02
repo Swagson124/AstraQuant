@@ -102,6 +102,114 @@ def _bar_timeframe_text(timeframe: Timeframe) -> str:
     return f"{timeframe.amount}{timeframe.unit.value}:{timeframe.anchor.value}"
 
 
+def build_control_epoch_id(control_type: str, activated_at: datetime) -> str:
+    """Deterministic identity for one `control_epochs` row (Phase 7D). Keyed
+    by exactly the columns `control_epochs.UNIQUE(control_type, activated_at)`
+    already enforces, so a retried mint of the same breach/kill-switch
+    activation (same control_type, same caller-supplied activated_at — never
+    a fresh `datetime.now()` read here) always resolves to the same row
+    rather than colliding with, or duplicating, an existing one."""
+    _require_no_delimiter("control_type", control_type)
+    _require_utc("activated_at", activated_at)
+    canonical = _DELIMITER.join(["control_epoch", control_type, activated_at.isoformat()])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"cep-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_liquidation_batch_id(control_epoch_id: str) -> str:
+    """Deterministic identity for the one `liquidation_batches` row a
+    control epoch mandating liquidation ever mints — keyed only by
+    `control_epoch_id` so a retried liquidation-batch mint for the same
+    epoch always resolves to the same batch."""
+    _require_no_delimiter("control_epoch_id", control_epoch_id)
+    canonical = _DELIMITER.join(["liquidation_batch", control_epoch_id])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"lb-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_trigger_key_for_control_liquidation(
+    control_epoch_id: str, position_episode_id: str
+) -> str:
+    """Deduplication identity for the `triggers` row minted to liquidate one
+    open `position_episodes` row under one control epoch — keyed by both, so
+    the same episode reconciled again under the same still-active epoch
+    never mints a second trigger."""
+    for name, value in (
+        ("control_epoch_id", control_epoch_id),
+        ("position_episode_id", position_episode_id),
+    ):
+        _require_no_delimiter(name, value)
+    canonical = _DELIMITER.join(["control_liquidation", control_epoch_id, position_episode_id])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"trg-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_control_liquidation_hold_id(trigger_key: str) -> str:
+    """Deterministic identity for the `trigger_integrity_holds` row (hold_type
+    `CONTROL_LIQUIDATION_MANDATE`) authorizing one control-liquidation
+    trigger's emergency exit — keyed by `trigger_key` alone."""
+    _require_no_delimiter("trigger_key", trigger_key)
+    canonical = _DELIMITER.join(["control_liquidation_hold", trigger_key])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"hold-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_safety_authorization_id(hold_id: str) -> str:
+    """Deterministic identity for the one `hold_safety_authorizations` row a
+    control-liquidation hold ever mints — keyed by `hold_id` alone (the
+    schema's own `idx_one_authorized_safety_per_episode` already guarantees
+    at most one AUTHORIZED row per episode; this makes the row's own
+    primary key idempotent across a retried mint as well)."""
+    _require_no_delimiter("hold_id", hold_id)
+    canonical = _DELIMITER.join(["safety_authorization", hold_id])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"sa-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_expected_client_order_id_for_safety_authorization(safety_authorization_id: str) -> str:
+    """Scheme `safety_authorization_v1` (`hold_safety_authorizations.
+    client_order_id_scheme`) — the client_order_id a future real emergency-
+    exit order must use, deterministically re-derivable from the
+    authorization's own identity alone, with no broker or instrument
+    evidence involved."""
+    _require_no_delimiter("safety_authorization_id", safety_authorization_id)
+    canonical = _DELIMITER.join(["safety_authorization_v1", safety_authorization_id])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"tb-safety-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_daily_baseline_rollover_event_id(trading_day: str) -> str:
+    """Deterministic identity for the one `daily_baseline_events` row that
+    initializes/rolls the daily baseline for one UTC calendar trading day —
+    keyed by `trading_day` alone, matching the schema's own
+    `idx_one_rollover_per_trading_day` partial unique index."""
+    _require_no_delimiter("trading_day", trading_day)
+    canonical = _DELIMITER.join(["daily_baseline_rollover", trading_day])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"dbe-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_daily_baseline_activity_event_id(activity_id: str) -> str:
+    """Deterministic identity for the one `daily_baseline_events` row
+    applying one broker account-activity's adjustment to the daily baseline
+    — keyed by the broker's own `activity_id` alone, so the same activity
+    page replayed after a restart can never be applied twice."""
+    _require_no_delimiter("activity_id", activity_id)
+    canonical = _DELIMITER.join(["daily_baseline_activity_adjustment", activity_id])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"dbe-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_high_water_mark_activity_event_id(activity_id: str) -> str:
+    """Deterministic identity for the one `high_water_mark_events` row
+    applying one broker account-activity's adjustment to the high-water
+    mark — keyed by the broker's own `activity_id` alone."""
+    _require_no_delimiter("activity_id", activity_id)
+    canonical = _DELIMITER.join(["high_water_mark_activity_adjustment", activity_id])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"hwe-{digest[:_HASH_HEX_LENGTH]}"
+
+
 def build_bar_identity(bar: Bar) -> str:
     """The `bar_identity_v1` content-identity scheme for one closed `Bar` —
     the exact bar a signal was decided against. Byte-for-byte identical to

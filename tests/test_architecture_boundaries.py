@@ -712,3 +712,80 @@ def test_control_state_adapter_cannot_call_a_broker_or_open_a_connection():
         f"execution/control_state_adapter.py must never itself open a connection or read the "
         f"clock: {forbidden_calls}"
     )
+
+
+# --- Phase 7D capital-control store/boundary purity ---
+#
+# Phase7DCapitalControlStore is a caller-owned-connection write-side store
+# (sqlite3 itself is a legitimate, expected import there, unlike the
+# read-only adapters above) but must never import a broker or mint its
+# own connection. kill_switch_file_boundary.py must never touch SQLite,
+# brokers, the network, or the clock directly -- every timestamp it uses
+# comes from the kill-switch file's own content.
+
+
+def _module_import_surface_and_calls(
+    path: Path, forbidden_call_names: set[str]
+) -> tuple[list[str], list[tuple[str, int]]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    forbidden_calls: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in forbidden_call_names:
+                forbidden_calls.append((node.func.attr, node.lineno))
+    return imported_modules, forbidden_calls
+
+
+def test_capital_control_store_never_imports_brokers_or_opens_its_own_connection():
+    path = SRC_ROOT / "execution" / "admission" / "phase7d_capital_control_store.py"
+    imported_modules, forbidden_calls = _module_import_surface_and_calls(
+        path, {"connect", "open_connection"}
+    )
+    forbidden_roots = {"tradebot.brokers", "tradebot.core.sqlite_util"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], (
+        "execution/admission/phase7d_capital_control_store.py imports forbidden "
+        f"broker/connection surface: {offenders}"
+    )
+    assert forbidden_calls == [], (
+        "execution/admission/phase7d_capital_control_store.py must never itself open a "
+        f"connection: {forbidden_calls}"
+    )
+
+
+def test_kill_switch_file_boundary_has_no_broker_sqlite_or_clock_surface():
+    path = SRC_ROOT / "execution" / "kill_switch_file_boundary.py"
+    imported_modules, forbidden_calls = _module_import_surface_and_calls(
+        path, {"now", "utcnow", "connect"}
+    )
+    forbidden_roots = {"tradebot.brokers", "sqlite3", "os", "socket"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert (
+        offenders == []
+    ), f"execution/kill_switch_file_boundary.py imports forbidden surface: {offenders}"
+    assert forbidden_calls == [], (
+        "execution/kill_switch_file_boundary.py must never itself read the clock or open a "
+        f"connection: {forbidden_calls}"
+    )
+
+
+def test_phase7d_schema_never_imports_brokers():
+    path = SRC_ROOT / "execution" / "admission" / "phase7d_schema.py"
+    imported_modules, _ = _module_import_surface_and_calls(path, set())
+    offenders = [m for m in imported_modules if m and m.startswith("tradebot.brokers")]
+    assert offenders == [], f"execution/admission/phase7d_schema.py imports brokers: {offenders}"
