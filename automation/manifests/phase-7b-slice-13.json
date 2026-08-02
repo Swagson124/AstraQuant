@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-13",
+  "objective": "Extract the existing bar_identity_v1 canonical hash scheme into a shared pure core.identity authority reused by signal intake, and define a new pure, self-verifying core.market_context.MarketContextBarEvidence producer/verifier binding a caller-supplied real Bar to its symbol/timeframe/decision-time and recomputed bar identity, with no ATR, stop-distance, freshness policy, persistence schema, or RiskContextService behavior.",
+  "baseline_commit": "717030c3813b0e4eb062618563744cbe4702fda3",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice13-market-context-evidence.md"
+  ],
+  "allowed_paths": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice13-market-context-evidence.md",
+    "automation/manifests/phase-7b-slice-13.json",
+    "src/tradebot/core/identity.py",
+    "src/tradebot/core/market_context.py",
+    "src/tradebot/execution/admission/phase7b_signal_intake_store.py",
+    "tests/test_identity.py",
+    "tests/test_market_context.py",
+    "tests/test_phase7b_signal_intake.py",
+    "tests/test_architecture_boundaries.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "src/tradebot/brokers/",
+    "tests/preflight/phase7b/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-7b-slice-13/cowork-audit.json",
+    "reports/agent-loop/phase-7b-slice-13/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "slice-13-focused",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_identity.py",
+        "tests/test_market_context.py",
+        "tests/test_phase7b_signal_intake.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "slice-13-optimized",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-O",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_identity.py",
+        "tests/test_market_context.py",
+        "tests/test_phase7b_signal_intake.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "phase-7b-preflight",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/preflight/phase7b"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "full-suite",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "core.identity.build_bar_identity produces the exact byte-for-byte bar_identity_v1 canonical string and SHA-256 hex digest the current private phase7b_signal_intake_store implementation produces, so every already-persisted trigger_signal_envelopes.source_bar_identity value remains verifiable.",
+    "phase7b_signal_intake_store.record_strategy_signal() reuses the shared core.identity.build_bar_identity authority instead of a private computation, without changing any persisted trigger/envelope byte, hash, or existing replay/corruption check.",
+    "core.market_context.MarketContextBarEvidence is frozen, extra-forbidding, and self-verifying: construction requires symbol/timeframe/decision_time to agree with the supplied Bar's own fields, rejects a partial bar, requires a timezone-aware UTC decision_time, and recomputes bar_identity via core.identity.build_bar_identity, rejecting any disagreement including from an unsafe model_construct/model_copy bypass.",
+    "core/identity.py and core/market_context.py have no SQLite, execution, broker, strategy, config-file, environment, clock, or network import surface, proven by an exact import allowlist test for each module under normal and optimized Python.",
+    "No ATR, stop-distance, market-context freshness/staleness policy, new persistence schema/reader, RiskContextService, sizing, cap, correlation, admission, broker, Phase 7C, or Phase 7D behavior is introduced.",
+    "No credentials, broker mutation, paper-trading action, or live-trading action occurs, and Phase 7B remains incomplete."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Review the exact candidate commit range and independently verify build_bar_identity's canonical string/hash is byte-identical to the pre-refactor private implementation, using the plan's pinned fixture hash as a concrete regression check.",
+    "Verify phase7b_signal_intake_store.py's reuse of the shared authority changes no persisted trigger/envelope byte, hash, ordering, or existing replay/corruption check, and that every existing signal-intake test still passes unmodified.",
+    "Verify MarketContextBarEvidence's self-verification (symbol/timeframe/decision_time agreement, non-partial requirement, UTC requirement, recomputed bar_identity agreement, unsafe-construction rejection) and that core/identity.py and core/market_context.py have zero SQLite/execution/broker/strategy/config/environment/clock/network import surface under both normal and optimized Python.",
+    "Verify no ATR/stop-distance/freshness/persistence-schema/RiskContextService/sizing/cap/admission/broker/7C/7D scope is introduced, and that the carried-forward ATR/stop-distance architecture-decision gap is accurately documented, not silently resolved."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Submit the single consolidated Phase 7 audit bundle to Cowork Opus Max only after 7B, 7C, and 7D are technically complete.",
+    "Approve any separately requested external security-scan plan required by the active scanning skill.",
+    "Evaluate Gate A and Gate B at their roadmap boundaries.",
+    "Authorize any future live-trading transition explicitly in that session."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-02-phase7b-slice13-market-context-evidence.md",
+      "headings": ["## Global constraints", "## Task 1: Shared pure bar-identity authority", "## Task 2: Reuse the authority at signal intake", "## Task 3: Pure MarketContextBarEvidence producer/verifier", "## Task 4: Documentation, deterministic gates, exact-candidate review, and evidence sealing", "## Explicit exclusions"],
+      "max_bytes": 32768
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
