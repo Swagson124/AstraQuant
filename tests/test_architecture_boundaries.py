@@ -140,6 +140,47 @@ def test_risk_policy_authority_is_pure_and_has_no_io_surface():
     assert open_calls == [], f"risk policy authority calls open() on lines {open_calls}"
 
 
+def test_broker_snapshot_authority_is_ast_pure_and_requires_explicit_time():
+    path = SRC_ROOT / "risk" / "broker_snapshot_authority.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    forbidden_import_roots = {
+        "httpx",
+        "os",
+        "pathlib",
+        "requests",
+        "socket",
+        "sqlite3",
+        "subprocess",
+        "time",
+        "tradebot.brokers",
+        "tradebot.execution",
+        "urllib",
+    }
+    imported_modules: list[tuple[str, int]] = []
+    forbidden_calls: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend((alias.name, node.lineno) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append((node.module, node.lineno))
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "open":
+                forbidden_calls.append(("open", node.lineno))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "now",
+                "utcnow",
+            }:
+                forbidden_calls.append((node.func.attr, node.lineno))
+
+    forbidden_imports = [
+        (module, line)
+        for module, line in imported_modules
+        if any(module == root or module.startswith(f"{root}.") for root in forbidden_import_roots)
+    ]
+    assert forbidden_imports == []
+    assert forbidden_calls == []
+
+
 # --- admission/ purity (this implementation round item 8) ---
 #
 # execution/admission/ owns durable trigger/reservation state but must

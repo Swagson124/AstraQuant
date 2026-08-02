@@ -2,7 +2,7 @@
 coherent double-read snapshot algorithm (Phase 7 architecture review v5
 §10)."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -17,7 +17,13 @@ from tradebot.core.models import (
     Position,
     TimeInForce,
 )
-from tradebot.core.portfolio_snapshot import AccountExclusivityEvidence, LocalPositionQuantity
+from tradebot.core.portfolio_snapshot import (
+    BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+    AccountExclusivityEvidence,
+    LocalPositionQuantity,
+    compute_account_snapshot_identity,
+)
+from tradebot.execution import portfolio_adapter as portfolio_adapter_module
 from tradebot.execution.journal import OrderJournal
 from tradebot.execution.portfolio_adapter import PortfolioAdapter
 
@@ -71,29 +77,35 @@ class _FakeBroker(BrokerInterface):
         self._readings = list(readings)
         self._read_index = 0
         self._current = self._readings[0]
+        self.get_account_calls = 0
+        self.get_positions_calls = 0
+        self.list_open_orders_calls = 0
 
     def health_check(self) -> HealthCheckResult:  # pragma: no cover - unused
         raise NotImplementedError
 
     def get_account(self) -> AccountInfo:
+        self.get_account_calls += 1
         idx = min(self._read_index, len(self._readings) - 1)
         self._current = self._readings[idx]
         self._read_index += 1
         return self._current[0]
 
     def get_positions(self) -> list[Position]:
+        self.get_positions_calls += 1
         return list(self._current[1])
 
-    def submit_order(self, order: Order) -> Order:  # pragma: no cover - unused
-        raise NotImplementedError
+    def submit_order(self, order: Order) -> Order:
+        raise AssertionError("PortfolioAdapter must never submit orders")
 
-    def cancel_order(self, client_order_id: str) -> Order:  # pragma: no cover - unused
-        raise NotImplementedError
+    def cancel_order(self, client_order_id: str) -> Order:
+        raise AssertionError("PortfolioAdapter must never cancel orders")
 
     def get_order(self, client_order_id: str):  # pragma: no cover - unused
         raise NotImplementedError
 
     def list_open_orders(self) -> list[Order]:
+        self.list_open_orders_calls += 1
         return list(self._current[2])
 
     def get_nested_order(self, broker_order_id: str):  # pragma: no cover - unused
@@ -120,7 +132,24 @@ def test_stable_broker_produces_a_coherent_snapshot(tmp_path):
     assert snapshot.retry_count == 1
     assert snapshot.account == _account()
     assert snapshot.positions == (_position(),)
+    assert snapshot.broker_open_orders == (_order(),)
     assert any(o.client_order_id == "tb-1" for o in snapshot.nonterminal_orders)
+    assert snapshot.schema_version == BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION
+    assert snapshot.account_snapshot_identity == compute_account_snapshot_identity(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+        assembly_started_at=snapshot.assembly_started_at,
+        assembly_completed_at=snapshot.assembly_completed_at,
+        is_coherent=True,
+        retry_count=1,
+        account=_account(),
+        positions=(_position(),),
+        broker_open_orders=(_order(),),
+    )
+    assert (
+        broker.get_account_calls,
+        broker.get_positions_calls,
+        broker.list_open_orders_calls,
+    ) == (2, 2, 2)
 
 
 # --- instability detected and retried ---
@@ -221,6 +250,65 @@ def test_assembly_timestamps_are_recorded_and_ordered(tmp_path):
 
     snapshot = adapter.build_snapshot()
     assert snapshot.assembly_started_at <= snapshot.assembly_completed_at
+
+
+def test_journal_delay_and_rows_cannot_extend_or_change_broker_identity(tmp_path, monkeypatch):
+    started_at = datetime(2026, 8, 1, 20, 0, tzinfo=UTC)
+    broker_completed_at = started_at + timedelta(seconds=3)
+    after_journal_delay = started_at + timedelta(minutes=5)
+
+    class _ControlledDateTime:
+        calls = 0
+
+        @classmethod
+        def now(cls, tz):
+            assert tz is UTC
+            values = (started_at, broker_completed_at, after_journal_delay)
+            value = values[min(cls.calls, len(values) - 1)]
+            cls.calls += 1
+            return value
+
+    monkeypatch.setattr(portfolio_adapter_module, "datetime", _ControlledDateTime)
+    reading = (_account(), [_position()], [])
+    broker = _FakeBroker([reading, reading])
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(
+            client_order_id="journal-only",
+            status=OrderStatus.PENDING_SUBMIT,
+            broker_order_id=None,
+        ),
+        canonical_identity="journal-only",
+        strategy_id="spy_mean_reversion",
+    )
+    original_list_orders = journal.list_orders
+
+    def delayed_list_orders():
+        assert _ControlledDateTime.calls == 2
+        _ControlledDateTime.calls += 1  # simulate clock advancing during journal work
+        return original_list_orders()
+
+    monkeypatch.setattr(journal, "list_orders", delayed_list_orders)
+
+    snapshot = PortfolioAdapter(broker, journal).build_snapshot()
+
+    assert snapshot.assembly_started_at == started_at
+    assert snapshot.assembly_completed_at == broker_completed_at
+    assert snapshot.assembly_completed_at != after_journal_delay
+    assert tuple(order.client_order_id for order in snapshot.nonterminal_orders) == (
+        "journal-only",
+    )
+    assert snapshot.broker_open_orders == ()
+    assert snapshot.account_snapshot_identity == compute_account_snapshot_identity(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+        assembly_started_at=started_at,
+        assembly_completed_at=broker_completed_at,
+        is_coherent=True,
+        retry_count=1,
+        account=_account(),
+        positions=(_position(),),
+        broker_open_orders=(),
+    )
 
 
 # --- Phase 7B Slice 7 account-exclusivity evidence ---

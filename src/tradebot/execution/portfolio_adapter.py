@@ -26,9 +26,11 @@ from datetime import UTC, datetime
 
 from tradebot.brokers.base import BrokerInterface
 from tradebot.core.portfolio_snapshot import (
+    BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
     AccountExclusivityEvidence,
     LocalPositionQuantity,
     PortfolioSnapshot,
+    compute_account_snapshot_identity,
 )
 from tradebot.core.position_reconstruction import compute_local_positions
 from tradebot.execution.journal import OrderJournal
@@ -69,6 +71,22 @@ class PortfolioAdapter:
             # Unstable — retry the whole broker-side sequence from scratch.
             account, positions, open_orders = account_b, positions_b, orders_b
 
+        # Stamped immediately after the final broker read and before any
+        # journal access — a slow or changed journal read must never widen
+        # the broker acquisition interval this snapshot's identity binds.
+        broker_completed_at = datetime.now(UTC)
+        broker_open_orders = tuple(open_orders)
+        account_snapshot_identity = compute_account_snapshot_identity(
+            schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+            assembly_started_at=started_at,
+            assembly_completed_at=broker_completed_at,
+            is_coherent=is_coherent,
+            retry_count=attempt,
+            account=account,
+            positions=positions,
+            broker_open_orders=broker_open_orders,
+        )
+
         journal_orders = self._journal.list_orders()
         journal_nonterminal = [o for o in journal_orders if not o.status.is_terminal]
         merged_by_id = {o.client_order_id: o for o in open_orders}
@@ -100,14 +118,16 @@ class PortfolioAdapter:
 
         return PortfolioSnapshot(
             assembly_started_at=started_at,
-            assembly_completed_at=datetime.now(UTC),
+            assembly_completed_at=broker_completed_at,
             is_coherent=is_coherent,
             retry_count=attempt,
             account=account,
             positions=tuple(positions),
+            broker_open_orders=broker_open_orders,
             nonterminal_orders=tuple(merged_by_id.values()),
             integrity_flags=tuple(integrity_flags),
             account_exclusivity=account_exclusivity,
+            account_snapshot_identity=account_snapshot_identity,
         )
 
     def _read_once(self):

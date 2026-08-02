@@ -22,9 +22,11 @@ from tradebot.core.models import (
     TimeInForce,
 )
 from tradebot.core.portfolio_snapshot import (
+    BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
     AccountExclusivityEvidence,
     LocalPositionQuantity,
     PortfolioSnapshot,
+    compute_account_snapshot_identity,
 )
 from tradebot.core.position_reconstruction import POSITION_QUANTITY_EPSILON
 from tradebot.execution.journal import OrderJournal
@@ -59,6 +61,19 @@ def _local(symbol: str = "SPY", quantity: float = 10.0) -> LocalPositionQuantity
     return LocalPositionQuantity(symbol=symbol, quantity=quantity)
 
 
+def _broker_open_order(client_order_id: str) -> Order:
+    return Order(
+        client_order_id=client_order_id,
+        symbol="SPY",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce.DAY,
+        status=OrderStatus.SUBMITTED,
+        broker_order_id=f"broker-{client_order_id}",
+    )
+
+
 def _snapshot(
     *,
     coherent: bool = True,
@@ -68,14 +83,28 @@ def _snapshot(
     local_positions: tuple[LocalPositionQuantity, ...] = (_local(),),
     evidence: AccountExclusivityEvidence | None = None,
 ) -> PortfolioSnapshot:
-    return PortfolioSnapshot(
+    account = _account()
+    broker_open_orders = tuple(_broker_open_order(identifier) for identifier in broker_ids)
+    account_snapshot_identity = compute_account_snapshot_identity(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
         assembly_started_at=NOW,
         assembly_completed_at=NOW,
         is_coherent=coherent,
         retry_count=1,
-        account=_account(),
+        account=account,
         positions=positions,
-        nonterminal_orders=(),
+        broker_open_orders=broker_open_orders,
+    )
+    return PortfolioSnapshot(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+        assembly_started_at=NOW,
+        assembly_completed_at=NOW,
+        is_coherent=coherent,
+        retry_count=1,
+        account=account,
+        positions=positions,
+        broker_open_orders=broker_open_orders,
+        nonterminal_orders=broker_open_orders,
         integrity_flags=(),
         account_exclusivity=evidence
         or AccountExclusivityEvidence(
@@ -83,6 +112,7 @@ def _snapshot(
             journal_known_broker_open_client_order_ids=known_ids,
             local_positions=local_positions,
         ),
+        account_snapshot_identity=account_snapshot_identity,
     )
 
 
@@ -137,7 +167,10 @@ def test_nonfinite_broker_position_evidence_fails_closed(quantity):
     unsafe_position = Position.model_construct(
         symbol="SPY", quantity=quantity, avg_entry_price=450.0
     )
-    snapshot = _snapshot(positions=(unsafe_position,))
+    valid = _snapshot()
+    snapshot = PortfolioSnapshot.model_construct(
+        **{**valid.__dict__, "positions": (unsafe_position,)}
+    )
     assert _kinds(snapshot) == (AccountExclusivityFindingKind.NONFINITE_BROKER_POSITION,)
 
 
@@ -212,21 +245,35 @@ def test_entry_guard_remains_active_under_python_optimized_mode():
         from datetime import UTC, datetime
         sys.path.insert(0, {src!r})
         from tradebot.core.models import AccountInfo
-        from tradebot.core.portfolio_snapshot import AccountExclusivityEvidence, PortfolioSnapshot
+        from tradebot.core.portfolio_snapshot import (
+            BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+            AccountExclusivityEvidence,
+            PortfolioSnapshot,
+            compute_account_snapshot_identity,
+        )
         from tradebot.risk.account_exclusivity import (
             AccountExclusivityViolationError, require_entry_safe,
         )
         now = datetime(2026, 8, 1, tzinfo=UTC)
+        account = AccountInfo(account_id="a", is_active=True, is_trading_blocked=False,
+                              currency="USD", cash=1, equity=1, buying_power=1)
+        identity = compute_account_snapshot_identity(
+            schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+            assembly_started_at=now, assembly_completed_at=now,
+            is_coherent=False, retry_count=1, account=account,
+            positions=(), broker_open_orders=(),
+        )
         snapshot = PortfolioSnapshot(
+            schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
             assembly_started_at=now, assembly_completed_at=now, is_coherent=False,
             retry_count=1,
-            account=AccountInfo(account_id="a", is_active=True, is_trading_blocked=False,
-                                currency="USD", cash=1, equity=1, buying_power=1),
-            positions=(), nonterminal_orders=(), integrity_flags=(),
+            account=account, positions=(), broker_open_orders=(),
+            nonterminal_orders=(), integrity_flags=(),
             account_exclusivity=AccountExclusivityEvidence(
                 broker_open_client_order_ids=(),
                 journal_known_broker_open_client_order_ids=(), local_positions=(),
             ),
+            account_snapshot_identity=identity,
         )
         try:
             require_entry_safe(snapshot)

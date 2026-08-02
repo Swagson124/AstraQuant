@@ -10,13 +10,134 @@ dependency on either.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, model_validator
 
 from tradebot.core.models import AccountInfo, Order, Position
 from tradebot.core.position_reconstruction import POSITION_QUANTITY_EPSILON
+
+BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION = 1
+"""The one broker-snapshot evidence schema this codebase produces and
+trusts. Not caller-selectable in production: PortfolioSnapshot always
+binds this exact value into its own account_snapshot_identity, and
+risk.broker_snapshot_authority independently rejects any other value
+(including a numerically-equal bool/str/float) before trusting evidence."""
+
+
+def _canonical_json(payload: object) -> str:
+    """Deterministic JSON rendering used as both the identity hash input
+    and a total-order sort key for positions/orders. ``allow_nan=False``
+    makes ``json.dumps`` itself reject NaN/Infinity instead of silently
+    emitting the non-standard ``NaN``/``Infinity`` tokens Python's default
+    encoder would otherwise write."""
+    try:
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "broker snapshot identity payload contains a non-finite "
+            "(NaN/Infinity) number or non-JSON value"
+        ) from exc
+
+
+def _canonical_account(account: AccountInfo) -> dict[str, object]:
+    return {
+        "account_id": account.account_id,
+        "is_active": account.is_active,
+        "is_trading_blocked": account.is_trading_blocked,
+        "currency": account.currency,
+        "cash": account.cash,
+        "equity": account.equity,
+        "buying_power": account.buying_power,
+    }
+
+
+def _canonical_position(position: Position) -> dict[str, object]:
+    return {
+        "symbol": position.symbol,
+        "quantity": position.quantity,
+        "avg_entry_price": position.avg_entry_price,
+    }
+
+
+def _canonical_order(order: Order) -> dict[str, object]:
+    return {
+        "client_order_id": order.client_order_id,
+        "symbol": order.symbol,
+        "side": order.side.value,
+        "quantity": order.quantity,
+        "order_type": order.order_type.value,
+        "time_in_force": order.time_in_force.value,
+        "status": order.status.value,
+        "limit_price": order.limit_price,
+        "stop_price": order.stop_price,
+        "broker_order_id": order.broker_order_id,
+        "filled_quantity": order.filled_quantity,
+        "filled_avg_price": order.filled_avg_price,
+        "submitted_at": order.submitted_at.isoformat() if order.submitted_at is not None else None,
+        "updated_at": order.updated_at.isoformat() if order.updated_at is not None else None,
+    }
+
+
+def _sorted_canonical(items: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Sort by each item's own full canonical JSON so broker return order
+    never affects identity, while exact duplicates sort adjacently and are
+    never dropped (this is a sort, not a de-duplication)."""
+    return sorted(items, key=_canonical_json)
+
+
+def _require_utc(name: str, value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ValueError(f"{name} must be timezone-aware UTC, got {value!r}")
+
+
+def compute_account_snapshot_identity(
+    *,
+    schema_version: int,
+    assembly_started_at: datetime,
+    assembly_completed_at: datetime,
+    is_coherent: bool,
+    retry_count: int,
+    account: AccountInfo,
+    positions: Sequence[Position],
+    broker_open_orders: Sequence[Order],
+) -> str:
+    """Lowercase SHA-256 over one canonical version-1 JSON object binding
+    schema version, the full assembly interval, coherence/retry metadata,
+    account, every broker position field, and every final broker-open-order
+    field.
+
+    Journal state, locally reconstructed positions, merged journal-only
+    orders, and human-readable integrity strings never enter this payload
+    — only the exact final broker-only read does. Positions and open
+    orders are canonicalized and sorted by their own full content
+    (``_sorted_canonical``) so broker return order cannot alter identity,
+    while duplicate entries are preserved rather than collapsed.
+    """
+    if type(schema_version) is not int or schema_version != BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION:
+        raise ValueError(
+            "schema_version must be exactly "
+            f"{BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION!r}, got {schema_version!r}"
+        )
+    _require_utc("assembly_started_at", assembly_started_at)
+    _require_utc("assembly_completed_at", assembly_completed_at)
+
+    payload = {
+        "schema_version": schema_version,
+        "assembly_started_at": assembly_started_at.isoformat(),
+        "assembly_completed_at": assembly_completed_at.isoformat(),
+        "is_coherent": is_coherent,
+        "retry_count": retry_count,
+        "account": _canonical_account(account),
+        "positions": _sorted_canonical([_canonical_position(p) for p in positions]),
+        "broker_open_orders": _sorted_canonical([_canonical_order(o) for o in broker_open_orders]),
+    }
+    canonical = _canonical_json(payload)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class LocalPositionQuantity(BaseModel):
@@ -86,18 +207,32 @@ class PortfolioSnapshot(BaseModel):
     by a single fresh timestamp (v5 §10 — "a fresh final timestamp must
     never make old or mixed components appear fresh")."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: StrictInt = BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION
+    """Pinned to BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION and checked exactly
+    by ``_validate`` below — not caller-selectable in production."""
 
     assembly_started_at: datetime
     assembly_completed_at: datetime
-    is_coherent: bool
+    """Captured immediately after the final broker read that established
+    (or failed to establish) coherence — before ``OrderJournal.list_orders()``
+    or any journal-derived computation, so a slow journal read can never
+    widen the interval this snapshot's identity is bound to."""
+    is_coherent: StrictBool
     """False when the bounded double-read retry (PortfolioAdapter) could
     not observe two consecutive identical reads of account/positions/open
     orders — see that module's docstring for the exact algorithm."""
-    retry_count: int
+    retry_count: StrictInt
 
     account: AccountInfo
     positions: tuple[Position, ...]
+    broker_open_orders: tuple[Order, ...]
+    """The exact final broker-only open-order objects from the read that
+    established this snapshot's coherence — bound into
+    ``account_snapshot_identity``. Distinct from ``nonterminal_orders``,
+    which additionally merges journal-only rows the broker doesn't yet
+    know about; those merged rows never alter broker content identity."""
     nonterminal_orders: tuple[Order, ...]
     """Merged broker open orders + local journal nonterminal orders (e.g.
     a PENDING_SUBMIT row the broker doesn't know about yet) — never broker
@@ -116,3 +251,49 @@ class PortfolioSnapshot(BaseModel):
     """Local attribution evidence derived from the same journal read used
     to merge ``nonterminal_orders``. Consumed by the pure Slice 7 new-entry
     gate; it does not itself make a policy decision."""
+
+    account_snapshot_identity: StrictStr
+    """Lowercase SHA-256 binding this snapshot's broker-only content — see
+    ``compute_account_snapshot_identity``. It must be supplied explicitly
+    and match the recomputation exactly, so ordinary construction can never
+    produce a snapshot whose stored identity disagrees with its own content.
+    ``risk.broker_snapshot_authority`` never trusts this field at face
+    value — it independently repeats the same recomputation, which is what
+    catches a snapshot built through an unsafe ``model_construct``/
+    ``model_copy(update=...)`` bypass that changed content without
+    updating the (then stale) stored identity."""
+
+    @model_validator(mode="after")
+    def _validate(self) -> PortfolioSnapshot:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "PortfolioSnapshot.schema_version must be exactly "
+                f"{BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION!r}, got {self.schema_version!r}"
+            )
+        _require_utc("PortfolioSnapshot.assembly_started_at", self.assembly_started_at)
+        _require_utc("PortfolioSnapshot.assembly_completed_at", self.assembly_completed_at)
+        if self.assembly_completed_at < self.assembly_started_at:
+            raise ValueError(
+                "PortfolioSnapshot.assembly_completed_at must not precede " "assembly_started_at"
+            )
+        if self.retry_count < 1:
+            raise ValueError("PortfolioSnapshot.retry_count must be at least 1")
+        expected_identity = compute_account_snapshot_identity(
+            schema_version=self.schema_version,
+            assembly_started_at=self.assembly_started_at,
+            assembly_completed_at=self.assembly_completed_at,
+            is_coherent=self.is_coherent,
+            retry_count=self.retry_count,
+            account=self.account,
+            positions=self.positions,
+            broker_open_orders=self.broker_open_orders,
+        )
+        if self.account_snapshot_identity != expected_identity:
+            raise ValueError(
+                "PortfolioSnapshot.account_snapshot_identity does not match its "
+                "recomputed canonical broker-only identity"
+            )
+        return self
