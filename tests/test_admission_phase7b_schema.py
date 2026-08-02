@@ -3,12 +3,15 @@ Phase 7B schema and migration foundation.
 
 Exercises the *production* migration path (`schema.init_schema()` +
 `phase7b_schema.migrate_phase7b_schema()`), not merely the standalone
-preflight manifest at `tests/preflight/phase7b/` (which remains test-only
-and is not imported here). Mirrors that preflight suite's proven
-fresh-install / upgrade / no-op / drift / injected-failure scenarios
-against the production module, so a divergence between the two would
-show up as a production test failure even though the preflight suite
-stays green.
+preflight manifest at `tests/preflight/phase7b/`. Mirrors that preflight
+suite's proven fresh-install / upgrade / no-op / drift / injected-failure
+scenarios against the production module, so a divergence between the two
+would show up as a production test failure even though the preflight suite
+stays green. One regression below (`test_migration_checksum_matches_byte_
+attested_preflight_manifest`) does import the manifest module directly, to
+pin the exact invariant Phase 7C's IMPORTANT 3 remediation restored: this
+module's own `phase_7b_v1` DDL constants must produce a checksum identical
+to the byte-attested manifest's, never merely close to it.
 """
 
 from __future__ import annotations
@@ -18,12 +21,15 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission import phase7b_schema as p
 from tradebot.execution.admission.schema import init_schema
+
+_PREFLIGHT_PHASE7B_DIR = Path(__file__).parent / "preflight" / "phase7b"
 
 now_epoch_us = p.now_epoch_us
 new_id = p.new_id
@@ -450,6 +456,113 @@ def test_injected_failure_rolls_back_completely(tmp_path, fail_at):
     c.close()
 
 
+V2_FAIL_AT_PHASES = [
+    "v2_after_release_trigger_fixed",
+    "v2_after_table_rebuild_create",
+    "v2_after_data_copy",
+    "v2_after_table_swap",
+    "v2_after_triggers_recreated",
+    "v2_after_ledger_write",
+]
+
+
+@pytest.mark.parametrize("fail_at", V2_FAIL_AT_PHASES)
+def test_v2_injected_failure_rolls_back_completely(tmp_path, fail_at):
+    """IMPORTANT 3 regression: the new additive phase_7b_v2 migration
+    (hold_safety_authorizations rebuild + release-trigger fix) is atomic at
+    each of its own phases, exactly like phase_7b_v1 already is. phase_7b_v1
+    must already have applied cleanly before any of these fail_at values is
+    reachable."""
+    c = open_connection(tmp_path / f"v2_fail_{fail_at}.sqlite3")
+    init_schema(c)
+    auth_id, episode_id = _seed_authorized_safety_row_after_v1(c)
+
+    pre_row = dict(
+        c.execute(
+            "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id=?",
+            (auth_id,),
+        ).fetchone()
+    )
+    pre_fk_violations = c.execute("PRAGMA foreign_key_check").fetchall()
+
+    with pytest.raises(p.InjectedMigrationFailure):
+        p._migrate_v2(c, fail_at=fail_at)
+
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+    tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "hold_safety_authorizations" in tables
+    assert "hold_safety_authorizations_v2next" not in tables
+
+    post_row = dict(
+        c.execute(
+            "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id=?",
+            (auth_id,),
+        ).fetchone()
+    )
+    assert post_row == pre_row
+
+    post_fk_violations = c.execute("PRAGMA foreign_key_check").fetchall()
+    assert post_fk_violations == pre_fk_violations
+
+    v2_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V2,)
+    ).fetchone()
+    assert v2_ledger is None, "phase_7b_v2 ledger row must not survive a rolled-back migration"
+
+    v1_ledger = c.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (p.MIGRATION_VERSION,),
+    ).fetchone()
+    assert v1_ledger["migration_checksum"] == p.MIGRATION_CHECKSUM, (
+        "a rolled-back phase_7b_v2 attempt must never disturb the already-applied phase_7b_v1 "
+        "ledger row"
+    )
+
+    # A subsequent clean call must still succeed.
+    result = p._migrate_v2(c)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v2_rebuild_preserves_real_existing_hold_safety_authorizations_row(tmp_path):
+    """IMPORTANT 3: the hold_safety_authorizations table rebuild (SQLite
+    cannot add a CHECK constraint via ALTER TABLE) must carry a real
+    existing row through byte-for-byte, and the row must be governed by the
+    corrected expired_at storage-class CHECK immediately afterward."""
+    c = open_connection(tmp_path / "v2_preserve.sqlite3")
+    init_schema(c)
+    auth_id, _episode_id = _seed_authorized_safety_row_after_v1(c)
+
+    pre_row = dict(
+        c.execute(
+            "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id=?",
+            (auth_id,),
+        ).fetchone()
+    )
+
+    result = p._migrate_v2(c)
+    assert result == "APPLIED"
+
+    post_row = dict(
+        c.execute(
+            "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id=?",
+            (auth_id,),
+        ).fetchone()
+    )
+    assert post_row == pre_row
+
+    with pytest.raises(sqlite3.IntegrityError):
+        c.execute(
+            "UPDATE hold_safety_authorizations SET state = 'EXPIRED', "
+            "expired_at = '2026-08-02T00:00:00Z', expiration_reason = 'test' "
+            "WHERE safety_authorization_id = ?",
+            (auth_id,),
+        )
+    c.close()
+
+
 def test_foreign_keys_pragma_restored_on_success_path(tmp_path):
     c = open_connection(tmp_path / "fk_restore.sqlite3")
     init_schema(c)
@@ -513,6 +626,31 @@ def test_migration_ledger_row_matches_module_checksum(conn):
         (p.MIGRATION_VERSION,),
     ).fetchone()
     assert row["migration_checksum"] == p.MIGRATION_CHECKSUM
+
+
+def test_migration_checksum_matches_byte_attested_preflight_manifest():
+    """IMPORTANT 3 regression: `phase_7b_v1`'s production DDL constants must
+    be byte-identical to the immutable preflight manifest's own DDL, so
+    their MIGRATION_CHECKSUM values agree exactly -- not merely that both
+    happen to migrate successfully. An earlier pass on this branch mutated
+    production `phase_7b_v1` DDL in place (see module docstring), which
+    would have made this assertion fail."""
+    sys.path.insert(0, str(_PREFLIGHT_PHASE7B_DIR))
+    try:
+        import phase7b_v528_manifest as m
+    finally:
+        sys.path.remove(str(_PREFLIGHT_PHASE7B_DIR))
+    assert p.MIGRATION_VERSION == m.MIGRATION_VERSION
+    assert p.MIGRATION_CHECKSUM == m.MIGRATION_CHECKSUM
+
+
+def test_migration_ledger_v2_row_matches_module_checksum(conn):
+    row = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V2,),
+    ).fetchone()
+    assert row is not None
+    assert row["migration_checksum"] == p.MIGRATION_CHECKSUM_V2
 
 
 def test_owned_schema_fingerprint_is_deterministic_and_stable_across_calls(conn):
@@ -603,6 +741,14 @@ def _seed_authorized_safety_row(conn: sqlite3.Connection) -> tuple[str, str]:
     return auth_id, episode_id
 
 
+def _seed_authorized_safety_row_after_v1(conn: sqlite3.Connection) -> tuple[str, str]:
+    """Applies only phase_7b_v1 (never v2) and seeds one real AUTHORIZED
+    hold_safety_authorizations row against it -- the exact pre-v2 shape a
+    genuine v1-then-v2 upgrade would see."""
+    p._migrate_v1(conn)
+    return _seed_authorized_safety_row(conn)
+
+
 def test_hold_safety_authorizations_expired_at_rejects_text_storage_class(conn):
     auth_id, _episode_id = _seed_authorized_safety_row(conn)
     with pytest.raises(sqlite3.IntegrityError):
@@ -665,6 +811,232 @@ def test_close_reservation_release_converts_released_at_to_hsa_expired_at_epoch_
     assert hsa_row["expired_at_type"] == "integer"
     now_us = now_epoch_us()
     assert abs(hsa_row["expired_at"] - now_us) < 60_000_000
+
+
+# ---------------------------------------------------------------------------
+# IMPORTANT 3 (continued): a genuine phase_7b_v1-only database can already
+# have a real RELEASED/EXPIRED hold_safety_authorizations row whose
+# expired_at is the restored (byte-identical, unchanged) v1 trigger's own
+# TEXT ISO-8601 value -- phase_7b_v2's rebuild must convert it, not merely
+# accept a fresh, empty table.
+# ---------------------------------------------------------------------------
+
+
+def _seed_and_release_linked_safety_row_under_v1_only(db_path) -> dict:
+    """Opens its own connection, applies *only* phase_7b_v1 (never v2),
+    seeds one AUTHORIZED hold_safety_authorizations row and a linked
+    RESERVED close_reservations row, then releases that close_reservations
+    row through the real, restored, byte-identical v1
+    trg_close_reservation_release_expires_linked_authorization trigger --
+    producing the exact legacy TEXT expired_at shape a genuine v1-only
+    database can already have on disk before phase_7b_v2 ever runs."""
+    c = open_connection(db_path)
+    init_schema(c)
+    p._migrate_v1(c)
+    auth_id, episode_id = _seed_authorized_safety_row(c)
+    cr_id = new_id("cr")
+    trigger_key = "trg-hsa-storage-class"
+    c.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "created_at, expires_at, safety_authorization_id) "
+        "VALUES (?, ?, ?, 'protective_stop', 'spy_mean_reversion', 'SPY', 6, 2, "
+        "100000000, 100000000, 100000000, 'RESERVED', ?, ?, ?)",
+        (cr_id, trigger_key, episode_id, iso_now(), iso_now(), auth_id),
+    )
+    c.commit()
+    c.execute(
+        "UPDATE close_reservations SET state = 'RELEASED', released_at = ?, "
+        "release_reason = 'operator_abandonment' WHERE close_reservation_id = ?",
+        (iso_now(), cr_id),
+    )
+    c.commit()
+    pre_v2_row = dict(
+        c.execute(
+            "SELECT *, typeof(expired_at) AS expired_at_storage_class "
+            "FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
+            (auth_id,),
+        ).fetchone()
+    )
+    c.close()
+    return {
+        "db_path": db_path,
+        "safety_authorization_id": auth_id,
+        "close_reservation_id": cr_id,
+        "pre_v2_row": pre_v2_row,
+    }
+
+
+def test_v2_converts_genuine_v1_upgrade_legacy_text_expired_at(tmp_path):
+    """The exact real-upgrade regression: a genuinely already-migrated
+    phase_7b_v1 database's real EXPIRED hold_safety_authorizations row
+    (legacy TEXT expired_at, produced by the actual v1 trigger, not
+    hand-constructed) must survive phase_7b_v2's rebuild converted to the
+    exact epoch-microsecond INTEGER the *new* trigger would have produced
+    for that same instant -- state, links, and reciprocal consumption/
+    release evidence all preserved, and the database left FK-clean."""
+    seeded = _seed_and_release_linked_safety_row_under_v1_only(tmp_path / "v1_upgrade.sqlite3")
+    assert seeded["pre_v2_row"]["expired_at_storage_class"] == "text"
+    assert seeded["pre_v2_row"]["state"] == "EXPIRED"
+    assert seeded["pre_v2_row"]["expiration_reason"] == "linked_reservation_released"
+
+    c = open_connection(seeded["db_path"])
+    result = p._migrate_v2(c)
+    assert result == "APPLIED"
+
+    post_v2_row = dict(
+        c.execute(
+            "SELECT *, typeof(expired_at) AS expired_at_storage_class "
+            "FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
+            (seeded["safety_authorization_id"],),
+        ).fetchone()
+    )
+    assert post_v2_row["expired_at_storage_class"] == "integer"
+    assert post_v2_row["state"] == "EXPIRED"
+    assert post_v2_row["expiration_reason"] == "linked_reservation_released"
+    assert post_v2_row["linked_close_reservation_id"] == seeded["close_reservation_id"]
+
+    # Every non-expired_at column is byte-for-byte unchanged by the rebuild.
+    unchanged_columns = {
+        key: value
+        for key, value in seeded["pre_v2_row"].items()
+        if key not in ("expired_at", "expired_at_storage_class")
+    }
+    for key, value in unchanged_columns.items():
+        assert post_v2_row[key] == value, f"{key} changed across the v2 rebuild"
+
+    # The converted INTEGER is exactly what the *new* release trigger's own
+    # julianday() formula produces for the identical legacy TEXT value --
+    # not an approximation, not a different rounding convention.
+    expected = c.execute(
+        "SELECT CAST(ROUND((julianday(?) - 2440587.5) * 86400000000) AS INTEGER)",
+        (seeded["pre_v2_row"]["expired_at"],),
+    ).fetchone()[0]
+    assert post_v2_row["expired_at"] == expected
+
+    violations = c.execute("PRAGMA foreign_key_check").fetchall()
+    assert not violations
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def _seed_expired_safety_row_with_raw_expired_at_under_v1_only(db_path, raw_expired_at) -> dict:
+    """Seeds one hold_safety_authorizations row and transitions it
+    AUTHORIZED -> EXPIRED in a single UPDATE carrying `raw_expired_at`
+    directly -- a legal one-step trigger transition (unlike mutating an
+    already-terminal row, which trg_safety_authorization_terminal_immutable
+    forbids), simulating a legacy row already sitting on disk in this exact
+    (possibly corrupt) shape before phase_7b_v2 ever runs."""
+    c = open_connection(db_path)
+    init_schema(c)
+    p._migrate_v1(c)
+    auth_id, episode_id = _seed_authorized_safety_row(c)
+    c.execute(
+        "UPDATE hold_safety_authorizations SET state = 'EXPIRED', expired_at = ?, "
+        "expiration_reason = 'legacy-fixture' WHERE safety_authorization_id = ?",
+        (raw_expired_at, auth_id),
+    )
+    c.commit()
+    c.close()
+    return {"db_path": db_path, "safety_authorization_id": auth_id}
+
+
+def test_v2_rejects_malformed_legacy_expired_at_and_rolls_back_completely(tmp_path):
+    """A legacy expired_at value that is not NULL, not a valid in-range
+    INTEGER, and not a canonical timezone-aware ISO-8601 TEXT string must
+    fail the entire phase_7b_v2 migration closed -- never silently dropped,
+    truncated, or guessed at -- with a complete rollback (no v2 ledger row,
+    no leaked rebuild table, the malformed value itself untouched)."""
+    seeded = _seed_expired_safety_row_with_raw_expired_at_under_v1_only(
+        tmp_path / "v1_malformed.sqlite3", "not-a-real-timestamp"
+    )
+    c = open_connection(seeded["db_path"])
+
+    with pytest.raises(p.HoldSafetyAuthorizationExpiredAtMigrationError):
+        p._migrate_v2(c)
+
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    v2_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V2,)
+    ).fetchone()
+    assert v2_ledger is None
+    tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "hold_safety_authorizations_v2next" not in tables
+    row = c.execute(
+        "SELECT expired_at FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
+        (seeded["safety_authorization_id"],),
+    ).fetchone()
+    assert row["expired_at"] == "not-a-real-timestamp"
+    c.close()
+
+
+@pytest.mark.parametrize(
+    "hostile_expired_at",
+    [
+        "2026-08-02T00:00:00",  # timezone-naive -- not canonical
+        "not-a-date-at-all",
+        "",
+    ],
+)
+def test_v2_rejects_various_non_canonical_legacy_expired_at_values(tmp_path, hostile_expired_at):
+    seeded = _seed_expired_safety_row_with_raw_expired_at_under_v1_only(
+        tmp_path / f"v1_hostile_{hash(hostile_expired_at) & 0xFFFF}.sqlite3", hostile_expired_at
+    )
+    c = open_connection(seeded["db_path"])
+    with pytest.raises(p.HoldSafetyAuthorizationExpiredAtMigrationError):
+        p._migrate_v2(c)
+    c.close()
+
+
+def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_path):
+    """A fresh install (init_schema + migrate_phase7b_schema in one call,
+    no legacy rows) and a genuine phase_7b_v1-then-phase_7b_v2 upgrade
+    (real legacy data present, migrated in two separate calls) must produce
+    byte-identical owned schema (tables/indexes/triggers, normalized) and
+    identical migration-ledger checksums for both versions -- the upgrade
+    path is never a structurally different final schema than a fresh
+    install, only a different data history."""
+    fresh_path = tmp_path / "fresh.sqlite3"
+    fc = open_connection(fresh_path)
+    init_schema(fc)
+    assert p.migrate_phase7b_schema(fc) == "APPLIED"
+    fresh_fingerprint = p.compute_owned_schema_fingerprint(fc)
+    fresh_ledger = {
+        row["migration_version"]: row["migration_checksum"]
+        for row in fc.execute("SELECT migration_version, migration_checksum FROM schema_migrations")
+    }
+    fc.close()
+
+    seeded = _seed_and_release_linked_safety_row_under_v1_only(tmp_path / "upgrade.sqlite3")
+    uc = open_connection(seeded["db_path"])
+    assert p._migrate_v2(uc) == "APPLIED"
+    upgrade_fingerprint = p.compute_owned_schema_fingerprint(uc)
+    upgrade_ledger = {
+        row["migration_version"]: row["migration_checksum"]
+        for row in uc.execute("SELECT migration_version, migration_checksum FROM schema_migrations")
+    }
+    uc.close()
+
+    assert fresh_fingerprint == upgrade_fingerprint
+    assert fresh_ledger == upgrade_ledger
+    assert fresh_ledger == {
+        p.MIGRATION_VERSION: p.MIGRATION_CHECKSUM,
+        p.MIGRATION_VERSION_V2: p.MIGRATION_CHECKSUM_V2,
+    }
+
+
+def test_migration_checksum_v2_matches_pinned_value():
+    """Regression pin: `MIGRATION_CHECKSUM_V2` must not silently drift.
+    Recomputing it from this module's own current V2_* DDL/version
+    constants must always match a literal, committed hex value -- any
+    intentional future change to phase_7b_v2's DDL/conversion contract must
+    also deliberately update this literal, not merely happen to still pass
+    the (regenerated) assertion."""
+    assert (
+        p.MIGRATION_CHECKSUM_V2
+        == "5a9524d37a0dbc57612f5328c6588b5409a412226c1c6a2410ecbd1b7f84798c"
+    )
 
 
 # ---------------------------------------------------------------------------

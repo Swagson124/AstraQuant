@@ -167,6 +167,19 @@ class SafetyAuthorizationNotFoundError(Phase7CCloseReservationError):
     safety_authorization_id."""
 
 
+class SafetyAuthorizationExpiredAtEvaluationError(Phase7CCloseReservationError):
+    """Raised when admitting a RESERVED safety-authorized close reservation
+    and the linked hold_safety_authorizations row's own `expires_at`
+    (INTEGER epoch-microseconds) is at or before the caller-supplied
+    canonical `evaluated_at` — never the ambient database `claimed_at`
+    the claim-writing trigger itself uses, which ties expiry enforcement to
+    whenever the write happens to occur rather than the evaluation time a
+    caller actually reasoned about. Evaluated with `>=`, matching every
+    other expiry boundary in this module: an authorization is already
+    expired exactly at its own `expires_at` boundary. No order row is ever
+    created and no CLAIMED replay ever re-runs this check."""
+
+
 class SafetyAuthorizationNotEligibleError(Phase7CCloseReservationError):
     """Raised when the referenced hold_safety_authorizations row exists but
     is not eligible to back a new or claimed protective_stop close
@@ -252,14 +265,13 @@ class InvalidReservationQuantityError(Phase7CCloseReservationError):
     numeric `str`, ...). Always raised before any transaction opens."""
 
 
-class PortfolioSnapshotEvidenceInvalidError(Phase7CCloseReservationError):
-    """Raised when the caller-supplied `portfolio_snapshot` passed to
-    `admit_ordinary_close_reservation` is not an exact, self-verifying
-    `core.portfolio_snapshot.PortfolioSnapshot` instance (e.g. a subclass or
-    a `model_construct`/`model_copy(update=...)` bypass). This module never
-    accepts a raw, untrusted quantity as proof of a safely closable
-    position — it accepts broker-grounded evidence and independently
-    recomputes the closable quantity from it."""
+class CloseReservationJournalReadError(Phase7CCloseReservationError):
+    """Wraps a raw `sqlite3.Error` raised while reading journaled orders
+    (via `execution.journal.list_orders_using_connection`) through the
+    caller-owned connection during ordinary close-reservation admission —
+    this module's only journal-read error-translation responsibility,
+    mirroring `execution.risk_evidence_composer.RiskEvidenceComposer`'s own
+    `RiskEvidenceComposerJournalReadError`."""
 
 
 class CloseReservationExpiredError(Phase7CCloseReservationError):

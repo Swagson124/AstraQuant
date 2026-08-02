@@ -12,24 +12,37 @@ proven architecture rather than a hand-copied approximation of it. This
 module does not import the test manifest at runtime — the preflight
 module remains test-only, per its own docstring.
 
-**One deliberate, documented divergence from the byte-attested preflight
-manifest (Phase 7C remediation, 2026-08-02).** The manifest's
-`trg_close_reservation_release_expires_linked_authorization` trigger (and
-this module's own prior copy of it) wrote
-`close_reservations.released_at` — a TEXT ISO-8601 column — directly into
-`hold_safety_authorizations.expired_at`, an INTEGER epoch-microsecond
-column, with no storage-class CHECK ever catching the mismatch (SQLite's
-dynamic typing silently stores TEXT in an INTEGER-affinity column). The
-production trigger below converts `NEW.released_at` to epoch microseconds
-via `julianday()` arithmetic before the assignment, and the accompanying
-`hold_safety_authorizations` table DDL now CHECKs `expired_at`'s storage
-class and epoch range exactly like `authorized_at`/`expires_at` already
-were. `tests/preflight/phase7b/phase7b_v528_manifest.py` is a hash-attested
-artifact (`tests/test_phase7b_preflight_attestation.py`) and is
-deliberately left unchanged — this module is the sole production authority
-this repository actually runs migrations from (see `MIGRATION_CHECKSUM`
-below, which is derived from this module's own DDL constants, not from the
-manifest), so this fix lives here.
+**Phase 7C remediation, 2026-08-02 (IMPORTANT 3 fix).** An earlier pass on
+this branch mutated the already-applied `phase_7b_v1` migration's DDL in
+place (the `hold_safety_authorizations` table gained a new `expired_at`
+storage-class/range CHECK, and `trg_close_reservation_release_expires_
+linked_authorization` gained a `julianday()`-based conversion instead of
+writing `close_reservations.released_at`'s TEXT ISO-8601 value verbatim
+into `hold_safety_authorizations.expired_at`'s INTEGER-affinity column) —
+changing `MIGRATION_CHECKSUM` for the same `MIGRATION_VERSION`. That is a
+capital-safety defect on its own: any database that had already migrated
+under the true original `phase_7b_v1` checksum would raise
+`MigrationDriftError` on next startup, and the byte-attested preflight
+manifest's own `phase_7b_v1` fixture would no longer match production. This
+module's `phase_7b_v1` DDL constants are restored to their exact original
+bytes (`MIGRATION_CHECKSUM` is once again the value the manifest attests).
+The storage-class/conversion fix now lives in a new, additive
+`phase_7b_v2` migration (`MIGRATION_VERSION_V2`, `MIGRATION_CHECKSUM_V2`,
+`_migrate_v2()`), applied by the same `migrate_phase7b_schema()` entry
+point immediately after `phase_7b_v1`: it drops and recreates
+`trg_close_reservation_release_expires_linked_authorization` with the
+corrected `julianday()` conversion, and rebuilds `hold_safety_
+authorizations` (SQLite cannot add a CHECK constraint to an existing table)
+via the standard create-copy-drop-rename procedure — copying every real
+existing row, then recreating its own unique partial index and the eight
+triggers created `ON hold_safety_authorizations` that a `DROP TABLE`
+necessarily also drops. A fresh install and a `phase_7b_v1`-then-`phase_7b_
+v2` upgrade converge on byte-identical final schema and preserve real
+existing data either way. This is still a deliberate, documented divergence
+from the byte-attested preflight manifest, which remains unchanged and
+covers only `phase_7b_v1` — see `tests/preflight/phase7b/phase7b_v528_
+manifest.py`'s own docstring and `docs/architecture/phase7b/
+PHASE_7B_ARCHITECTURE.md`'s "Phase 7C `phase_7b_v2` migration" note.
 
 This slice implements schema + migration only. It does not implement
 `RiskContextService`, broker retrieval, order dispatch, or the broader
@@ -101,15 +114,34 @@ def iso_now() -> str:
 class InjectedMigrationFailure(Exception):
     """Raised only when `migrate_phase7b_schema(..., fail_at=...)` is
     given a non-None `fail_at` — a test-only instrumentation seam proving
-    atomic rollback at each of the nine migration phases. `fail_at` is
+    atomic rollback at each of `_migrate_v1`'s nine phases or `_migrate_v2`'s
+    six phases (disjoint phase names; a `phase_7b_v2` phase name is only
+    ever reached if `phase_7b_v1` completed without raising). `fail_at` is
     never set by any production caller."""
 
 
 class MigrationDriftError(Exception):
-    """Raised when `schema_migrations` already has a row for
-    `MIGRATION_VERSION` whose checksum does not match this module's
-    current `MIGRATION_CHECKSUM` — fails closed rather than silently
-    re-applying a changed migration over already-migrated data."""
+    """Raised when `schema_migrations` already has a row for either
+    `MIGRATION_VERSION` (checked against `MIGRATION_CHECKSUM`) or
+    `MIGRATION_VERSION_V2` (checked against `MIGRATION_CHECKSUM_V2`) whose
+    checksum does not match this module's current source — fails closed
+    rather than silently re-applying a changed migration over
+    already-migrated data."""
+
+
+class HoldSafetyAuthorizationExpiredAtMigrationError(Exception):
+    """Raised when `_migrate_v2`'s `hold_safety_authorizations` rebuild
+    encounters an `expired_at` value that is neither NULL, an already-valid
+    epoch-microsecond INTEGER within range, nor a canonical, parseable,
+    timezone-aware ISO-8601 TEXT timestamp that converts (via the exact
+    `julianday()` formula `trg_close_reservation_release_expires_linked_
+    authorization` itself uses) to a value within the valid epoch range --
+    the exact legacy TEXT domain the restored, byte-identical `phase_7b_v1`
+    release trigger writes for a genuinely already-released safety
+    reservation. Fails the entire `phase_7b_v2` migration closed (full
+    rollback, no partial application, no quarantine-and-continue) rather
+    than silently dropping, guessing at, or truncating a malformed legacy
+    value."""
 
 
 class Phase7BSchemaVerificationError(RuntimeError):
@@ -124,7 +156,7 @@ NEW_TABLE_DDL: list[str] = [
     "\n    CREATE TABLE IF NOT EXISTS risk_evaluation_evidence (\n        attempt_id TEXT PRIMARY KEY REFERENCES risk_evaluation_attempts(attempt_id),\n        evidence_schema_version INTEGER NOT NULL,\n        acquisition_result TEXT NOT NULL CHECK (acquisition_result IN (\n            'SUCCESS','BROKER_TIMEOUT','BROKER_ERROR','MARKET_DATA_TIMEOUT','MARKET_DATA_ERROR',\n            'MARKET_CONTEXT_UNAVAILABLE','INCOHERENT_BROKER_EVIDENCE','STALE_EVIDENCE',\n            'POLICY_FEATURE_INCOMPATIBLE','MARKET_DATA_INVALID','MARKET_CONTEXT_INTEGRITY_ERROR')),\n        broker_evidence_json TEXT CHECK (broker_evidence_json IS NULL OR json_valid(broker_evidence_json)),\n        market_context_json TEXT CHECK (market_context_json IS NULL OR json_valid(market_context_json)),\n        nested_order_evidence_json TEXT CHECK (nested_order_evidence_json IS NULL OR json_valid(nested_order_evidence_json)),\n        protection_request_plan_json TEXT CHECK (protection_request_plan_json IS NULL OR json_valid(protection_request_plan_json)),\n        protection_request_plan_hash TEXT,\n        error_detail_json TEXT CHECK (error_detail_json IS NULL OR json_valid(error_detail_json)),\n        retrieval_started_at INTEGER NOT NULL CHECK (typeof(retrieval_started_at) = 'integer' AND retrieval_started_at BETWEEN 1577836800000000 AND 4102444800000000),\n        retrieval_completed_at INTEGER NOT NULL CHECK (typeof(retrieval_completed_at) = 'integer' AND retrieval_completed_at BETWEEN 1577836800000000 AND 4102444800000000),\n        external_evidence_hash TEXT NOT NULL,\n        policy_hash TEXT NOT NULL REFERENCES risk_policy_snapshots(policy_hash),\n        evidence_completed_at INTEGER NOT NULL CHECK (typeof(evidence_completed_at) = 'integer' AND evidence_completed_at BETWEEN 1577836800000000 AND 4102444800000000),\n        FOREIGN KEY (attempt_id, acquisition_result) REFERENCES risk_evaluation_attempts (attempt_id, acquisition_result) DEFERRABLE INITIALLY DEFERRED,\n        CHECK (retrieval_started_at <= retrieval_completed_at AND retrieval_completed_at <= evidence_completed_at),\n        CHECK ((protection_request_plan_json IS NULL) = (protection_request_plan_hash IS NULL))\n    )\n    ",  # noqa: E501
     "\n    CREATE TABLE IF NOT EXISTS trigger_integrity_holds (\n        hold_id TEXT PRIMARY KEY,\n        hold_type TEXT NOT NULL CHECK (hold_type IN ('PROVENANCE_CONFLICT','MIGRATION_ANOMALY')),\n        trigger_key TEXT REFERENCES triggers(trigger_key),\n        observing_attempt_id TEXT REFERENCES risk_evaluation_attempts(attempt_id),\n        observed_terminal_evaluation_id TEXT REFERENCES risk_decision_evaluation_log(evaluation_id),\n        reason TEXT NOT NULL CHECK (reason IN (\n            'terminal_decision_provenance_conflict','legacy_claim_timestamp_unresolvable',\n            'trigger_relationship_unresolvable','episode_relationship_mismatch')),\n        detail_json TEXT NOT NULL CHECK (json_valid(detail_json)),\n        created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 1577836800000000 AND 4102444800000000),\n        state TEXT NOT NULL CHECK (state IN ('ACTIVE','RESOLVED')),\n        resolved_at INTEGER CHECK (resolved_at IS NULL OR (typeof(resolved_at) = 'integer' AND resolved_at BETWEEN 1577836800000000 AND 4102444800000000)),\n        resolved_by TEXT, resolution_detail_json TEXT CHECK (resolution_detail_json IS NULL OR json_valid(resolution_detail_json)),\n        CHECK (\n            (hold_type = 'PROVENANCE_CONFLICT' AND trigger_key IS NOT NULL AND reason = 'terminal_decision_provenance_conflict'\n             AND observing_attempt_id IS NOT NULL AND observed_terminal_evaluation_id IS NOT NULL)\n            OR (hold_type = 'MIGRATION_ANOMALY' AND observing_attempt_id IS NULL AND observed_terminal_evaluation_id IS NULL\n                AND reason IN ('legacy_claim_timestamp_unresolvable','trigger_relationship_unresolvable','episode_relationship_mismatch'))\n        ),\n        CHECK ((state = 'ACTIVE' AND resolved_at IS NULL AND resolved_by IS NULL AND resolution_detail_json IS NULL)\n               OR (state = 'RESOLVED' AND resolved_at IS NOT NULL AND resolved_by IS NOT NULL AND resolution_detail_json IS NOT NULL))\n    )\n    ",  # noqa: E501
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_hold_per_trigger ON trigger_integrity_holds(trigger_key) WHERE state = 'ACTIVE' AND trigger_key IS NOT NULL",  # noqa: E501
-    "\n    CREATE TABLE IF NOT EXISTS hold_safety_authorizations (\n        safety_authorization_id TEXT PRIMARY KEY, hold_id TEXT NOT NULL REFERENCES trigger_integrity_holds(hold_id),\n        trigger_key TEXT NOT NULL REFERENCES triggers(trigger_key), position_episode_id TEXT NOT NULL REFERENCES position_episodes(position_episode_id),\n        strategy_id TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL CHECK (side = 'sell'),\n        order_type TEXT NOT NULL CHECK (order_type IN ('stop','stop_limit')),\n        purpose TEXT NOT NULL CHECK (purpose IN ('protective_stop_restoration','emergency_exit')),\n        quantity_scale INTEGER NOT NULL, quantity_increment_scaled INTEGER NOT NULL CHECK (quantity_increment_scaled > 0),\n        instrument_policy_hash TEXT NOT NULL,\n        initial_unprotected_quantity INTEGER NOT NULL CHECK (initial_unprotected_quantity > 0),\n        max_authorized_quantity INTEGER NOT NULL CHECK (max_authorized_quantity > 0),\n        creation_evidence_json TEXT NOT NULL CHECK (json_valid(creation_evidence_json)), creation_evidence_hash TEXT NOT NULL,\n        expected_client_order_id TEXT NOT NULL CHECK (length(expected_client_order_id) > 0),\n        client_order_id_scheme TEXT NOT NULL CHECK (client_order_id_scheme = 'safety_authorization_v1'),\n        client_order_id_scheme_version INTEGER NOT NULL CHECK (client_order_id_scheme_version = 1),\n        authorized_at INTEGER NOT NULL, expires_at INTEGER,\n        linked_close_reservation_id TEXT UNIQUE REFERENCES close_reservations(close_reservation_id),\n        consumed_close_reservation_id TEXT UNIQUE REFERENCES close_reservations(close_reservation_id),\n        consumed_client_order_id TEXT UNIQUE REFERENCES orders(client_order_id), consumed_at INTEGER,\n        expired_at INTEGER, expiration_reason TEXT,\n        state TEXT NOT NULL CHECK (state IN ('AUTHORIZED','CONSUMED','EXPIRED')),\n        CHECK (max_authorized_quantity <= initial_unprotected_quantity), CHECK (expires_at IS NULL OR expires_at > authorized_at),\n        CHECK (max_authorized_quantity % quantity_increment_scaled = 0),\n        CHECK (typeof(authorized_at) = 'integer' AND authorized_at BETWEEN 1577836800000000 AND 4102444800000000),\n        CHECK (expires_at IS NULL OR (typeof(expires_at) = 'integer' AND expires_at BETWEEN 1577836800000000 AND 4102444800000000)),\n        CHECK (expired_at IS NULL OR (typeof(expired_at) = 'integer' AND expired_at BETWEEN 1577836800000000 AND 4102444800000000)),\n        CHECK (\n            (state = 'AUTHORIZED' AND consumed_close_reservation_id IS NULL AND consumed_client_order_id IS NULL AND consumed_at IS NULL AND expired_at IS NULL AND expiration_reason IS NULL)\n            OR (state = 'CONSUMED' AND consumed_close_reservation_id IS NOT NULL AND consumed_client_order_id IS NOT NULL AND consumed_at IS NOT NULL AND linked_close_reservation_id = consumed_close_reservation_id AND expired_at IS NULL AND expiration_reason IS NULL)\n            OR (state = 'EXPIRED' AND consumed_close_reservation_id IS NULL AND consumed_client_order_id IS NULL AND consumed_at IS NULL AND expired_at IS NOT NULL AND expiration_reason IS NOT NULL)\n        )\n    )\n    ",  # noqa: E501
+    "\n    CREATE TABLE IF NOT EXISTS hold_safety_authorizations (\n        safety_authorization_id TEXT PRIMARY KEY, hold_id TEXT NOT NULL REFERENCES trigger_integrity_holds(hold_id),\n        trigger_key TEXT NOT NULL REFERENCES triggers(trigger_key), position_episode_id TEXT NOT NULL REFERENCES position_episodes(position_episode_id),\n        strategy_id TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL CHECK (side = 'sell'),\n        order_type TEXT NOT NULL CHECK (order_type IN ('stop','stop_limit')),\n        purpose TEXT NOT NULL CHECK (purpose IN ('protective_stop_restoration','emergency_exit')),\n        quantity_scale INTEGER NOT NULL, quantity_increment_scaled INTEGER NOT NULL CHECK (quantity_increment_scaled > 0),\n        instrument_policy_hash TEXT NOT NULL,\n        initial_unprotected_quantity INTEGER NOT NULL CHECK (initial_unprotected_quantity > 0),\n        max_authorized_quantity INTEGER NOT NULL CHECK (max_authorized_quantity > 0),\n        creation_evidence_json TEXT NOT NULL CHECK (json_valid(creation_evidence_json)), creation_evidence_hash TEXT NOT NULL,\n        expected_client_order_id TEXT NOT NULL CHECK (length(expected_client_order_id) > 0),\n        client_order_id_scheme TEXT NOT NULL CHECK (client_order_id_scheme = 'safety_authorization_v1'),\n        client_order_id_scheme_version INTEGER NOT NULL CHECK (client_order_id_scheme_version = 1),\n        authorized_at INTEGER NOT NULL, expires_at INTEGER,\n        linked_close_reservation_id TEXT UNIQUE REFERENCES close_reservations(close_reservation_id),\n        consumed_close_reservation_id TEXT UNIQUE REFERENCES close_reservations(close_reservation_id),\n        consumed_client_order_id TEXT UNIQUE REFERENCES orders(client_order_id), consumed_at INTEGER,\n        expired_at INTEGER, expiration_reason TEXT,\n        state TEXT NOT NULL CHECK (state IN ('AUTHORIZED','CONSUMED','EXPIRED')),\n        CHECK (max_authorized_quantity <= initial_unprotected_quantity), CHECK (expires_at IS NULL OR expires_at > authorized_at),\n        CHECK (max_authorized_quantity % quantity_increment_scaled = 0),\n        CHECK (typeof(authorized_at) = 'integer' AND authorized_at BETWEEN 1577836800000000 AND 4102444800000000),\n        CHECK (expires_at IS NULL OR (typeof(expires_at) = 'integer' AND expires_at BETWEEN 1577836800000000 AND 4102444800000000)),\n        CHECK (\n            (state = 'AUTHORIZED' AND consumed_close_reservation_id IS NULL AND consumed_client_order_id IS NULL AND consumed_at IS NULL AND expired_at IS NULL AND expiration_reason IS NULL)\n            OR (state = 'CONSUMED' AND consumed_close_reservation_id IS NOT NULL AND consumed_client_order_id IS NOT NULL AND consumed_at IS NOT NULL AND linked_close_reservation_id = consumed_close_reservation_id AND expired_at IS NULL AND expiration_reason IS NULL)\n            OR (state = 'EXPIRED' AND consumed_close_reservation_id IS NULL AND consumed_client_order_id IS NULL AND consumed_at IS NULL AND expired_at IS NOT NULL AND expiration_reason IS NOT NULL)\n        )\n    )\n    ",  # noqa: E501
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_authorized_safety_per_episode ON hold_safety_authorizations(position_episode_id) WHERE state = 'AUTHORIZED'",  # noqa: E501
     "\n    CREATE TABLE IF NOT EXISTS safety_consumption_evidence (\n        consumption_evidence_id TEXT PRIMARY KEY, safety_authorization_id TEXT NOT NULL REFERENCES hold_safety_authorizations(safety_authorization_id),\n        linked_close_reservation_id TEXT NOT NULL REFERENCES close_reservations(close_reservation_id), attempt_number INTEGER NOT NULL,\n        account_snapshot_identity TEXT NOT NULL, exposure_ledger_snapshot_identity TEXT NOT NULL, current_open_long_quantity INTEGER NOT NULL,\n        competing_obligations_json TEXT NOT NULL CHECK (json_valid(competing_obligations_json)),\n        protective_coverage_json TEXT NOT NULL CHECK (json_valid(protective_coverage_json)),\n        cancellation_ambiguity_json TEXT NOT NULL CHECK (json_valid(cancellation_ambiguity_json)),\n        instrument_policy_hash TEXT NOT NULL, authorization_maximum INTEGER NOT NULL, computed_safely_closable_quantity INTEGER NOT NULL,\n        final_quantized_quantity INTEGER CHECK (final_quantized_quantity IS NULL OR final_quantized_quantity > 0),\n        quantity_scale INTEGER NOT NULL, quantity_increment_scaled INTEGER NOT NULL CHECK (quantity_increment_scaled > 0),\n        computed_at INTEGER NOT NULL CHECK (typeof(computed_at) = 'integer' AND computed_at BETWEEN 1577836800000000 AND 4102444800000000),\n        valid_until_at INTEGER NOT NULL CHECK (typeof(valid_until_at) = 'integer' AND valid_until_at BETWEEN 1577836800000000 AND 4102444800000000),\n        canonical_evidence_json TEXT NOT NULL CHECK (json_valid(canonical_evidence_json)), canonical_evidence_hash TEXT NOT NULL,\n        verifier_version TEXT NOT NULL, verifier_status TEXT NOT NULL CHECK (verifier_status IN ('VERIFIED','STALE','REJECTED')),\n        consumed_by_close_reservation_id TEXT REFERENCES close_reservations(close_reservation_id), consumed_at INTEGER,\n        UNIQUE (safety_authorization_id, attempt_number), CHECK (valid_until_at > computed_at),\n        CHECK ((verifier_status = 'VERIFIED' AND final_quantized_quantity IS NOT NULL) OR (verifier_status IN ('STALE','REJECTED') AND final_quantized_quantity IS NULL)),\n        CHECK (final_quantized_quantity IS NULL OR final_quantized_quantity <= authorization_maximum),\n        CHECK (final_quantized_quantity IS NULL OR final_quantized_quantity <= computed_safely_closable_quantity),\n        CHECK (final_quantized_quantity IS NULL OR final_quantized_quantity % quantity_increment_scaled = 0),\n        CHECK ((consumed_by_close_reservation_id IS NULL AND consumed_at IS NULL) OR (consumed_by_close_reservation_id IS NOT NULL AND consumed_at IS NOT NULL))\n    )\n    ",  # noqa: E501
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_evidence_consumption ON safety_consumption_evidence(consumed_by_close_reservation_id) WHERE consumed_by_close_reservation_id IS NOT NULL",  # noqa: E501
@@ -198,7 +230,7 @@ TRIGGER_DDL: list[str] = [
     "\n    CREATE TRIGGER trg_safety_authorization_linkage_transition\n    BEFORE UPDATE OF linked_close_reservation_id ON hold_safety_authorizations\n    WHEN NOT (\n        NEW.linked_close_reservation_id IS OLD.linked_close_reservation_id\n        OR (OLD.linked_close_reservation_id IS NULL AND OLD.state = 'AUTHORIZED' AND OLD.consumed_close_reservation_id IS NULL AND OLD.expired_at IS NULL\n            AND NEW.linked_close_reservation_id IS NOT NULL\n            AND EXISTS (SELECT 1 FROM close_reservations cr WHERE cr.close_reservation_id = NEW.linked_close_reservation_id\n                        AND cr.safety_authorization_id = NEW.safety_authorization_id AND cr.state = 'RESERVED'\n                        AND cr.claimed_client_order_id IS NULL AND cr.claimed_at IS NULL\n                        AND cr.trigger_key = NEW.trigger_key AND cr.position_episode_id = NEW.position_episode_id\n                        AND cr.strategy_id = NEW.strategy_id AND cr.symbol = NEW.symbol)\n            AND NOT EXISTS (SELECT 1 FROM close_reservations cr2 WHERE cr2.safety_authorization_id = NEW.safety_authorization_id AND cr2.close_reservation_id != NEW.linked_close_reservation_id))\n    )\n    BEGIN SELECT RAISE(ABORT, 'illegal safety authorization linkage transition'); END\n    ",  # noqa: E501
     "\n    CREATE TRIGGER trg_safety_authorization_consumption_requires_matching_claim\n    BEFORE UPDATE OF state ON hold_safety_authorizations\n    WHEN NEW.state = 'CONSUMED' AND OLD.state = 'AUTHORIZED'\n      AND NOT EXISTS (SELECT 1 FROM close_reservations cr WHERE cr.close_reservation_id = NEW.consumed_close_reservation_id\n                      AND cr.state = 'CLAIMED' AND cr.claimed_client_order_id = NEW.consumed_client_order_id\n                      AND cr.claimed_at = NEW.consumed_at AND cr.safety_authorization_id = NEW.safety_authorization_id)\n    BEGIN SELECT RAISE(ABORT, 'authorization cannot be consumed without a matching CLAIMED reservation'); END\n    ",  # noqa: E501
     "\n    CREATE TRIGGER trg_safety_authorization_expiration_releases_reservation\n    AFTER UPDATE OF state ON hold_safety_authorizations\n    WHEN NEW.state = 'EXPIRED' AND OLD.state = 'AUTHORIZED' AND NEW.linked_close_reservation_id IS NOT NULL\n      AND EXISTS (SELECT 1 FROM close_reservations WHERE close_reservation_id = NEW.linked_close_reservation_id AND state = 'RESERVED')\n    BEGIN\n        UPDATE close_reservations SET state = 'RELEASED', released_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),\n            release_reason = CASE NEW.expiration_reason\n                WHEN 'parent_hold_resolved' THEN 'parent_hold_resolved_authorization_expired'\n                ELSE 'authorization_expired_before_dispatch' END\n        WHERE close_reservation_id = NEW.linked_close_reservation_id AND state = 'RESERVED';\n        SELECT RAISE(ABORT, 'authorization expired but linked reservation could not be released to match') WHERE (SELECT changes()) = 0;\n    END\n    ",  # noqa: E501
-    "\n    CREATE TRIGGER trg_close_reservation_release_expires_linked_authorization\n    AFTER UPDATE OF state ON close_reservations\n    WHEN NEW.state = 'RELEASED' AND OLD.state = 'RESERVED' AND NEW.safety_authorization_id IS NOT NULL\n      AND EXISTS (SELECT 1 FROM hold_safety_authorizations WHERE safety_authorization_id = NEW.safety_authorization_id AND state = 'AUTHORIZED')\n    BEGIN\n        UPDATE hold_safety_authorizations SET state = 'EXPIRED',\n            expired_at = CAST(ROUND((julianday(NEW.released_at) - 2440587.5) * 86400000000) AS INTEGER),\n            expiration_reason = 'linked_reservation_released'\n        WHERE safety_authorization_id = NEW.safety_authorization_id AND state = 'AUTHORIZED' AND linked_close_reservation_id = NEW.close_reservation_id;\n        SELECT RAISE(ABORT, 'reservation released but linked authorization could not be expired to match') WHERE (SELECT changes()) = 0;\n    END\n    ",  # noqa: E501
+    "\n    CREATE TRIGGER trg_close_reservation_release_expires_linked_authorization\n    AFTER UPDATE OF state ON close_reservations\n    WHEN NEW.state = 'RELEASED' AND OLD.state = 'RESERVED' AND NEW.safety_authorization_id IS NOT NULL\n      AND EXISTS (SELECT 1 FROM hold_safety_authorizations WHERE safety_authorization_id = NEW.safety_authorization_id AND state = 'AUTHORIZED')\n    BEGIN\n        UPDATE hold_safety_authorizations SET state = 'EXPIRED', expired_at = NEW.released_at, expiration_reason = 'linked_reservation_released'\n        WHERE safety_authorization_id = NEW.safety_authorization_id AND state = 'AUTHORIZED' AND linked_close_reservation_id = NEW.close_reservation_id;\n        SELECT RAISE(ABORT, 'reservation released but linked authorization could not be expired to match') WHERE (SELECT changes()) = 0;\n    END\n    ",  # noqa: E501
     "\n    CREATE TRIGGER trg_safety_consumption_evidence_insert_shape\n    BEFORE INSERT ON safety_consumption_evidence\n    WHEN NEW.consumed_by_close_reservation_id IS NOT NULL OR NEW.consumed_at IS NOT NULL\n    BEGIN SELECT RAISE(ABORT, 'consumption evidence must be inserted unconsumed'); END\n    ",  # noqa: E501
     "\n    CREATE TRIGGER trg_safety_consumption_evidence_relational_compatibility\n    BEFORE INSERT ON safety_consumption_evidence\n    WHEN NOT EXISTS (SELECT 1 FROM hold_safety_authorizations hsa WHERE hsa.safety_authorization_id = NEW.safety_authorization_id\n        AND hsa.linked_close_reservation_id = NEW.linked_close_reservation_id AND hsa.instrument_policy_hash = NEW.instrument_policy_hash\n        AND hsa.quantity_scale = NEW.quantity_scale AND hsa.quantity_increment_scaled = NEW.quantity_increment_scaled AND hsa.max_authorized_quantity = NEW.authorization_maximum)\n    BEGIN SELECT RAISE(ABORT, 'consumption evidence does not match its authorization bound values'); END\n    ",  # noqa: E501
     "\n    CREATE TRIGGER trg_safety_consumption_evidence_reciprocal_consumption\n    BEFORE UPDATE OF consumed_by_close_reservation_id, consumed_at ON safety_consumption_evidence\n    WHEN NOT (\n        (NEW.consumed_by_close_reservation_id IS OLD.consumed_by_close_reservation_id AND NEW.consumed_at IS OLD.consumed_at)\n        OR (OLD.consumed_by_close_reservation_id IS NULL AND OLD.consumed_at IS NULL AND NEW.consumed_by_close_reservation_id IS NOT NULL AND NEW.consumed_at IS NOT NULL\n            AND EXISTS (SELECT 1 FROM close_reservations cr WHERE cr.close_reservation_id = NEW.consumed_by_close_reservation_id AND cr.state = 'CLAIMED'\n                        AND cr.consumption_evidence_id = NEW.consumption_evidence_id AND cr.safety_authorization_id = NEW.safety_authorization_id\n                        AND cr.close_reservation_id = NEW.linked_close_reservation_id AND cr.claimed_at = NEW.consumed_at)\n            AND NEW.final_quantized_quantity = (SELECT granted_quantity FROM close_reservations WHERE close_reservation_id = NEW.consumed_by_close_reservation_id))\n    )\n    BEGIN SELECT RAISE(ABORT, 'illegal safety consumption evidence consumption transition'); END\n    ",  # noqa: E501
@@ -385,6 +417,157 @@ MIGRATION_CHECKSUM: str = hashlib.sha256(
 ).hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# phase_7b_v2 (Phase 7C remediation, additive) — module docstring's
+# "Phase 7C remediation, 2026-08-02 (IMPORTANT 3 fix)" paragraph.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V2 = "phase_7b_v2"
+
+# hold_safety_authorizations cannot gain a new CHECK constraint via ALTER
+# TABLE — SQLite has no such statement — so it is rebuilt: a new table with
+# the corrected DDL, every real existing row copied in, the old table
+# dropped (which also drops its own unique partial index and every trigger
+# created directly ON it), then the new table renamed into place and both
+# recreated. Reusing the exact statement text already in NEW_TABLE_DDL/
+# TRIGGER_DDL (never hand-copied) is what makes this rebuild — and
+# MIGRATION_CHECKSUM_V2 below — drift-detectable against any future edit to
+# those triggers' or that index's own source of truth.
+_V2_REBUILD_TABLE_NAME = "hold_safety_authorizations_v2next"
+
+V2_HOLD_SAFETY_AUTHORIZATIONS_REBUILD_TABLE_DDL: str = (
+    "\n    CREATE TABLE "
+    + _V2_REBUILD_TABLE_NAME
+    + " (\n        safety_authorization_id TEXT PRIMARY KEY, hold_id TEXT NOT NULL REFERENCES trigger_integrity_holds(hold_id),\n        trigger_key TEXT NOT NULL REFERENCES triggers(trigger_key), position_episode_id TEXT NOT NULL REFERENCES position_episodes(position_episode_id),\n        strategy_id TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL CHECK (side = 'sell'),\n        order_type TEXT NOT NULL CHECK (order_type IN ('stop','stop_limit')),\n        purpose TEXT NOT NULL CHECK (purpose IN ('protective_stop_restoration','emergency_exit')),\n        quantity_scale INTEGER NOT NULL, quantity_increment_scaled INTEGER NOT NULL CHECK (quantity_increment_scaled > 0),\n        instrument_policy_hash TEXT NOT NULL,\n        initial_unprotected_quantity INTEGER NOT NULL CHECK (initial_unprotected_quantity > 0),\n        max_authorized_quantity INTEGER NOT NULL CHECK (max_authorized_quantity > 0),\n        creation_evidence_json TEXT NOT NULL CHECK (json_valid(creation_evidence_json)), creation_evidence_hash TEXT NOT NULL,\n        expected_client_order_id TEXT NOT NULL CHECK (length(expected_client_order_id) > 0),\n        client_order_id_scheme TEXT NOT NULL CHECK (client_order_id_scheme = 'safety_authorization_v1'),\n        client_order_id_scheme_version INTEGER NOT NULL CHECK (client_order_id_scheme_version = 1),\n        authorized_at INTEGER NOT NULL, expires_at INTEGER,\n        linked_close_reservation_id TEXT UNIQUE REFERENCES close_reservations(close_reservation_id),\n        consumed_close_reservation_id TEXT UNIQUE REFERENCES close_reservations(close_reservation_id),\n        consumed_client_order_id TEXT UNIQUE REFERENCES orders(client_order_id), consumed_at INTEGER,\n        expired_at INTEGER, expiration_reason TEXT,\n        state TEXT NOT NULL CHECK (state IN ('AUTHORIZED','CONSUMED','EXPIRED')),\n        CHECK (max_authorized_quantity <= initial_unprotected_quantity), CHECK (expires_at IS NULL OR expires_at > authorized_at),\n        CHECK (max_authorized_quantity % quantity_increment_scaled = 0),\n        CHECK (typeof(authorized_at) = 'integer' AND authorized_at BETWEEN 1577836800000000 AND 4102444800000000),\n        CHECK (expires_at IS NULL OR (typeof(expires_at) = 'integer' AND expires_at BETWEEN 1577836800000000 AND 4102444800000000)),\n        CHECK (expired_at IS NULL OR (typeof(expired_at) = 'integer' AND expired_at BETWEEN 1577836800000000 AND 4102444800000000)),\n        CHECK (\n            (state = 'AUTHORIZED' AND consumed_close_reservation_id IS NULL AND consumed_client_order_id IS NULL AND consumed_at IS NULL AND expired_at IS NULL AND expiration_reason IS NULL)\n            OR (state = 'CONSUMED' AND consumed_close_reservation_id IS NOT NULL AND consumed_client_order_id IS NOT NULL AND consumed_at IS NOT NULL AND linked_close_reservation_id = consumed_close_reservation_id AND expired_at IS NULL AND expiration_reason IS NULL)\n            OR (state = 'EXPIRED' AND consumed_close_reservation_id IS NULL AND consumed_client_order_id IS NULL AND consumed_at IS NULL AND expired_at IS NOT NULL AND expiration_reason IS NOT NULL)\n        )\n    )\n    "  # noqa: E501
+)
+
+V2_HOLD_SAFETY_AUTHORIZATIONS_DATA_COPY_VERSION = (
+    "hold_safety_authorizations row-by-row expired_at-converting copy, v1: "
+    "NULL stays NULL; an already-in-range INTEGER is kept as-is; a "
+    "timezone-aware, parseable ISO-8601 TEXT value is converted via "
+    "CAST(ROUND((julianday(value) - 2440587.5) * 86400000000) AS INTEGER) "
+    "-- the exact formula trg_close_reservation_release_expires_linked_"
+    "authorization itself uses; anything else raises "
+    "HoldSafetyAuthorizationExpiredAtMigrationError and rolls back the "
+    "entire phase_7b_v2 migration. Not a literal SQL statement (unlike this "
+    "module's other V2_* constants) -- included here only so a future "
+    "change to this conversion's own semantics is still checksum-relevant,"
+    " exactly like every other V2_* ingredient of MIGRATION_CHECKSUM_V2."
+)
+V2_HOLD_SAFETY_AUTHORIZATIONS_DROP_OLD_DDL = "DROP TABLE hold_safety_authorizations"
+V2_HOLD_SAFETY_AUTHORIZATIONS_RENAME_DDL = (
+    f"ALTER TABLE {_V2_REBUILD_TABLE_NAME} RENAME TO hold_safety_authorizations"
+)
+
+V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DROP_DDL = (
+    "DROP TRIGGER trg_close_reservation_release_expires_linked_authorization"
+)
+V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DDL: str = (
+    "\n    CREATE TRIGGER trg_close_reservation_release_expires_linked_authorization\n    AFTER UPDATE OF state ON close_reservations\n    WHEN NEW.state = 'RELEASED' AND OLD.state = 'RESERVED' AND NEW.safety_authorization_id IS NOT NULL\n      AND EXISTS (SELECT 1 FROM hold_safety_authorizations WHERE safety_authorization_id = NEW.safety_authorization_id AND state = 'AUTHORIZED')\n    BEGIN\n        UPDATE hold_safety_authorizations SET state = 'EXPIRED',\n            expired_at = CAST(ROUND((julianday(NEW.released_at) - 2440587.5) * 86400000000) AS INTEGER),\n            expiration_reason = 'linked_reservation_released'\n        WHERE safety_authorization_id = NEW.safety_authorization_id AND state = 'AUTHORIZED' AND linked_close_reservation_id = NEW.close_reservation_id;\n        SELECT RAISE(ABORT, 'reservation released but linked authorization could not be expired to match') WHERE (SELECT changes()) = 0;\n    END\n    "  # noqa: E501
+)
+
+# The eight triggers created directly ON hold_safety_authorizations — every
+# one of them is dropped along with the table by V2_HOLD_SAFETY_
+# AUTHORIZATIONS_DROP_OLD_DDL and must be recreated after the rename.
+_HOLD_SAFETY_AUTHORIZATIONS_OWN_TRIGGER_NAMES: frozenset[str] = frozenset(
+    {
+        "trg_safety_authorization_insert_shape",
+        "trg_safety_authorization_creation_relationships",
+        "trg_safety_authorization_state_transition",
+        "trg_safety_authorization_identity_immutable",
+        "trg_safety_authorization_terminal_immutable",
+        "trg_safety_authorization_linkage_transition",
+        "trg_safety_authorization_consumption_requires_matching_claim",
+        "trg_safety_authorization_expiration_releases_reservation",
+    }
+)
+
+
+def _statement_containing(statements: list[str], marker: str) -> str:
+    matches = [s for s in statements if marker in s]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected exactly one DDL statement containing {marker!r}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def _trigger_ddl_by_name(name: str) -> str:
+    return _statement_containing(TRIGGER_DDL, f"CREATE TRIGGER {name}\n")
+
+
+V2_HOLD_SAFETY_AUTHORIZATIONS_INDEX_DDL: str = _statement_containing(
+    NEW_TABLE_DDL, "idx_one_authorized_safety_per_episode"
+)
+V2_HOLD_SAFETY_AUTHORIZATIONS_TRIGGER_RECREATE_DDL: list[str] = [
+    _trigger_ddl_by_name(name) for name in sorted(_HOLD_SAFETY_AUTHORIZATIONS_OWN_TRIGGER_NAMES)
+]
+
+MIGRATION_CHECKSUM_V2: str = hashlib.sha256(
+    "\n".join(
+        [
+            V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DROP_DDL,
+            V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DDL,
+            V2_HOLD_SAFETY_AUTHORIZATIONS_REBUILD_TABLE_DDL,
+            V2_HOLD_SAFETY_AUTHORIZATIONS_DATA_COPY_VERSION,
+            V2_HOLD_SAFETY_AUTHORIZATIONS_DROP_OLD_DDL,
+            V2_HOLD_SAFETY_AUTHORIZATIONS_RENAME_DDL,
+            V2_HOLD_SAFETY_AUTHORIZATIONS_INDEX_DDL,
+        ]
+        + V2_HOLD_SAFETY_AUTHORIZATIONS_TRIGGER_RECREATE_DDL
+    ).encode("utf-8")
+).hexdigest()
+
+
+def _convert_legacy_hold_safety_authorization_expired_at(
+    conn: sqlite3.Connection, safety_authorization_id: str, raw_value: object
+) -> int | None:
+    """Converts one legacy `hold_safety_authorizations.expired_at` value
+    (read from a genuinely already-migrated `phase_7b_v1` database, before
+    `phase_7b_v2`'s CHECK existed) into the exact epoch-microsecond INTEGER
+    domain that CHECK now requires — see `V2_HOLD_SAFETY_AUTHORIZATIONS_
+    DATA_COPY_VERSION`'s docstring-equivalent for the exact conversion
+    contract. Never reached for a fresh install (an empty
+    `hold_safety_authorizations` table has no rows to convert)."""
+    if raw_value is None:
+        return None
+    if type(raw_value) is int:
+        if not (EPOCH_MIN_US <= raw_value <= EPOCH_MAX_US):
+            raise HoldSafetyAuthorizationExpiredAtMigrationError(
+                f"hold_safety_authorizations {safety_authorization_id!r} has an "
+                f"out-of-range integer expired_at {raw_value!r}"
+            )
+        return raw_value
+    if type(raw_value) is not str:
+        raise HoldSafetyAuthorizationExpiredAtMigrationError(
+            f"hold_safety_authorizations {safety_authorization_id!r} has an unsupported "
+            f"expired_at storage class: {raw_value!r}"
+        )
+    try:
+        parsed = datetime.fromisoformat(raw_value)
+    except ValueError as exc:
+        raise HoldSafetyAuthorizationExpiredAtMigrationError(
+            f"hold_safety_authorizations {safety_authorization_id!r} has a non-canonical "
+            f"expired_at TEXT value that could not be parsed as ISO-8601: {raw_value!r}"
+        ) from exc
+    if parsed.tzinfo is None:
+        raise HoldSafetyAuthorizationExpiredAtMigrationError(
+            f"hold_safety_authorizations {safety_authorization_id!r} has a non-canonical "
+            f"(timezone-naive) expired_at TEXT value: {raw_value!r}"
+        )
+    converted_row = conn.execute(
+        "SELECT CAST(ROUND((julianday(?) - 2440587.5) * 86400000000) AS INTEGER)",
+        (raw_value,),
+    ).fetchone()
+    converted = converted_row[0]
+    if converted is None or not (EPOCH_MIN_US <= converted <= EPOCH_MAX_US):
+        raise HoldSafetyAuthorizationExpiredAtMigrationError(
+            f"hold_safety_authorizations {safety_authorization_id!r}'s expired_at TEXT value "
+            f"{raw_value!r} did not convert to a value within the valid epoch range"
+        )
+    return converted
+
+
 def compute_owned_schema_fingerprint(conn: sqlite3.Connection) -> str:
     """Hashes only Phase-7B-owned tables, indexes, and triggers
     (enumerated, not inferred) — an unrelated future table or column
@@ -484,6 +667,20 @@ def verify_complete_manifest(conn: sqlite3.Connection) -> None:
         raise Phase7BSchemaVerificationError("migration ledger row missing after migration")
     if ledger["migration_checksum"] != MIGRATION_CHECKSUM:
         raise Phase7BSchemaVerificationError("migration ledger checksum does not match source")
+
+    ledger_v2 = conn.execute(
+        "SELECT migration_version, migration_checksum FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    if ledger_v2 is None:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger row missing after migration (phase_7b_v2)"
+        )
+    if ledger_v2["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger checksum does not match source (phase_7b_v2)"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -727,23 +924,18 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
-def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
-    """Applies the complete Phase 7B migration against a connection that
-    already has the Phase 7A schema (`schema.init_schema()`). Handles both
-    the fresh-database path (no legacy rows) and the upgrade path (real
-    legacy `entry_reservations`/`close_reservations` rows present)
-    uniformly, since both are driven by the same row-by-row
-    migrate-and-reinsert logic. Returns 'APPLIED' or
-    'NOOP_ALREADY_APPLIED'. Raises `MigrationDriftError` if an existing
-    ledger row's checksum disagrees with this module's current DDL: the
-    migration never silently re-applies over a changed definition. Raises
-    on injected (`fail_at`, test-only) or real failure; the transaction is
-    always rolled back and `PRAGMA foreign_keys` is always restored to ON.
-
-    Deliberately NOT called from `schema.init_schema()` in this slice —
-    callers that need the Phase 7B tables to exist must call this
-    explicitly. See module docstring.
-    """
+def _migrate_v1(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
+    """Applies exactly the `phase_7b_v1` migration — byte-identical to the
+    byte-attested preflight manifest (module docstring). Handles both the
+    fresh-database path (no legacy rows) and the upgrade path (real legacy
+    `entry_reservations`/`close_reservations` rows present) uniformly, since
+    both are driven by the same row-by-row migrate-and-reinsert logic.
+    Returns 'APPLIED' or 'NOOP_ALREADY_APPLIED'. Raises `MigrationDriftError`
+    if an existing ledger row's checksum disagrees with this module's
+    current DDL: the migration never silently re-applies over a changed
+    definition. Raises on injected (`fail_at`, test-only) or real failure;
+    the transaction is always rolled back and `PRAGMA foreign_keys` is
+    always restored to ON."""
     if _table_exists(conn, "schema_migrations"):
         existing = conn.execute(
             "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
@@ -872,3 +1064,134 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
         raise
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_v2(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
+    """Applies exactly the additive `phase_7b_v2` migration (module
+    docstring's "Phase 7C remediation, 2026-08-02 (IMPORTANT 3 fix)"
+    paragraph): the storage-class/conversion fix that an earlier pass on
+    this branch had wrongly mutated into `phase_7b_v1` in place. Requires
+    `phase_7b_v1` to have already been applied. Returns 'APPLIED' or
+    'NOOP_ALREADY_APPLIED'; raises `MigrationDriftError` on an existing
+    ledger-row checksum disagreement, exactly like `_migrate_v1`. Raises on
+    injected (`fail_at`, test-only) or real failure; the transaction is
+    always rolled back and `PRAGMA foreign_keys` is always restored to ON."""
+    if not _table_exists(conn, "schema_migrations"):
+        raise Phase7BSchemaVerificationError(
+            f"{MIGRATION_VERSION_V2} cannot run before {MIGRATION_VERSION} has been applied"
+        )
+    existing = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    if existing is not None:
+        if existing["migration_checksum"] == MIGRATION_CHECKSUM_V2:
+            return "NOOP_ALREADY_APPLIED"
+        raise MigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V2} has checksum "
+            f"{existing['migration_checksum']} but source checksum is {MIGRATION_CHECKSUM_V2}"
+        )
+
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DROP_DDL)
+        conn.execute(V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DDL)
+        if fail_at == "v2_after_release_trigger_fixed":
+            raise InjectedMigrationFailure("v2_after_release_trigger_fixed")
+
+        conn.execute(V2_HOLD_SAFETY_AUTHORIZATIONS_REBUILD_TABLE_DDL)
+        if fail_at == "v2_after_table_rebuild_create":
+            raise InjectedMigrationFailure("v2_after_table_rebuild_create")
+
+        # Row-by-row, not a blind `INSERT ... SELECT *`: a genuinely
+        # already-migrated phase_7b_v1 database can have a real EXPIRED
+        # hold_safety_authorizations row whose expired_at is still the
+        # restored (byte-identical, unchanged) v1 trigger's TEXT ISO-8601
+        # value -- the new table's expired_at CHECK requires INTEGER, so
+        # every legacy value must be converted (or rejected) explicitly.
+        # A fresh install has no rows here at all, so this loop is a no-op.
+        for legacy_row in conn.execute("SELECT * FROM hold_safety_authorizations").fetchall():
+            transformed = dict(legacy_row)
+            transformed["expired_at"] = _convert_legacy_hold_safety_authorization_expired_at(
+                conn, transformed["safety_authorization_id"], transformed["expired_at"]
+            )
+            _insert_row_dict(conn, _V2_REBUILD_TABLE_NAME, transformed)
+        if fail_at == "v2_after_data_copy":
+            raise InjectedMigrationFailure("v2_after_data_copy")
+
+        conn.execute(V2_HOLD_SAFETY_AUTHORIZATIONS_DROP_OLD_DDL)
+        # Without this, SQLite's ALTER TABLE RENAME reference-patching pass
+        # (3.25+) tries to recompile every trigger that merely mentions
+        # "hold_safety_authorizations" in a subquery -- including triggers
+        # on unrelated tables like trg_close_reservation_insert_shape --
+        # while the name is briefly unbound between DROP and RENAME, which
+        # SQLite itself reports as "no such table". Nothing in this
+        # migration's own DDL needs that reference-patching (no other
+        # object's stored SQL mentions the transient "_v2next" name), so
+        # disabling it here is scoped to exactly this one statement.
+        conn.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            conn.execute(V2_HOLD_SAFETY_AUTHORIZATIONS_RENAME_DDL)
+        finally:
+            conn.execute("PRAGMA legacy_alter_table = OFF")
+        if fail_at == "v2_after_table_swap":
+            raise InjectedMigrationFailure("v2_after_table_swap")
+
+        conn.execute(V2_HOLD_SAFETY_AUTHORIZATIONS_INDEX_DDL)
+        for stmt in V2_HOLD_SAFETY_AUTHORIZATIONS_TRIGGER_RECREATE_DDL:
+            conn.execute(stmt)
+        if fail_at == "v2_after_triggers_recreated":
+            raise InjectedMigrationFailure("v2_after_triggers_recreated")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise Phase7BSchemaVerificationError(f"foreign_key_check violations: {violations}")
+
+        fingerprint = compute_owned_schema_fingerprint(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (MIGRATION_VERSION_V2, MIGRATION_CHECKSUM_V2, fingerprint, now_epoch_us(), "v5.28"),
+        )
+        if fail_at == "v2_after_ledger_write":
+            raise InjectedMigrationFailure("v2_after_ledger_write")
+
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
+def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
+    """Applies the complete Phase 7B migration against a connection that
+    already has the Phase 7A schema (`schema.init_schema()`): `phase_7b_v1`
+    (`_migrate_v1`, unchanged in structure and byte-identical to the
+    byte-attested preflight manifest), immediately followed by the additive
+    `phase_7b_v2` (`_migrate_v2`, module docstring's "Phase 7C remediation,
+    2026-08-02 (IMPORTANT 3 fix)" paragraph) — each in its own transaction,
+    each independently drift-checked against its own checksum. A fresh
+    install and a `phase_7b_v1`-then-`phase_7b_v2` upgrade both end at this
+    same function call, converging on byte-identical final schema.
+
+    Returns 'APPLIED' if either migration actually applied in this call, or
+    'NOOP_ALREADY_APPLIED' if both were already applied. Raises
+    `MigrationDriftError` if either existing ledger row's checksum disagrees
+    with this module's current DDL. `fail_at` accepts either migration's own
+    phase names (`_migrate_v1`'s nine, or `_migrate_v2`'s five, all
+    disjoint) as a test-only injection seam; `phase_7b_v2` is never
+    attempted if `phase_7b_v1` raises.
+
+    Deliberately NOT called from `schema.init_schema()` in this slice —
+    callers that need the Phase 7B tables to exist must call this
+    explicitly. See module docstring.
+    """
+    v1_result = _migrate_v1(conn, fail_at=fail_at)
+    v2_result = _migrate_v2(conn, fail_at=fail_at)
+    if v1_result == "APPLIED" or v2_result == "APPLIED":
+        return "APPLIED"
+    return "NOOP_ALREADY_APPLIED"
