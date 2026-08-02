@@ -132,8 +132,8 @@ concurrently with a writer.
 
 Cowork remains the operational and milestone auditor. Opus is used for:
 
-- one consolidated audit at the completed head of each Phase 7 subphase: 7B,
-  7C, and 7D;
+- one consolidated audit at the completed head of all of Phase 7 (7B, 7C, and
+  7D together), never at an individual subphase boundary;
 - Gate A and Gate B;
 - major phase milestones; and
 - unresolved consequential disagreement between Codex and Claude.
@@ -211,7 +211,7 @@ Default initial implementation:
 
 - model: Sonnet;
 - effort: High;
-- maximum turns: 32;
+- no per-call turn ceiling during the remaining Phase 7 continuation;
 - maximum budget: $4.00; and
 - focused tests only.
 
@@ -219,9 +219,13 @@ Targeted remediation:
 
 - model: Sonnet;
 - effort: High;
-- maximum turns: 16;
+- no per-call turn ceiling during the remaining Phase 7 continuation;
 - maximum budget: $2.00; and
 - only the changed finding packet and affected files.
+
+No per-call turn ceiling applies during the remaining Phase 7 continuation.
+Manifests encode this as `max_turns: null`; the supervisor still records exact
+turn usage, and cost/context-byte limits remain mandatory.
 
 Per slice:
 
@@ -236,16 +240,20 @@ Per slice:
 - One planning call when a new slice manifest must be derived.
 - No Codex call for deterministic transitions or passing/failing commands.
 - One independent review per mechanically green candidate.
-- Extra High is the default.
-- Ultra is reserved for new-phase architecture, `risk/`, consequential
-  `execution/`, broker/live controls, Gate A/Gate B, or adjudication.
+- Medium is the default for routine coordination, planning, documentation, and
+  verification.
+- High is used for independent capital-sensitive review.
+- Extra High is escalation-only when High cannot resolve a consequential issue.
+- Ultra is reserved for unresolved capital-safety/architecture disputes, Gate
+  A, Gate B, or adjudication.
 
 ### 6.3 Cowork calls
 
 Cowork is not used for routine coding or repeated progress review. One audit is
 performed only at the boundaries listed in section 4.4. During Phase 7, the
-7B, 7C, and 7D completion commits are the audit boundaries; intervening slices
-accumulate structured evidence and continue automatically.
+completed head of all of Phase 7 (7B, 7C, and 7D together) is the single audit
+boundary; intervening slices accumulate structured evidence and continue
+automatically.
 
 ### 6.4 Usage ledger
 

@@ -91,7 +91,7 @@
     },
     "ModelBudget": {
       "additionalProperties": false,
-      "description": "The turn, cost, and context ceilings one bounded model call must respect.",
+      "description": "The turn, cost, and context ceilings one bounded model call must respect.\n\n``max_turns`` is an explicit positive integer cap, or ``None`` for an\nintentionally uncapped call. Cost and context-byte ceilings are always\nmandatory, capped or not, and exact turn usage is always recorded.",
       "properties": {
         "max_budget_usd": {
           "anyOf": [
@@ -112,9 +112,16 @@
           "type": "integer"
         },
         "max_turns": {
-          "exclusiveMinimum": 0,
-          "title": "Max Turns",
-          "type": "integer"
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Max Turns"
         }
       },
       "required": [
@@ -127,7 +134,7 @@
     },
     "ModelRouting": {
       "additionalProperties": false,
-      "description": "Which model and effort tier each participant in the loop must use.\n\nEffort tiers are provider-specific: Codex is planning/review work and only\nruns at its two highest tiers, Claude is the bounded implementer and never\nruns above ``high``, and Cowork is the independent auditor and always runs\nat its ceiling.",
+      "description": "Which model and effort tier each participant in the loop must use.\n\nEffort tiers are provider-specific: Codex spans its full current range --\n``medium`` for routine coordination, ``high`` for independent\ncapital-sensitive review, ``xhigh`` as an escalation only when ``high``\ncannot resolve a consequential issue, and ``ultra`` only for unresolved\ncapital-safety/architecture disputes, Gate A, and Gate B. Claude is the\nbounded implementer and never runs above ``high``. Cowork is the\nindependent auditor and always runs at its ceiling.",
       "properties": {
         "claude_effort": {
           "enum": [
@@ -149,6 +156,8 @@
         },
         "codex_effort": {
           "enum": [
+            "medium",
+            "high",
             "xhigh",
             "ultra"
           ],

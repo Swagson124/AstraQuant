@@ -18,6 +18,7 @@ from tradebot.automation.models import (
     SliceManifest,
     TransitionEvent,
     UsageRecord,
+    canonical_json_bytes,
 )
 
 from .factories import valid_manifest_dict
@@ -94,6 +95,35 @@ def test_model_budget_accepts_valid_values() -> None:
     assert budget.max_turns == 20
 
 
+def test_model_budget_accepts_explicit_null_max_turns_as_uncapped() -> None:
+    budget = ModelBudget(max_turns=None, max_budget_usd="2.00", max_context_bytes=65536)
+    assert budget.max_turns is None
+
+
+def test_model_budget_rejects_negative_max_turns() -> None:
+    with pytest.raises(ValidationError):
+        ModelBudget(max_turns=-1, max_budget_usd="2.00", max_context_bytes=65536)
+
+
+def test_model_budget_still_requires_max_turns_field() -> None:
+    with pytest.raises(ValidationError):
+        ModelBudget(max_budget_usd="2.00", max_context_bytes=65536)
+
+
+def test_model_budget_null_max_turns_round_trips_through_canonical_json() -> None:
+    budget = ModelBudget(max_turns=None, max_budget_usd="2.00", max_context_bytes=65536)
+    payload = canonical_json_bytes(budget)
+    assert b'"max_turns":null' in payload
+    restored = ModelBudget.model_validate_json(payload)
+    assert restored.max_turns is None
+
+
+def test_model_budget_positive_max_turns_round_trips_through_canonical_json() -> None:
+    budget = ModelBudget(max_turns=20, max_budget_usd="2.00", max_context_bytes=65536)
+    restored = ModelBudget.model_validate_json(canonical_json_bytes(budget))
+    assert restored.max_turns == 20
+
+
 def test_context_source_rejects_path_traversal() -> None:
     with pytest.raises(ValidationError):
         ContextSource(path="../PROJECT.md", headings=("## 8. Roadmap",), max_bytes=4096)
@@ -109,6 +139,14 @@ def test_model_routing_rejects_generic_codex_effort() -> None:
     raw["codex_effort"] = "max"
     with pytest.raises(ValidationError):
         ModelRouting.model_validate(raw)
+
+
+@pytest.mark.parametrize("effort", ["medium", "high", "xhigh", "ultra"])
+def test_model_routing_accepts_full_current_codex_effort_range(effort: str) -> None:
+    raw = valid_manifest_dict()["model_routing"]
+    raw["codex_effort"] = effort
+    routing = ModelRouting.model_validate(raw)
+    assert routing.codex_effort == effort
 
 
 def test_model_routing_rejects_claude_effort_above_high() -> None:

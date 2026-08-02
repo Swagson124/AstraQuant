@@ -58,14 +58,13 @@ resolve a consequential technical issue, and use Ultra only for unresolved
 capital-safety or architecture disputes, Gate A, and Gate B. Flag when a fresh
 task would materially reduce context usage.
 
-For the remaining approved roadmap, use Claude Sonnet High as the bounded
+For the remaining approved roadmap, use Claude Sonnet High as the
 implementation/remediation worker. Split work before launch so each packet has
-one coherent objective and the minimum named sources. The normal ceilings are
-16 turns / USD 2.00 for implementation and 8 turns / USD 1.00 for each of at
-most two focused remediation calls. A manifest may raise a ceiling only when a
-prior bounded attempt produced evidence that the task cannot be split safely.
-These are ceilings, not targets; compact packets and local non-LLM gates remain
-mandatory.
+one coherent objective and the minimum named sources. No per-call turn ceiling
+applies during the remaining Phase 7 continuation. Record this truthfully as
+`max_turns: null`; the supervisor still records the exact turn count used.
+Cost and context-byte ceilings remain mandatory in every manifest. Compact
+packets and local non-LLM gates remain mandatory.
 
 ## Phase discipline
 
@@ -73,11 +72,14 @@ Build strictly in the 13-phase roadmap in PROJECT.md. In interactive work,
 obtain Mark's direction before expanding scope. In `CONTEXT_PACKET_MODE=1`,
 the supervisor may perform an automatic phase transition only after its
 required tests, independent Codex review, required milestone Cowork audits,
-project-state update, and roadmap gates pass. During Phase 7, intermediate
-slices progress without Cowork after deterministic gates and exact-candidate
-Codex approval; one consolidated Cowork Opus Max audit is required at the end
-of each subphase (7B, 7C, and 7D). Never skip Gate A (validation-to-paper, after Phase 9)
-or Gate B (paper-to-live, in Phase 13). Live trading always requires Mark's
+project-state update, and roadmap gates pass. During Phase 7, every
+intermediate slice across 7B, 7C, and 7D progresses without Cowork after
+deterministic gates and exact-candidate Codex approval, with
+`cowork_required=false`; one consolidated Cowork Opus Max audit is required
+exactly once, at the completed head of all of Phase 7 (7B + 7C + 7D
+together) -- never at an individual subphase boundary. Never skip Gate A
+(validation-to-paper, after Phase 9) or Gate B (paper-to-live, in Phase 13).
+Live trading always requires Mark's
 explicit confirmation in that session. Do not assume any strategy is
 profitable — the backtester's job is to falsify cheaply. SPEC.md's strategy
 parameters (σ thresholds, volume multiple, ATR trails) are initial targets:

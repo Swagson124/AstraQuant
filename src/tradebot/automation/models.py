@@ -115,14 +115,17 @@ class AdoptedChange(StrictModel):
 class ModelRouting(StrictModel):
     """Which model and effort tier each participant in the loop must use.
 
-    Effort tiers are provider-specific: Codex is planning/review work and only
-    runs at its two highest tiers, Claude is the bounded implementer and never
-    runs above ``high``, and Cowork is the independent auditor and always runs
-    at its ceiling.
+    Effort tiers are provider-specific: Codex spans its full current range --
+    ``medium`` for routine coordination, ``high`` for independent
+    capital-sensitive review, ``xhigh`` as an escalation only when ``high``
+    cannot resolve a consequential issue, and ``ultra`` only for unresolved
+    capital-safety/architecture disputes, Gate A, and Gate B. Claude is the
+    bounded implementer and never runs above ``high``. Cowork is the
+    independent auditor and always runs at its ceiling.
     """
 
     codex_coordinator: str = Field(min_length=1)
-    codex_effort: Literal["xhigh", "ultra"]
+    codex_effort: Literal["medium", "high", "xhigh", "ultra"]
     claude_implementer: str = Field(min_length=1)
     claude_effort: Literal["medium", "high"]
     cowork_auditor: str = Field(min_length=1)
@@ -143,9 +146,14 @@ class ContextSource(StrictModel):
 
 
 class ModelBudget(StrictModel):
-    """The turn, cost, and context ceilings one bounded model call must respect."""
+    """The turn, cost, and context ceilings one bounded model call must respect.
 
-    max_turns: int = Field(gt=0)
+    ``max_turns`` is an explicit positive integer cap, or ``None`` for an
+    intentionally uncapped call. Cost and context-byte ceilings are always
+    mandatory, capped or not, and exact turn usage is always recorded.
+    """
+
+    max_turns: int | None = Field(gt=0)
     max_budget_usd: Decimal = Field(gt=Decimal("0"))
     max_context_bytes: int = Field(gt=0)
 

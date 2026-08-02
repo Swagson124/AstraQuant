@@ -173,7 +173,7 @@ def _paths(tmp_path: Path) -> tuple[Path, Path, Path]:
     return prompt, schema, tmp_path / "result.json"
 
 
-def _budget(turns: int = 20) -> ModelBudget:
+def _budget(turns: int | None = 20) -> ModelBudget:
     return ModelBudget(
         max_turns=turns,
         max_budget_usd="2.00",
@@ -314,6 +314,25 @@ def test_twenty_distinct_assistant_messages_are_accepted(tmp_path: Path) -> None
     )
 
     assert usage.turns == 20
+
+
+def test_uncapped_budget_accepts_more_turns_than_any_historical_numeric_cap(
+    tmp_path: Path,
+) -> None:
+    prompt, schema, output = _paths(tmp_path)
+    lines = [_assistant(f"msg-{index}") for index in range(25)] + [_success()]
+    runner = ClaudeRunner(popen_factory=_PopenFactory(lines))
+
+    _, usage = runner.run(
+        prompt_path=prompt,
+        schema_path=schema,
+        output_path=output,
+        model="sonnet",
+        effort="high",
+        budget=_budget(None),
+    )
+
+    assert usage.turns == 25
 
 
 def test_repeated_stream_events_for_one_message_count_once(tmp_path: Path) -> None:

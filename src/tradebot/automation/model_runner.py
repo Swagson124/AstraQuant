@@ -352,7 +352,10 @@ class ClaudeRunner:
                                         "assistant stream event is missing a message ID"
                                     )
                                 message_ids.add(message_id)
-                                if len(message_ids) > budget.max_turns:
+                                if (
+                                    budget.max_turns is not None
+                                    and len(message_ids) > budget.max_turns
+                                ):
                                     raise ModelTurnLimitError(
                                         f"Claude exceeded the {budget.max_turns}-turn limit"
                                     )

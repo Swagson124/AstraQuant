@@ -10,7 +10,7 @@ Interactive sessions follow the onboarding rule above. When the deterministic
 supervisor sets `CONTEXT_PACKET_MODE=1`, use only its validated, hash-bound
 context packet and exact named sources. Do not reread all of `PROJECT.md` or
 `SPEC.md`; read a source only when the packet explicitly names its excerpt.
-The packet's allowed/forbidden paths, focused gates, turn/cost limits, and
+The packet's allowed/forbidden paths, focused gates, cost/context limits, and
 structured output schema are authoritative for that call. Do not commit, push,
 access Alpaca or `.env`, or run paper/live trading from a worker call.
 
@@ -51,9 +51,12 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-For bounded workers, use Sonnet Medium by default and High only for a justified
-implementation escalation. Cowork Opus is reserved for the audit boundaries in
-`automation/AUTONOMOUS_PROJECT_LOOP.md`.
+For the remaining Phase 7 roadmap, use Sonnet High for narrow implementation
+and remediation packets. No per-call turn ceiling applies during the remaining
+Phase 7 continuation. The supervisor still records the exact turn count, and
+cost/context-byte ceilings remain mandatory. Cowork Opus Max is reserved for
+the single consolidated audit after all of Phase 7 is technically complete,
+plus the protected boundaries in `automation/AUTONOMOUS_PROJECT_LOOP.md`.
 
 ## Phase discipline
 
@@ -61,7 +64,9 @@ Build strictly in the 13-phase roadmap in PROJECT.md. In interactive work,
 obtain Mark's direction before expanding scope. In `CONTEXT_PACKET_MODE=1`,
 the supervisor may perform an automatic phase transition only after its
 required tests, independent Codex review, Cowork audits, project-state update,
-and roadmap gates pass. Never skip Gate A (validation-to-paper, after Phase 9)
+and roadmap gates pass. Intermediate slices across 7B, 7C, and 7D continue
+with `cowork_required=false`; there is no Cowork stop at a subphase boundary.
+Never skip Gate A (validation-to-paper, after Phase 9)
 or Gate B (paper-to-live, in Phase 13). Live trading always requires Mark's
 explicit confirmation in that session. Do not assume any strategy is
 profitable — the backtester's job is to falsify cheaply. SPEC.md's strategy

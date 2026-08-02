@@ -40,8 +40,6 @@ def test_protocol_documents_state_machine_bounded_routing_and_human_boundary() -
     for clause in (
         "WAITING_FOR_QUOTA",
         "NEEDS_HUMAN",
-        "16 turns",
-        "8 turns",
         "2 remediation",
         "Codex Medium",
         "Codex High",
@@ -49,14 +47,69 @@ def test_protocol_documents_state_machine_bounded_routing_and_human_boundary() -
         "Codex Ultra is reserved",
         "automatic phase transition",
         "Cowork",
-        "7B, 7C, and",
-        "full commit range",
+        "completed head of all of Phase 7",
         "Gate A",
         "Gate B",
         "explicit live-trading authorization",
         "blocker, recommendation, alternative",
     ):
         assert clause in protocol
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "docs/superpowers/specs/2026-07-26-autonomous-slice-loop-design.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "docs/superpowers/plans/2026-08-01-phase7b-slice10-exposure-ledger-evidence.md",
+    ],
+)
+def test_governing_docs_omit_obsolete_subphase_stop_and_turn_ceiling_wording(
+    path: str,
+) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    for clause in (
+        "16 turns",
+        "8 turns",
+        "maximum turns:",
+        "end of each subphase",
+        "each Phase 7 subphase",
+        "completed head of 7B, once at the completed head of 7C",
+        "completed head of 7B, 7C, and 7D",
+        "end-of-7B audit",
+    ):
+        assert clause not in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "docs/superpowers/specs/2026-07-26-autonomous-slice-loop-design.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "docs/superpowers/plans/2026-08-01-phase7b-slice10-exposure-ledger-evidence.md",
+    ],
+)
+def test_governing_docs_explicitly_remove_phase_7_turn_ceiling(path: str) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+    normalized = " ".join(text.split())
+    assert (
+        "No per-call turn ceiling applies during the remaining Phase 7 continuation." in normalized
+    )
+
+
+def test_protocol_states_exactly_one_end_of_phase_7_cowork_boundary() -> None:
+    protocol = Path("automation/AUTONOMOUS_PROJECT_LOOP.md").read_text(encoding="utf-8")
+    normalized = " ".join(protocol.split())
+
+    assert "Every intermediate Phase 7 slice" in normalized
+    assert "cowork_required=false" in normalized
+    assert "exactly once, at the completed head of all of Phase 7" in normalized
+    assert "No audit stop at 7B, 7C, or 7D." in normalized
 
 
 @pytest.mark.parametrize("path", ["CLAUDE.md", "AGENTS.md"])

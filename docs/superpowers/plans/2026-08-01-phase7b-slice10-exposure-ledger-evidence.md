@@ -19,7 +19,7 @@
 - Canonical identities use sorted, schema-exact content and lowercase SHA-256. The hash proves content consistency, not trusted provenance.
 - A caller cannot weaken Slice 9's 15-second acquisition or 30-second age limits.
 - No sizing, risk-cap decision, correlation rule, risk-on symbol-set decision, daily loss, drawdown, kill switch, exit policy, reservation release, runtime wiring, paper trading, or live trading.
-- Phase 7B intermediate completion requires deterministic gates and exact-candidate Codex High approval; Cowork is deferred to the consolidated end-of-7B audit. Extra High is an escalation only if High cannot resolve a consequential finding; Ultra is reserved for an unresolved capital-safety or architecture dispute.
+- Phase 7B intermediate completion requires deterministic gates and exact-candidate Codex High approval; Cowork is deferred to the single consolidated audit at the completed head of all of Phase 7 (7B + 7C + 7D), not at any subphase boundary. No per-call turn ceiling applies during the remaining Phase 7 continuation. Extra High is an escalation only if High cannot resolve a consequential finding; Ultra is reserved for an unresolved capital-safety or architecture dispute.
 
 ---
 
@@ -271,7 +271,7 @@ Each remediation receives only the finding packet and affected files. Rerun ever
 
 Use message: `feat: add Phase 7B broker-grounded exposure ledger evidence`.
 
-Set the Slice 10 manifest's `cowork_required` to `false`. Preserve its manifest, gate report, candidate digest, Claude stream/usage, and Codex verdict for the consolidated end-of-7B audit. Continue automatically to the next 7B slice after approval.
+Set the Slice 10 manifest's `cowork_required` to `false`. Preserve its manifest, gate report, candidate digest, Claude stream/usage, and Codex verdict for the single consolidated audit at the completed head of all of Phase 7. Continue automatically to the next 7B slice after approval.
 
 ## Explicit exclusions
 
