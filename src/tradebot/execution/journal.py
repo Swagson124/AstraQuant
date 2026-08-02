@@ -26,6 +26,19 @@ silently recreating an empty journal. Unlike the calendar/bar caches
 discarding it on corruption risks duplicate submissions or a missed
 reconciliation. The safe failure is to stop and require manual inspection;
 this module never deletes or overwrites a file that fails that check.
+
+Connection-accepting read path (Phase 7B Slice 14, Task 1):
+`list_orders_using_connection` reads the same `orders` table through a
+caller-supplied, caller-owned connection instead of opening its own — a
+future caller (e.g. `RiskEvidenceComposer`) that already owns an open
+admission-schema connection against this same physical SQLite file can
+read journal orders on that same connection/transaction rather than
+opening a second one. It is caller-lifecycle-neutral: it never calls
+`commit()`/`rollback()`/`close()`/`BEGIN` on the connection it is given,
+never opens a connection of its own, and never translates a raw
+`sqlite3.Error` into a typed exception — it raises exactly what SQLite
+raised, unmodified. A caller that wants a typed error must translate it
+itself, as `RiskEvidenceComposer` does.
 """
 
 from __future__ import annotations
@@ -197,12 +210,7 @@ class OrderJournal:
 
     def list_orders(self, statuses: Iterable[OrderStatus] | None = None) -> list[Order]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM orders ORDER BY created_at").fetchall()
-        orders = [_row_to_order(row) for row in rows]
-        if statuses is not None:
-            allowed = set(statuses)
-            orders = [o for o in orders if o.status in allowed]
-        return orders
+            return list_orders_using_connection(conn, statuses)
 
     def get_canonical_identity(self, client_order_id: str) -> str | None:
         """The human-readable audit trail for why this ID exists."""
@@ -263,6 +271,35 @@ class OrderJournal:
             )
             for row in rows
         ]
+
+
+def list_orders_using_connection(
+    conn: sqlite3.Connection, statuses: Iterable[OrderStatus] | None = None
+) -> list[Order]:
+    """Read every journaled order through `conn` — caller-owned, never
+    opened/committed/rolled back/closed here. Raises a raw `sqlite3.Error`
+    unmodified on failure; see the module docstring."""
+    cursor = conn.execute("SELECT * FROM orders ORDER BY created_at")
+    primary_error: sqlite3.Error | None = None
+    rows: list[sqlite3.Row] = []
+    try:
+        rows = cursor.fetchall()
+    except sqlite3.Error as exc:
+        primary_error = exc
+    finally:
+        try:
+            cursor.close()
+        except sqlite3.Error as close_exc:
+            if primary_error is None:
+                primary_error = close_exc
+    if primary_error is not None:
+        raise primary_error
+
+    orders = [_row_to_order(row) for row in rows]
+    if statuses is not None:
+        allowed = set(statuses)
+        orders = [o for o in orders if o.status in allowed]
+    return orders
 
 
 def _row_to_order(row: sqlite3.Row) -> Order:

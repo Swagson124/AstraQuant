@@ -8,7 +8,12 @@ import pytest
 
 import tradebot.execution.journal as journal_module
 from tradebot.core.models import Fill, Order, OrderSide, OrderStatus, OrderType, TimeInForce
-from tradebot.execution.journal import JournalCorruptionError, OrderJournal
+from tradebot.core.sqlite_util import open_connection
+from tradebot.execution.journal import (
+    JournalCorruptionError,
+    OrderJournal,
+    list_orders_using_connection,
+)
 
 DECISION_TIME = datetime(2026, 6, 15, 13, 45, tzinfo=UTC)
 
@@ -319,3 +324,185 @@ def test_held_status_included_in_open_style_status_filter(tmp_path):
     results = journal.list_orders(statuses=nonterminal)
     assert len(results) == 1
     assert results[0].status == OrderStatus.HELD
+
+
+# --- list_orders_using_connection (Phase 7B Slice 14, Task 1) ---
+
+
+def test_list_orders_using_connection_matches_list_orders_for_an_empty_journal(tmp_path):
+    journal = _journal(tmp_path)
+    conn = open_connection(journal._db_path)
+    try:
+        assert list_orders_using_connection(conn) == journal.list_orders() == []
+    finally:
+        conn.close()
+
+
+def test_list_orders_using_connection_matches_list_orders_with_a_status_filter(tmp_path):
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(client_order_id="tb-open", status=OrderStatus.SUBMITTED),
+        canonical_identity=CANONICAL,
+        strategy_id="s",
+    )
+    journal.record_order(
+        _order(client_order_id="tb-done", status=OrderStatus.FILLED, filled_quantity=10.0),
+        canonical_identity=CANONICAL,
+        strategy_id="s",
+    )
+    statuses = [OrderStatus.SUBMITTED, OrderStatus.PENDING_SUBMIT]
+
+    conn = open_connection(journal._db_path)
+    try:
+        via_connection = list_orders_using_connection(conn, statuses=statuses)
+    finally:
+        conn.close()
+
+    assert via_connection == journal.list_orders(statuses=statuses)
+    assert {o.client_order_id for o in via_connection} == {"tb-open"}
+
+
+def test_list_orders_using_connection_preserves_created_at_ordering(tmp_path):
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(client_order_id="tb-1"), canonical_identity=CANONICAL, strategy_id="s"
+    )
+    journal.record_order(
+        _order(client_order_id="tb-2"), canonical_identity=CANONICAL, strategy_id="s"
+    )
+    journal.record_order(
+        _order(client_order_id="tb-3"), canonical_identity=CANONICAL, strategy_id="s"
+    )
+
+    conn = open_connection(journal._db_path)
+    try:
+        via_connection = list_orders_using_connection(conn)
+    finally:
+        conn.close()
+
+    assert [o.client_order_id for o in via_connection] == [
+        o.client_order_id for o in journal.list_orders()
+    ]
+
+
+class _LifecycleSpyConnection:
+    """Wraps a real sqlite3.Connection, recording every lifecycle-affecting
+    call (commit/rollback/close/BEGIN) without changing its real behavior —
+    proves list_orders_using_connection never touches any of them."""
+
+    def __init__(self, real: sqlite3.Connection) -> None:
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "commit_calls", 0)
+        object.__setattr__(self, "rollback_calls", 0)
+        object.__setattr__(self, "close_calls", 0)
+        object.__setattr__(self, "begin_calls", 0)
+
+    def execute(self, sql, *args, **kwargs):
+        if sql.strip().upper().startswith("BEGIN"):
+            object.__setattr__(self, "begin_calls", self.begin_calls + 1)
+        return self._real.execute(sql, *args, **kwargs)
+
+    def commit(self):
+        object.__setattr__(self, "commit_calls", self.commit_calls + 1)
+        return self._real.commit()
+
+    def rollback(self):
+        object.__setattr__(self, "rollback_calls", self.rollback_calls + 1)
+        return self._real.rollback()
+
+    def close(self):
+        object.__setattr__(self, "close_calls", self.close_calls + 1)
+        return self._real.close()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_list_orders_using_connection_never_touches_connection_lifecycle(tmp_path):
+    journal = _journal(tmp_path)
+    journal.record_order(_order(), canonical_identity=CANONICAL, strategy_id="s")
+    real_conn = open_connection(journal._db_path)
+    spy = _LifecycleSpyConnection(real_conn)
+    try:
+        orders = list_orders_using_connection(spy)
+    finally:
+        real_conn.close()
+
+    assert len(orders) == 1
+    assert (spy.commit_calls, spy.rollback_calls, spy.close_calls, spy.begin_calls) == (0, 0, 0, 0)
+
+
+def test_list_orders_using_connection_never_opens_its_own_connection(tmp_path, monkeypatch):
+    journal = _journal(tmp_path)
+    journal.record_order(_order(), canonical_identity=CANONICAL, strategy_id="s")
+    real_conn = open_connection(journal._db_path)
+
+    def _forbidden_connect(*args, **kwargs):
+        raise AssertionError("list_orders_using_connection must never open its own connection")
+
+    monkeypatch.setattr(journal_module.sqlite3, "connect", _forbidden_connect)
+    try:
+        orders = list_orders_using_connection(real_conn)
+    finally:
+        monkeypatch.undo()
+        real_conn.close()
+
+    assert len(orders) == 1
+
+
+class _RaisingExecuteConnection:
+    """A connection double whose execute() raises before any cursor exists —
+    the execute-failure case is structurally distinct from a cursor-close
+    failure, since no cursor exists yet to close."""
+
+    def execute(self, *args, **kwargs):
+        raise sqlite3.OperationalError("simulated execute failure")
+
+
+def test_list_orders_using_connection_propagates_raw_execute_error_with_no_cursor():
+    with pytest.raises(sqlite3.OperationalError, match="simulated execute failure"):
+        list_orders_using_connection(_RaisingExecuteConnection())
+
+
+class _FailingCursor:
+    def __init__(
+        self, *, fetch_error: sqlite3.Error | None = None, close_error: sqlite3.Error | None = None
+    ) -> None:
+        self._fetch_error = fetch_error
+        self._close_error = close_error
+        self.close_calls = 0
+
+    def fetchall(self):
+        if self._fetch_error is not None:
+            raise self._fetch_error
+        return []
+
+    def close(self):
+        self.close_calls += 1
+        if self._close_error is not None:
+            raise self._close_error
+
+
+class _FixedCursorConnection:
+    def __init__(self, cursor: _FailingCursor) -> None:
+        self._cursor = cursor
+
+    def execute(self, *args, **kwargs):
+        return self._cursor
+
+
+def test_list_orders_using_connection_body_error_wins_over_a_distinct_close_error():
+    cursor = _FailingCursor(
+        fetch_error=sqlite3.OperationalError("simulated body failure"),
+        close_error=sqlite3.OperationalError("simulated close failure"),
+    )
+    with pytest.raises(sqlite3.OperationalError, match="simulated body failure"):
+        list_orders_using_connection(_FixedCursorConnection(cursor))
+    assert cursor.close_calls == 1
+
+
+def test_list_orders_using_connection_close_only_failure_propagates():
+    cursor = _FailingCursor(close_error=sqlite3.OperationalError("simulated close failure"))
+    with pytest.raises(sqlite3.OperationalError, match="simulated close failure"):
+        list_orders_using_connection(_FixedCursorConnection(cursor))
+    assert cursor.close_calls == 1

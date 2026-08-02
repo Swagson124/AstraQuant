@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, model_validator
 
 from tradebot.core.models import AccountInfo, Order, Position
-from tradebot.core.position_reconstruction import POSITION_QUANTITY_EPSILON
+from tradebot.core.position_reconstruction import POSITION_QUANTITY_EPSILON, compute_local_positions
 
 BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION = 2
 """The one broker-snapshot evidence schema this codebase produces and
@@ -298,3 +298,116 @@ class PortfolioSnapshot(BaseModel):
                 "recomputed canonical broker-only identity"
             )
         return self
+
+
+class BrokerOnlyEvidence(BaseModel):
+    """Immutable evidence produced by the broker-only double-read/retry/
+    coherence algorithm (Phase 7B Slice 14, Task 2), before any journal
+    access. This is exactly what `execution.broker_evidence_adapter.
+    BrokerEvidenceAdapter.acquire()` returns — the same self-verification
+    contract `PortfolioSnapshot` already has, over broker-only content
+    alone."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: StrictInt = BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION
+    assembly_started_at: datetime
+    assembly_completed_at: datetime
+    is_coherent: StrictBool
+    retry_count: StrictInt
+    account: AccountInfo
+    positions: tuple[Position, ...]
+    broker_open_orders: tuple[Order, ...]
+    account_snapshot_identity: StrictStr
+
+    @model_validator(mode="after")
+    def _validate(self) -> BrokerOnlyEvidence:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "BrokerOnlyEvidence.schema_version must be exactly "
+                f"{BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION!r}, got {self.schema_version!r}"
+            )
+        _require_utc("BrokerOnlyEvidence.assembly_started_at", self.assembly_started_at)
+        _require_utc("BrokerOnlyEvidence.assembly_completed_at", self.assembly_completed_at)
+        if self.assembly_completed_at < self.assembly_started_at:
+            raise ValueError(
+                "BrokerOnlyEvidence.assembly_completed_at must not precede " "assembly_started_at"
+            )
+        if self.retry_count < 1:
+            raise ValueError("BrokerOnlyEvidence.retry_count must be at least 1")
+        expected_identity = compute_account_snapshot_identity(
+            schema_version=self.schema_version,
+            assembly_started_at=self.assembly_started_at,
+            assembly_completed_at=self.assembly_completed_at,
+            is_coherent=self.is_coherent,
+            retry_count=self.retry_count,
+            account=self.account,
+            positions=self.positions,
+            broker_open_orders=self.broker_open_orders,
+        )
+        if self.account_snapshot_identity != expected_identity:
+            raise ValueError(
+                "BrokerOnlyEvidence.account_snapshot_identity does not match its "
+                "recomputed canonical broker-only identity"
+            )
+        return self
+
+
+def merge_broker_and_journal_evidence(
+    broker_evidence: BrokerOnlyEvidence, journal_orders: Sequence[Order]
+) -> PortfolioSnapshot:
+    """Pure post-broker merge: journal-nonterminal-order merge into
+    `nonterminal_orders`, journal-only integrity flags, and
+    `account_exclusivity` derivation via `compute_local_positions`. Zero
+    I/O — `journal_orders` is plain data, not a journal/broker object.
+    `broker_evidence.account_snapshot_identity` flows through unchanged as
+    `PortfolioSnapshot.account_snapshot_identity`: nothing here can alter
+    broker-only content identity (Phase 7B Slice 14, Task 2)."""
+    open_orders = broker_evidence.broker_open_orders
+    journal_nonterminal = [o for o in journal_orders if not o.status.is_terminal]
+    merged_by_id = {o.client_order_id: o for o in open_orders}
+    integrity_flags: list[str] = []
+    for jo in journal_nonterminal:
+        if jo.client_order_id not in merged_by_id:
+            merged_by_id[jo.client_order_id] = jo
+            integrity_flags.append(
+                f"journal-only nonterminal order not yet visible at broker: "
+                f"{jo.client_order_id!r} (status={jo.status.value})"
+            )
+
+    if not broker_evidence.is_coherent:
+        integrity_flags.append(
+            f"snapshot did not stabilize after {broker_evidence.retry_count} attempts"
+        )
+
+    broker_open_ids = tuple(sorted(order.client_order_id for order in open_orders))
+    journal_ids = {order.client_order_id for order in journal_orders}
+    local_positions = compute_local_positions(journal_orders)
+    account_exclusivity = AccountExclusivityEvidence(
+        broker_open_client_order_ids=broker_open_ids,
+        journal_known_broker_open_client_order_ids=tuple(
+            identifier for identifier in broker_open_ids if identifier in journal_ids
+        ),
+        local_positions=tuple(
+            LocalPositionQuantity(symbol=symbol, quantity=quantity)
+            for symbol, quantity in sorted(local_positions.items())
+        ),
+    )
+
+    return PortfolioSnapshot(
+        schema_version=broker_evidence.schema_version,
+        assembly_started_at=broker_evidence.assembly_started_at,
+        assembly_completed_at=broker_evidence.assembly_completed_at,
+        is_coherent=broker_evidence.is_coherent,
+        retry_count=broker_evidence.retry_count,
+        account=broker_evidence.account,
+        positions=broker_evidence.positions,
+        broker_open_orders=broker_evidence.broker_open_orders,
+        nonterminal_orders=tuple(merged_by_id.values()),
+        integrity_flags=tuple(integrity_flags),
+        account_exclusivity=account_exclusivity,
+        account_snapshot_identity=broker_evidence.account_snapshot_identity,
+    )

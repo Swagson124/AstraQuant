@@ -20,9 +20,12 @@ from tradebot.core.models import (
 from tradebot.core.portfolio_snapshot import (
     BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
     AccountExclusivityEvidence,
+    BrokerOnlyEvidence,
     LocalPositionQuantity,
     compute_account_snapshot_identity,
+    merge_broker_and_journal_evidence,
 )
+from tradebot.execution import broker_evidence_adapter as broker_evidence_adapter_module
 from tradebot.execution import portfolio_adapter as portfolio_adapter_module
 from tradebot.execution.journal import OrderJournal
 from tradebot.execution.portfolio_adapter import PortfolioAdapter
@@ -268,7 +271,13 @@ def test_journal_delay_and_rows_cannot_extend_or_change_broker_identity(tmp_path
             cls.calls += 1
             return value
 
-    monkeypatch.setattr(portfolio_adapter_module, "datetime", _ControlledDateTime)
+    # Phase 7B Slice 14, Task 2: the broker-only assembly-timestamp calls
+    # this test controls now execute inside BrokerEvidenceAdapter.acquire()
+    # (execution/broker_evidence_adapter.py), not directly inside
+    # PortfolioAdapter.build_snapshot() — Python's global-name resolution
+    # binds `datetime` to whichever module the calling code is defined in,
+    # so the patch target moves with the code, not the caller.
+    monkeypatch.setattr(broker_evidence_adapter_module, "datetime", _ControlledDateTime)
     reading = (_account(), [_position()], [])
     broker = _FakeBroker([reading, reading])
     journal = _journal(tmp_path)
@@ -483,3 +492,59 @@ def test_account_exclusivity_evidence_rejects_invalid_shape(kwargs):
 def test_local_position_quantity_rejects_nonfinite_or_flat_quantity(quantity):
     with pytest.raises(ValidationError):
         LocalPositionQuantity(symbol="SPY", quantity=quantity)
+
+
+# --- Phase 7B Slice 14, Task 2: BrokerEvidenceAdapter delegation ---
+
+
+def test_build_snapshot_delegates_to_broker_evidence_adapter_and_merge(tmp_path, monkeypatch):
+    """PortfolioAdapter.build_snapshot() must combine broker evidence and
+    journal orders identically to a direct call of
+    merge_broker_and_journal_evidence(broker_evidence, journal.list_orders()) —
+    proving the refactor changed nothing observable. BrokerEvidenceAdapter is
+    monkeypatched to return one fixed evidence fixture rather than two
+    independent live acquisitions, since two real acquisitions could never
+    produce byte-identical assembly timestamps by chance."""
+    fixed_broker_evidence = BrokerOnlyEvidence(
+        assembly_started_at=DECISION_TIME,
+        assembly_completed_at=DECISION_TIME + timedelta(seconds=1),
+        is_coherent=True,
+        retry_count=1,
+        account=_account(),
+        positions=(_position(),),
+        broker_open_orders=(_order(),),
+        account_snapshot_identity=compute_account_snapshot_identity(
+            schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+            assembly_started_at=DECISION_TIME,
+            assembly_completed_at=DECISION_TIME + timedelta(seconds=1),
+            is_coherent=True,
+            retry_count=1,
+            account=_account(),
+            positions=(_position(),),
+            broker_open_orders=(_order(),),
+        ),
+    )
+
+    class _FixedBrokerEvidenceAdapter:
+        def __init__(self, broker, max_retries=None):
+            pass
+
+        def acquire(self):
+            return fixed_broker_evidence
+
+    monkeypatch.setattr(
+        portfolio_adapter_module, "BrokerEvidenceAdapter", _FixedBrokerEvidenceAdapter
+    )
+
+    journal = _journal(tmp_path)
+    journal.record_order(
+        _order(client_order_id="journal-only", status=OrderStatus.PENDING_SUBMIT),
+        canonical_identity="journal-only",
+        strategy_id="spy_mean_reversion",
+    )
+    broker = _FakeBroker([(_account(), [_position()], [_order()])])
+
+    actual = PortfolioAdapter(broker, journal).build_snapshot()
+    expected = merge_broker_and_journal_evidence(fixed_broker_evidence, journal.list_orders())
+
+    assert actual == expected

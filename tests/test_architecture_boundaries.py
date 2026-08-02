@@ -370,3 +370,142 @@ def test_market_context_import_surface_is_pure():
         "tradebot.core.timeframe",
     }, f"core/market_context.py has an unexpected import surface: {imported_modules}"
     assert open_calls == [], f"core/market_context.py calls open() on lines {open_calls}"
+
+
+# --- execution/broker_evidence_adapter.py purity (Phase 7B Slice 14, Task 2) ---
+#
+# BrokerEvidenceAdapter must have zero SQLite import surface at all — no
+# sqlite3, no tradebot.core.sqlite_util, no tradebot.execution.journal —
+# the structural proof that broker RPC and SQLite access are separated,
+# stronger than any call-order regression could be on its own. Enforced as
+# an exact import allowlist, matching test_identity_import_surface_is_pure
+# above.
+
+
+def test_broker_evidence_adapter_has_no_sqlite_import_surface():
+    path = SRC_ROOT / "execution" / "broker_evidence_adapter.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+
+    assert set(imported_modules) == {
+        "__future__",
+        "datetime",
+        "tradebot.brokers.base",
+        "tradebot.core.portfolio_snapshot",
+    }, f"execution/broker_evidence_adapter.py has an unexpected import surface: {imported_modules}"
+    forbidden_roots = {"sqlite3", "tradebot.core.sqlite_util", "tradebot.execution.journal"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert (
+        offenders == []
+    ), f"execution/broker_evidence_adapter.py imports forbidden SQLite surface: {offenders}"
+
+
+# --- execution/coherent_risk_evidence_bundle.py purity (Phase 7B Slice 14,
+# Task 4) ---
+#
+# CoherentRiskEvidenceBundle proves internal coherence between four
+# already-supplied evidence pieces with zero I/O: no sqlite3, no broker,
+# no open() call. Enforced as an exact import allowlist, matching
+# test_identity_import_surface_is_pure above.
+
+
+def test_coherent_risk_evidence_bundle_has_no_io_surface():
+    path = SRC_ROOT / "execution" / "coherent_risk_evidence_bundle.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    open_calls: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+        ):
+            open_calls.append(node.lineno)
+
+    assert set(imported_modules) == {
+        "__future__",
+        "datetime",
+        "pydantic",
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.timeframe",
+        "tradebot.execution.risk_policy_adapter",
+        "tradebot.execution.signal_envelope_adapter",
+    }, (
+        "execution/coherent_risk_evidence_bundle.py has an unexpected import surface: "
+        f"{imported_modules}"
+    )
+    forbidden_roots = {"sqlite3", "tradebot.brokers"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert (
+        offenders == []
+    ), f"execution/coherent_risk_evidence_bundle.py imports forbidden I/O surface: {offenders}"
+    assert (
+        open_calls == []
+    ), f"execution/coherent_risk_evidence_bundle.py calls open() on lines {open_calls}"
+
+
+# --- execution/risk_evidence_composer.py purity (Phase 7B Slice 14, Task 5) ---
+#
+# RiskEvidenceComposer must never call a broker or open/manage a SQLite
+# connection under any caller misuse — it includes sqlite3 only for the
+# type hint and sqlite3.Error catch, but never tradebot.core.sqlite_util
+# (which is how every other caller opens a connection) and never
+# tradebot.brokers (any submodule). Complements
+# test_broker_evidence_adapter_has_no_sqlite_import_surface's opposite
+# structural proof.
+
+
+def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
+    path = SRC_ROOT / "execution" / "risk_evidence_composer.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+
+    assert set(imported_modules) == {
+        "__future__",
+        "sqlite3",
+        "datetime",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.execution.coherent_risk_evidence_bundle",
+        "tradebot.execution.exposure_ledger_adapter",
+        "tradebot.execution.journal",
+        "tradebot.execution.risk_policy_adapter",
+        "tradebot.execution.signal_envelope_adapter",
+    }, f"execution/risk_evidence_composer.py has an unexpected import surface: {imported_modules}"
+    forbidden_roots = {"tradebot.brokers", "tradebot.core.sqlite_util"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], (
+        f"execution/risk_evidence_composer.py imports forbidden broker/connection surface: "
+        f"{offenders}"
+    )

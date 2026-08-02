@@ -1,0 +1,120 @@
+"""RiskEvidenceComposer: caller-owned-connection, same-transaction
+coherent risk-evidence composition (Phase 7B Slice 14, Task 5).
+
+The first component that actually calls `RiskPolicyAdapter`,
+`SignalEnvelopeAdapter`, and `ExposureLedgerAdapter` together for one
+`trigger_key`, on one caller-owned connection, inside one caller-owned,
+already-active read transaction, given an already-acquired, adapter-
+produced `BrokerOnlyEvidence` — never accepting a caller-supplied
+`PortfolioSnapshot`/`ExposureLedgerSnapshot` in place of constructing them
+itself, and never owning the connection's lifecycle.
+
+`RiskEvidenceComposer` never calls `tradebot.core.sqlite_util.open_connection`,
+`conn.execute("BEGIN"...)`, `conn.commit()`, or `conn.rollback()`, and
+closes no connection it did not open (it opens none) — this is what lets
+a future orchestrator keep the same transaction open through evaluation
+and admission, the actual property this component exists to make
+possible. It requires the caller's connection to already be inside an
+active transaction (`conn.in_transaction`) before touching it at all;
+entry on a connection that is not yet in a transaction is rejected before
+any read, mirroring (in reverse) `Phase7BUnitOfWork.transaction()`'s own
+`UnitOfWorkAlreadyActiveError` guard.
+
+`compose_for_trigger()`'s only error-translation responsibility is its own
+`list_orders_using_connection()` call: any raw `sqlite3.Error` it raises
+(whichever of that function's own execute/body/close cases produced it) is
+chained as `RiskEvidenceComposerJournalReadError`. Every other exception —
+`RiskPolicyAdapterIntegrityError`, `SignalEnvelopeAdapterIntegrityError`,
+`ExposureLedgerAdapterIntegrityError`, `pydantic.ValidationError` from
+`CoherentRiskEvidenceBundle` construction — propagates unmodified, exactly
+as each adapter/DTO already raises it.
+
+See the Slice 14 plan's "What this slice cannot structurally prove":
+neither this class nor `BrokerEvidenceAdapter` can prove a caller actually
+invoked them in the documented staged order, or that a supplied
+`BrokerOnlyEvidence` was produced by `BrokerEvidenceAdapter.acquire()`
+rather than hand-built.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timedelta
+
+from tradebot.core.portfolio_snapshot import BrokerOnlyEvidence, merge_broker_and_journal_evidence
+from tradebot.execution.coherent_risk_evidence_bundle import CoherentRiskEvidenceBundle
+from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+from tradebot.execution.journal import list_orders_using_connection
+from tradebot.execution.risk_policy_adapter import RiskPolicyAdapter
+from tradebot.execution.signal_envelope_adapter import SignalEnvelopeAdapter
+
+
+class RiskEvidenceComposerError(RuntimeError):
+    """Base class for RiskEvidenceComposer failures; also raised directly
+    for trigger_key/evaluated_at shape failures."""
+
+
+class RiskEvidenceComposerNotInTransactionError(RiskEvidenceComposerError):
+    """Raised when compose_for_trigger() is entered on a connection that is
+    not yet inside an active caller-owned transaction."""
+
+
+class RiskEvidenceComposerJournalReadError(RiskEvidenceComposerError):
+    """Wraps a raw sqlite3.Error raised by the composer's own
+    list_orders_using_connection() call — its only error-translation
+    responsibility."""
+
+
+def _require_utc(name: str, value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise RiskEvidenceComposerError(f"{name} must be timezone-aware UTC, got {value!r}")
+
+
+class RiskEvidenceComposer:
+    """Composes one `CoherentRiskEvidenceBundle` for one trigger, reading
+    through a caller-owned connection with an already-active transaction.
+    Constructs no adapter until `compose_for_trigger()` is called, and
+    constructs a fresh one on every call — not a singleton, not shared."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def compose_for_trigger(
+        self,
+        trigger_key: str,
+        *,
+        evaluated_at: datetime,
+        broker_evidence: BrokerOnlyEvidence,
+    ) -> CoherentRiskEvidenceBundle:
+        if type(trigger_key) is not str or not trigger_key.strip():
+            raise RiskEvidenceComposerError("trigger_key must be exact nonempty text")
+        _require_utc("evaluated_at", evaluated_at)
+
+        if not self._conn.in_transaction:
+            raise RiskEvidenceComposerNotInTransactionError(
+                "RiskEvidenceComposer requires a connection with an already-active, "
+                "caller-owned transaction — it never begins one itself"
+            )
+
+        try:
+            journal_orders = list_orders_using_connection(self._conn)
+        except sqlite3.Error as exc:
+            raise RiskEvidenceComposerJournalReadError(
+                "journal read failed while composing risk evidence"
+            ) from exc
+
+        portfolio_snapshot = merge_broker_and_journal_evidence(broker_evidence, journal_orders)
+        policy_evidence = RiskPolicyAdapter(self._conn).get_for_trigger(trigger_key)
+        envelope_evidence = SignalEnvelopeAdapter(self._conn).get_for_trigger(trigger_key)
+        exposure_ledger_snapshot = ExposureLedgerAdapter(self._conn).build_snapshot(
+            portfolio_snapshot, evaluated_at=evaluated_at
+        )
+
+        return CoherentRiskEvidenceBundle(
+            trigger_key=trigger_key,
+            evaluated_at=evaluated_at,
+            portfolio_snapshot=portfolio_snapshot,
+            policy_evidence=policy_evidence,
+            envelope_evidence=envelope_evidence,
+            exposure_ledger_snapshot=exposure_ledger_snapshot,
+        )

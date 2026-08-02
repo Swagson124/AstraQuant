@@ -41,16 +41,40 @@ class ExposureLedgerAdapter:
     ) -> ExposureLedgerSnapshot:
         """Read active entry obligations once, validate order backing, and build the ledger."""
         placeholders = ", ".join("?" for _ in self._ACTIVE_STATES)
-        cursor = self._conn.execute(
-            "SELECT entry_reservation_id, symbol, state, original_notional, money_scale, "
-            "validation_revision, claimed_client_order_id, claimed_at "
-            "FROM entry_reservations "
-            f"WHERE state IN ({placeholders}) "
-            "ORDER BY entry_reservation_id",
-            self._ACTIVE_STATES,
-        )
-        columns = tuple(item[0] for item in cursor.description)
-        rows = tuple(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
+        try:
+            cursor = self._conn.execute(
+                "SELECT entry_reservation_id, symbol, state, original_notional, money_scale, "
+                "validation_revision, claimed_client_order_id, claimed_at "
+                "FROM entry_reservations "
+                f"WHERE state IN ({placeholders}) "
+                "ORDER BY entry_reservation_id",
+                self._ACTIVE_STATES,
+            )
+        except sqlite3.Error as exc:
+            raise ExposureLedgerAdapterIntegrityError(
+                "active entry reservation SQLite read failed"
+            ) from exc
+
+        primary_error: sqlite3.Error | None = None
+        columns: tuple[str, ...] = ()
+        rows: tuple[dict[str, object], ...] = ()
+        try:
+            columns = tuple(item[0] for item in cursor.description)
+            rows = tuple(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
+        except sqlite3.Error as exc:
+            primary_error = exc
+        finally:
+            try:
+                cursor.close()
+            except sqlite3.Error as close_exc:
+                if primary_error is None:
+                    primary_error = close_exc
+
+        if primary_error is not None:
+            raise ExposureLedgerAdapterIntegrityError(
+                "active entry reservation SQLite read failed"
+            ) from primary_error
+
         obligations = tuple(self._to_obligation(row) for row in rows)
         self._validate_order_backing(obligations, portfolio_snapshot)
         return build_exposure_ledger(portfolio_snapshot, obligations, evaluated_at=evaluated_at)

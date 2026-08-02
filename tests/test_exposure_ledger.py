@@ -1090,6 +1090,145 @@ def _snapshot_with_raw_nonterminal_orders(value: object) -> PortfolioSnapshot:
     return PortfolioSnapshot.model_construct(**fields)
 
 
+class _RaisingExecuteConnection:
+    """A connection double whose execute() raises before any cursor exists
+    — proves ExposureLedgerAdapter.build_snapshot() never attempts a
+    cursor close in this structurally distinct case."""
+
+    def execute(self, *args, **kwargs):
+        raise sqlite3.OperationalError("simulated execute failure")
+
+
+class _FailingCursor:
+    def __init__(
+        self,
+        *,
+        description: tuple = (),
+        rows: tuple = (),
+        fetch_error: sqlite3.Error | None = None,
+        close_error: sqlite3.Error | None = None,
+    ) -> None:
+        self._description = description
+        self._rows = rows
+        self._fetch_error = fetch_error
+        self._close_error = close_error
+        self.close_calls = 0
+
+    @property
+    def description(self):
+        return self._description
+
+    def fetchall(self):
+        if self._fetch_error is not None:
+            raise self._fetch_error
+        return self._rows
+
+    def close(self):
+        self.close_calls += 1
+        if self._close_error is not None:
+            raise self._close_error
+
+
+class _FixedCursorConnection:
+    def __init__(self, cursor: _FailingCursor) -> None:
+        self._cursor = cursor
+
+    def execute(self, *args, **kwargs):
+        return self._cursor
+
+
+def test_build_snapshot_wraps_raw_execute_error_with_no_cursor_close_attempt():
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    with pytest.raises(ExposureLedgerAdapterIntegrityError) as raised:
+        ExposureLedgerAdapter(_RaisingExecuteConnection()).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+    assert str(raised.value.__cause__) == "simulated execute failure"
+
+
+def test_build_snapshot_body_error_wins_over_a_distinct_close_error():
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    cursor = _FailingCursor(
+        fetch_error=sqlite3.OperationalError("simulated body failure"),
+        close_error=sqlite3.OperationalError("simulated close failure"),
+    )
+    with pytest.raises(ExposureLedgerAdapterIntegrityError) as raised:
+        ExposureLedgerAdapter(_FixedCursorConnection(cursor)).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+    assert str(raised.value.__cause__) == "simulated body failure"
+    assert cursor.close_calls == 1
+
+
+def test_build_snapshot_close_only_failure_propagates():
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    cursor = _FailingCursor(close_error=sqlite3.OperationalError("simulated close failure"))
+    with pytest.raises(ExposureLedgerAdapterIntegrityError) as raised:
+        ExposureLedgerAdapter(_FixedCursorConnection(cursor)).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+    assert str(raised.value.__cause__) == "simulated close failure"
+    assert cursor.close_calls == 1
+
+
+def test_build_snapshot_happy_path_closes_cursor_exactly_once_and_output_is_unaffected(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    db_path, _ = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    close_calls: list[int] = []
+
+    class _SpyCursor:
+        def __init__(self, real_cursor) -> None:
+            self._real = real_cursor
+
+        @property
+        def description(self):
+            return self._real.description
+
+        def fetchall(self):
+            return self._real.fetchall()
+
+        def close(self):
+            close_calls.append(1)
+            return self._real.close()
+
+    class _SpyConnection:
+        def __init__(self, real_conn) -> None:
+            self._real = real_conn
+
+        def execute(self, *args, **kwargs):
+            return _SpyCursor(self._real.execute(*args, **kwargs))
+
+    try:
+        via_spy = ExposureLedgerAdapter(_SpyConnection(conn)).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+        direct = ExposureLedgerAdapter(conn).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+        assert len(close_calls) == 1
+        assert via_spy == direct
+        assert via_spy.entry_obligations[0].original_notional == Decimal("4500.00")
+    finally:
+        conn.close()
+
+
 def test_adapter_reads_active_t1_reservations_once_converts_each_money_scale_and_is_read_only(
     tmp_path,
 ):
