@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-11",
+  "objective": "Retrieve and verify the exact persisted risk policy bound to a strategy-signal trigger through one read-only production path, with one shared pure canonicalization authority.",
+  "baseline_commit": "2bb7c9da32449ccb3c11603a8eb4bee04ba4c56a",
+  "candidate_commit": "1baecd4cd72ee4396aa48f3c8f1ef17010b186a7",
+  "requirement_sources": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice11-persisted-risk-policy-evidence.md"
+  ],
+  "allowed_paths": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice11-persisted-risk-policy-evidence.md",
+    "src/tradebot/execution/admission/phase7b_signal_intake_store.py",
+    "src/tradebot/execution/risk_policy_adapter.py",
+    "src/tradebot/risk/policy_authority.py",
+    "tests/test_architecture_boundaries.py",
+    "tests/test_phase7b_signal_intake.py",
+    "tests/test_risk_policy_adapter.py",
+    "tests/test_risk_policy_authority.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "src/tradebot/brokers/",
+    "tests/preflight/phase7b/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-7b-slice-11/cowork-audit.json",
+    "reports/agent-loop/phase-7b-slice-11/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "slice-11-focused",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_risk_policy_authority.py",
+        "tests/test_risk_policy_adapter.py",
+        "tests/test_phase7b_signal_intake.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "phase-7b-preflight",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/preflight/phase7b"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "full-suite",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "The committed version-1 canonical policy JSON and hash remain unchanged and are produced and verified by one pure authority.",
+    "The persisted reader accepts only the policy bound through the requested strategy-signal trigger and never substitutes current YAML or caller-selected policy.",
+    "Persisted JSON is duplicate-free, byte-canonical, finite, schema/evaluator-authorized, RiskConfig-valid, and SHA-256-consistent.",
+    "The adapter performs exactly one explicit joined SELECT and no write, transaction ownership, connection ownership, broker call, config-file load, sizing, cap, or admission decision.",
+    "Missing or corrupt trigger, envelope, snapshot, storage-class, identity, or UTC timestamp evidence fails through typed errors under normal and optimized Python.",
+    "No credentials, broker mutation, paper-trading action, or live-trading action occurs, and Phase 7B remains incomplete."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Review the exact 2bb7c9d..1baecd4 range and verify the stable canonical hash independently, including typed containment of every SQLite read failure.",
+    "Verify pure producer/verifier reuse, real-SQLite one-read behavior, strict storage classes, duplicate/noncanonical/nonfinite content rejection, identity/version/hash/UTC agreement, and typed error containment.",
+    "Verify no trusted-composition, sizing, cap, admission, broker, config mutation, schema/preflight, paper, live, 7C, or 7D scope is introduced."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Submit the single consolidated Phase 7 audit bundle to Cowork Opus Max only after 7B, 7C, and 7D are technically complete.",
+    "Approve any separately requested external security-scan plan required by the active scanning skill.",
+    "Evaluate Gate A and Gate B at their roadmap boundaries.",
+    "Authorize any future live-trading transition explicitly in that session."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-02-phase7b-slice11-persisted-risk-policy-evidence.md",
+      "headings": ["## Global constraints", "## Task 1: Shared pure canonical policy authority", "## Task 2: Reuse the authority at signal intake", "## Task 3: One-read persisted policy adapter", "## Task 4: Documentation, gates, and exact-candidate review", "## Explicit exclusions"],
+      "max_bytes": 32768
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}

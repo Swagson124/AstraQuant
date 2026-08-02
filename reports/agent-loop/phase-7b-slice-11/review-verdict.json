@@ -1,0 +1,13 @@
+{
+  "decision": "APPROVE",
+  "candidate_commit": "1baecd4cd72ee4396aa48f3c8f1ef17010b186a7",
+  "candidate_digest": "e4c8e16fa6b800da33a2a7d37c38df752447eb0667aab9ad19fca334b9fa6535",
+  "reviewed_range": "2bb7c9da32449ccb3c11603a8eb4bee04ba4c56a..1baecd4cd72ee4396aa48f3c8f1ef17010b186a7",
+  "findings": [],
+  "verification": {
+    "focused_tests": {"passed": 153, "skipped": 0},
+    "optimized_mode_tests": {"passed": 50, "skipped": 0},
+    "diff_check": "PASS",
+    "final_test_only_commit": "Equivalent fixed literal mutators replace dynamic f-string UPDATE SQL; no production source changed and no regression was identified."
+  }
+}

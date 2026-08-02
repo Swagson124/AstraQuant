@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-11",
+  "baseline_commit": "2bb7c9da32449ccb3c11603a8eb4bee04ba4c56a",
+  "candidate_commit": "1baecd4cd72ee4396aa48f3c8f1ef17010b186a7",
+  "candidate_diff_sha256": "e4c8e16fa6b800da33a2a7d37c38df752447eb0667aab9ad19fca334b9fa6535",
+  "candidate_diff_bytes": 62418,
+  "manifest_sha256": "3dd4c4b57d62630921fa8a10e053fc86c68d855d6d755eba0cb7ea90ac7b53dc",
+  "cowork_required": false,
+  "completed_at": "2026-08-02T12:06:42.7142871Z",
+  "gates": {
+    "slice_11_focused": {"passed": 153, "skipped": 0},
+    "optimized_mode": {"passed": 50, "skipped": 0},
+    "phase_7b_preflight": {"passed": 73, "skipped": 0},
+    "full_suite": {"passed": 1731, "skipped": 6},
+    "ruff": "PASS",
+    "black": "PASS",
+    "diff_check": "PASS",
+    "semgrep": {"configurations": 7, "targets_per_configuration": 7, "findings": 0, "errors": 0}
+  },
+  "review": {
+    "decision": "APPROVE",
+    "critical_findings": 0,
+    "important_findings": 0,
+    "findings": 0
+  },
+  "trading_actions": {
+    "credentials_accessed": false,
+    "broker_mutation": false,
+    "paper_trade": false,
+    "live_trade": false
+  }
+}

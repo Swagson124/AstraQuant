@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-11",
+  "engine": "Semgrep OSS 1.171.0",
+  "mode": "run-all",
+  "metrics": "off",
+  "completed_at": "2026-08-02T12:03:55.7038535Z",
+  "targets": 7,
+  "rulesets": {
+    "p/security-audit": {"findings": 0, "errors": 0, "targets": 7},
+    "p/secrets": {"findings": 0, "errors": 0, "targets": 7},
+    "p/python": {"findings": 0, "errors": 0, "targets": 7},
+    "p/default": {"findings": 0, "errors": 0, "targets": 7},
+    "trailofbits/semgrep-rules/python": {"findings": 0, "errors": 0, "targets": 7},
+    "elttam/semgrep-rules/rules-audit/python": {"findings": 0, "errors": 0, "targets": 7},
+    "apiiro/malicious-code-ruleset/python": {"findings": 0, "errors": 0, "targets": 7}
+  },
+  "merged_sarif": {
+    "path": ".agent-loop/evidence/phase-7b-slice-11-semgrep/results/results.sarif",
+    "version": "2.1.0",
+    "findings": 0
+  },
+  "remediation": {
+    "finding": "python.sqlalchemy.security.sqlalchemy-execute-raw-query",
+    "classification": "low-confidence test-only dynamic SQL over fixed pytest parameters",
+    "resolution": "Replaced the dynamic assignment fragment with six fixed literal parameterized mutators; p/default rerun returned zero findings and zero errors."
+  }
+}
