@@ -14,6 +14,12 @@ spy_qqq_combined_open_risk_max_pct: 1.5 # combined open risk cap for the SPY/QQQ
 daily_loss_limit_pct: 3.0 # flatten everything and halt until next session
 max_drawdown_circuit_breaker_pct: 10.0 # (original) from high-water mark; manual review required to restart
 risk_on_correlation_rule: true # (original) SPY+QQQ both long -> no additional risk-on exposure (e.g. no new BTC longs)
+risk_on_symbols: # explicit "risk-on" set for the correlation rule above (PROJECT.md §6 open question, resolved).
+  - BTC/USD # (original) SPEC.md's own concrete target: SPY/QQQ's ~0.9 correlation makes BTC's separate
+  # risk-on/risk-off behavior the compounding case the rule exists to catch. GLD/USO membership is an
+  # open Phase 9 hypothesis (GLD is traditionally risk-off; USO's correlation is unmeasured here) — not
+  # added by default. SPY/QQQ themselves must never appear here (RiskConfig rejects it): their combined
+  # exposure is governed separately by spy_qqq_combined_open_risk_max_pct.
 kill_switch_enabled: true # (original) manual flag file/command stops all trading immediately
 min_order_notional_usd: 10.00 # crypto minimum order notional. Empirically observed against the real Alpaca
   # paper API on 2026-07-19 (Phase 7A Step 0 spike: a sub-$10 BTC/USD order was correctly rejected) — not

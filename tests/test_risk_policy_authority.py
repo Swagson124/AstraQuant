@@ -118,7 +118,7 @@ def test_canonical_policy_preserves_committed_version_one_content():
     assert evidence.schema_version == POLICY_CONTENT_SCHEMA_VERSION == 1
     assert evidence.evaluator_version == 1
     assert (
-        evidence.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+        evidence.policy_hash == "67ab7d68f1864fb433d7e3e2c6d9a5fef4b995d8c8b3119c4e05766020b8ab90"
     )
     assert '"schema_version":1' in evidence.canonical_policy_json
     assert '"evaluator_version":1' in evidence.canonical_policy_json

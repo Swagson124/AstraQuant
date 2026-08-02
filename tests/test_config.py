@@ -297,6 +297,96 @@ def test_risk_config_semantic_validation_survives_python_optimized_mode():
     assert "OK" in result.stdout
 
 
+# --- risk_on_symbols (Phase 7 policy-fast slice): the risk-on correlation
+# rule's explicit, config-hashed instrument set ---
+
+
+def test_risk_config_default_risk_on_symbols_is_btc_usd_only():
+    risk = RiskConfig.model_validate(_risk_config_dict())
+    assert risk.risk_on_symbols == ("BTC/USD",)
+
+
+def test_load_risk_config_real_yaml_has_btc_usd_risk_on_symbols():
+    risk = load_risk_config()
+    assert risk.risk_on_symbols == ("BTC/USD",)
+
+
+def test_risk_config_risk_on_symbols_is_overridable(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    overridden = _risk_config_dict(risk_on_symbols=["BTC/USD", "GLD"])
+    (config_dir / "risk.yaml").write_text(yaml.safe_dump(overridden), encoding="utf-8")
+
+    risk = load_risk_config(config_dir=config_dir)
+    assert risk.risk_on_symbols == ("BTC/USD", "GLD")
+
+
+def test_risk_config_rejects_empty_or_whitespace_risk_on_symbol():
+    for bad_symbol in ["", "   ", " BTC/USD", "BTC/USD "]:
+        with pytest.raises(ValidationError):
+            RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=[bad_symbol]))
+
+
+def test_risk_config_rejects_duplicate_risk_on_symbols():
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=["BTC/USD", "BTC/USD"]))
+
+
+def test_risk_config_rejects_non_canonically_sorted_risk_on_symbols():
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=["GLD", "BTC/USD"]))
+
+
+@pytest.mark.parametrize("reserved_symbol", ["SPY", "QQQ"])
+def test_risk_config_rejects_spy_or_qqq_in_risk_on_symbols(reserved_symbol):
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(
+            _risk_config_dict(risk_on_symbols=sorted(["BTC/USD", reserved_symbol]))
+        )
+
+
+def test_risk_config_accepts_empty_risk_on_symbols():
+    risk = RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=[]))
+    assert risk.risk_on_symbols == ()
+
+
+def test_risk_config_rejects_non_string_risk_on_symbol():
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=[123]))
+
+
+def test_risk_config_risk_on_symbols_is_frozen_tuple_not_list():
+    risk = RiskConfig.model_validate(_risk_config_dict())
+    assert isinstance(risk.risk_on_symbols, tuple)
+
+
+def test_changing_risk_on_symbols_changes_the_canonical_policy_hash():
+    from tradebot.risk.policy_authority import build_canonical_policy
+
+    base = RiskConfig.model_validate(_risk_config_dict())
+    changed = RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=["BTC/USD", "GLD"]))
+
+    base_policy = build_canonical_policy(base, 1)
+    changed_policy = build_canonical_policy(changed, 1)
+
+    assert base_policy.policy_hash != changed_policy.policy_hash
+
+
+def test_same_risk_on_symbols_content_yields_identical_policy_hash():
+    """The hash depends on the canonical (sorted) set's content, not on
+    which already-sorted instance produced it -- two independently built
+    RiskConfig instances with the same risk_on_symbols must hash the same."""
+    from tradebot.risk.policy_authority import build_canonical_policy
+
+    first = RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=["BTC/USD", "GLD"]))
+    second = RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=("BTC/USD", "GLD")))
+
+    assert (
+        build_canonical_policy(first, 1).policy_hash
+        == build_canonical_policy(second, 1).policy_hash
+    )
+
+
 # --- StrategyConfig.parameters: explicit per-strategy_type dispatch ---
 
 
