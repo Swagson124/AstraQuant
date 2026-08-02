@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-15",
+  "objective": "Implement a pure fail-closed risk.position_limits evaluator for per-position and gross committed-notional entry caps from canonical ExposureLedgerSnapshot and RiskConfig evidence, with exact Decimal-context-independent arithmetic, recursive unsafe-instance rejection, deterministic complete findings, and no sizing, ATR, runtime orchestration, persistence, broker, paper, or live behavior.",
+  "baseline_commit": "044850bebe199b584d43e737c6acc7c352ba3918",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/specs/2026-08-02-phase7b-slice15-position-limits-design.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice15-position-limits.md"
+  ],
+  "allowed_paths": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/specs/2026-08-02-phase7b-slice15-position-limits-design.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice15-position-limits.md",
+    "automation/manifests/phase-7b-slice-15.json",
+    "src/tradebot/risk/position_limits.py",
+    "tests/test_position_limits.py",
+    "tests/test_architecture_boundaries.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "src/tradebot/brokers/",
+    "src/tradebot/execution/",
+    "src/tradebot/core/",
+    "tests/preflight/phase7b/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-7b-slice-15/cowork-audit.json",
+    "reports/agent-loop/phase-7b-slice-15/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "slice-15-focused",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_position_limits.py", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "slice-15-optimized",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_position_limits.py", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "phase-7b-preflight",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/preflight/phase7b"],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "full-suite",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q"],
+      "timeout_seconds": 1200,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "evaluate_position_limits and require_position_limits are pure, perform no I/O, and use only canonical ExposureLedgerSnapshot, canonical RiskConfig, exact symbol, and exact positive finite Decimal candidate-notional inputs.",
+    "All snapshot nested SymbolExposure and EntryExposureObligation values and RiskConfig declared fields are reconstructed through ordinary strict validation before capital math, so model_construct/model_copy bypasses fail closed through PositionLimitInputError under normal and optimized Python.",
+    "Per-position resulting notional is the symbol's existing total committed notional or exact zero plus the full candidate notional; gross resulting notional is gross_committed_notional plus the full candidate notional. Both use context-independent exact arithmetic.",
+    "Configured percentage caps are converted to exact Decimal values and divided by 100 without context-sensitive Decimal division; equality is admissible, strictly greater is rejected, and simultaneous breaches return both deterministic findings without short-circuiting.",
+    "The module imports no execution, broker, SQLite, filesystem, environment, clock, or network surface and changes no existing core DTO, schema, migration, preflight artifact, or persisted identity.",
+    "No sizing, ATR/stop-distance evidence, SPY/QQQ open-risk rule, correlation, daily-loss, drawdown, kill-switch, RiskContextService, singleton/bootstrap, runtime admission wiring, broker mutation, Phase 7C/7D behavior, credential access, paper action, or live action is introduced; Phase 7B remains incomplete."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify recursive canonical reconstruction occurs before every capital calculation and catches unsafe nested DTO/config copies under normal and optimized Python.",
+    "Verify exact arithmetic is independent of Decimal precision, rounding, and traps; equality passes, over-cap fails, zero configured caps fail closed for any positive candidate, and both breached caps are reported deterministically.",
+    "Verify absent symbols begin at exact zero, existing symbol exposure uses total_notional, gross exposure uses gross_committed_notional, and no position/reservation amount is netted or reduced.",
+    "Verify the pure import boundary and all explicit exclusions, especially no execution/runtime integration or unresolved ATR/correlation/PnL policy."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Submit the single consolidated Phase 7 audit bundle to Cowork Opus Max only after 7B, 7C, and 7D are technically complete.",
+    "Evaluate Gate A and Gate B at their roadmap boundaries.",
+    "Authorize any future live-trading transition explicitly in that session."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-02-phase7b-slice15-position-limits.md",
+      "headings": ["## Global constraints", "## Task 1: Red tests for the complete pure contract", "## Task 2: Minimal pure evaluator", "## Task 3: Document the honest boundary", "## Task 4: Deterministic gates and checkpoint", "## Explicit exclusions"],
+      "max_bytes": 32768
+    }
+  ],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "50.00", "max_context_bytes": 65536},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "25.00", "max_context_bytes": 65536},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
