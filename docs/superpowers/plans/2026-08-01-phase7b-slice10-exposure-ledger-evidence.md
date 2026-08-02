@@ -41,7 +41,7 @@
 - Produces: required `Position.current_price: float`.
 - Produces: version-2 broker snapshot identity that binds `symbol`, `quantity`, `avg_entry_price`, and `current_price` for every position. Version 1 remains historical Slice 9 evidence and is not reinterpreted.
 
-- [ ] **Step 1: Write failing model, adapter, and identity tests**
+- [x] **Step 1: Write failing model, adapter, and identity tests**
 
 Add tests proving `current_price` is required, finite, and strictly positive; `AlpacaBroker.get_positions()` maps the real SDK position's `current_price`; changing only a position mark changes `account_snapshot_identity`; and every existing fixture supplies an explicit current mark.
 
@@ -52,7 +52,7 @@ def test_position_rejects_nonfinite_or_nonpositive_current_price():
             Position(symbol="SPY", quantity=1.0, avg_entry_price=500.0, current_price=value)
 ```
 
-- [ ] **Step 2: Run the focused tests and verify they fail for the missing field/mapping/identity content**
+- [x] **Step 2: Run the focused tests and verify they fail for the missing field/mapping/identity content**
 
 Run:
 
@@ -60,7 +60,7 @@ Run:
 .\.venv\Scripts\python.exe -m pytest -q tests/test_models.py tests/test_alpaca_broker.py tests/test_broker_snapshot_authority.py tests/test_portfolio_adapter.py tests/test_account_exclusivity.py tests/test_reconciliation.py
 ```
 
-- [ ] **Step 3: Implement the minimal broker-mark evidence**
+- [x] **Step 3: Implement the minimal broker-mark evidence**
 
 Add the required field and validation:
 
@@ -74,9 +74,9 @@ class Position(BaseModel):
 
 Validate `quantity`, `avg_entry_price`, and `current_price` as finite; retain nonzero quantity and positive price constraints. Map `float(p.current_price)` in `AlpacaBroker.get_positions()`. Add `current_price` to `_canonical_position()` explicitly; do not switch to an unconstrained `model_dump()`.
 
-- [ ] **Step 4: Run the focused tests and verify they pass**
+- [x] **Step 4: Run the focused tests and verify they pass**
 
-- [ ] **Step 5: Record the green task checkpoint; do not commit from the worker**
+- [x] **Step 5: Record the green task checkpoint; do not commit from the worker**
 
 ---
 
@@ -91,7 +91,7 @@ Validate `quantity`, `avg_entry_price`, and `current_price` as finite; retain no
 - Produces: frozen `EntryExposureObligation`, `SymbolExposure`, and `ExposureLedgerSnapshot` models.
 - Produces: `compute_exposure_ledger_snapshot_identity(...) -> str`.
 
-- [ ] **Step 1: Write failing DTO and identity tests**
+- [x] **Step 1: Write failing DTO and identity tests**
 
 The DTOs must use `Decimal`, reject unknown fields/nonfinite or negative notionals/duplicates/unsorted tuples, and require exact schema version 1. Identity must bind the broker snapshot identity, account currency/equity, every position line, every obligation field (including reservation state, scales, validation revision, and claimed ID), per-symbol totals, gross total, and `computed_at`.
 
@@ -123,17 +123,17 @@ class ExposureLedgerSnapshot(BaseModel):
     exposure_ledger_snapshot_identity: StrictStr
 ```
 
-- [ ] **Step 2: Verify the new tests fail because the module does not exist**
+- [x] **Step 2: Verify the new tests fail because the module does not exist**
 
 Run: `.\.venv\Scripts\python.exe -m pytest -q tests/test_exposure_ledger.py`
 
-- [ ] **Step 3: Implement canonical DTO validation and identity derivation**
+- [x] **Step 3: Implement canonical DTO validation and identity derivation**
 
 Use canonical decimal strings with no exponent ambiguity, sorted tuples, `json.dumps(..., sort_keys=True, separators=(",", ":"), allow_nan=False)`, and lowercase SHA-256. Construction must recompute and compare the supplied identity; unsafe `model_copy`/`model_construct` tampering is independently rechecked by the risk builder in Task 3.
 
-- [ ] **Step 4: Run `tests/test_exposure_ledger.py` and verify green**
+- [x] **Step 4: Run `tests/test_exposure_ledger.py` and verify green**
 
-- [ ] **Step 5: Record the green task checkpoint; do not commit from the worker**
+- [x] **Step 5: Record the green task checkpoint; do not commit from the worker**
 
 ---
 
@@ -149,7 +149,7 @@ Use canonical decimal strings with no exponent ambiguity, sorted tuples, `json.d
 - Produces: `build_exposure_ledger(...) -> ExposureLedgerSnapshot`.
 - Produces: typed `ExposureLedgerViolationError` with stable finding kinds.
 
-- [ ] **Step 1: Write failing pure-builder tests**
+- [x] **Step 1: Write failing pure-builder tests**
 
 Prove the builder:
 
@@ -173,13 +173,13 @@ ACTIVE_ENTRY_OBLIGATION_STATES = frozenset({
 
 `FILLED` and `RELEASED` are terminal inputs and must not be accepted as obligations; the execution adapter omits them.
 
-- [ ] **Step 2: Verify the builder tests fail for the absent implementation**
+- [x] **Step 2: Verify the builder tests fail for the absent implementation**
 
-- [ ] **Step 3: Implement the minimal pure builder**
+- [x] **Step 3: Implement the minimal pure builder**
 
 The builder takes evidence only. It performs no I/O, imports no execution/broker module, reads no config, and makes no cap/sizing decision. It calls `require_entry_snapshot_authoritative(portfolio_snapshot, evaluated_at=...)` and `require_entry_safe(portfolio_snapshot)` before calculating totals.
 
-- [ ] **Step 4: Run focused risk and architecture tests**
+- [x] **Step 4: Run focused risk and architecture tests**
 
 Run:
 
@@ -187,7 +187,7 @@ Run:
 .\.venv\Scripts\python.exe -m pytest -q tests/test_exposure_ledger.py tests/test_broker_snapshot_authority.py tests/test_account_exclusivity.py tests/test_architecture_boundaries.py
 ```
 
-- [ ] **Step 5: Record the green task checkpoint; do not commit from the worker**
+- [x] **Step 5: Record the green task checkpoint; do not commit from the worker**
 
 ---
 
@@ -201,7 +201,7 @@ Run:
 - Produces: `ExposureLedgerAdapter(conn: sqlite3.Connection)`.
 - Produces: `build_snapshot(portfolio_snapshot: PortfolioSnapshot, *, evaluated_at: datetime) -> ExposureLedgerSnapshot`.
 
-- [ ] **Step 1: Write failing real-SQLite adapter tests**
+- [x] **Step 1: Write failing real-SQLite adapter tests**
 
 Against `init_schema()` plus `migrate_phase7b_schema()` and real T1-created rows, prove:
 
@@ -216,13 +216,13 @@ Against `init_schema()` plus `migrate_phase7b_schema()` and real T1-created rows
 - the operation performs no INSERT/UPDATE/DELETE and never invokes a broker method; and
 - repeated identical reads produce the same ledger identity when `evaluated_at` is identical.
 
-- [ ] **Step 2: Verify the adapter tests fail because the adapter is absent**
+- [x] **Step 2: Verify the adapter tests fail because the adapter is absent**
 
-- [ ] **Step 3: Implement the minimal adapter**
+- [x] **Step 3: Implement the minimal adapter**
 
 Use one explicit `SELECT` over the exact active-state set and explicit columns. Convert each row to `EntryExposureObligation`, validate the bidirectional claimed-order backing relation, then call the pure builder. Do not open/close the connection, start a transaction, call `PortfolioAdapter`, or accept caller-supplied totals.
 
-- [ ] **Step 4: Run all Slice 10 focused tests and verify green**
+- [x] **Step 4: Run all Slice 10 focused tests and verify green**
 
 Run:
 
@@ -230,7 +230,7 @@ Run:
 .\.venv\Scripts\python.exe -m pytest -q tests/test_exposure_ledger.py tests/test_models.py tests/test_alpaca_broker.py tests/test_portfolio_adapter.py tests/test_broker_snapshot_authority.py tests/test_account_exclusivity.py tests/test_reconciliation.py tests/test_architecture_boundaries.py
 ```
 
-- [ ] **Step 5: Record the green task checkpoint; do not commit from the worker**
+- [x] **Step 5: Record the green task checkpoint; do not commit from the worker**
 
 ---
 
@@ -240,11 +240,11 @@ Run:
 - Modify: `docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md`
 - Modify: `PROJECT.md`
 
-- [ ] **Step 1: Document only implemented guarantees**
+- [x] **Step 1: Document only implemented guarantees**
 
 Record current-price evidence, full-reservation conservative counting, bidirectional BUY-order backing, canonical ledger identity, and the fact that trusted provenance still belongs to the future shared `RiskContextService`. Explicitly retain the unresolved risk-on instrument set and all policy math/runtime exclusions.
 
-- [ ] **Step 2: Run deterministic gates**
+- [x] **Step 2: Run deterministic gates**
 
 Required gates:
 
@@ -263,7 +263,7 @@ Run scoped Semgrep security/default/secrets rules against all changed source and
 
 The reviewer must verify conservative accounting, exact Decimal/scaling behavior, fresh broker authority, account exclusivity, bidirectional order backing, identity completeness, zero I/O in `risk/`, and the explicit lack of admission authority.
 
-- [ ] **Step 4: Remediate verified findings with at most two bounded Claude Sonnet High calls**
+- [x] **Step 4: Remediate verified findings with narrow Claude Sonnet High packets**
 
 Each remediation receives only the finding packet and affected files. Rerun every invalidated gate and obtain a fresh exact-candidate review.
 

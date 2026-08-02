@@ -3,10 +3,12 @@ pure fail-closed builder."""
 
 from __future__ import annotations
 
+import decimal
 import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -36,6 +38,7 @@ from tradebot.core.portfolio_snapshot import (
     PortfolioSnapshot,
     compute_account_snapshot_identity,
 )
+from tradebot.core.scaled_decimal import MAX_SUPPORTED_SCALE
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.phase7b_entry_reservation_store import (
     Phase7BEntryReservationStore,
@@ -272,6 +275,44 @@ def test_entry_exposure_obligation_rejects_negative_money_scale_or_validation_re
         _obligation(validation_revision=-1)
 
 
+def test_entry_exposure_obligation_rejects_money_scale_beyond_supported_bound():
+    with pytest.raises(ValidationError):
+        _obligation(money_scale=MAX_SUPPORTED_SCALE + 1)
+
+
+def test_entry_exposure_obligation_accepts_money_scale_at_supported_bound():
+    obligation = _obligation(
+        money_scale=MAX_SUPPORTED_SCALE, original_notional=Decimal("92233720368.54775807")
+    )
+    assert obligation.money_scale == MAX_SUPPORTED_SCALE
+
+
+def test_entry_exposure_obligation_rejects_negative_zero_notional():
+    """A signed-zero Decimal ('-0') numerically equals zero, so a plain
+    `value < 0` comparison never catches it — it must still be rejected the
+    same as any other negative notional (Codex High finding 3)."""
+    with pytest.raises(ValidationError):
+        _obligation(original_notional=Decimal("-0"))
+    with pytest.raises(ValidationError):
+        _obligation(original_notional=Decimal("-0.00"))
+
+
+def test_entry_exposure_obligation_rejects_notional_with_more_fractional_digits_than_scale():
+    with pytest.raises(ValidationError):
+        _obligation(original_notional=Decimal("100.005"), money_scale=2)
+
+
+def test_entry_exposure_obligation_rejects_notional_not_representable_as_int64_at_scale():
+    # One cent beyond the exact int64 maximum at this scale.
+    with pytest.raises(ValidationError):
+        _obligation(original_notional=Decimal("92233720368.54775808"), money_scale=8)
+
+
+def test_entry_exposure_obligation_accepts_notional_at_the_int64_scale_boundary():
+    obligation = _obligation(original_notional=Decimal("92233720368.54775807"), money_scale=8)
+    assert obligation.original_notional == Decimal("92233720368.54775807")
+
+
 def test_entry_exposure_obligation_rejects_empty_claimed_client_order_id():
     with pytest.raises(ValidationError):
         _obligation(claimed_client_order_id="   ")
@@ -293,6 +334,25 @@ def test_symbol_exposure_requires_total_to_equal_exact_sum():
 def test_symbol_exposure_rejects_negative_or_nonfinite(field):
     with pytest.raises(ValidationError):
         _symbol_exposure(**{field: Decimal("-1")})
+
+
+def test_symbol_exposure_total_notional_check_is_exact_under_low_ambient_precision():
+    """A deliberately low ambient Decimal context precision must never make
+    the true, exact sum of two maximal-significance notionals look wrong —
+    the DTO's own exact-sum check must be independent of the ambient
+    context, not merely lucky under the default 28-digit precision."""
+    position_notional = Decimal("1" * 31 + "." + "11")
+    reserved_notional = Decimal("2" * 31 + "." + "22")
+    total_notional = Decimal("3" * 31 + "." + "33")
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2
+        exposure = SymbolExposure(
+            symbol="SPY",
+            position_notional=position_notional,
+            reserved_notional=reserved_notional,
+            total_notional=total_notional,
+        )
+    assert exposure.total_notional == total_notional
 
 
 # --- Task 2: ExposureLedgerSnapshot identity ---
@@ -488,6 +548,61 @@ def test_snapshot_rejects_gross_totals_that_do_not_match_the_exact_sum():
         )
 
 
+def test_snapshot_gross_total_checks_are_exact_under_low_ambient_precision_and_identity_is_stable():
+    """The same maximal-significance exactness guarantee as the DTO-level
+    test above, but for the snapshot's own gross-total exact-sum checks,
+    and additionally proving the resulting content identity is identical
+    to a normal-precision build — a deliberately low ambient context must
+    change neither the accepted totals nor the stable identity."""
+    p1_notional = Decimal("1" * 31 + "." + "11")
+    p2_notional = Decimal("2" * 31 + "." + "22")
+    gross_position_notional = Decimal("3" * 31 + "." + "33")
+    positions = (
+        _symbol_exposure(
+            symbol="AAA",
+            position_notional=p1_notional,
+            reserved_notional=Decimal("0"),
+            total_notional=p1_notional,
+        ),
+        _symbol_exposure(
+            symbol="BBB",
+            position_notional=p2_notional,
+            reserved_notional=Decimal("0"),
+            total_notional=p2_notional,
+        ),
+    )
+    obligations = (
+        _obligation(entry_reservation_id="er-1", symbol="AAA", original_notional=Decimal("100.10")),
+        _obligation(entry_reservation_id="er-2", symbol="BBB", original_notional=Decimal("200.20")),
+    )
+    reserved_entry_notional = Decimal("300.30")
+    gross_committed_notional = Decimal(("3" * 31)[:-3] + "633" + "." + "63")
+
+    def _build(prec: int | None) -> ExposureLedgerSnapshot:
+        kwargs: dict[str, object] = {
+            "positions": positions,
+            "entry_obligations": obligations,
+            "gross_position_notional": gross_position_notional,
+            "reserved_entry_notional": reserved_entry_notional,
+            "gross_committed_notional": gross_committed_notional,
+        }
+        if prec is None:
+            return _ledger_snapshot(**kwargs)
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec
+            return _ledger_snapshot(**kwargs)
+
+    low_precision = _build(2)
+    normal_precision = _build(None)
+    assert low_precision.gross_position_notional == gross_position_notional
+    assert low_precision.reserved_entry_notional == reserved_entry_notional
+    assert low_precision.gross_committed_notional == gross_committed_notional
+    assert (
+        low_precision.exposure_ledger_snapshot_identity
+        == normal_precision.exposure_ledger_snapshot_identity
+    )
+
+
 # --- Task 3: pure fail-closed builder ---
 
 
@@ -647,6 +762,41 @@ def test_builder_rejects_unsafe_bypassed_obligation_as_malformed():
     }
 
 
+def test_builder_rejects_bypassed_obligation_with_signed_zero_notional_as_malformed():
+    """A `model_construct` bypass skips every EntryExposureObligation
+    validator, so a negative-zero notional can be smuggled straight in —
+    `build_exposure_ledger` must still reject it via the typed
+    MALFORMED_ENTRY_OBLIGATION finding, never a raw ValueError escaping
+    from the exact-arithmetic helpers downstream (Codex High finding 3)."""
+    snapshot = _snapshot()
+    bypassed = EntryExposureObligation.model_construct(
+        **{**_obligation().__dict__, "original_notional": Decimal("-0")}
+    )
+    with pytest.raises(ExposureLedgerViolationError) as raised:
+        build_exposure_ledger(snapshot, (bypassed,), evaluated_at=EVALUATED_AT)
+    assert ExposureLedgerFindingKind.MALFORMED_ENTRY_OBLIGATION in {
+        finding.kind for finding in raised.value.result.findings
+    }
+
+
+def test_builder_rejects_bypassed_obligation_with_pathological_coefficient_exponent_as_malformed():
+    """A bounded but pathological (coefficient, exponent) pair — far
+    outside the int64-at-scale domain but not so large it would itself be
+    expensive to construct — must be rejected as malformed, never allowed
+    to reach `_exact_sum`/`_exact_product` where an unbounded exponent
+    could exhaust resources (Codex High findings 2 and 3)."""
+    snapshot = _snapshot()
+    pathological_notional = Decimal((0, (1,), 500))
+    bypassed = EntryExposureObligation.model_construct(
+        **{**_obligation().__dict__, "original_notional": pathological_notional, "money_scale": 2}
+    )
+    with pytest.raises(ExposureLedgerViolationError) as raised:
+        build_exposure_ledger(snapshot, (bypassed,), evaluated_at=EVALUATED_AT)
+    assert ExposureLedgerFindingKind.MALFORMED_ENTRY_OBLIGATION in {
+        finding.kind for finding in raised.value.result.findings
+    }
+
+
 def test_builder_canonicalizes_equivalent_input_order_to_one_identity():
     snapshot = _snapshot(
         positions=(
@@ -702,6 +852,56 @@ def test_builder_supports_differing_persisted_money_scales_exactly():
     )
     result = build_exposure_ledger(snapshot, obligations, evaluated_at=EVALUATED_AT)
     assert result.reserved_entry_notional == Decimal("200.75")
+
+
+def test_builder_notional_arithmetic_is_exact_under_low_ambient_precision_and_identity_is_stable():
+    """Maximal-significance broker quantity/price: the exact coefficient
+    product needs 30 significant digits, one more than even the default
+    (28-digit) ambient Decimal context precision — proving the builder's
+    multiplication is exact independent of any fixed precision, not merely
+    safe under a deliberately low one. A deliberately low ambient context
+    must produce the same exact total and the same stable identity as a
+    normal-precision build."""
+    quantity = 123456789012345.0
+    current_price = 987654321098.76
+    position = _position(
+        symbol="SPY", quantity=quantity, avg_entry_price=1.0, current_price=current_price
+    )
+    snapshot = _snapshot(positions=(position,))
+    # The obligation's own notional is bounded to the exact int64-at-scale
+    # domain EntryExposureObligation now enforces (Codex High finding 3);
+    # the maximal-significance stress case above it is the *position*
+    # quantity/price product, which is unrelated to that persisted domain.
+    obligation = _obligation(
+        entry_reservation_id="er-1",
+        symbol="SPY",
+        original_notional=Decimal("92233720368.54775807"),
+        money_scale=8,
+    )
+    expected_position_notional = Fraction(Decimal(str(quantity))) * Fraction(
+        Decimal(str(current_price))
+    )
+
+    def _build(prec: int | None) -> ExposureLedgerSnapshot:
+        if prec is None:
+            return build_exposure_ledger(snapshot, (obligation,), evaluated_at=EVALUATED_AT)
+        with decimal.localcontext() as ctx:
+            ctx.prec = prec
+            return build_exposure_ledger(snapshot, (obligation,), evaluated_at=EVALUATED_AT)
+
+    expected_gross_committed_notional = expected_position_notional + Fraction(
+        obligation.original_notional
+    )
+
+    low_precision = _build(2)
+    normal_precision = _build(None)
+    assert Fraction(low_precision.gross_position_notional) == expected_position_notional
+    assert low_precision.reserved_entry_notional == obligation.original_notional
+    assert Fraction(low_precision.gross_committed_notional) == expected_gross_committed_notional
+    assert (
+        low_precision.exposure_ledger_snapshot_identity
+        == normal_precision.exposure_ledger_snapshot_identity
+    )
 
 
 # --- Task 4: SQLite exposure-ledger adapter ---
@@ -1134,6 +1334,156 @@ def test_adapter_rejects_money_scale_stored_as_sqlite_real(tmp_path):
             ExposureLedgerAdapter(conn).build_snapshot(
                 _adapter_snapshot(), evaluated_at=EVALUATED_AT
             )
+    finally:
+        conn.close()
+
+
+def test_adapter_wraps_extreme_money_scale_decimal_conversion_failure_without_writes(tmp_path):
+    """A SQLite INTEGER column has no upper-bound CHECK constraint here, so
+    a corrupted or maliciously written `money_scale` row can carry the
+    largest possible signed 64-bit value. `from_scaled_int` rejects a scale
+    that extreme with a typed `ValueError` (the shared conversion path's own
+    supported-scale bound, Codex High finding 2) — the adapter must convert
+    that into a typed, fail-closed `ExposureLedgerAdapterIntegrityError`
+    (chained, never leaked raw) and must not have written anything."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        conn.execute(
+            "UPDATE entry_reservations SET money_scale = 9223372036854775807 "
+            "WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        conn.commit()
+        stored_type = conn.execute(
+            "SELECT typeof(money_scale) FROM entry_reservations WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        ).fetchone()[0]
+        assert stored_type == "integer"
+        before = conn.total_changes
+        with pytest.raises(ExposureLedgerAdapterIntegrityError) as raised:
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(), evaluated_at=EVALUATED_AT
+            )
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert conn.total_changes == before
+    finally:
+        conn.close()
+
+
+def test_adapter_accepts_money_scale_at_the_supported_boundary(tmp_path):
+    """money_scale=8 (this project's committed maximum, Codex High finding
+    2) must build successfully with an exact conversion, not be treated as
+    already-excessive."""
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    db_path, reservation_id = _t1_reservation_database(
+        tmp_path, money_scale=MAX_SUPPORTED_SCALE, original_notional=123456789
+    )
+    conn = open_connection(db_path)
+    try:
+        result = ExposureLedgerAdapter(conn).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+        obligation = result.entry_obligations[0]
+        assert obligation.money_scale == MAX_SUPPORTED_SCALE
+        assert obligation.original_notional == Decimal("1.23456789")
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_money_scale_just_beyond_the_supported_boundary(tmp_path):
+    """money_scale=9 — one beyond this project's committed maximum — must
+    be rejected fail-closed and write-free, not silently accepted at a
+    non-representable precision."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(
+        tmp_path, money_scale=MAX_SUPPORTED_SCALE + 1, original_notional=123456789
+    )
+    conn = open_connection(db_path)
+    try:
+        before = conn.total_changes
+        with pytest.raises(ExposureLedgerAdapterIntegrityError) as raised:
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(), evaluated_at=EVALUATED_AT
+            )
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert conn.total_changes == before
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_the_previously_silently_clamped_extreme_scale(tmp_path):
+    """The exact (value, scale) pair that used to silently round-trip to
+    Decimal('0E-1000026') — a real, migrated-schema row with an extreme
+    money_scale must now be rejected fail-closed and write-free, never
+    silently treated as a zero-notional obligation."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(
+        tmp_path, money_scale=1_000_027, original_notional=1
+    )
+    conn = open_connection(db_path)
+    try:
+        before = conn.total_changes
+        with pytest.raises(ExposureLedgerAdapterIntegrityError) as raised:
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(), evaluated_at=EVALUATED_AT
+            )
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert conn.total_changes == before
+    finally:
+        conn.close()
+
+
+def test_adapter_build_snapshot_is_exact_under_low_ambient_precision_and_identity_is_stable(
+    tmp_path,
+):
+    """The exact real-SQLite regression for Codex High finding 1: the
+    original (1234567890123456789, 3) example that a low-precision ambient
+    context used to silently corrupt into 1.2E+15 must build the identical
+    exact obligation, totals, and content identity as a normal-precision
+    build."""
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    db_path, reservation_id = _t1_reservation_database(
+        tmp_path, money_scale=3, original_notional=1234567890123456789
+    )
+    conn = open_connection(db_path)
+    try:
+        expected = Decimal("1234567890123456.789")
+
+        def _build() -> ExposureLedgerSnapshot:
+            return ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(), evaluated_at=EVALUATED_AT
+            )
+
+        normal_precision = _build()
+        with decimal.localcontext() as ctx:
+            ctx.prec = 2
+            ctx.traps[decimal.Inexact] = True
+            ctx.traps[decimal.Rounded] = True
+            low_precision = _build()
+
+        assert low_precision.entry_obligations[0].original_notional == expected
+        assert low_precision.reserved_entry_notional == expected
+        assert low_precision.gross_committed_notional == expected
+        assert (
+            low_precision.exposure_ledger_snapshot_identity
+            == normal_precision.exposure_ledger_snapshot_identity
+        )
     finally:
         conn.close()
 

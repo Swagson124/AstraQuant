@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
+from decimal import DecimalException
 
 from pydantic import ValidationError
 
@@ -110,7 +111,7 @@ class ExposureLedgerAdapter:
                 validation_revision=validation_revision,
                 claimed_client_order_id=claimed_client_order_id,
             )
-        except (TypeError, ValueError, ValidationError) as exc:
+        except (TypeError, ValueError, ValidationError, DecimalException) as exc:
             raise ExposureLedgerAdapterIntegrityError(
                 "malformed active entry reservation row"
             ) from exc

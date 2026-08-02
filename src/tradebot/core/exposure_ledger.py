@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
+
+from tradebot.core.scaled_decimal import MAX_SCALED_INT, MAX_SUPPORTED_SCALE
 
 EXPOSURE_LEDGER_SCHEMA_VERSION = 1
 """The one exposure-ledger evidence schema this codebase produces and
@@ -52,14 +54,118 @@ def _require_utc(name: str, value: datetime) -> None:
 def _require_finite_nonnegative_decimal(name: str, value: Decimal) -> None:
     if not isinstance(value, Decimal) or not value.is_finite():
         raise ValueError(f"{name} must be a finite Decimal, got {value!r}")
-    if value < 0:
-        raise ValueError(f"{name} must not be negative, got {value!r}")
+    # `value < 0` alone never catches a signed zero: Decimal('-0') == 0, so
+    # only reading the Decimal's own sign bit (not a numeric comparison)
+    # rejects it (Phase 7B Slice 10 Codex High finding 3).
+    if value.as_tuple().sign:
+        raise ValueError(f"{name} must not be negative or negative zero, got {value!r}")
+
+
+_MAX_SCALED_INT_DIGITS = len(str(MAX_SCALED_INT))
+
+
+def _require_exact_persisted_money(name: str, value: Decimal, scale: int) -> None:
+    """Validate that `value` is exactly representable as a signed 64-bit
+    scaled integer at the declared `scale` — the same domain a real
+    `entry_reservations.original_notional`/`money_scale` SQLite row can
+    hold — without ever performing a context-consulting Decimal operation
+    or materializing an unboundedly large integer first (Phase 7B Slice 10
+    Codex High findings 2 and 3). Reads `value`'s own (sign, digits,
+    exponent) directly, the same pattern `_exact_decimal_coefficient`
+    uses, so a bounded-but-pathological coefficient/exponent pair (e.g.
+    from a `model_construct` bypass) is rejected by a cheap integer
+    comparison before any arithmetic is attempted at all."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError(f"{name} must be a finite Decimal, got {value!r}")
+    sign, digits, exponent = value.as_tuple()
+    if sign:
+        raise ValueError(f"{name} must not be negative or negative zero, got {value!r}")
+    if not isinstance(exponent, int):
+        raise ValueError(f"{name} must have a finite integer exponent, got {value!r}")
+    if not (0 <= scale <= MAX_SUPPORTED_SCALE):
+        raise ValueError(
+            f"{name} money_scale must be between 0 and {MAX_SUPPORTED_SCALE}, got {scale}"
+        )
+    if -exponent > scale:
+        raise ValueError(
+            f"{name} has more fractional precision than its declared money_scale={scale} "
+            f"supports, got {value!r}"
+        )
+    # Cheap upper bound on the final scaled integer's digit count, checked
+    # with plain integer addition/comparison before any exponentiation —
+    # this is what keeps a huge bypassed exponent from ever reaching
+    # `10 ** (exponent + scale)` below.
+    if len(digits) + exponent + scale > _MAX_SCALED_INT_DIGITS:
+        raise ValueError(
+            f"{name} is not exactly representable as a signed 64-bit scaled integer at "
+            f"money_scale={scale}, got {value!r}"
+        )
+    coefficient = 0
+    for digit in digits:
+        coefficient = coefficient * 10 + digit
+    scaled = coefficient * 10 ** (exponent + scale)
+    if scaled > MAX_SCALED_INT:
+        raise ValueError(
+            f"{name} is not exactly representable as a signed 64-bit scaled integer at "
+            f"money_scale={scale}, got {value!r}"
+        )
 
 
 def _decimal_str(name: str, value: Decimal) -> str:
     if not isinstance(value, Decimal) or not value.is_finite():
         raise ValueError(f"{name} must be a finite Decimal, got {value!r}")
     return format(value, "f")
+
+
+def _exact_decimal_coefficient(value: Decimal) -> tuple[int, int]:
+    """Return ``(coefficient, exponent)`` read directly from one finite,
+    non-negative Decimal's own ``(sign, digits, exponent)`` representation
+    — never through an arithmetic Decimal operation — so this can never be
+    influenced by the ambient Decimal context's precision, rounding mode,
+    or trap configuration."""
+    sign, digits, exponent = value.as_tuple()
+    if sign or not isinstance(exponent, int):
+        raise ValueError(
+            "exact exposure-ledger arithmetic requires a finite, non-negative Decimal, "
+            f"got {value!r}"
+        )
+    coefficient = 0
+    for digit in digits:
+        coefficient = coefficient * 10 + digit
+    return coefficient, exponent
+
+
+def _exact_decimal_from_parts(coefficient: int, exponent: int) -> Decimal:
+    return Decimal((0, tuple(int(digit) for digit in str(coefficient)), exponent))
+
+
+def _exact_product(a: Decimal, b: Decimal) -> Decimal:
+    """Exact product of two finite, non-negative Decimals, independent of
+    the ambient Decimal context: multiplies the operands' own exact
+    integer coefficients and adds their exponents directly — the same
+    result an unbounded-precision Decimal multiply would produce. Python
+    integers have no precision limit, so this can never round, and an
+    Inexact or Rounded result is impossible by construction rather than
+    merely trapped."""
+    coeff_a, exp_a = _exact_decimal_coefficient(a)
+    coeff_b, exp_b = _exact_decimal_coefficient(b)
+    return _exact_decimal_from_parts(coeff_a * coeff_b, exp_a + exp_b)
+
+
+def _exact_sum(values: Iterable[Decimal]) -> Decimal:
+    """Exact sum of finite, non-negative Decimals, independent of the
+    ambient Decimal context: aligns every operand to the minimum exponent
+    present using exact integer scaling, then adds the resulting integers
+    directly — the same result an unbounded-precision Decimal add would
+    produce, with no possibility of an Inexact or Rounded result. Returns
+    exact zero for an empty sequence, the same identity element
+    ``sum(values, Decimal(0))`` uses."""
+    parts = [_exact_decimal_coefficient(value) for value in values]
+    if not parts:
+        return Decimal(0)
+    min_exponent = min(exponent for _coefficient, exponent in parts)
+    total = sum(coefficient * 10 ** (exponent - min_exponent) for coefficient, exponent in parts)
+    return _exact_decimal_from_parts(total, min_exponent)
 
 
 class EntryExposureObligation(BaseModel):
@@ -90,13 +196,14 @@ class EntryExposureObligation(BaseModel):
                 "EntryExposureObligation.state must be one of "
                 f"{sorted(_KNOWN_ENTRY_OBLIGATION_STATES)}, got {self.state!r}"
             )
-        _require_finite_nonnegative_decimal(
-            "EntryExposureObligation.original_notional", self.original_notional
-        )
-        if self.money_scale < 0:
+        if not (0 <= self.money_scale <= MAX_SUPPORTED_SCALE):
             raise ValueError(
-                f"EntryExposureObligation.money_scale must be >= 0, got {self.money_scale}"
+                "EntryExposureObligation.money_scale must be between 0 and "
+                f"{MAX_SUPPORTED_SCALE}, got {self.money_scale}"
             )
+        _require_exact_persisted_money(
+            "EntryExposureObligation.original_notional", self.original_notional, self.money_scale
+        )
         if self.validation_revision < 0:
             raise ValueError(
                 "EntryExposureObligation.validation_revision must be >= 0, "
@@ -132,7 +239,7 @@ class SymbolExposure(BaseModel):
             "SymbolExposure.reserved_notional", self.reserved_notional
         )
         _require_finite_nonnegative_decimal("SymbolExposure.total_notional", self.total_notional)
-        if self.total_notional != self.position_notional + self.reserved_notional:
+        if self.total_notional != _exact_sum((self.position_notional, self.reserved_notional)):
             raise ValueError(
                 "SymbolExposure.total_notional must equal position_notional + reserved_notional "
                 f"exactly, got {self.total_notional!r} != "
@@ -302,25 +409,24 @@ class ExposureLedgerSnapshot(BaseModel):
             "ExposureLedgerSnapshot.gross_committed_notional", self.gross_committed_notional
         )
 
-        expected_gross_position_notional = sum(
-            (position.position_notional for position in self.positions), Decimal(0)
+        expected_gross_position_notional = _exact_sum(
+            position.position_notional for position in self.positions
         )
         if self.gross_position_notional != expected_gross_position_notional:
             raise ValueError(
                 "ExposureLedgerSnapshot.gross_position_notional must equal the exact sum of "
                 "every position line's position_notional"
             )
-        expected_reserved_entry_notional = sum(
-            (obligation.original_notional for obligation in self.entry_obligations), Decimal(0)
+        expected_reserved_entry_notional = _exact_sum(
+            obligation.original_notional for obligation in self.entry_obligations
         )
         if self.reserved_entry_notional != expected_reserved_entry_notional:
             raise ValueError(
                 "ExposureLedgerSnapshot.reserved_entry_notional must equal the exact sum of "
                 "every obligation's original_notional"
             )
-        if (
-            self.gross_committed_notional
-            != self.gross_position_notional + self.reserved_entry_notional
+        if self.gross_committed_notional != _exact_sum(
+            (self.gross_position_notional, self.reserved_entry_notional)
         ):
             raise ValueError(
                 "ExposureLedgerSnapshot.gross_committed_notional must equal "

@@ -47,6 +47,19 @@ represents ~9.22e10 units of the underlying asset — far beyond BTC's
 cent) the same bound represents ~9.22e14 USD — far beyond any realistic
 account size. No instrument or account size this project trades comes
 remotely close to either bound.
+
+Supported scale bound (Phase 7B Slice 10 Codex High finding 2): every
+caller-supplied `scale` this module accepts is bounded to
+`MAX_SUPPORTED_SCALE` (8), matching the finest per-unit increment this
+project's committed policy plausibly needs (crypto quantity, 1e-8, see
+above) — no committed call site anywhere in this codebase uses a coarser
+bound. This is deliberately tighter than a generic "large but arbitrary"
+precision ceiling: combined with the signed-64-bit persistence bound
+above, it is the exact domain a real SQLite INTEGER column can hold, so
+a corrupted or adversarial `scale` (e.g. a caller-supplied exponent in
+the millions) is rejected outright here rather than reaching Decimal
+arithmetic or fixed-point canonical formatting that could exhaust
+resources trying to honor it.
 """
 
 from __future__ import annotations
@@ -55,8 +68,12 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
 from enum import StrEnum
 
 # SQLite INTEGER is signed 64-bit.
-_MAX_SCALED_INT = 2**63 - 1
-_MIN_SCALED_INT = -(2**63)
+MAX_SCALED_INT = 2**63 - 1
+MIN_SCALED_INT = -(2**63)
+
+MAX_SUPPORTED_SCALE = 8
+"""The one fixed-point scale bound every scaled-integer conversion in this
+module enforces (see module docstring). Not caller-relaxable."""
 
 
 class RoundingDirection(StrEnum):
@@ -68,6 +85,17 @@ class RoundingDirection(StrEnum):
     CEIL = "ceil"
 
 
+def _require_supported_scale(operation: str, scale: object) -> int:
+    """Return one exact supported scale, rejecting coercible lookalikes."""
+    if type(scale) is not int:
+        raise ValueError(f"{operation}: scale must be an exact int")
+    if scale < 0:
+        raise ValueError(f"{operation}: scale must be >= 0, got {scale}")
+    if scale > MAX_SUPPORTED_SCALE:
+        raise ValueError(f"{operation}: scale must be <= {MAX_SUPPORTED_SCALE}, got {scale}")
+    return scale
+
+
 def to_scaled_int(value: Decimal, scale: int, direction: RoundingDirection) -> int:
     """Convert `value` to a scaled integer with `scale` decimal places of
     precision, rounding explicitly FLOOR or CEIL — never nearest/half-up.
@@ -75,10 +103,9 @@ def to_scaled_int(value: Decimal, scale: int, direction: RoundingDirection) -> i
     Raises ValueError for a nonfinite value, a negative scale, or a result
     that would not fit in a signed 64-bit SQLite INTEGER.
     """
+    scale = _require_supported_scale("to_scaled_int", scale)
     if not value.is_finite():
         raise ValueError(f"to_scaled_int: value must be finite, got {value!r}")
-    if scale < 0:
-        raise ValueError(f"to_scaled_int: scale must be >= 0, got {scale}")
 
     rounding = ROUND_FLOOR if direction is RoundingDirection.FLOOR else ROUND_CEILING
     # A wide local precision keeps this an exact scale-and-round operation even
@@ -90,7 +117,7 @@ def to_scaled_int(value: Decimal, scale: int, direction: RoundingDirection) -> i
         scaled = value.scaleb(scale).to_integral_value(rounding=rounding)
     result = int(scaled)
 
-    if not (_MIN_SCALED_INT <= result <= _MAX_SCALED_INT):
+    if not (MIN_SCALED_INT <= result <= MAX_SCALED_INT):
         raise ValueError(
             f"to_scaled_int: {value!r} at scale={scale} produces {result}, which "
             "overflows a signed 64-bit SQLite INTEGER"
@@ -100,11 +127,23 @@ def to_scaled_int(value: Decimal, scale: int, direction: RoundingDirection) -> i
 
 def from_scaled_int(value: int, scale: int) -> Decimal:
     """Inverse of to_scaled_int — exact, no rounding is possible in this
-    direction (a scaled integer has no precision beyond `scale` to lose)."""
-    if scale < 0:
-        raise ValueError(f"from_scaled_int: scale must be >= 0, got {scale}")
-    quantum = Decimal(1).scaleb(-scale)
-    return Decimal(value) * quantum
+    direction (a scaled integer has no precision beyond `scale` to lose).
+
+    Built directly from `value`'s and `scale`'s own (sign, digits,
+    exponent) — never through a context-consulting arithmetic operation —
+    so the result can never be influenced by the ambient Decimal context's
+    precision, rounding mode, or trap configuration (Phase 7B Slice 10
+    Codex High finding 1: under `decimal.localcontext(prec=2)`, the
+    previous `Decimal(value) * quantum` implementation silently rounded a
+    large exact scaled integer to a handful of significant digits)."""
+    scale = _require_supported_scale("from_scaled_int", scale)
+    if type(value) is not int:
+        raise ValueError("from_scaled_int: value must be an exact int")
+    if not (MIN_SCALED_INT <= value <= MAX_SCALED_INT):
+        raise ValueError("from_scaled_int: value must fit a signed 64-bit SQLite INTEGER")
+    sign = 1 if value < 0 else 0
+    digits = tuple(int(digit) for digit in str(abs(value)))
+    return Decimal((sign, digits, -scale))
 
 
 def floor_quantity(value: Decimal, quantity_scale: int) -> int:

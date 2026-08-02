@@ -26,6 +26,8 @@ from tradebot.core.exposure_ledger import (
     EntryExposureObligation,
     ExposureLedgerSnapshot,
     SymbolExposure,
+    _exact_product,
+    _exact_sum,
     compute_exposure_ledger_snapshot_identity,
 )
 from tradebot.core.portfolio_snapshot import PortfolioSnapshot
@@ -203,15 +205,20 @@ def build_exposure_ledger(
     )
 
     position_notionals: dict[str, Decimal] = {
-        position.symbol: abs(Decimal(str(position.quantity))) * Decimal(str(position.current_price))
+        position.symbol: _exact_product(
+            Decimal(str(position.quantity)).copy_abs(), Decimal(str(position.current_price))
+        )
         for position in portfolio_snapshot.positions
     }
 
-    reserved_notionals: dict[str, Decimal] = {}
+    reserved_notionals_by_symbol: dict[str, list[Decimal]] = {}
     for obligation in sorted_obligations:
-        reserved_notionals[obligation.symbol] = (
-            reserved_notionals.get(obligation.symbol, Decimal(0)) + obligation.original_notional
+        reserved_notionals_by_symbol.setdefault(obligation.symbol, []).append(
+            obligation.original_notional
         )
+    reserved_notionals: dict[str, Decimal] = {
+        symbol: _exact_sum(notionals) for symbol, notionals in reserved_notionals_by_symbol.items()
+    }
 
     symbols = sorted(set(position_notionals) | set(reserved_notionals))
     symbol_exposures = tuple(
@@ -219,19 +226,21 @@ def build_exposure_ledger(
             symbol=symbol,
             position_notional=position_notionals.get(symbol, Decimal(0)),
             reserved_notional=reserved_notionals.get(symbol, Decimal(0)),
-            total_notional=(
-                position_notionals.get(symbol, Decimal(0))
-                + reserved_notionals.get(symbol, Decimal(0))
+            total_notional=_exact_sum(
+                (
+                    position_notionals.get(symbol, Decimal(0)),
+                    reserved_notionals.get(symbol, Decimal(0)),
+                )
             ),
         )
         for symbol in symbols
     )
 
-    gross_position_notional = sum(position_notionals.values(), Decimal(0))
-    reserved_entry_notional = sum(
-        (obligation.original_notional for obligation in sorted_obligations), Decimal(0)
+    gross_position_notional = _exact_sum(position_notionals.values())
+    reserved_entry_notional = _exact_sum(
+        obligation.original_notional for obligation in sorted_obligations
     )
-    gross_committed_notional = gross_position_notional + reserved_entry_notional
+    gross_committed_notional = _exact_sum((gross_position_notional, reserved_entry_notional))
     account_equity = Decimal(str(portfolio_snapshot.account.equity))
 
     identity = compute_exposure_ledger_snapshot_identity(
