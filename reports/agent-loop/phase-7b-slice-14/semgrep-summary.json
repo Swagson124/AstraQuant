@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-14",
+  "candidate_commit": "3d074948ac4353047902286ab920b8c905c1ee8d",
+  "engine": "Semgrep OSS 1.171.0",
+  "mode": "run-all",
+  "metrics": "off",
+  "targets": 8,
+  "configurations": 7,
+  "findings": 0,
+  "errors": 0,
+  "targets_per_configuration": 8,
+  "raw_output_path_ignored": ".agent-loop/evidence/phase-7b-slice-14-semgrep/",
+  "merged_sarif": ".agent-loop/evidence/phase-7b-slice-14-semgrep/results/results.sarif",
+  "prior_attempt_archive": ".agent-loop/evidence/phase-7b-slice-14-semgrep/archive/attempt-1",
+  "rpc_cleanup_warnings": "non-fatal after exit-0 scans; every final JSON recorded zero errors"
+}

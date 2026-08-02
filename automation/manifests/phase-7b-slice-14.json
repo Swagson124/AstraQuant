@@ -2,8 +2,8 @@
   "schema_version": 1,
   "slice_id": "phase-7b-slice-14",
   "objective": "Split the broker-only acquisition algorithm out of PortfolioAdapter into a new SQLite-free execution.broker_evidence_adapter.BrokerEvidenceAdapter (PortfolioAdapter's own constructor/behavior stay unchanged and delegate to it), give OrderJournal a connection-accepting read path, repair ExposureLedgerAdapter's incomplete SQLite cursor/error lifecycle, and add a caller-owned-connection execution.risk_evidence_composer.RiskEvidenceComposer plus a pure execution.coherent_risk_evidence_bundle.CoherentRiskEvidenceBundle (with recursive nested-evidence reconstruction defeating model_construct/model_copy bypasses at every nesting level) so a caller can acquire adapter-produced broker evidence via the configured BrokerInterface dependency and then compose coherent, same-transaction persisted trigger evidence (policy, envelope, exposure ledger) for one trigger_key through the real adapters, on a caller-owned connection/transaction the caller can keep open through future evaluation and admission -- with no RiskContextService, singleton, bootstrap, ATR, stop-distance, freshness policy, sizing, cap, or admission decision, and with the composer never opening, beginning, committing, rolling back, or closing the connection itself.",
-  "baseline_commit": "83f872960421c52a59096af06bec297884a52801",
-  "candidate_commit": null,
+  "baseline_commit": "c5e537e206c2c02316f3686f9d42f55a340469e0",
+  "candidate_commit": "3d074948ac4353047902286ab920b8c905c1ee8d",
   "requirement_sources": [
     "PROJECT.md",
     "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",

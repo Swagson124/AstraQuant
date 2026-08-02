@@ -1,0 +1,19 @@
+{
+  "decision": "APPROVE",
+  "baseline_commit": "c5e537e206c2c02316f3686f9d42f55a340469e0",
+  "candidate_commit": "3d074948ac4353047902286ab920b8c905c1ee8d",
+  "findings": [],
+  "prior_important_findings_resolved": [
+    "closed caller connection now raises RiskEvidenceComposerConnectionClosedError",
+    "exact sqlite3.ProgrammingError retained as __cause__",
+    "zero caller connection lifecycle mutation"
+  ],
+  "verified": {
+    "focused_normal": 255,
+    "focused_optimized": 255,
+    "recursive_canonicalization": true,
+    "wal_snapshot_isolation": true,
+    "adapter_behavior_preserved": true,
+    "provenance_exclusions_honest": true
+  }
+}
