@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-12",
+  "objective": "Retrieve and verify the exact persisted strategy-signal envelope bound to a trigger_key through one read-only production path, so a caller never re-supplies the original Signal or Bar.",
+  "baseline_commit": "7f4902d",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice12-persisted-signal-envelope-evidence.md"
+  ],
+  "allowed_paths": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-02-phase7b-slice12-persisted-signal-envelope-evidence.md",
+    "automation/manifests/phase-7b-slice-12.json",
+    "src/tradebot/execution/signal_envelope_adapter.py",
+    "tests/test_signal_envelope_adapter.py",
+    "tests/test_architecture_boundaries.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "src/tradebot/brokers/",
+    "src/tradebot/execution/admission/",
+    "tests/preflight/phase7b/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-7b-slice-12/cowork-audit.json",
+    "reports/agent-loop/phase-7b-slice-12/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "slice-12-focused",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_signal_envelope_adapter.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "phase-7b-preflight",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/preflight/phase7b"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "full-suite",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "."],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "The adapter recovers and verifies the exact persisted strategy-signal envelope bound to one trigger_key without the caller re-supplying the original Signal or Bar.",
+    "Canonical payload JSON is duplicate-free, byte-canonical, finite, and SHA-256-consistent; the deterministic trigger key and trigger_id are independently recomputed from persisted strategy/symbol/action/decision time and must agree.",
+    "The adapter issues exactly one explicit-column LEFT JOIN SELECT from triggers to trigger_signal_envelopes and no write, transaction ownership, connection ownership, or config/strategy/risk-evaluator/broker/filesystem/environment/clock/network access.",
+    "Missing, malformed, noncanonical, duplicate-keyed, mismatched, unsupported, or deceptive persisted evidence fails through one typed SignalEnvelopeAdapterIntegrityError under normal and optimized Python, with every sqlite3.Error translated without leaking raw SQLite/JSON/Pydantic/datetime/hash errors.",
+    "The adapter does not recompute the source-bar OHLCV hash and does not reread or verify risk_policy_snapshots content beyond policy-hash shape; those remain honest exclusions, not new guarantees.",
+    "No credentials, broker mutation, paper-trading action, or live-trading action occurs, and Phase 7B remains incomplete."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Review the exact baseline_commit..candidate_commit range and independently verify canonical trigger-key/payload/hash recomputation, deterministic trigger_id derivation, and structured timeframe round-trip agreement.",
+    "Verify the adapter issues exactly one explicit-column LEFT JOIN SELECT with strict SQLite storage-class typing, alternate trigger identity NULL checks, canonical bar-/policy-hash shape validation, and complete sqlite3.Error containment across execute/metadata/fetch/cursor-close, with no write, transaction, or connection ownership.",
+    "Verify no source-bar OHLCV recomputation claim, no policy-content reread, and no market-context/RiskContextService/sizing/cap/admission/broker/config-mutation/schema/preflight/paper/live/7C/7D scope is introduced, and that the complete guard remains active under python -O."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Submit the single consolidated Phase 7 audit bundle to Cowork Opus Max only after 7B, 7C, and 7D are technically complete.",
+    "Approve any separately requested external security-scan plan required by the active scanning skill.",
+    "Evaluate Gate A and Gate B at their roadmap boundaries.",
+    "Authorize any future live-trading transition explicitly in that session."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-02-phase7b-slice12-persisted-signal-envelope-evidence.md",
+      "headings": ["## Global constraints", "## Task 1: Lock the immutable persisted-envelope DTO and parser contract", "## Task 2: Prove canonical payload and identity agreement", "## Task 3: One-read, zero-write SQLite boundary and error containment", "## Task 4: Documentation, deterministic gates, and exact-candidate review", "## Explicit exclusions"],
+      "max_bytes": 32768
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}

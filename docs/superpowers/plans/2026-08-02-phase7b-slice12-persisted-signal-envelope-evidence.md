@@ -29,10 +29,10 @@ Claude Sonnet High's read-only dependency pass correctly found that a complete `
 - Create `src/tradebot/execution/signal_envelope_adapter.py`
 - Create `tests/test_signal_envelope_adapter.py`
 
-- [ ] Add red tests for one valid real-SQLite strategy-signal envelope and the exact immutable return shape.
-- [ ] Return a frozen, extra-forbidding `PersistedSignalEnvelopeEvidence` containing only independently persisted evidence: trigger identity/type, envelope schema version, strategy, symbol, typed action, UTC decision time, typed timeframe, source-bar identity, canonical payload JSON/hash, policy hash, UTC economic expiry, and UTC trigger/envelope recording times.
-- [ ] Parse the flat persisted timeframe into the authoritative `Timeframe` domain type while requiring exact round-trip equality to its canonical flat representation.
-- [ ] Keep the DTO self-verifying: ordinary construction and deliberate unsafe construction/copy followed by validation must reject internal disagreements.
+- [x] Add red tests for one valid real-SQLite strategy-signal envelope and the exact immutable return shape.
+- [x] Return a frozen, extra-forbidding `PersistedSignalEnvelopeEvidence` containing only independently persisted evidence: trigger identity/type, envelope schema version, strategy, symbol, typed action, UTC decision time, typed timeframe, source-bar identity, canonical payload JSON/hash, policy hash, UTC economic expiry, and UTC trigger/envelope recording times.
+- [x] Parse the flat persisted timeframe into the authoritative `Timeframe` domain type while requiring exact round-trip equality to its canonical flat representation.
+- [x] Keep the DTO self-verifying: ordinary construction and deliberate unsafe construction/copy followed by validation must reject internal disagreements.
 
 ## Task 2: Prove canonical payload and identity agreement
 
@@ -41,11 +41,11 @@ Claude Sonnet High's read-only dependency pass correctly found that a complete `
 - Modify `src/tradebot/execution/signal_envelope_adapter.py`
 - Modify `tests/test_signal_envelope_adapter.py`
 
-- [ ] Add red corruption tests for malformed JSON, duplicate keys, noncanonical bytes, unsupported/coercible schema version, extra/missing payload fields, invalid action/timeframe/timestamps, payload-vs-column disagreement, payload-hash disagreement, trigger-key disagreement, trigger-ID disagreement, wrong trigger type, non-NULL alternate trigger identities, malformed source-bar identity, and policy-hash shape.
-- [ ] Parse payload JSON with duplicate-key detection and require exact compact sorted canonical bytes. Require the exact Slice 4 payload field set and structured timeframe object; `reason` remains persisted audit evidence and may be `null` or exact text.
-- [ ] Recompute SHA-256 over the exact canonical payload bytes and recompute the deterministic trigger key from persisted strategy/symbol/action/decision time through `build_trigger_key_for_signal`.
-- [ ] Require `trigger_id == "trg-id-" + trigger_key`, `trigger_type == "strategy_signal"`, all three alternate trigger identity columns `NULL`, a canonical `bar-` plus lowercase SHA-256 source identity, a canonical lowercase SHA-256 policy hash, and `economic_expiry_at > decision_time`.
-- [ ] Do not claim the source-bar hash can be recomputed: OHLCV bytes are not present in the envelope payload. Shape and persistence agreement are the exact honest guarantee.
+- [x] Add red corruption tests for malformed JSON, duplicate keys, noncanonical bytes, unsupported/coercible schema version, extra/missing payload fields, invalid action/timeframe/timestamps, payload-vs-column disagreement, payload-hash disagreement, trigger-key disagreement, trigger-ID disagreement, wrong trigger type, non-NULL alternate trigger identities, malformed source-bar identity, and policy-hash shape.
+- [x] Parse payload JSON with duplicate-key detection and require exact compact sorted canonical bytes. Require the exact Slice 4 payload field set and structured timeframe object; `reason` remains persisted audit evidence and may be `null` or exact text.
+- [x] Recompute SHA-256 over the exact canonical payload bytes and recompute the deterministic trigger key from persisted strategy/symbol/action/decision time through `build_trigger_key_for_signal`.
+- [x] Require `trigger_id == "trg-id-" + trigger_key`, `trigger_type == "strategy_signal"`, all three alternate trigger identity columns `NULL`, a canonical `bar-` plus lowercase SHA-256 source identity, a canonical lowercase SHA-256 policy hash, and `economic_expiry_at > decision_time`.
+- [x] Do not claim the source-bar hash can be recomputed: OHLCV bytes are not present in the envelope payload. Shape and persistence agreement are the exact honest guarantee.
 
 ## Task 3: One-read, zero-write SQLite boundary and error containment
 
@@ -55,11 +55,11 @@ Claude Sonnet High's read-only dependency pass correctly found that a complete `
 - Modify `tests/test_signal_envelope_adapter.py`
 - Modify `tests/test_architecture_boundaries.py`
 
-- [ ] Issue exactly one explicit-column `LEFT JOIN` from `triggers` to `trigger_signal_envelopes`, preserving distinct missing-trigger and missing-envelope failures without a second read.
-- [ ] Require exact SQLite storage-class Python types before semantic validation; reject `bool`, `float`, coercible text/numbers, and unsafe nested DTOs.
-- [ ] Translate every `sqlite3.Error` across execute, cursor metadata, fetch, and cursor close to chained `SignalEnvelopeAdapterIntegrityError`; never leak raw SQLite/JSON/Pydantic/datetime/hash errors.
-- [ ] Prove one read, no INSERT/UPDATE/DELETE, no begin/commit/rollback, no connection open/close, and no config, strategy, risk evaluator, broker, filesystem, environment, clock, or network access.
-- [ ] Prove the complete guard remains active under `python -O`.
+- [x] Issue exactly one explicit-column `LEFT JOIN` from `triggers` to `trigger_signal_envelopes`, preserving distinct missing-trigger and missing-envelope failures without a second read.
+- [x] Require exact SQLite storage-class Python types before semantic validation; reject `bool`, `float`, coercible text/numbers, and unsafe nested DTOs.
+- [x] Translate every `sqlite3.Error` across execute, cursor metadata, fetch, and cursor close to chained `SignalEnvelopeAdapterIntegrityError`; never leak raw SQLite/JSON/Pydantic/datetime/hash errors.
+- [x] Prove one read, no INSERT/UPDATE/DELETE, no begin/commit/rollback, no connection open/close, and no config, strategy, risk evaluator, broker, filesystem, environment, clock, or network access.
+- [x] Prove the complete guard remains active under `python -O`.
 
 ## Task 4: Documentation, deterministic gates, and exact-candidate review
 
@@ -70,7 +70,7 @@ Claude Sonnet High's read-only dependency pass correctly found that a complete `
 - Add `automation/manifests/phase-7b-slice-12.json`
 - Add structured evidence under `reports/agent-loop/phase-7b-slice-12/`
 
-- [ ] Document only the implemented persisted-envelope guarantees and retain the future market-context producer/authority, shared SQLite snapshot, trusted composition, sizing, cap, and admission obligations.
+- [x] Document only the implemented persisted-envelope guarantees and retain the future market-context producer/authority, shared SQLite snapshot, trusted composition, sizing, cap, and admission obligations.
 - [ ] Run focused Slice 12 tests, immutable `tests/preflight/phase7b`, the full suite, Ruff, Black, `git diff --check`, and the approved scoped security scan process.
 - [ ] Obtain independent Codex High review of the exact candidate. Remediate verified Critical/Important findings with narrow Claude Sonnet High packets and rerun invalidated gates.
 - [ ] Commit and push every meaningful green checkpoint automatically.
