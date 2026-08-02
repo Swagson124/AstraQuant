@@ -239,9 +239,16 @@ class Position(BaseModel):
     symbol: str
     quantity: float
     avg_entry_price: float
+    current_price: float
 
     @model_validator(mode="after")
     def _validate(self) -> Position:
+        if not math.isfinite(self.quantity):
+            raise ValueError(f"Position.quantity must be finite, got {self.quantity}")
+        if not math.isfinite(self.avg_entry_price):
+            raise ValueError(
+                "Position.avg_entry_price must be finite, " f"got {self.avg_entry_price}"
+            )
         if self.quantity == 0:
             raise ValueError(
                 "Position.quantity must not be zero — a flat position is the "
@@ -250,6 +257,10 @@ class Position(BaseModel):
         if self.avg_entry_price <= 0:
             raise ValueError(
                 f"Position.avg_entry_price must be positive, got {self.avg_entry_price}"
+            )
+        if not math.isfinite(self.current_price) or self.current_price <= 0:
+            raise ValueError(
+                "Position.current_price must be finite and positive, " f"got {self.current_price}"
             )
         return self
 

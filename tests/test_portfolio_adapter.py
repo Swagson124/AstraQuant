@@ -45,7 +45,7 @@ def _account(**overrides) -> AccountInfo:
 
 
 def _position(**overrides) -> Position:
-    defaults = dict(symbol="SPY", quantity=10.0, avg_entry_price=450.0)
+    defaults = dict(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=455.0)
     defaults.update(overrides)
     return Position(**defaults)
 

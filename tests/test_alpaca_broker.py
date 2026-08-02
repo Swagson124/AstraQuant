@@ -51,6 +51,7 @@ class _FakePosition:
     qty: str
     side: PositionSide
     avg_entry_price: str
+    current_price: str = "455.0"
 
 
 @dataclass
@@ -278,6 +279,7 @@ def test_get_positions_long_position_positive_quantity():
 
     positions = broker.get_positions()
     assert positions[0].quantity == 10.0
+    assert positions[0].current_price == 455.0
 
 
 def test_get_positions_short_position_negative_quantity():

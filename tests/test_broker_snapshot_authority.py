@@ -62,6 +62,7 @@ def _position(**overrides: object) -> Position:
         "symbol": "SPY",
         "quantity": 2.5,
         "avg_entry_price": 450.25,
+        "current_price": 452.75,
     }
     values.update(overrides)
     return Position(**values)
@@ -320,12 +321,13 @@ def _kinds(
     )
 
 
-# --- Canonical version-1 broker-only content identity ---
+# --- Canonical version-2 broker-only content identity ---
 
 
-def test_identity_is_exact_lowercase_sha256_for_pinned_version_one_fixture():
+def test_identity_is_exact_lowercase_sha256_for_pinned_version_two_fixture():
+    assert BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION == 2
     identity = _identity()
-    assert identity == "086bd4591924b457bbceaf50f649414df8d507c69ad3962609b4ca587df990fb"
+    assert identity == "38ad87dc15a49bcd3c8ad3deb6c246e7d3f5202598800f1332aef3d00fb1f7e4"
     assert re.fullmatch(r"[0-9a-f]{64}", identity)
 
 
@@ -351,6 +353,7 @@ POSITION_FIELD_ALTERNATIVES = {
     "symbol": "QQQ",
     "quantity": 3.5,
     "avg_entry_price": 451.25,
+    "current_price": 453.25,
 }
 
 
@@ -432,7 +435,7 @@ def test_identity_rejects_nonfinite_account_numbers(field):
         _identity(account=account)
 
 
-@pytest.mark.parametrize("field", ["quantity", "avg_entry_price"])
+@pytest.mark.parametrize("field", ["quantity", "avg_entry_price", "current_price"])
 def test_identity_rejects_nonfinite_position_numbers(field):
     position = _position().model_copy(update={field: float("inf")})
     with pytest.raises(ValueError, match="non-finite"):
@@ -455,7 +458,7 @@ def test_identity_rejects_nonfinite_broker_order_numbers(field):
         _identity(broker_open_orders=(order,))
 
 
-@pytest.mark.parametrize("schema_version", [True, "1", 1.0, 2])
+@pytest.mark.parametrize("schema_version", [True, "2", 2.0, 1, 3])
 def test_identity_helper_rejects_caller_selected_or_coercible_schema_versions(
     schema_version,
 ):
@@ -483,7 +486,7 @@ def test_enriched_broker_evidence_fields_are_required(field):
         PortfolioSnapshot(**values)
 
 
-@pytest.mark.parametrize("schema_version", [True, "1", 1.0, 2])
+@pytest.mark.parametrize("schema_version", [True, "2", 2.0, 1, 3])
 def test_snapshot_rejects_unsupported_or_coercible_schema_versions(schema_version):
     values = _snapshot().model_dump()
     values["schema_version"] = schema_version
@@ -567,7 +570,7 @@ def test_incoherent_evidence_is_rejected():
     )
 
 
-@pytest.mark.parametrize("schema_version", [True, "1", 1.0, 2])
+@pytest.mark.parametrize("schema_version", [True, "2", 2.0, 1, 3])
 def test_unsafe_schema_version_bypass_fails_closed(schema_version):
     snapshot = _unsafe_update(_snapshot(), schema_version=schema_version)
     assert BrokerSnapshotAuthorityFindingKind.UNSUPPORTED_SCHEMA_VERSION in _kinds(snapshot)

@@ -289,23 +289,49 @@ def test_fill_rejects_non_positive_price():
 
 
 def test_valid_long_position_constructs():
-    position = Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0)
+    position = Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=455.0)
     assert position.quantity == 10.0
+    assert position.current_price == 455.0
 
 
 def test_valid_short_position_constructs():
-    position = Position(symbol="SPY", quantity=-10.0, avg_entry_price=450.0)
+    position = Position(symbol="SPY", quantity=-10.0, avg_entry_price=450.0, current_price=455.0)
     assert position.quantity == -10.0
 
 
 def test_position_rejects_zero_quantity():
     with pytest.raises(ValidationError, match="must not be zero"):
-        Position(symbol="SPY", quantity=0, avg_entry_price=450.0)
+        Position(symbol="SPY", quantity=0, avg_entry_price=450.0, current_price=455.0)
 
 
 def test_position_rejects_non_positive_avg_entry_price():
     with pytest.raises(ValidationError, match="avg_entry_price must be positive"):
-        Position(symbol="SPY", quantity=10.0, avg_entry_price=0)
+        Position(symbol="SPY", quantity=10.0, avg_entry_price=0, current_price=455.0)
+
+
+@pytest.mark.parametrize("field", ["quantity", "avg_entry_price"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_position_rejects_nonfinite_quantity_and_entry_price(field, value):
+    values = {
+        "symbol": "SPY",
+        "quantity": 10.0,
+        "avg_entry_price": 450.0,
+        "current_price": 455.0,
+    }
+    values[field] = value
+    with pytest.raises(ValidationError, match=f"{field} must be finite"):
+        Position(**values)
+
+
+@pytest.mark.parametrize("current_price", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+def test_position_rejects_nonfinite_or_nonpositive_current_price(current_price):
+    with pytest.raises(ValidationError, match="current_price must be finite and positive"):
+        Position(
+            symbol="SPY",
+            quantity=10.0,
+            avg_entry_price=450.0,
+            current_price=current_price,
+        )
 
 
 # --- AccountInfo ---

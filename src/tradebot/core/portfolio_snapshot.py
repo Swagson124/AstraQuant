@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, mo
 from tradebot.core.models import AccountInfo, Order, Position
 from tradebot.core.position_reconstruction import POSITION_QUANTITY_EPSILON
 
-BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION = 1
+BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION = 2
 """The one broker-snapshot evidence schema this codebase produces and
 trusts. Not caller-selectable in production: PortfolioSnapshot always
 binds this exact value into its own account_snapshot_identity, and
@@ -61,6 +61,7 @@ def _canonical_position(position: Position) -> dict[str, object]:
         "symbol": position.symbol,
         "quantity": position.quantity,
         "avg_entry_price": position.avg_entry_price,
+        "current_price": position.current_price,
     }
 
 
@@ -106,7 +107,7 @@ def compute_account_snapshot_identity(
     positions: Sequence[Position],
     broker_open_orders: Sequence[Order],
 ) -> str:
-    """Lowercase SHA-256 over one canonical version-1 JSON object binding
+    """Lowercase SHA-256 over one canonical version-2 JSON object binding
     schema version, the full assembly interval, coherence/retry metadata,
     account, every broker position field, and every final broker-open-order
     field.

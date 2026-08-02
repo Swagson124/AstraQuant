@@ -39,7 +39,7 @@
 
 **Interfaces:**
 - Produces: required `Position.current_price: float`.
-- Produces: version-1 broker snapshot identity that binds `symbol`, `quantity`, `avg_entry_price`, and `current_price` for every position.
+- Produces: version-2 broker snapshot identity that binds `symbol`, `quantity`, `avg_entry_price`, and `current_price` for every position. Version 1 remains historical Slice 9 evidence and is not reinterpreted.
 
 - [ ] **Step 1: Write failing model, adapter, and identity tests**
 

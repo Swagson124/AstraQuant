@@ -252,7 +252,9 @@ def test_position_missing_at_broker(tmp_path):
 
 def test_position_unknown_locally(tmp_path):
     reconciler, broker, journal = _setup(tmp_path)
-    broker.set_position(Position(symbol="QQQ", quantity=5.0, avg_entry_price=380.0))
+    broker.set_position(
+        Position(symbol="QQQ", quantity=5.0, avg_entry_price=380.0, current_price=385.0)
+    )
     # No journaled orders for QQQ at all.
 
     report = reconciler.run()
@@ -269,7 +271,9 @@ def test_position_quantity_mismatch(tmp_path):
         journal,
         _order(client_order_id="tb-1", status=OrderStatus.FILLED, filled_quantity=10.0),
     )
-    broker.set_position(Position(symbol="SPY", quantity=7.0, avg_entry_price=451.0))
+    broker.set_position(
+        Position(symbol="SPY", quantity=7.0, avg_entry_price=451.0, current_price=455.0)
+    )
 
     report = reconciler.run()
 
@@ -300,7 +304,9 @@ def test_position_nets_multiple_fills_correctly(tmp_path):
             filled_quantity=4.0,
         ),
     )
-    broker.set_position(Position(symbol="SPY", quantity=6.0, avg_entry_price=451.0))
+    broker.set_position(
+        Position(symbol="SPY", quantity=6.0, avg_entry_price=451.0, current_price=455.0)
+    )
 
     report = reconciler.run()
 
@@ -323,7 +329,9 @@ def test_short_position_computed_correctly_matches_broker_short(tmp_path):
             filled_quantity=5.0,
         ),
     )
-    broker.set_position(Position(symbol="SPY", quantity=-5.0, avg_entry_price=451.0))
+    broker.set_position(
+        Position(symbol="SPY", quantity=-5.0, avg_entry_price=451.0, current_price=455.0)
+    )
 
     report = reconciler.run()
 
@@ -344,7 +352,12 @@ def test_fractional_crypto_position_matches_within_epsilon(tmp_path):
     )
     # Tiny float-noise difference, well within tolerance.
     broker.set_position(
-        Position(symbol="BTC/USD", quantity=0.12345678 + 1e-10, avg_entry_price=60000.0)
+        Position(
+            symbol="BTC/USD",
+            quantity=0.12345678 + 1e-10,
+            avg_entry_price=60000.0,
+            current_price=61000.0,
+        )
     )
 
     report = reconciler.run()
@@ -364,7 +377,14 @@ def test_fractional_crypto_position_mismatch_beyond_epsilon_is_flagged(tmp_path)
             filled_quantity=0.12345678,
         ),
     )
-    broker.set_position(Position(symbol="BTC/USD", quantity=0.1, avg_entry_price=60000.0))
+    broker.set_position(
+        Position(
+            symbol="BTC/USD",
+            quantity=0.1,
+            avg_entry_price=60000.0,
+            current_price=61000.0,
+        )
+    )
 
     report = reconciler.run()
 
@@ -392,7 +412,9 @@ def test_reconciliation_never_submits_or_cancels_orders(tmp_path):
             filled_quantity=10.0,
         )
     )
-    broker.set_position(Position(symbol="GLD", quantity=3.0, avg_entry_price=200.0))
+    broker.set_position(
+        Position(symbol="GLD", quantity=3.0, avg_entry_price=200.0, current_price=202.0)
+    )
 
     report = reconciler.run()
 

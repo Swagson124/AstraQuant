@@ -242,6 +242,7 @@ class AlpacaBroker(BrokerInterface):
                     symbol=_normalize_alpaca_symbol(p.symbol),
                     quantity=qty,
                     avg_entry_price=float(p.avg_entry_price),
+                    current_price=float(p.current_price),
                 )
             )
         return result

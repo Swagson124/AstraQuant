@@ -54,7 +54,12 @@ def _account() -> AccountInfo:
 
 
 def _position(symbol: str = "SPY", quantity: float = 10.0) -> Position:
-    return Position(symbol=symbol, quantity=quantity, avg_entry_price=450.0)
+    return Position(
+        symbol=symbol,
+        quantity=quantity,
+        avg_entry_price=450.0,
+        current_price=455.0,
+    )
 
 
 def _local(symbol: str = "SPY", quantity: float = 10.0) -> LocalPositionQuantity:
@@ -165,7 +170,7 @@ def test_duplicate_broker_position_evidence_fails_closed():
 @pytest.mark.parametrize("quantity", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_broker_position_evidence_fails_closed(quantity):
     unsafe_position = Position.model_construct(
-        symbol="SPY", quantity=quantity, avg_entry_price=450.0
+        symbol="SPY", quantity=quantity, avg_entry_price=450.0, current_price=455.0
     )
     valid = _snapshot()
     snapshot = PortfolioSnapshot.model_construct(
