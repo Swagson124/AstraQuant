@@ -29,29 +29,45 @@ from pathlib import Path
 
 import pytest
 
-from tradebot.core.models import OrderSide, OrderType, SignalAction
+from tradebot.core.models import AccountInfo, OrderSide, OrderType, Position, SignalAction
+from tradebot.core.portfolio_snapshot import (
+    BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+    AccountExclusivityEvidence,
+    PortfolioSnapshot,
+    compute_account_snapshot_identity,
+)
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.phase7b_close_reservation_models import (
     AmbiguousEmergencyExitKindError,
     CloseReservationBasisMismatchError,
     CloseReservationBlockedByHoldError,
+    CloseReservationExpiredError,
     CloseReservationKindMismatchError,
     CloseReservationNotFoundError,
+    CloseReservationReleaseConflictError,
     CloseReservationSignalActionMismatchError,
     ConsumptionEvidenceNotEligibleError,
     ConsumptionEvidenceNotFoundError,
+    EnvelopeEconomicallyExpiredError,
     EnvelopeMismatchError,
     EnvelopeNotFoundError,
+    IdentityConflictError,
+    InsufficientClosableQuantityError,
     InvalidCloseReservationStateError,
+    InvalidReservationQuantityError,
+    NoBrokerLongHoldingForCloseError,
+    OrderSpecificationInvalidError,
     OrderSpecificationMismatchError,
     OrderSpecificationRequiredError,
+    PortfolioSnapshotEvidenceInvalidError,
     PositionEpisodeMismatchError,
     PositionEpisodeNotFoundError,
     PositionEpisodeNotOpenError,
     ReleaseReasonNotPermittedError,
     SafetyAuthorizationNotEligibleError,
     SafetyAuthorizationNotFoundError,
+    UnsupportedOrderTypeForMarketError,
 )
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
@@ -64,6 +80,81 @@ STRATEGY_ID = "spy_mean_reversion"
 SYMBOL = "SPY"
 DECISION_TIME = datetime(2026, 7, 20, 14, 30, 0, tzinfo=UTC)
 EXPIRES_AT = datetime(2026, 7, 21, 14, 30, 0, tzinfo=UTC)
+EVALUATED_AT = DECISION_TIME + timedelta(minutes=1)
+
+SAFETY_EXPIRES_AT = datetime.now(UTC) + timedelta(days=1)
+
+
+def _safety_evaluated_at() -> datetime:
+    """The safety-authorized fixture's consumption evidence is always
+    seeded anchored to the real wall-clock now_epoch_us() at the moment
+    each test seeds it (mirroring how a real safety_consumption_evidence
+    row would be computed shortly before use) — never at module-import
+    time, which could otherwise be arbitrarily earlier than a fixture's own
+    seed time and spuriously fail the computed_at freshness check. Callers
+    invoke this immediately before admitting, after seeding evidence."""
+    return datetime.now(UTC)
+
+
+ACCOUNT_SNAPSHOT_STARTED_AT = datetime(2026, 7, 20, 14, 29, 0, tzinfo=UTC)
+ACCOUNT_SNAPSHOT_COMPLETED_AT = ACCOUNT_SNAPSHOT_STARTED_AT + timedelta(seconds=1)
+
+
+def _account_info(**overrides) -> AccountInfo:
+    defaults = dict(
+        account_id="acct-1",
+        is_active=True,
+        is_trading_blocked=False,
+        currency="USD",
+        cash=100_000.0,
+        equity=100_000.0,
+        buying_power=100_000.0,
+    )
+    defaults.update(overrides)
+    return AccountInfo(**defaults)
+
+
+def _portfolio_snapshot(*, positions: tuple = ()) -> PortfolioSnapshot:
+    account = _account_info()
+    identity = compute_account_snapshot_identity(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+        assembly_started_at=ACCOUNT_SNAPSHOT_STARTED_AT,
+        assembly_completed_at=ACCOUNT_SNAPSHOT_COMPLETED_AT,
+        is_coherent=True,
+        retry_count=1,
+        account=account,
+        positions=positions,
+        broker_open_orders=(),
+    )
+    return PortfolioSnapshot(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+        assembly_started_at=ACCOUNT_SNAPSHOT_STARTED_AT,
+        assembly_completed_at=ACCOUNT_SNAPSHOT_COMPLETED_AT,
+        is_coherent=True,
+        retry_count=1,
+        account=account,
+        positions=positions,
+        broker_open_orders=(),
+        nonterminal_orders=(),
+        integrity_flags=(),
+        account_exclusivity=AccountExclusivityEvidence(
+            broker_open_client_order_ids=(),
+            journal_known_broker_open_client_order_ids=(),
+            local_positions=(),
+        ),
+        account_snapshot_identity=identity,
+    )
+
+
+def _long_position(symbol: str = SYMBOL, quantity: float = 1_000.0) -> Position:
+    return Position(symbol=symbol, quantity=quantity, avg_entry_price=100.0, current_price=100.0)
+
+
+def _ample_portfolio_snapshot(symbol: str = SYMBOL) -> PortfolioSnapshot:
+    """100_000_000 scaled at quantity_scale=6 is 100.0 shares — the fixed
+    granted_quantity every fixture in this module uses — so a 1_000-share
+    long position is always comfortably sufficient."""
+    return _portfolio_snapshot(positions=(_long_position(symbol),))
 
 
 def _migrated_db(tmp_path: Path, name: str = "journal.sqlite3") -> Path:
@@ -158,6 +249,7 @@ def _seed_hold_and_authorization(
     strategy_id: str = STRATEGY_ID,
     symbol: str = SYMBOL,
     purpose: str = "protective_stop_restoration",
+    order_type: str = "stop",
     quantity_scale: int = 6,
     quantity_increment_scaled: int = 1_000_000,
     max_authorized_quantity: int = 100_000_000,
@@ -196,7 +288,7 @@ def _seed_hold_and_authorization(
         "instrument_policy_hash, initial_unprotected_quantity, max_authorized_quantity, "
         "creation_evidence_json, creation_evidence_hash, expected_client_order_id, "
         "client_order_id_scheme, client_order_id_scheme_version, authorized_at, state) "
-        "VALUES (?, ?, ?, ?, ?, ?, 'sell', 'stop', ?, ?, ?, 'instr-hash-1', ?, ?, '{}', "
+        "VALUES (?, ?, ?, ?, ?, ?, 'sell', ?, ?, ?, ?, 'instr-hash-1', ?, ?, '{}', "
         "'ev-hash', ?, 'safety_authorization_v1', 1, ?, 'AUTHORIZED')",
         (
             auth_id,
@@ -205,6 +297,7 @@ def _seed_hold_and_authorization(
             position_episode_id,
             strategy_id,
             symbol,
+            order_type,
             purpose,
             quantity_scale,
             quantity_increment_scaled,
@@ -562,7 +655,11 @@ def reserved_exit(tmp_path):
 def test_admit_ordinary_close_reservation_success(reserved_exit):
     conn = open_connection(reserved_exit["db_path"])
     store = Phase7BCloseReservationStore(conn)
-    record = store.admit_ordinary_close_reservation(reserved_exit["close_reservation_id"])
+    record = store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_ample_portfolio_snapshot(),
+        evaluated_at=EVALUATED_AT,
+    )
 
     expected_client_order_id = _exit_client_order_id()
     assert record.state == "CLAIMED"
@@ -587,13 +684,21 @@ def test_admit_ordinary_close_reservation_success(reserved_exit):
 def test_admit_ordinary_close_reservation_replay_is_idempotent(reserved_exit):
     conn = open_connection(reserved_exit["db_path"])
     store = Phase7BCloseReservationStore(conn)
-    first = store.admit_ordinary_close_reservation(reserved_exit["close_reservation_id"])
+    first = store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_ample_portfolio_snapshot(),
+        evaluated_at=EVALUATED_AT,
+    )
     revision_before = conn.execute(
         "SELECT validation_revision FROM close_reservations WHERE close_reservation_id = ?",
         (reserved_exit["close_reservation_id"],),
     ).fetchone()["validation_revision"]
 
-    second = store.admit_ordinary_close_reservation(reserved_exit["close_reservation_id"])
+    second = store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_ample_portfolio_snapshot(),
+        evaluated_at=EVALUATED_AT,
+    )
     revision_after = conn.execute(
         "SELECT validation_revision FROM close_reservations WHERE close_reservation_id = ?",
         (reserved_exit["close_reservation_id"],),
@@ -608,7 +713,11 @@ def test_admit_unknown_close_reservation_raises_not_found(tmp_path):
     db_path = _migrated_db(tmp_path)
     conn = open_connection(db_path)
     with pytest.raises(CloseReservationNotFoundError):
-        Phase7BCloseReservationStore(conn).admit_ordinary_close_reservation("does-not-exist")
+        Phase7BCloseReservationStore(conn).admit_ordinary_close_reservation(
+            "does-not-exist",
+            portfolio_snapshot=_ample_portfolio_snapshot(),
+            evaluated_at=EVALUATED_AT,
+        )
     conn.close()
 
 
@@ -630,7 +739,11 @@ def test_admit_ordinary_on_safety_authorized_reservation_raises_kind_mismatch(tm
         expires_at=EXPIRES_AT,
     )
     with pytest.raises(CloseReservationKindMismatchError):
-        store.admit_ordinary_close_reservation(record.close_reservation_id)
+        store.admit_ordinary_close_reservation(
+            record.close_reservation_id,
+            portfolio_snapshot=_ample_portfolio_snapshot(),
+            evaluated_at=EVALUATED_AT,
+        )
     conn.close()
 
 
@@ -649,7 +762,11 @@ def test_active_hold_blocks_ordinary_claim_and_rolls_back(reserved_exit):
 
     store = Phase7BCloseReservationStore(conn)
     with pytest.raises(CloseReservationBlockedByHoldError):
-        store.admit_ordinary_close_reservation(reserved_exit["close_reservation_id"])
+        store.admit_ordinary_close_reservation(
+            reserved_exit["close_reservation_id"],
+            portfolio_snapshot=_ample_portfolio_snapshot(),
+            evaluated_at=EVALUATED_AT,
+        )
 
     row = conn.execute(
         "SELECT state, expected_client_order_id FROM close_reservations "
@@ -659,6 +776,386 @@ def test_active_hold_blocks_ordinary_claim_and_rolls_back(reserved_exit):
     assert row["state"] == "RESERVED"
     assert row["expected_client_order_id"] is None
     assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# CRITICAL 1: broker-grounded safely-closable quantity
+# --------------------------------------------------------------------------
+
+
+def test_admit_ordinary_zero_broker_holding_is_deterministic_no_op(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(NoBrokerLongHoldingForCloseError):
+        store.admit_ordinary_close_reservation(
+            reserved_exit["close_reservation_id"],
+            portfolio_snapshot=_portfolio_snapshot(positions=()),
+            evaluated_at=EVALUATED_AT,
+        )
+    row = conn.execute(
+        "SELECT state, expected_client_order_id FROM close_reservations "
+        "WHERE close_reservation_id = ?",
+        (reserved_exit["close_reservation_id"],),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    assert row["expected_client_order_id"] is None
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+def test_admit_ordinary_short_broker_position_is_deterministic_no_op(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(NoBrokerLongHoldingForCloseError):
+        store.admit_ordinary_close_reservation(
+            reserved_exit["close_reservation_id"],
+            portfolio_snapshot=_portfolio_snapshot(positions=(_long_position(quantity=-50.0),)),
+            evaluated_at=EVALUATED_AT,
+        )
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+def test_admit_ordinary_insufficient_broker_quantity_raises_no_order(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(InsufficientClosableQuantityError):
+        store.admit_ordinary_close_reservation(
+            reserved_exit["close_reservation_id"],
+            portfolio_snapshot=_portfolio_snapshot(positions=(_long_position(quantity=99.0),)),
+            evaluated_at=EVALUATED_AT,
+        )
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+def test_admit_ordinary_equal_broker_quantity_admits_exactly(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    record = store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_portfolio_snapshot(positions=(_long_position(quantity=100.0),)),
+        evaluated_at=EVALUATED_AT,
+    )
+    assert record.state == "CLAIMED"
+    conn.close()
+
+
+def test_admit_ordinary_accounts_for_other_close_obligations_on_same_episode(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-shared"
+    trigger_key_a = "trg-shared-a"
+    trigger_key_b = "trg-shared-b"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key_a)
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    first = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key_a,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=70_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    conn.close()
+
+    # broker holds only 100 shares total. Admitting the first 70-share
+    # reservation succeeds and claims 70 of them...
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    record = store.admit_ordinary_close_reservation(
+        first.close_reservation_id,
+        portfolio_snapshot=_portfolio_snapshot(positions=(_long_position(quantity=100.0),)),
+        evaluated_at=EVALUATED_AT,
+    )
+    assert record.state == "CLAIMED"
+    conn.close()
+
+    # ...leaving only 30 available for a second, independently created
+    # 70-share reservation against the same episode, which must be refused
+    # outright, not partially admitted.
+    _seed_envelope(db_path, trigger_key=trigger_key_b)
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    second = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key_b,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=70_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(InsufficientClosableQuantityError):
+        store.admit_ordinary_close_reservation(
+            second.close_reservation_id,
+            portfolio_snapshot=_portfolio_snapshot(positions=(_long_position(quantity=100.0),)),
+            evaluated_at=EVALUATED_AT,
+        )
+    assert conn.execute("SELECT COUNT(*) AS n FROM orders WHERE side = 'sell'").fetchone()["n"] == 1
+    conn.close()
+
+
+def test_admit_ordinary_rejects_unsafe_portfolio_snapshot_construction(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    unsafe_snapshot = _ample_portfolio_snapshot().model_construct(
+        positions=(_long_position(quantity=0.01),)
+    )
+    with pytest.raises(PortfolioSnapshotEvidenceInvalidError):
+        store.admit_ordinary_close_reservation(
+            reserved_exit["close_reservation_id"],
+            portfolio_snapshot=unsafe_snapshot,
+            evaluated_at=EVALUATED_AT,
+        )
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# IMPORTANT 1: caller-supplied evaluation time, expiry boundaries
+# --------------------------------------------------------------------------
+
+
+def test_admit_ordinary_expired_reservation_rejected_at_exact_boundary(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(CloseReservationExpiredError):
+        store.admit_ordinary_close_reservation(
+            reserved_exit["close_reservation_id"],
+            portfolio_snapshot=_ample_portfolio_snapshot(),
+            evaluated_at=EXPIRES_AT,
+        )
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+def test_admit_ordinary_reservation_admits_one_microsecond_before_expiry(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    record = store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_ample_portfolio_snapshot(),
+        evaluated_at=EXPIRES_AT - timedelta(microseconds=1),
+    )
+    assert record.state == "CLAIMED"
+    conn.close()
+
+
+def test_admit_ordinary_economically_expired_envelope_rejected_at_boundary(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-econ-exp"
+    trigger_key = "trg-econ-exp"
+    economic_expiry_at = DECISION_TIME + timedelta(hours=1)
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    conn = open_connection(db_path)
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT OR IGNORE INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+        "VALUES (?, ?, 'strategy_signal', ?)",
+        (f"trg-id-{trigger_key}", trigger_key, now),
+    )
+    policy_hash = new_id("pol")
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots "
+        "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+        "first_recorded_at) VALUES (?, 1, '{}', 1, ?)",
+        (policy_hash, now),
+    )
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes "
+        "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
+        "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
+        "economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, ?, ?, '15Min', 'bar-1', '{}', 'hash', ?, ?, ?)",
+        (
+            trigger_key,
+            STRATEGY_ID,
+            SYMBOL,
+            SignalAction.EXIT_LONG.value,
+            DECISION_TIME.isoformat(),
+            policy_hash,
+            economic_expiry_at.isoformat(),
+            now,
+        ),
+    )
+    conn.commit()
+    store = Phase7BCloseReservationStore(conn)
+    record = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=100_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    conn.close()
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(EnvelopeEconomicallyExpiredError):
+        store.admit_ordinary_close_reservation(
+            record.close_reservation_id,
+            portfolio_snapshot=_ample_portfolio_snapshot(),
+            evaluated_at=economic_expiry_at,
+        )
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+def test_admit_ordinary_replay_ignores_new_expiry_and_holding(reserved_exit):
+    """A replay of an already-CLAIMED reservation must not re-run the
+    expiry/quantity gates -- the order already exists; those gates only
+    ever apply to the RESERVED-to-CLAIMED transition itself."""
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    first = store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_ample_portfolio_snapshot(),
+        evaluated_at=EVALUATED_AT,
+    )
+    second = store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_portfolio_snapshot(positions=()),
+        evaluated_at=EXPIRES_AT + timedelta(days=365),
+    )
+    assert first.claimed_client_order_id == second.claimed_client_order_id
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# IMPORTANT 2: creation replay is exact-basis idempotency
+# --------------------------------------------------------------------------
+
+
+def test_create_strategy_exit_replay_mismatched_expires_at_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-1"
+    trigger_key = "trg-exit-1"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=100_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(CloseReservationBasisMismatchError):
+        store.create_strategy_exit_reservation(
+            trigger_key=trigger_key,
+            position_episode_id=episode_id,
+            strategy_id=STRATEGY_ID,
+            symbol=SYMBOL,
+            quantity_scale=6,
+            granted_quantity=100_000_000,
+            expires_at=EXPIRES_AT + timedelta(hours=1),
+        )
+    conn.close()
+
+
+def test_create_strategy_exit_replay_mismatched_price_scale_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-1"
+    trigger_key = "trg-exit-1"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=100_000_000,
+        price_scale=2,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(CloseReservationBasisMismatchError):
+        store.create_strategy_exit_reservation(
+            trigger_key=trigger_key,
+            position_episode_id=episode_id,
+            strategy_id=STRATEGY_ID,
+            symbol=SYMBOL,
+            quantity_scale=6,
+            granted_quantity=100_000_000,
+            price_scale=4,
+            expires_at=EXPIRES_AT,
+        )
+    conn.close()
+
+
+def test_create_strategy_exit_replay_exact_basis_is_idempotent(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-1"
+    trigger_key = "trg-exit-1"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    first = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=100_000_000,
+        price_scale=2,
+        expires_at=EXPIRES_AT,
+    )
+    second = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=100_000_000,
+        price_scale=2,
+        expires_at=EXPIRES_AT,
+    )
+    assert first.close_reservation_id == second.close_reservation_id
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# CRITICAL 1 (companion): granted_quantity strictness at creation
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("hostile_quantity", [0, -1, True, 100.0, "100"])
+def test_create_strategy_exit_rejects_hostile_granted_quantity(tmp_path, hostile_quantity):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-1"
+    trigger_key = "trg-exit-1"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(InvalidReservationQuantityError):
+        store.create_strategy_exit_reservation(
+            trigger_key=trigger_key,
+            position_episode_id=episode_id,
+            strategy_id=STRATEGY_ID,
+            symbol=SYMBOL,
+            quantity_scale=6,
+            granted_quantity=hostile_quantity,
+            expires_at=EXPIRES_AT,
+        )
+    assert conn.execute("SELECT 1 FROM close_reservations").fetchone() is None
     conn.close()
 
 
@@ -674,6 +1171,55 @@ def test_release_close_reservation_success(reserved_exit):
     assert record.state == "RELEASED"
     assert record.release_reason == "operator_abandonment"
     assert record.released_at is not None
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# IMPORTANT 4: hold_safety_authorizations.expired_at storage class
+# --------------------------------------------------------------------------
+
+
+def test_release_safety_reservation_expires_authorization_with_integer_epoch_expired_at(tmp_path):
+    """trg_close_reservation_release_expires_linked_authorization must
+    write hold_safety_authorizations.expired_at as an INTEGER
+    epoch-microsecond value converted from close_reservations.released_at's
+    ISO-8601 TEXT domain -- never the raw ISO text itself."""
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-safe-release-storage"
+    trigger_key = "trg-safe-release-storage"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    seed = _seed_hold_and_authorization(
+        db_path, trigger_key=trigger_key, position_episode_id=episode_id
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    record = store.create_safety_authorized_close_reservation(
+        safety_authorization_id=seed["safety_authorization_id"],
+        reservation_kind="protective_stop",
+        granted_quantity=100_000_000,
+        expires_at=SAFETY_EXPIRES_AT,
+    )
+
+    released = store.release_close_reservation(record.close_reservation_id)
+    assert released.state == "RELEASED"
+
+    hsa_row = conn.execute(
+        "SELECT state, expiration_reason, expired_at, typeof(expired_at) AS expired_at_type "
+        "FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
+        (seed["safety_authorization_id"],),
+    ).fetchone()
+    assert hsa_row["state"] == "EXPIRED"
+    assert hsa_row["expiration_reason"] == "linked_reservation_released"
+    assert hsa_row["expired_at_type"] == "integer"
+    epoch_min_us = 1_577_836_800_000_000  # 2020-01-01T00:00:00Z
+    epoch_max_us = 4_102_444_800_000_000  # 2100-01-01T00:00:00Z
+    assert epoch_min_us <= hsa_row["expired_at"] <= epoch_max_us
+    # Sanity: within a wide tolerance of "now", not a misread ISO-text
+    # storage-class coercion (which would land far outside any real epoch
+    # range for a 2026-era timestamp, or fail the integer-typeof check
+    # above outright).
+    now_us = now_epoch_us()
+    assert abs(hsa_row["expired_at"] - now_us) < 60_000_000
     conn.close()
 
 
@@ -695,7 +1241,11 @@ def test_release_with_disallowed_reason_raises(reserved_exit):
 def test_release_already_claimed_reservation_raises_invalid_state(reserved_exit):
     conn = open_connection(reserved_exit["db_path"])
     store = Phase7BCloseReservationStore(conn)
-    store.admit_ordinary_close_reservation(reserved_exit["close_reservation_id"])
+    store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        portfolio_snapshot=_ample_portfolio_snapshot(),
+        evaluated_at=EVALUATED_AT,
+    )
     with pytest.raises(InvalidCloseReservationStateError):
         store.release_close_reservation(reserved_exit["close_reservation_id"])
     conn.close()
@@ -706,6 +1256,70 @@ def test_release_unknown_reservation_raises_not_found(tmp_path):
     conn = open_connection(db_path)
     with pytest.raises(CloseReservationNotFoundError):
         Phase7BCloseReservationStore(conn).release_close_reservation("does-not-exist")
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# IMPORTANT 3: release replay idempotency
+# --------------------------------------------------------------------------
+
+
+def test_release_replay_same_reason_is_idempotent_no_op(reserved_exit):
+    conn = open_connection(reserved_exit["db_path"])
+    store = Phase7BCloseReservationStore(conn)
+    first = store.release_close_reservation(reserved_exit["close_reservation_id"])
+    revision_before = conn.execute(
+        "SELECT validation_revision FROM close_reservations WHERE close_reservation_id = ?",
+        (reserved_exit["close_reservation_id"],),
+    ).fetchone()["validation_revision"]
+
+    second = store.release_close_reservation(reserved_exit["close_reservation_id"])
+    revision_after = conn.execute(
+        "SELECT validation_revision FROM close_reservations WHERE close_reservation_id = ?",
+        (reserved_exit["close_reservation_id"],),
+    ).fetchone()["validation_revision"]
+
+    assert first.released_at == second.released_at
+    assert first.release_reason == second.release_reason == "operator_abandonment"
+    assert revision_before == revision_after
+    conn.close()
+
+
+def test_release_replay_conflicting_reason_raises_distinctly(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-safe-release"
+    trigger_key = "trg-safe-release"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    seed = _seed_hold_and_authorization(
+        db_path, trigger_key=trigger_key, position_episode_id=episode_id
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    record = store.create_safety_authorized_close_reservation(
+        safety_authorization_id=seed["safety_authorization_id"],
+        reservation_kind="protective_stop",
+        granted_quantity=100_000_000,
+        expires_at=SAFETY_EXPIRES_AT,
+    )
+    # trg_safety_authorization_expiration_releases_reservation reciprocally
+    # releases the linked reservation with a different, non-application
+    # release_reason when the parent authorization expires.
+    conn.execute(
+        "UPDATE hold_safety_authorizations SET state = 'EXPIRED', expired_at = ?, "
+        "expiration_reason = 'test-fixture-expired' WHERE safety_authorization_id = ?",
+        (now_epoch_us(), seed["safety_authorization_id"]),
+    )
+    conn.commit()
+
+    released_row = conn.execute(
+        "SELECT state, release_reason FROM close_reservations WHERE close_reservation_id = ?",
+        (record.close_reservation_id,),
+    ).fetchone()
+    assert released_row["state"] == "RELEASED"
+    assert released_row["release_reason"] == "authorization_expired_before_dispatch"
+
+    with pytest.raises(CloseReservationReleaseConflictError):
+        store.release_close_reservation(record.close_reservation_id)
     conn.close()
 
 
@@ -768,6 +1382,60 @@ def test_create_safety_authorized_close_reservation_idempotent_when_linked(tmp_p
         expires_at=EXPIRES_AT,
     )
     assert first.close_reservation_id == second.close_reservation_id
+    conn.close()
+
+
+def test_create_safety_authorized_replay_mismatched_granted_quantity_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-safe-2b"
+    trigger_key = "trg-safe-2b"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    seed = _seed_hold_and_authorization(
+        db_path, trigger_key=trigger_key, position_episode_id=episode_id
+    )
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    store.create_safety_authorized_close_reservation(
+        safety_authorization_id=seed["safety_authorization_id"],
+        reservation_kind="protective_stop",
+        granted_quantity=100_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(CloseReservationBasisMismatchError):
+        store.create_safety_authorized_close_reservation(
+            safety_authorization_id=seed["safety_authorization_id"],
+            reservation_kind="protective_stop",
+            granted_quantity=1_000_000,
+            expires_at=EXPIRES_AT,
+        )
+    conn.close()
+
+
+def test_create_safety_authorized_replay_mismatched_expires_at_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-safe-2c"
+    trigger_key = "trg-safe-2c"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    seed = _seed_hold_and_authorization(
+        db_path, trigger_key=trigger_key, position_episode_id=episode_id
+    )
+
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    store.create_safety_authorized_close_reservation(
+        safety_authorization_id=seed["safety_authorization_id"],
+        reservation_kind="protective_stop",
+        granted_quantity=100_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(CloseReservationBasisMismatchError):
+        store.create_safety_authorized_close_reservation(
+            safety_authorization_id=seed["safety_authorization_id"],
+            reservation_kind="protective_stop",
+            granted_quantity=100_000_000,
+            expires_at=EXPIRES_AT + timedelta(hours=1),
+        )
     conn.close()
 
 
@@ -920,7 +1588,7 @@ def reserved_protective_stop(tmp_path):
         safety_authorization_id=seed["safety_authorization_id"],
         reservation_kind="protective_stop",
         granted_quantity=100_000_000,
-        expires_at=EXPIRES_AT,
+        expires_at=SAFETY_EXPIRES_AT,
     )
     conn.close()
     return {
@@ -938,6 +1606,7 @@ def test_admit_safety_authorized_without_evidence_raises_not_found(reserved_prot
             reserved_protective_stop["close_reservation_id"],
             order_type=OrderType.STOP,
             stop_price=440.0,
+            evaluated_at=_safety_evaluated_at(),
         )
     conn.close()
 
@@ -959,6 +1628,7 @@ def test_admit_safety_authorized_success(reserved_protective_stop):
         reserved_protective_stop["close_reservation_id"],
         order_type=OrderType.STOP,
         stop_price=440.0,
+        evaluated_at=_safety_evaluated_at(),
     )
     assert record.state == "CLAIMED"
     assert record.claimed_client_order_id == reserved_protective_stop["expected_client_order_id"]
@@ -1015,11 +1685,13 @@ def test_admit_safety_authorized_replay_is_idempotent(reserved_protective_stop):
         reserved_protective_stop["close_reservation_id"],
         order_type=OrderType.STOP,
         stop_price=440.0,
+        evaluated_at=_safety_evaluated_at(),
     )
     second = store.admit_safety_authorized_close_reservation(
         reserved_protective_stop["close_reservation_id"],
         order_type=OrderType.STOP,
         stop_price=440.0,
+        evaluated_at=_safety_evaluated_at() + timedelta(days=365),
     )
     assert first.claimed_client_order_id == second.claimed_client_order_id
     conn.close()
@@ -1044,6 +1716,7 @@ def test_admit_safety_authorized_evidence_not_verified_raises(reserved_protectiv
             reserved_protective_stop["close_reservation_id"],
             order_type=OrderType.STOP,
             stop_price=440.0,
+            evaluated_at=_safety_evaluated_at(),
         )
     conn.close()
 
@@ -1053,7 +1726,9 @@ def test_admit_safety_authorized_requires_stop_price(reserved_protective_stop):
     store = Phase7BCloseReservationStore(conn)
     with pytest.raises(OrderSpecificationRequiredError):
         store.admit_safety_authorized_close_reservation(
-            reserved_protective_stop["close_reservation_id"], order_type=OrderType.STOP
+            reserved_protective_stop["close_reservation_id"],
+            order_type=OrderType.STOP,
+            evaluated_at=_safety_evaluated_at(),
         )
     conn.close()
 
@@ -1076,6 +1751,7 @@ def test_admit_safety_authorized_order_type_mismatch_raises(reserved_protective_
             order_type=OrderType.STOP_LIMIT,
             stop_price=440.0,
             limit_price=439.0,
+            evaluated_at=_safety_evaluated_at(),
         )
     conn.close()
 
@@ -1087,6 +1763,7 @@ def test_admit_safety_authorized_market_order_type_rejected(reserved_protective_
         store.admit_safety_authorized_close_reservation(
             reserved_protective_stop["close_reservation_id"],
             order_type=OrderType.MARKET,
+            evaluated_at=_safety_evaluated_at(),
         )
     conn.close()
 
@@ -1096,7 +1773,336 @@ def test_admit_safety_authorized_on_strategy_exit_reservation_raises_kind_mismat
     store = Phase7BCloseReservationStore(conn)
     with pytest.raises(CloseReservationKindMismatchError):
         store.admit_safety_authorized_close_reservation(
-            reserved_exit["close_reservation_id"], order_type=OrderType.STOP, stop_price=1.0
+            reserved_exit["close_reservation_id"],
+            order_type=OrderType.STOP,
+            stop_price=1.0,
+            evaluated_at=_safety_evaluated_at(),
+        )
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# CRITICAL 2: hardened order-spec validation before evidence is consumed
+# --------------------------------------------------------------------------
+
+
+def _assert_authorization_and_evidence_unconsumed(conn, reserved_protective_stop):
+    hsa_row = conn.execute(
+        "SELECT state, consumed_at FROM hold_safety_authorizations "
+        "WHERE safety_authorization_id = ?",
+        (reserved_protective_stop["safety_authorization_id"],),
+    ).fetchone()
+    assert hsa_row["state"] == "AUTHORIZED"
+    assert hsa_row["consumed_at"] is None
+    cr_row = conn.execute(
+        "SELECT state, consumption_evidence_id FROM close_reservations "
+        "WHERE close_reservation_id = ?",
+        (reserved_protective_stop["close_reservation_id"],),
+    ).fetchone()
+    assert cr_row["state"] == "RESERVED"
+    assert cr_row["consumption_evidence_id"] is None
+    ev_row = conn.execute(
+        "SELECT consumed_by_close_reservation_id FROM safety_consumption_evidence "
+        "WHERE safety_authorization_id = ?",
+        (reserved_protective_stop["safety_authorization_id"],),
+    ).fetchone()
+    assert ev_row["consumed_by_close_reservation_id"] is None
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+
+
+@pytest.mark.parametrize(
+    "hostile_stop_price",
+    [True, False, float("nan"), float("inf"), float("-inf"), -1.0, 0.0, "440.0"],
+)
+def test_admit_safety_authorized_rejects_hostile_stop_price(
+    reserved_protective_stop, hostile_stop_price
+):
+    db_path = reserved_protective_stop["db_path"]
+    _seed_consumption_evidence(
+        db_path,
+        safety_authorization_id=reserved_protective_stop["safety_authorization_id"],
+        close_reservation_id=reserved_protective_stop["close_reservation_id"],
+        quantity=100_000_000,
+        quantity_scale=reserved_protective_stop["quantity_scale"],
+        quantity_increment_scaled=reserved_protective_stop["quantity_increment_scaled"],
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(OrderSpecificationInvalidError):
+        store.admit_safety_authorized_close_reservation(
+            reserved_protective_stop["close_reservation_id"],
+            order_type=OrderType.STOP,
+            stop_price=hostile_stop_price,
+            evaluated_at=_safety_evaluated_at(),
+        )
+    _assert_authorization_and_evidence_unconsumed(conn, reserved_protective_stop)
+    conn.close()
+
+
+def test_admit_safety_authorized_rejects_extra_limit_price_on_plain_stop(reserved_protective_stop):
+    db_path = reserved_protective_stop["db_path"]
+    _seed_consumption_evidence(
+        db_path,
+        safety_authorization_id=reserved_protective_stop["safety_authorization_id"],
+        close_reservation_id=reserved_protective_stop["close_reservation_id"],
+        quantity=100_000_000,
+        quantity_scale=reserved_protective_stop["quantity_scale"],
+        quantity_increment_scaled=reserved_protective_stop["quantity_increment_scaled"],
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(OrderSpecificationInvalidError):
+        store.admit_safety_authorized_close_reservation(
+            reserved_protective_stop["close_reservation_id"],
+            order_type=OrderType.STOP,
+            stop_price=440.0,
+            limit_price=439.0,
+            evaluated_at=_safety_evaluated_at(),
+        )
+    _assert_authorization_and_evidence_unconsumed(conn, reserved_protective_stop)
+    conn.close()
+
+
+def test_admit_safety_authorized_rejects_hostile_limit_price(reserved_protective_stop):
+    db_path = reserved_protective_stop["db_path"]
+    _seed_consumption_evidence(
+        db_path,
+        safety_authorization_id=reserved_protective_stop["safety_authorization_id"],
+        close_reservation_id=reserved_protective_stop["close_reservation_id"],
+        quantity=100_000_000,
+        quantity_scale=reserved_protective_stop["quantity_scale"],
+        quantity_increment_scaled=reserved_protective_stop["quantity_increment_scaled"],
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    with pytest.raises(OrderSpecificationInvalidError):
+        store.admit_safety_authorized_close_reservation(
+            reserved_protective_stop["close_reservation_id"],
+            order_type=OrderType.STOP_LIMIT,
+            stop_price=440.0,
+            limit_price=True,
+            evaluated_at=_safety_evaluated_at(),
+        )
+    _assert_authorization_and_evidence_unconsumed(conn, reserved_protective_stop)
+    conn.close()
+
+
+def test_admit_safety_authorized_sell_stop_limit_limit_above_stop_rejected(
+    reserved_protective_stop,
+):
+    db_path = reserved_protective_stop["db_path"]
+    _seed_consumption_evidence(
+        db_path,
+        safety_authorization_id=reserved_protective_stop["safety_authorization_id"],
+        close_reservation_id=reserved_protective_stop["close_reservation_id"],
+        quantity=100_000_000,
+        quantity_scale=reserved_protective_stop["quantity_scale"],
+        quantity_increment_scaled=reserved_protective_stop["quantity_increment_scaled"],
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    # hsa's own order_type is fixed 'stop' by the test fixture, so this
+    # fails order-spec validation (limit above stop) before it could ever
+    # reach the separate order_type-vs-authorization mismatch check.
+    with pytest.raises(OrderSpecificationInvalidError):
+        store.admit_safety_authorized_close_reservation(
+            reserved_protective_stop["close_reservation_id"],
+            order_type=OrderType.STOP_LIMIT,
+            stop_price=440.0,
+            limit_price=441.0,
+            evaluated_at=_safety_evaluated_at(),
+        )
+    _assert_authorization_and_evidence_unconsumed(conn, reserved_protective_stop)
+    conn.close()
+
+
+def test_admit_safety_authorized_sell_stop_limit_limit_equal_stop_accepted(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-safe-sl"
+    trigger_key = "trg-safe-sl"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    seed = _seed_hold_and_authorization(
+        db_path,
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        order_type="stop_limit",
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    record = store.create_safety_authorized_close_reservation(
+        safety_authorization_id=seed["safety_authorization_id"],
+        reservation_kind="protective_stop",
+        granted_quantity=100_000_000,
+        expires_at=SAFETY_EXPIRES_AT,
+    )
+    conn.close()
+    _seed_consumption_evidence(
+        db_path,
+        safety_authorization_id=seed["safety_authorization_id"],
+        close_reservation_id=record.close_reservation_id,
+        quantity=100_000_000,
+        quantity_scale=seed["quantity_scale"],
+        quantity_increment_scaled=seed["quantity_increment_scaled"],
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    admitted = store.admit_safety_authorized_close_reservation(
+        record.close_reservation_id,
+        order_type=OrderType.STOP_LIMIT,
+        stop_price=440.0,
+        limit_price=440.0,
+        evaluated_at=_safety_evaluated_at(),
+    )
+    assert admitted.state == "CLAIMED"
+    conn.close()
+
+
+def test_admit_safety_authorized_plain_stop_unsupported_for_crypto(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-safe-crypto"
+    trigger_key = "trg-safe-crypto"
+    _create_position_episode(db_path, position_episode_id=episode_id, symbol="BTC/USD")
+    seed = _seed_hold_and_authorization(
+        db_path,
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        symbol="BTC/USD",
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    record = store.create_safety_authorized_close_reservation(
+        safety_authorization_id=seed["safety_authorization_id"],
+        reservation_kind="protective_stop",
+        granted_quantity=100_000_000,
+        expires_at=SAFETY_EXPIRES_AT,
+    )
+    with pytest.raises(UnsupportedOrderTypeForMarketError):
+        store.admit_safety_authorized_close_reservation(
+            record.close_reservation_id,
+            order_type=OrderType.STOP,
+            stop_price=440.0,
+            evaluated_at=_safety_evaluated_at(),
+        )
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# IMPORTANT 1 (safety path): close_reservations.expires_at boundary
+# --------------------------------------------------------------------------
+
+
+def test_admit_safety_authorized_expired_reservation_rejected_at_boundary(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-safe-exp"
+    trigger_key = "trg-safe-exp"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    seed = _seed_hold_and_authorization(
+        db_path, trigger_key=trigger_key, position_episode_id=episode_id
+    )
+    expires_at = datetime.now(UTC) + timedelta(seconds=1)
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    record = store.create_safety_authorized_close_reservation(
+        safety_authorization_id=seed["safety_authorization_id"],
+        reservation_kind="protective_stop",
+        granted_quantity=100_000_000,
+        expires_at=expires_at,
+    )
+    with pytest.raises(CloseReservationExpiredError):
+        store.admit_safety_authorized_close_reservation(
+            record.close_reservation_id,
+            order_type=OrderType.STOP,
+            stop_price=440.0,
+            evaluated_at=expires_at,
+        )
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# IMPORTANT 5: deterministic safety identity, reciprocal replay verification
+# --------------------------------------------------------------------------
+
+
+def test_admit_safety_authorized_canonical_identity_is_deterministic_not_ambient_clock(
+    reserved_protective_stop,
+):
+    db_path = reserved_protective_stop["db_path"]
+    _seed_consumption_evidence(
+        db_path,
+        safety_authorization_id=reserved_protective_stop["safety_authorization_id"],
+        close_reservation_id=reserved_protective_stop["close_reservation_id"],
+        quantity=100_000_000,
+        quantity_scale=reserved_protective_stop["quantity_scale"],
+        quantity_increment_scaled=reserved_protective_stop["quantity_increment_scaled"],
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    admitted = store.admit_safety_authorized_close_reservation(
+        reserved_protective_stop["close_reservation_id"],
+        order_type=OrderType.STOP,
+        stop_price=440.0,
+        evaluated_at=_safety_evaluated_at(),
+    )
+    order_row = conn.execute(
+        "SELECT canonical_identity FROM orders WHERE client_order_id = ?",
+        (admitted.claimed_client_order_id,),
+    ).fetchone()
+    expected_identity = "|".join(
+        [
+            STRATEGY_ID,
+            SYMBOL,
+            "sell",
+            "safety_authorization",
+            reserved_protective_stop["safety_authorization_id"],
+        ]
+    )
+    assert order_row["canonical_identity"] == expected_identity
+    conn.close()
+
+
+def test_admit_safety_authorized_replay_detects_corrupted_authorization_link(
+    reserved_protective_stop,
+):
+    db_path = reserved_protective_stop["db_path"]
+    _seed_consumption_evidence(
+        db_path,
+        safety_authorization_id=reserved_protective_stop["safety_authorization_id"],
+        close_reservation_id=reserved_protective_stop["close_reservation_id"],
+        quantity=100_000_000,
+        quantity_scale=reserved_protective_stop["quantity_scale"],
+        quantity_increment_scaled=reserved_protective_stop["quantity_increment_scaled"],
+    )
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn)
+    store.admit_safety_authorized_close_reservation(
+        reserved_protective_stop["close_reservation_id"],
+        order_type=OrderType.STOP,
+        stop_price=440.0,
+        evaluated_at=_safety_evaluated_at(),
+    )
+    # No code path through this module's own API can ever corrupt a
+    # CONSUMED authorization's reciprocal link -- trg_safety_authorization_
+    # terminal_immutable makes the row fully immutable once terminal. This
+    # drops that one trigger (the same technique test_admission_phase7b_
+    # schema.py already uses to simulate an otherwise-unreachable bypass)
+    # to prove the replay's own Python-side reciprocal check still fails
+    # closed against storage-level corruption the schema alone can't
+    # happen to prevent forever.
+    conn.execute("DROP TRIGGER trg_safety_authorization_terminal_immutable")
+    conn.execute(
+        "UPDATE hold_safety_authorizations SET consumed_at = consumed_at + 1 "
+        "WHERE safety_authorization_id = ?",
+        (reserved_protective_stop["safety_authorization_id"],),
+    )
+    conn.commit()
+    with pytest.raises(IdentityConflictError):
+        store.admit_safety_authorized_close_reservation(
+            reserved_protective_stop["close_reservation_id"],
+            order_type=OrderType.STOP,
+            stop_price=440.0,
+            evaluated_at=_safety_evaluated_at(),
         )
     conn.close()
 
@@ -1107,37 +2113,257 @@ def test_admit_safety_authorized_on_strategy_exit_reservation_raises_kind_mismat
 
 
 def test_domain_exceptions_survive_python_dash_o(tmp_path):
+    """Runs a real remediation exercise (not-found, hostile order-spec
+    input, no-mutation rollback, expiry, and idempotent replay) under
+    `python -O`, so a stray bare `assert` anywhere in the checked behavior
+    (which `-O` strips into a no-op) can never silently pass. Every check
+    below is an explicit `if`/`raise RuntimeError` — never a bare `assert`
+    — and the script's own top-level `except` clause reports an unexpected
+    exception's full type/message before propagating a nonzero exit."""
     script = textwrap.dedent("""
         import sys
         sys.path.insert(0, {src!r})
+        sys.path.insert(0, {tests_dir!r})
+
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+
+        from tradebot.core.models import OrderType
+        from tradebot.core.sqlite_util import open_connection
         from tradebot.execution.admission.phase7b_close_reservation_models import (
+            CloseReservationExpiredError,
             CloseReservationNotFoundError,
+            InsufficientClosableQuantityError,
+            NoBrokerLongHoldingForCloseError,
+            OrderSpecificationInvalidError,
             Phase7CCloseReservationError,
         )
-        assert issubclass(CloseReservationNotFoundError, Phase7CCloseReservationError)
-
-        from tradebot.core.sqlite_util import open_connection
-        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
-        from tradebot.execution.admission.schema import init_schema
         from tradebot.execution.admission.phase7b_close_reservation_store import (
             Phase7BCloseReservationStore,
         )
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.schema import init_schema
 
-        from pathlib import Path
+        import test_phase7b_close_reservation_admission as fixtures
+
+        def require(condition, message):
+            if not condition:
+                raise RuntimeError("FAILED: " + message)
+
+        require(
+            issubclass(CloseReservationNotFoundError, Phase7CCloseReservationError),
+            "CloseReservationNotFoundError must subclass Phase7CCloseReservationError",
+        )
+
         db_path = Path({db_path!r})
         conn = open_connection(db_path)
         init_schema(conn)
         migrate_phase7b_schema(conn)
+        store = Phase7BCloseReservationStore(conn)
+
+        # -- not found --
         try:
-            Phase7BCloseReservationStore(conn).admit_ordinary_close_reservation("does-not-exist")
+            store.admit_ordinary_close_reservation(
+                "does-not-exist",
+                portfolio_snapshot=fixtures._ample_portfolio_snapshot(),
+                evaluated_at=fixtures.EVALUATED_AT,
+            )
+            raise RuntimeError("FAILED: expected CloseReservationNotFoundError")
         except CloseReservationNotFoundError:
             pass
-        else:
-            raise SystemExit("expected CloseReservationNotFoundError")
+
+        # -- ordinary path: zero broker holding is a deterministic no-op/reject --
+        episode_id = "ep-o"
+        trigger_key = "trg-o"
+        fixtures._create_position_episode(db_path, position_episode_id=episode_id)
+        fixtures._seed_envelope(db_path, trigger_key=trigger_key)
+        ordinary = store.create_strategy_exit_reservation(
+            trigger_key=trigger_key,
+            position_episode_id=episode_id,
+            strategy_id=fixtures.STRATEGY_ID,
+            symbol=fixtures.SYMBOL,
+            quantity_scale=6,
+            granted_quantity=100_000_000,
+            expires_at=fixtures.EXPIRES_AT,
+        )
+        try:
+            store.admit_ordinary_close_reservation(
+                ordinary.close_reservation_id,
+                portfolio_snapshot=fixtures._portfolio_snapshot(positions=()),
+                evaluated_at=fixtures.EVALUATED_AT,
+            )
+            raise RuntimeError("FAILED: expected NoBrokerLongHoldingForCloseError")
+        except NoBrokerLongHoldingForCloseError:
+            pass
+        row = conn.execute(
+            "SELECT state, expected_client_order_id FROM close_reservations "
+            "WHERE close_reservation_id = ?",
+            (ordinary.close_reservation_id,),
+        ).fetchone()
+        require(row["state"] == "RESERVED", "zero-holding rejection must not mutate state")
+        require(
+            row["expected_client_order_id"] is None,
+            "zero-holding rejection must not assign identity",
+        )
+        require(
+            conn.execute("SELECT 1 FROM orders").fetchone() is None,
+            "zero-holding rejection must create no order row",
+        )
+
+        # -- ordinary path: insufficient closable quantity (partial broker holding) --
+        try:
+            store.admit_ordinary_close_reservation(
+                ordinary.close_reservation_id,
+                portfolio_snapshot=fixtures._portfolio_snapshot(
+                    positions=(fixtures._long_position(quantity=1.0),)
+                ),
+                evaluated_at=fixtures.EVALUATED_AT,
+            )
+            raise RuntimeError("FAILED: expected InsufficientClosableQuantityError")
+        except InsufficientClosableQuantityError:
+            pass
+        require(
+            conn.execute("SELECT 1 FROM orders").fetchone() is None,
+            "insufficient-quantity rejection must create no order row",
+        )
+
+        # -- ordinary path: expired reservation is rejected before any mutation --
+        trigger_key_exp = "trg-o-exp"
+        episode_id_exp = "ep-o-exp"
+        fixtures._create_position_episode(
+            db_path,
+            position_episode_id=episode_id_exp,
+            opened_at=datetime(2026, 7, 2, tzinfo=UTC),
+        )
+        fixtures._seed_envelope(db_path, trigger_key=trigger_key_exp)
+        expired = store.create_strategy_exit_reservation(
+            trigger_key=trigger_key_exp,
+            position_episode_id=episode_id_exp,
+            strategy_id=fixtures.STRATEGY_ID,
+            symbol=fixtures.SYMBOL,
+            quantity_scale=6,
+            granted_quantity=100_000_000,
+            expires_at=fixtures.DECISION_TIME + timedelta(minutes=1),
+        )
+        try:
+            store.admit_ordinary_close_reservation(
+                expired.close_reservation_id,
+                portfolio_snapshot=fixtures._ample_portfolio_snapshot(),
+                evaluated_at=fixtures.DECISION_TIME + timedelta(minutes=1),
+            )
+            raise RuntimeError("FAILED: expected CloseReservationExpiredError at the boundary")
+        except CloseReservationExpiredError:
+            pass
+
+        # -- ordinary path: successful admission, then idempotent replay --
+        admitted_first = store.admit_ordinary_close_reservation(
+            ordinary.close_reservation_id,
+            portfolio_snapshot=fixtures._ample_portfolio_snapshot(),
+            evaluated_at=fixtures.EVALUATED_AT,
+        )
+        admitted_second = store.admit_ordinary_close_reservation(
+            ordinary.close_reservation_id,
+            portfolio_snapshot=fixtures._portfolio_snapshot(positions=()),
+            evaluated_at=fixtures.EVALUATED_AT + timedelta(days=365),
+        )
+        require(
+            admitted_first.claimed_client_order_id == admitted_second.claimed_client_order_id,
+            "ordinary replay must be idempotent regardless of updated evidence/evaluated_at",
+        )
+
+        # -- safety-authorized path: hostile order-spec input never consumes evidence --
+        episode_id_s = "ep-s"
+        trigger_key_s = "trg-s"
+        fixtures._create_position_episode(
+            db_path,
+            position_episode_id=episode_id_s,
+            opened_at=datetime(2026, 7, 3, tzinfo=UTC),
+        )
+        seed = fixtures._seed_hold_and_authorization(
+            db_path, trigger_key=trigger_key_s, position_episode_id=episode_id_s
+        )
+        safety_reservation = store.create_safety_authorized_close_reservation(
+            safety_authorization_id=seed["safety_authorization_id"],
+            reservation_kind="protective_stop",
+            granted_quantity=100_000_000,
+            expires_at=fixtures.SAFETY_EXPIRES_AT,
+        )
+        fixtures._seed_consumption_evidence(
+            db_path,
+            safety_authorization_id=seed["safety_authorization_id"],
+            close_reservation_id=safety_reservation.close_reservation_id,
+            quantity=100_000_000,
+            quantity_scale=seed["quantity_scale"],
+            quantity_increment_scaled=seed["quantity_increment_scaled"],
+        )
+
+        for hostile_stop_price in (True, float("nan"), float("inf"), -1.0, 0.0):
+            try:
+                store.admit_safety_authorized_close_reservation(
+                    safety_reservation.close_reservation_id,
+                    order_type=OrderType.STOP,
+                    stop_price=hostile_stop_price,
+                    evaluated_at=fixtures._safety_evaluated_at(),
+                )
+                raise RuntimeError(
+                    "FAILED: expected OrderSpecificationInvalidError for "
+                    + repr(hostile_stop_price)
+                )
+            except OrderSpecificationInvalidError:
+                pass
+
+        hsa_row = conn.execute(
+            "SELECT state, consumed_at FROM hold_safety_authorizations "
+            "WHERE safety_authorization_id = ?",
+            (seed["safety_authorization_id"],),
+        ).fetchone()
+        require(
+            hsa_row["state"] == "AUTHORIZED" and hsa_row["consumed_at"] is None,
+            "hostile order-spec input must leave the safety authorization unconsumed",
+        )
+        cr_row = conn.execute(
+            "SELECT state, consumption_evidence_id FROM close_reservations "
+            "WHERE close_reservation_id = ?",
+            (safety_reservation.close_reservation_id,),
+        ).fetchone()
+        require(
+            cr_row["state"] == "RESERVED" and cr_row["consumption_evidence_id"] is None,
+            "hostile order-spec input must leave the close reservation unclaimed",
+        )
+        ev_row = conn.execute(
+            "SELECT consumed_by_close_reservation_id FROM safety_consumption_evidence "
+            "WHERE safety_authorization_id = ?",
+            (seed["safety_authorization_id"],),
+        ).fetchone()
+        require(
+            ev_row["consumed_by_close_reservation_id"] is None,
+            "hostile order-spec input must leave the consumption evidence unconsumed",
+        )
+
+        # -- safety-authorized path: successful admission, then idempotent replay --
+        admitted_safety_first = store.admit_safety_authorized_close_reservation(
+            safety_reservation.close_reservation_id,
+            order_type=OrderType.STOP,
+            stop_price=440.0,
+            evaluated_at=fixtures._safety_evaluated_at(),
+        )
+        admitted_safety_second = store.admit_safety_authorized_close_reservation(
+            safety_reservation.close_reservation_id,
+            order_type=OrderType.STOP,
+            stop_price=440.0,
+            evaluated_at=fixtures._safety_evaluated_at() + timedelta(days=365),
+        )
+        require(
+            admitted_safety_first.claimed_client_order_id
+            == admitted_safety_second.claimed_client_order_id,
+            "safety-authorized replay must be idempotent regardless of evaluated_at",
+        )
+
         conn.close()
         print("OK")
         """).format(
         src=str(Path(__file__).resolve().parents[1] / "src"),
+        tests_dir=str(Path(__file__).resolve().parent),
         db_path=str(tmp_path / "opt_journal.sqlite3"),
     )
     result = subprocess.run(

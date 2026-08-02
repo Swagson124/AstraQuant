@@ -80,30 +80,41 @@ database trigger or the Phase 7B migration, never directly by this API.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
 from tradebot.core.models import OrderSide, OrderType, SignalAction
-from tradebot.core.scaled_decimal import from_scaled_int
+from tradebot.core.portfolio_snapshot import PortfolioSnapshot
+from tradebot.core.scaled_decimal import floor_quantity, from_scaled_int
 from tradebot.execution.admission.phase7b_close_reservation_models import (
     AmbiguousEmergencyExitKindError,
     CloseReservationBasisMismatchError,
     CloseReservationBlockedByHoldError,
+    CloseReservationExpiredError,
     CloseReservationKindMismatchError,
     CloseReservationNotFoundError,
     CloseReservationRecord,
+    CloseReservationReleaseConflictError,
     CloseReservationSignalActionMismatchError,
     ConsumptionEvidenceNotEligibleError,
     ConsumptionEvidenceNotFoundError,
+    EnvelopeEconomicallyExpiredError,
     EnvelopeEvidenceInvalidError,
     EnvelopeMismatchError,
     EnvelopeNotFoundError,
     IdentityConflictError,
+    InsufficientClosableQuantityError,
     InvalidCloseReservationStateError,
+    InvalidReservationQuantityError,
+    NoBrokerLongHoldingForCloseError,
     OrderJournalConflictError,
+    OrderSpecificationInvalidError,
     OrderSpecificationMismatchError,
     OrderSpecificationRequiredError,
+    PortfolioSnapshotEvidenceInvalidError,
     PositionEpisodeMismatchError,
     PositionEpisodeNotFoundError,
     PositionEpisodeNotOpenError,
@@ -114,6 +125,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     SafetyAuthorizationNotEligibleError,
     SafetyAuthorizationNotFoundError,
     UnsupportedMarketTypeForCloseAdmissionError,
+    UnsupportedOrderTypeForMarketError,
 )
 from tradebot.execution.admission.phase7b_schema import new_id, now_epoch_us
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
@@ -152,9 +164,221 @@ _ORDER_IDENTITY_FIELDS = (
     "stop_price",
 )
 
+# Alpaca crypto has no plain STOP order type (module docstring precedent,
+# core.models.OrderType docstring) — only stop_limit. Equity has no such
+# restriction among the order types this module ever admits.
+_CRYPTO_UNSUPPORTED_SAFETY_ORDER_TYPES = frozenset({OrderType.STOP})
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _require_utc(name: str, value: datetime) -> None:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ValueError(f"{name} must be a timezone-aware UTC datetime, got {value!r}")
+
+
+def _datetime_to_epoch_us(value: datetime) -> int:
+    delta = value - _EPOCH
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
+def _reconstruct_portfolio_snapshot(value: object) -> PortfolioSnapshot:
+    """Rejects anything that is not an exact `PortfolioSnapshot` instance
+    with exactly its declared field set, then re-runs ordinary strict
+    top-level validation over its own raw fields. This module does not
+    itself call the broker or independently re-derive nested Position/Order/
+    AccountInfo content — it trusts that a caller-supplied `PortfolioSnapshot`
+    was produced through the documented `BrokerEvidenceAdapter.acquire()` +
+    `merge_broker_and_journal_evidence()` acceptance path (the same
+    provenance boundary `execution.coherent_risk_evidence_bundle` records);
+    this call only defeats a `model_construct`/`model_copy(update=...)`
+    bypass of the top-level object and re-verifies its own self-consistent
+    `account_snapshot_identity` via ordinary construction."""
+    if type(value) is not PortfolioSnapshot:
+        raise PortfolioSnapshotEvidenceInvalidError(
+            f"portfolio_snapshot must be an exact PortfolioSnapshot instance, got {value!r}"
+        )
+    if set(value.__dict__) != set(PortfolioSnapshot.model_fields):
+        raise PortfolioSnapshotEvidenceInvalidError(
+            "portfolio_snapshot does not contain the exact declared PortfolioSnapshot fields"
+        )
+    field_values = {name: getattr(value, name) for name in PortfolioSnapshot.model_fields}
+    try:
+        return PortfolioSnapshot.model_validate(field_values, strict=True)
+    except ValueError as exc:
+        raise PortfolioSnapshotEvidenceInvalidError(
+            f"portfolio_snapshot failed canonical reconstruction: {exc}"
+        ) from exc
+
+
+def _broker_long_quantity_scaled(
+    portfolio_snapshot: PortfolioSnapshot, symbol: str, quantity_scale: int
+) -> int:
+    """The broker-grounded long quantity for `symbol`, floored to
+    `quantity_scale`. A missing Position row (flat) or a non-positive
+    quantity (short — `Position.quantity` may be negative, core.models.
+    Position docstring) both resolve to exactly zero: neither can back an
+    EXIT_LONG close."""
+    position = next((p for p in portfolio_snapshot.positions if p.symbol == symbol), None)
+    if position is None:
+        return 0
+    quantity_decimal = Decimal(str(position.quantity))
+    if quantity_decimal <= 0:
+        return 0
+    return floor_quantity(quantity_decimal, quantity_scale)
+
+
+def _sum_other_close_obligations(
+    conn: sqlite3.Connection,
+    *,
+    position_episode_id: str,
+    exclude_close_reservation_id: str,
+    quantity_scale: int,
+) -> int:
+    """Sums `remaining_quantity` for every other RESERVED/CLAIMED close
+    reservation against the same position_episode_id, in the same
+    caller-owned transaction this admission call itself runs in — so a
+    concurrent close obligation already committed inside this same
+    transaction's view is always accounted for. A row found at a disagreeing
+    quantity_scale is corrupt persisted data, never silently summed."""
+    rows = conn.execute(
+        "SELECT remaining_quantity, quantity_scale FROM close_reservations "
+        "WHERE position_episode_id = ? AND close_reservation_id != ? "
+        "AND state IN ('RESERVED', 'CLAIMED')",
+        (position_episode_id, exclude_close_reservation_id),
+    ).fetchall()
+    total = 0
+    for row in rows:
+        if row["quantity_scale"] != quantity_scale:
+            raise ReservationPersistenceInvariantError(
+                f"close_reservations for position_episode {position_episode_id!r} disagree on "
+                f"quantity_scale: found {row['quantity_scale']!r}, expected {quantity_scale!r}"
+            )
+        total += row["remaining_quantity"]
+    return total
+
+
+def _parse_utc_timestamp(field_label: str, raw_value: str | None) -> datetime:
+    """Parses a persisted ISO-8601 text column as a timezone-aware UTC
+    timestamp. Never lets a raw ValueError/TypeError escape from malformed,
+    missing, naive, or non-UTC-offset persisted evidence."""
+    try:
+        parsed = datetime.fromisoformat(raw_value)
+    except (ValueError, TypeError) as exc:
+        raise EnvelopeEvidenceInvalidError(
+            f"{field_label} {raw_value!r} could not be parsed as an ISO-8601 timestamp"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise EnvelopeEvidenceInvalidError(
+            f"{field_label} {raw_value!r} must be a timezone-aware UTC timestamp"
+        )
+    return parsed
+
+
+def _build_safety_canonical_identity(
+    strategy_id: str, symbol: str, safety_authorization_id: str
+) -> str:
+    """Deterministic, ambient-clock-free canonical identity string for a
+    safety-authorized order — bound only to persisted authorization
+    identity, never to `datetime.now()`. Distinct from
+    `build_canonical_identity` (the ordinary strategy-signal-decision-time
+    scheme): a safety authorization's `expected_client_order_id` is already
+    fixed at authorization-creation time outside this module's scope (module
+    docstring), and no `decision_time` evidence is guaranteed to exist for
+    every hold-triggering trigger_key (e.g. a protective_stop_breach trigger
+    carries no trigger_signal_envelopes row at all)."""
+    return "|".join(
+        [strategy_id, symbol, OrderSide.SELL.value, "safety_authorization", safety_authorization_id]
+    )
+
+
+_NUMERIC_PRICE_TYPES = (int, float)
+
+
+def _require_exact_positive_quantity(field_label: str, value: object) -> int:
+    """Strictly rejects zero, `bool`, negative, or any coercible non-`int`
+    quantity (`float`, `Decimal`, numeric `str`, ...) before any transaction
+    opens — a caller-created reservation's quantity must be an exact,
+    positive Python `int`, never a lookalike this module would otherwise
+    silently accept into a persisted reservation."""
+    if isinstance(value, bool) or type(value) is not int:
+        raise InvalidReservationQuantityError(f"{field_label} must be an exact int, got {value!r}")
+    if value <= 0:
+        raise InvalidReservationQuantityError(f"{field_label} must be positive, got {value!r}")
+    return value
+
+
+def _require_valid_price(field_label: str, value: object) -> float:
+    """Hardened price validation: exact numeric runtime type (rejecting
+    `bool`, `str`, `Decimal`, and any other lookalike), finite (rejecting
+    NaN/Infinity), and strictly positive. Returns the value coerced to
+    `float` only after every check has passed."""
+    if isinstance(value, bool) or not isinstance(value, _NUMERIC_PRICE_TYPES):
+        raise OrderSpecificationInvalidError(
+            f"{field_label} must be an exact int or float, got {value!r}"
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise OrderSpecificationInvalidError(f"{field_label} must be finite, got {value!r}")
+    if numeric <= 0:
+        raise OrderSpecificationInvalidError(f"{field_label} must be positive, got {value!r}")
+    return numeric
+
+
+def _validate_safety_order_specification(
+    *, order_type: OrderType, stop_price: object, limit_price: object
+) -> tuple[float, float | None]:
+    """Complete, hardened validation of a safety-authorized order
+    specification, run to completion before any one-shot authorization or
+    consumption evidence is touched (CRITICAL 2). Returns the validated
+    `(stop_price, limit_price)` pair as exact floats.
+
+    Deliberately does not construct a `core.models.Order` here: `Order`
+    itself does not reject non-finite (NaN/Infinity) or `bool`-typed
+    prices (module docstring gap, out of this remediation's narrow scope),
+    and has no notion of the sell stop-limit price relationship or
+    market-type order-type support this admission needs — both of which
+    this function checks directly instead. The final validated
+    `(order_type, stop_price, limit_price)` still flows into the real
+    `orders` row this module writes, which is itself governed by the
+    schema's own CHECK constraints, the closest approximation to a
+    canonical order authority this table has."""
+    if type(order_type) is not OrderType or order_type not in (
+        OrderType.STOP,
+        OrderType.STOP_LIMIT,
+    ):
+        raise OrderSpecificationRequiredError(
+            f"order_type must be exactly OrderType.STOP or OrderType.STOP_LIMIT for a "
+            f"safety-authorized close admission, got {order_type!r}"
+        )
+    if stop_price is None:
+        raise OrderSpecificationRequiredError(
+            "stop_price is required for a safety-authorized close admission"
+        )
+    validated_stop_price = _require_valid_price("stop_price", stop_price)
+
+    if order_type == OrderType.STOP:
+        if limit_price is not None:
+            raise OrderSpecificationInvalidError(
+                "limit_price must not be supplied when order_type is 'stop'"
+            )
+        return validated_stop_price, None
+
+    if limit_price is None:
+        raise OrderSpecificationRequiredError(
+            "limit_price is required when order_type is 'stop_limit'"
+        )
+    validated_limit_price = _require_valid_price("limit_price", limit_price)
+    if validated_limit_price > validated_stop_price:
+        raise OrderSpecificationInvalidError(
+            "a sell stop_limit's limit_price must not exceed its own stop_price "
+            f"(got limit_price={validated_limit_price!r} > stop_price={validated_stop_price!r})"
+        )
+    return validated_stop_price, validated_limit_price
 
 
 def _row_to_record(row: sqlite3.Row) -> CloseReservationRecord:
@@ -188,19 +412,12 @@ def _parse_decision_time(raw_decision_time: str | None) -> datetime:
     """Parses trigger_signal_envelopes.decision_time as a timezone-aware UTC
     timestamp. Never lets a raw ValueError/TypeError escape from malformed,
     missing, naive, or non-UTC-offset persisted evidence."""
-    try:
-        parsed = datetime.fromisoformat(raw_decision_time)
-    except (ValueError, TypeError) as exc:
-        raise EnvelopeEvidenceInvalidError(
-            f"trigger_signal_envelopes.decision_time {raw_decision_time!r} could not be "
-            "parsed as an ISO-8601 timestamp"
-        ) from exc
-    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
-        raise EnvelopeEvidenceInvalidError(
-            f"trigger_signal_envelopes.decision_time {raw_decision_time!r} must be a "
-            "timezone-aware UTC timestamp"
-        )
-    return parsed
+    return _parse_utc_timestamp("trigger_signal_envelopes.decision_time", raw_decision_time)
+
+
+def _resolve_market_type(symbol: str) -> str | None:
+    settings = load_settings(DEFAULT_CONFIG_DIR)
+    return next((entry.market_type for entry in settings.symbols if entry.symbol == symbol), None)
 
 
 def _resolve_time_in_force(symbol: str) -> str:
@@ -211,10 +428,7 @@ def _resolve_time_in_force(symbol: str) -> str:
     symbol absent from config/settings.yaml entirely, is a configuration gap
     this module cannot silently paper over, so it raises a typed
     UnsupportedMarketTypeForCloseAdmissionError instead."""
-    settings = load_settings(DEFAULT_CONFIG_DIR)
-    market_type = next(
-        (entry.market_type for entry in settings.symbols if entry.symbol == symbol), None
-    )
+    market_type = _resolve_market_type(symbol)
     time_in_force = _MARKET_TYPE_TIME_IN_FORCE.get(market_type) if market_type is not None else None
     if time_in_force is None:
         raise UnsupportedMarketTypeForCloseAdmissionError(
@@ -223,6 +437,15 @@ def _resolve_time_in_force(symbol: str) -> str:
             f"(supported market types: {sorted(_MARKET_TYPE_TIME_IN_FORCE)})"
         )
     return time_in_force
+
+
+def _require_order_type_supported_for_market(symbol: str, order_type: OrderType) -> None:
+    market_type = _resolve_market_type(symbol)
+    if market_type == "crypto" and order_type in _CRYPTO_UNSUPPORTED_SAFETY_ORDER_TYPES:
+        raise UnsupportedOrderTypeForMarketError(
+            f"order_type {order_type.value!r} is not supported for symbol {symbol!r} "
+            f"(market_type={market_type!r}) — crypto requires stop_limit, never a plain stop"
+        )
 
 
 class Phase7BCloseReservationStore:
@@ -259,7 +482,10 @@ class Phase7BCloseReservationStore:
     ) -> CloseReservationRecord:
         """Creates (or, on an exact-basis retry, idempotently returns) a
         RESERVED strategy_exit close reservation for `trigger_key`."""
-        if requested_quantity is None:
+        _require_exact_positive_quantity("granted_quantity", granted_quantity)
+        if requested_quantity is not None:
+            _require_exact_positive_quantity("requested_quantity", requested_quantity)
+        else:
             requested_quantity = granted_quantity
 
         with self._uow.transaction() as conn:
@@ -278,6 +504,9 @@ class Phase7BCloseReservationStore:
                         ("quantity_scale", quantity_scale),
                         ("requested_quantity", requested_quantity),
                         ("granted_quantity", granted_quantity),
+                        ("price_scale", price_scale),
+                        ("expires_at", expires_at.isoformat()),
+                        ("parent_entry_reservation_id", parent_entry_reservation_id),
                     )
                     if existing[field] != expected
                 }
@@ -380,7 +609,10 @@ class Phase7BCloseReservationStore:
         returns) a RESERVED close reservation backed by an already-AUTHORIZED
         hold_safety_authorizations row. Never creates the authorization
         itself — see module docstring's carried-forward gap."""
-        if requested_quantity is None:
+        _require_exact_positive_quantity("granted_quantity", granted_quantity)
+        if requested_quantity is not None:
+            _require_exact_positive_quantity("requested_quantity", requested_quantity)
+        else:
             requested_quantity = granted_quantity
 
         with self._uow.transaction() as conn:
@@ -415,12 +647,21 @@ class Phase7BCloseReservationStore:
                     "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
                     (hsa_row["linked_close_reservation_id"],),
                 ).fetchone()
-                if (
-                    linked_row is not None
-                    and linked_row["safety_authorization_id"] == safety_authorization_id
-                    and linked_row["reservation_kind"] == reservation_kind
-                ):
-                    return _row_to_record(linked_row)
+                if linked_row is not None:
+                    mismatches = {
+                        field: (linked_row[field], expected)
+                        for field, expected in (
+                            ("safety_authorization_id", safety_authorization_id),
+                            ("reservation_kind", reservation_kind),
+                            ("requested_quantity", requested_quantity),
+                            ("granted_quantity", granted_quantity),
+                            ("price_scale", price_scale),
+                            ("expires_at", expires_at.isoformat()),
+                        )
+                        if linked_row[field] != expected
+                    }
+                    if not mismatches:
+                        return _row_to_record(linked_row)
                 raise CloseReservationBasisMismatchError(
                     f"hold_safety_authorizations {safety_authorization_id!r} is already linked "
                     f"to close_reservation {hsa_row['linked_close_reservation_id']!r}, which "
@@ -513,7 +754,41 @@ class Phase7BCloseReservationStore:
     # Ordinary (strategy_exit) admission
     # ------------------------------------------------------------------
 
-    def admit_ordinary_close_reservation(self, close_reservation_id: str) -> CloseReservationRecord:
+    def admit_ordinary_close_reservation(
+        self,
+        close_reservation_id: str,
+        *,
+        portfolio_snapshot: PortfolioSnapshot,
+        evaluated_at: datetime,
+    ) -> CloseReservationRecord:
+        """Admits a RESERVED ordinary strategy-exit close reservation into a
+        pending_submit MARKET SELL order, or idempotently verifies a replay
+        of an already-CLAIMED one.
+
+        `portfolio_snapshot` must be the exact, caller-acquired
+        `PortfolioSnapshot` evidence (see `_reconstruct_portfolio_snapshot`'s
+        docstring for the exact provenance boundary this module can and
+        cannot prove) — never a caller-asserted raw quantity. Before this
+        call ever creates an order, it independently recomputes the
+        broker-grounded long quantity still available to close for the
+        reservation's symbol, net of every other outstanding
+        RESERVED/CLAIMED close obligation against the same
+        position_episode_id, and refuses admission outright — no order row,
+        no state mutation — if that available quantity cannot cover the
+        reservation's own `remaining_quantity` (including a flat/short/zero
+        broker holding, which always resolves to zero available quantity).
+
+        `evaluated_at` is the one caller-supplied/captured canonical UTC
+        evaluation time this call uses to check both
+        `trigger_signal_envelopes.economic_expiry_at` and
+        `close_reservations.expires_at` — never `datetime.now()` as a hidden
+        evaluation authority. Both boundaries are inclusive-of-expiry
+        (`evaluated_at >= expires_at` is already expired). Neither check
+        applies to an already-CLAIMED replay: an order already exists: this
+        call only re-verifies its recorded identity."""
+        _require_utc("evaluated_at", evaluated_at)
+        canonical_portfolio_snapshot = _reconstruct_portfolio_snapshot(portfolio_snapshot)
+
         with self._uow.transaction() as conn:
             reservation_row = conn.execute(
                 "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
@@ -579,6 +854,53 @@ class Phase7BCloseReservationStore:
             client_order_id = generate_client_order_id(
                 strategy_id, symbol, OrderSide.SELL, decision_time
             )
+
+            if state == "RESERVED":
+                expires_at = _parse_utc_timestamp(
+                    "close_reservations.expires_at", reservation_row["expires_at"]
+                )
+                if evaluated_at >= expires_at:
+                    raise CloseReservationExpiredError(
+                        f"close_reservation {close_reservation_id!r} expired at "
+                        f"{expires_at.isoformat()!r}, evaluated_at={evaluated_at.isoformat()!r}"
+                    )
+                economic_expiry_at = _parse_utc_timestamp(
+                    "trigger_signal_envelopes.economic_expiry_at",
+                    envelope_row["economic_expiry_at"],
+                )
+                if evaluated_at >= economic_expiry_at:
+                    raise EnvelopeEconomicallyExpiredError(
+                        f"close_reservation {close_reservation_id!r}'s envelope economically "
+                        f"expired at {economic_expiry_at.isoformat()!r}, "
+                        f"evaluated_at={evaluated_at.isoformat()!r}"
+                    )
+
+                quantity_scale = reservation_row["quantity_scale"]
+                broker_quantity_scaled = _broker_long_quantity_scaled(
+                    canonical_portfolio_snapshot, symbol, quantity_scale
+                )
+                if broker_quantity_scaled <= 0:
+                    raise NoBrokerLongHoldingForCloseError(
+                        f"close_reservation {close_reservation_id!r}: portfolio_snapshot shows "
+                        f"no positive long holding for symbol {symbol!r} — refusing to admit an "
+                        "EXIT_LONG close with no order created"
+                    )
+                other_reserved = _sum_other_close_obligations(
+                    conn,
+                    position_episode_id=reservation_row["position_episode_id"],
+                    exclude_close_reservation_id=close_reservation_id,
+                    quantity_scale=quantity_scale,
+                )
+                available_scaled = broker_quantity_scaled - other_reserved
+                if reservation_row["remaining_quantity"] > available_scaled:
+                    raise InsufficientClosableQuantityError(
+                        f"close_reservation {close_reservation_id!r} requests "
+                        f"remaining_quantity={reservation_row['remaining_quantity']!r} but only "
+                        f"{available_scaled!r} (scaled at quantity_scale={quantity_scale!r}) is "
+                        f"safely closable: broker long quantity={broker_quantity_scaled!r} minus "
+                        f"{other_reserved!r} already reserved by other close obligations against "
+                        f"the same position_episode_id"
+                    )
 
             if state == "CLAIMED":
                 return self._verify_ordinary_replay(
@@ -762,20 +1084,25 @@ class Phase7BCloseReservationStore:
         order_type: OrderType,
         stop_price: float | None = None,
         limit_price: float | None = None,
+        evaluated_at: datetime,
     ) -> CloseReservationRecord:
-        if order_type not in (OrderType.STOP, OrderType.STOP_LIMIT):
-            raise OrderSpecificationRequiredError(
-                f"order_type must be 'stop' or 'stop_limit' for a safety-authorized close "
-                f"admission, got {order_type!r}"
-            )
-        if stop_price is None:
-            raise OrderSpecificationRequiredError(
-                "stop_price is required for a safety-authorized close admission"
-            )
-        if order_type == OrderType.STOP_LIMIT and limit_price is None:
-            raise OrderSpecificationRequiredError(
-                "limit_price is required when order_type is 'stop_limit'"
-            )
+        """Admits a RESERVED safety-authorized close reservation, or
+        idempotently verifies a replay of an already-CLAIMED one.
+
+        The order specification (`order_type`/`stop_price`/`limit_price`) is
+        fully, hardenedly validated — exact runtime types, finiteness,
+        positivity, STOP-vs-STOP_LIMIT price shape, and the sell
+        stop-limit price relationship — before this call ever opens a
+        transaction, so an invalid specification can never consume the
+        one-shot `hold_safety_authorizations`/`safety_consumption_evidence`
+        it would otherwise claim (CRITICAL 2). `evaluated_at` is the one
+        caller-supplied canonical UTC evaluation time used for every
+        freshness/expiry comparison this call makes — never
+        `datetime.now()` as a hidden evaluation authority."""
+        _require_utc("evaluated_at", evaluated_at)
+        validated_stop_price, validated_limit_price = _validate_safety_order_specification(
+            order_type=order_type, stop_price=stop_price, limit_price=limit_price
+        )
 
         with self._uow.transaction() as conn:
             reservation_row = conn.execute(
@@ -809,6 +1136,18 @@ class Phase7BCloseReservationStore:
                     "cannot itself produce"
                 )
 
+            _require_order_type_supported_for_market(reservation_row["symbol"], order_type)
+
+            if state == "RESERVED":
+                expires_at = _parse_utc_timestamp(
+                    "close_reservations.expires_at", reservation_row["expires_at"]
+                )
+                if evaluated_at >= expires_at:
+                    raise CloseReservationExpiredError(
+                        f"close_reservation {close_reservation_id!r} expired at "
+                        f"{expires_at.isoformat()!r}, evaluated_at={evaluated_at.isoformat()!r}"
+                    )
+
             safety_authorization_id = reservation_row["safety_authorization_id"]
             hsa_row = conn.execute(
                 "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id = ?",
@@ -835,8 +1174,8 @@ class Phase7BCloseReservationStore:
                     hsa_row,
                     client_order_id,
                     order_type,
-                    stop_price,
-                    limit_price,
+                    validated_stop_price,
+                    validated_limit_price,
                 )
             return self._admit_safety_reserved(
                 conn,
@@ -844,8 +1183,9 @@ class Phase7BCloseReservationStore:
                 hsa_row,
                 client_order_id,
                 order_type,
-                stop_price,
-                limit_price,
+                validated_stop_price,
+                validated_limit_price,
+                evaluated_at,
             )
 
     @staticmethod
@@ -948,6 +1288,39 @@ class Phase7BCloseReservationStore:
                 "identity disagrees with the independently recomputed canonical identity"
             )
 
+        # Reciprocal-link corruption check: a genuinely CLAIMED safety close
+        # must have consumed exactly this hold_safety_authorizations row and
+        # exactly its own linked safety_consumption_evidence row, at matching
+        # client_order_id/timestamp. Any disagreement is corrupt persisted
+        # state, never silently trusted (IMPORTANT 5).
+        if (
+            hsa_row["state"] != "CONSUMED"
+            or hsa_row["consumed_close_reservation_id"] != close_reservation_id
+            or hsa_row["consumed_client_order_id"] != client_order_id
+            or hsa_row["consumed_at"] != reservation_row["claimed_at"]
+        ):
+            raise IdentityConflictError(
+                f"close_reservation {close_reservation_id!r} is CLAIMED but "
+                f"hold_safety_authorizations {safety_authorization_id!r} does not reciprocally "
+                "show it CONSUMED at matching client_order_id/timestamp"
+            )
+        evidence_row = conn.execute(
+            "SELECT * FROM safety_consumption_evidence WHERE consumption_evidence_id = ?",
+            (reservation_row["consumption_evidence_id"],),
+        ).fetchone()
+        if (
+            evidence_row is None
+            or evidence_row["safety_authorization_id"] != safety_authorization_id
+            or evidence_row["linked_close_reservation_id"] != close_reservation_id
+            or evidence_row["consumed_by_close_reservation_id"] != close_reservation_id
+            or evidence_row["consumed_at"] != reservation_row["claimed_at"]
+        ):
+            raise IdentityConflictError(
+                f"close_reservation {close_reservation_id!r} is CLAIMED but its linked "
+                "safety_consumption_evidence does not reciprocally show it consumed at a "
+                "matching timestamp"
+            )
+
         order_row = conn.execute(
             "SELECT * FROM orders WHERE client_order_id = ?", (client_order_id,)
         ).fetchone()
@@ -963,7 +1336,11 @@ class Phase7BCloseReservationStore:
             )
         )
         time_in_force = _resolve_time_in_force(reservation_row["symbol"])
+        expected_canonical_identity = _build_safety_canonical_identity(
+            reservation_row["strategy_id"], reservation_row["symbol"], safety_authorization_id
+        )
         expected = {
+            "canonical_identity": expected_canonical_identity,
             "strategy_id": reservation_row["strategy_id"],
             "symbol": reservation_row["symbol"],
             "side": OrderSide.SELL.value,
@@ -994,6 +1371,7 @@ class Phase7BCloseReservationStore:
         order_type: OrderType,
         stop_price: float,
         limit_price: float | None,
+        evaluated_at: datetime,
     ) -> CloseReservationRecord:
         close_reservation_id = reservation_row["close_reservation_id"]
         safety_authorization_id = hsa_row["safety_authorization_id"]
@@ -1001,7 +1379,9 @@ class Phase7BCloseReservationStore:
         symbol = reservation_row["symbol"]
         claimed_at = now_epoch_us()
 
-        evidence_row = self._find_eligible_evidence(conn, reservation_row, hsa_row, claimed_at)
+        evidence_row = self._find_eligible_evidence(
+            conn, reservation_row, hsa_row, _datetime_to_epoch_us(evaluated_at)
+        )
 
         existing_order = conn.execute(
             "SELECT status FROM orders WHERE client_order_id = ?", (client_order_id,)
@@ -1035,8 +1415,8 @@ class Phase7BCloseReservationStore:
             )
         )
         time_in_force = _resolve_time_in_force(symbol)
-        canonical_identity = build_canonical_identity(
-            strategy_id, symbol, OrderSide.SELL, datetime.now(UTC)
+        canonical_identity = _build_safety_canonical_identity(
+            strategy_id, symbol, safety_authorization_id
         )
         now = _now_iso()
         conn.execute(
@@ -1110,6 +1490,14 @@ class Phase7BCloseReservationStore:
             if reservation_row is None:
                 raise CloseReservationNotFoundError(
                     f"no close_reservations row for {close_reservation_id!r}"
+                )
+            if reservation_row["state"] == "RELEASED":
+                if reservation_row["release_reason"] == release_reason:
+                    return _row_to_record(reservation_row)
+                raise CloseReservationReleaseConflictError(
+                    f"close_reservation {close_reservation_id!r} is already RELEASED with "
+                    f"release_reason={reservation_row['release_reason']!r}, which disagrees "
+                    f"with this replay's own release_reason={release_reason!r}"
                 )
             if reservation_row["state"] != "RESERVED":
                 raise InvalidCloseReservationStateError(

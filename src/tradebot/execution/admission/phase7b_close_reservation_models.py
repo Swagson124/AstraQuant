@@ -243,3 +243,81 @@ class ReservationPersistenceInvariantError(Phase7CCloseReservationError):
     this exists so either failure surfaces as a typed exception instead of
     propagating a raw sqlite3.IntegrityError, and so it is never a bare
     `assert` a `python -O` run could strip."""
+
+
+class InvalidReservationQuantityError(Phase7CCloseReservationError):
+    """Raised when a caller-supplied `granted_quantity`/`requested_quantity`
+    for a new close reservation is not an exact positive Python `int` —
+    zero, negative, `bool`, or any coercible lookalike (`float`, `Decimal`,
+    numeric `str`, ...). Always raised before any transaction opens."""
+
+
+class PortfolioSnapshotEvidenceInvalidError(Phase7CCloseReservationError):
+    """Raised when the caller-supplied `portfolio_snapshot` passed to
+    `admit_ordinary_close_reservation` is not an exact, self-verifying
+    `core.portfolio_snapshot.PortfolioSnapshot` instance (e.g. a subclass or
+    a `model_construct`/`model_copy(update=...)` bypass). This module never
+    accepts a raw, untrusted quantity as proof of a safely closable
+    position — it accepts broker-grounded evidence and independently
+    recomputes the closable quantity from it."""
+
+
+class CloseReservationExpiredError(Phase7CCloseReservationError):
+    """Raised when `close_reservations.expires_at` is at or before the
+    caller-supplied canonical evaluation time. Evaluated with `>=`: a
+    reservation is already expired exactly at its own `expires_at`
+    boundary, never admitted "one instant late" by an off-by-one."""
+
+
+class EnvelopeEconomicallyExpiredError(Phase7CCloseReservationError):
+    """Raised when `trigger_signal_envelopes.economic_expiry_at` is at or
+    before the caller-supplied canonical evaluation time — the strategy
+    decision this ordinary close reservation is derived from is no longer
+    economically valid to act on. Evaluated with `>=`, matching
+    CloseReservationExpiredError's own boundary convention."""
+
+
+class NoBrokerLongHoldingForCloseError(Phase7CCloseReservationError):
+    """Raised when the caller-supplied broker-grounded `PortfolioSnapshot`
+    shows no positive long holding for the reservation's symbol at all
+    (no Position row, a flat/zero position, or a short). An ordinary
+    strategy-exit close is EXIT_LONG-only and must never submit a SELL
+    against a broker holding that cannot support it — this is a
+    deterministic no-op/reject: no order row is ever created."""
+
+
+class InsufficientClosableQuantityError(Phase7CCloseReservationError):
+    """Raised when the reservation's own `remaining_quantity` exceeds the
+    broker-grounded long quantity still available to close, after
+    subtracting every other RESERVED/CLAIMED close obligation already
+    outstanding against the same `position_episode_id`. Never admitted
+    partially or rounded — admission is refused outright rather than
+    silently submitting a smaller SELL than the reservation records."""
+
+
+class OrderSpecificationInvalidError(Phase7CCloseReservationError):
+    """Raised when a caller-supplied safety-authorized order specification
+    (`order_type`/`stop_price`/`limit_price`) fails hardened validation:
+    a non-exact runtime type (including `bool`), a non-finite (NaN/Infinity)
+    price, a non-positive price, a plain STOP order carrying a spurious
+    `limit_price`, or a STOP_LIMIT SELL whose `limit_price` exceeds its own
+    `stop_price` (the conventional sell stop-limit relationship: once the
+    stop triggers, the limit leg must not be priced above the trigger, or
+    it may never fill as price continues falling). Always raised before any
+    one-shot safety authorization or consumption evidence is touched."""
+
+
+class UnsupportedOrderTypeForMarketError(Phase7CCloseReservationError):
+    """Raised when a caller-supplied `order_type` is not supported for the
+    reservation's symbol's configured `market_type` — e.g. plain STOP for
+    crypto (Alpaca crypto supports only stop_limit, never a bare stop)."""
+
+
+class CloseReservationReleaseConflictError(Phase7CCloseReservationError):
+    """Raised when `release_close_reservation()` is replayed against a
+    close_reservation already RELEASED (or otherwise terminal) under a
+    conflicting shape — a different `release_reason`, or a state release
+    could never have produced — rather than being silently treated as the
+    same idempotent request. An exact-shape replay of an already-RELEASED
+    row with the same `operator_abandonment` reason is a no-op success, not
+    this error."""
