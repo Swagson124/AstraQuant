@@ -561,3 +561,56 @@ def test_position_limits_import_surface_is_pure():
     assert (
         forbidden_calls == []
     ), f"risk/position_limits.py makes forbidden calls: {forbidden_calls}"
+
+
+# --- risk/atr_stop_sizing.py purity (Phase 7B Slice 16) ---
+#
+# The pure ATR stop-distance ownership/sizing evaluator must never gain a
+# SQLite, execution, broker, filesystem, environment, or network dependency
+# — only stdlib/Pydantic plus the core config/exposure-ledger/scaled-decimal
+# modules it canonicalizes and computes exact arithmetic against. Enforced
+# as an exact import allowlist, matching
+# test_position_limits_import_surface_is_pure above.
+
+
+def test_atr_stop_sizing_import_surface_is_pure():
+    path = SRC_ROOT / "risk" / "atr_stop_sizing.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    forbidden_calls: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"open", "getenv"}:
+                forbidden_calls.append((node.func.id, node.lineno))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "now",
+                "utcnow",
+                "connect",
+                "time",
+            }:
+                forbidden_calls.append((node.func.attr, node.lineno))
+
+    assert set(imported_modules) == {
+        "__future__",
+        "decimal",
+        "typing",
+        "pydantic",
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.scaled_decimal",
+    }, f"risk/atr_stop_sizing.py has an unexpected import surface: {imported_modules}"
+    forbidden_roots = {"sqlite3", "tradebot.brokers", "tradebot.execution", "os", "socket"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], f"risk/atr_stop_sizing.py imports forbidden I/O surface: {offenders}"
+    assert (
+        forbidden_calls == []
+    ), f"risk/atr_stop_sizing.py makes forbidden calls: {forbidden_calls}"

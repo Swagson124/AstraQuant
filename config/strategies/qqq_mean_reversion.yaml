@@ -8,3 +8,5 @@ parameters:
   moving_average_period: 20
   entry_threshold_sigma: 1.8
   exit_target: mean # exact exit rule (touch/partial/opposite band) — open question, PROJECT.md §10
+  stop_atr_multiple: 2.0 # hard-stop only, never trails; not in SPEC.md (Phase 7B Slice 16 Claude proposal)
+  stop_atr_period: 14

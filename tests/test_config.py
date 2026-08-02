@@ -121,8 +121,12 @@ def test_load_strategy_configs():
 
     assert isinstance(by_name["spy_mean_reversion"].parameters, MeanReversionParameters)
     assert by_name["spy_mean_reversion"].parameters.entry_threshold_sigma == 1.5
+    assert by_name["spy_mean_reversion"].parameters.stop_atr_multiple == 2.0
+    assert by_name["spy_mean_reversion"].parameters.stop_atr_period == 14
     assert isinstance(by_name["qqq_mean_reversion"].parameters, MeanReversionParameters)
     assert by_name["qqq_mean_reversion"].parameters.entry_threshold_sigma == 1.8
+    assert by_name["qqq_mean_reversion"].parameters.stop_atr_multiple == 2.0
+    assert by_name["qqq_mean_reversion"].parameters.stop_atr_period == 14
     assert isinstance(by_name["btc_momentum_breakout"].parameters, MomentumBreakoutParameters)
     assert by_name["btc_momentum_breakout"].parameters.volume_multiple == 1.5
     assert by_name["btc_momentum_breakout"].parameters.volume_period == 20
@@ -464,6 +468,40 @@ def test_accepts_moving_average_period_boundary_of_two():
 def test_rejects_boolean_for_moving_average_period():
     with pytest.raises(ValidationError):
         _strategy_config(parameters=_mean_reversion_parameters(moving_average_period=True))
+
+
+# --- MeanReversionParameters.stop_atr_multiple / stop_atr_period
+# (Phase 7B Slice 16 — hard-stop-only ATR multiple, distinct from the
+# trailing atr_trail_multiple momentum breakout/trend following use) ---
+
+
+def test_mean_reversion_defaults_stop_atr_multiple_and_period():
+    config = _strategy_config()
+    assert config.parameters.stop_atr_multiple == 2.0
+    assert config.parameters.stop_atr_period == 14
+
+
+def test_mean_reversion_stop_atr_multiple_is_overridable():
+    config = _strategy_config(
+        parameters=_mean_reversion_parameters(stop_atr_multiple=3.5, stop_atr_period=20)
+    )
+    assert config.parameters.stop_atr_multiple == 3.5
+    assert config.parameters.stop_atr_period == 20
+
+
+def test_rejects_zero_stop_atr_multiple():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(stop_atr_multiple=0))
+
+
+def test_rejects_negative_stop_atr_multiple():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(stop_atr_multiple=-2.0))
+
+
+def test_rejects_zero_stop_atr_period():
+    with pytest.raises(ValidationError):
+        _strategy_config(parameters=_mean_reversion_parameters(stop_atr_period=0))
 
 
 # --- MomentumBreakoutParameters validation ---

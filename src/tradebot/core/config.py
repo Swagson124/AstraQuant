@@ -121,6 +121,19 @@ class MeanReversionParameters(BaseModel):
     exit_target: Literal["mean"]
     """Exact exit rule (touch/partial/opposite band) is an open question
     (PROJECT.md §10) — "mean" is the only value any config declares today."""
+    stop_atr_multiple: float = Field(default=2.0, gt=0)
+    """Hard-stop ATR multiple (Phase 7B Slice 16 — Claude proposal, not in
+    SPEC.md, hypothesis pending Phase 9 validation). SPEC.md gives SPY/QQQ
+    mean reversion a mean-touch exit target but no ATR trail — unlike
+    momentum breakout/trend following, this strategy never trails a stop.
+    This field exists only to size and place the hard protective stop the
+    risk policy always requires (`hard_stop_required`), independent of the
+    strategy's own mean-touch exit. Deliberately a distinct field from
+    `atr_trail_multiple` (momentum breakout/trend following), not a shared
+    name: this multiple never drives a trailing exit signal here."""
+    stop_atr_period: int = Field(default=14, ge=1, strict=True)
+    """ATR period backing `stop_atr_multiple`, matching the default
+    `atr_period` used by the other strategy types."""
 
 
 class MomentumBreakoutParameters(BaseModel):
