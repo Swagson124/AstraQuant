@@ -36,7 +36,7 @@ from pydantic import ValidationError
 import tradebot.execution.admission.phase7b_signal_intake_store as signal_intake_module
 import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.config import DEFAULT_CONFIG_DIR, RiskConfig, load_risk_config
-from tradebot.core.identity import build_trigger_key_for_signal
+from tradebot.core.identity import build_bar_identity, build_trigger_key_for_signal
 from tradebot.core.models import Bar, Signal, SignalAction
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
@@ -264,6 +264,30 @@ def test_signal_intake_uses_shared_canonical_policy_authority(tmp_path, monkeypa
 
     assert calls == [(policy_snapshot.policy, 1)]
     assert record.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    conn.close()
+
+
+def test_signal_intake_uses_shared_bar_identity_authority(tmp_path, monkeypatch):
+    calls = []
+    real_builder = signal_intake_module.build_bar_identity
+
+    def recording_builder(bar):
+        calls.append(bar)
+        return real_builder(bar)
+
+    monkeypatch.setattr(signal_intake_module, "build_bar_identity", recording_builder)
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    bar = _bar()
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(),
+        source_bar=bar,
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+
+    assert calls == [bar]
+    assert record.source_bar_identity == build_bar_identity(bar)
     conn.close()
 
 

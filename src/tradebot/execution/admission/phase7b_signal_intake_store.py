@@ -35,7 +35,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from tradebot.core.identity import build_trigger_key_for_signal
+from tradebot.core.identity import build_bar_identity, build_trigger_key_for_signal
 from tradebot.core.models import Bar, Signal
 from tradebot.core.timeframe import Timeframe
 from tradebot.execution.admission.phase7b_signal_intake_models import (
@@ -71,16 +71,6 @@ def _now_iso() -> str:
 
 def _timeframe_text(timeframe: Timeframe) -> str:
     return f"{timeframe.amount}{timeframe.unit.value}:{timeframe.anchor.value}"
-
-
-def _source_bar_identity(bar: Bar) -> str:
-    canonical = (
-        f"bar_identity_v1|{bar.symbol}|{_timeframe_text(bar.timeframe)}|"
-        f"{bar.start.isoformat()}|{bar.end.isoformat()}|{bar.open!r}|{bar.high!r}|"
-        f"{bar.low!r}|{bar.close!r}|{bar.volume!r}|{bar.is_partial}"
-    )
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return f"bar-{digest}"
 
 
 def _dumps_or_raise(obj: object, error_cls: type[Exception]) -> str:
@@ -200,7 +190,7 @@ def _validate_and_derive(
         signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
     )
     timeframe_text = _timeframe_text(signal.timeframe)
-    source_bar_identity = _source_bar_identity(source_bar)
+    source_bar_identity = build_bar_identity(source_bar)
 
     payload_obj = {
         "schema_version": _ENVELOPE_SCHEMA_VERSION,
