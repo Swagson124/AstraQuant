@@ -208,3 +208,74 @@ def test_evidence_is_frozen_and_rejects_unknown_fields():
         evidence.symbol = "QQQ"
     with pytest.raises(ValidationError):
         MarketContextBarEvidence(**evidence.model_dump(), unexpected=True)
+
+
+# --- Finding 1 regression: accepted evidence must never retain a
+# noncanonical unsafe nested Bar merely because a naive bar_identity
+# recomputation from its Pydantic-canonicalized reconstruction happens to
+# "agree" with the caller-supplied value — the stored evidence.bar itself
+# must always satisfy build_bar_identity(evidence.bar) == evidence.bar_identity ---
+
+
+def test_accepted_evidence_bar_identity_always_matches_recomputation_from_evidence_bar():
+    evidence = _make_evidence()
+    assert build_bar_identity(evidence.bar) == evidence.bar_identity
+
+
+def test_unsafe_bar_with_noncanonical_int_ohlcv_cannot_produce_evidence_with_mismatched_identity():
+    canonical_bar = _make_bar(open=100, high=102, low=98, close=101, volume=1000)
+    # Ordinary Bar construction canonicalizes int OHLCV to float.
+    assert type(canonical_bar.open) is float
+
+    unsafe_values = {name: getattr(canonical_bar, name) for name in Bar.model_fields}
+    unsafe_values.update(open=100, high=102, low=98, close=101, volume=1000)
+    unsafe_bar = Bar.model_construct(**unsafe_values)
+    # Genuinely noncanonical: model_construct never runs field validation,
+    # so int OHLCV values survive unlike ordinary construction above.
+    assert type(unsafe_bar.open) is int
+
+    # A caller who honestly canonicalizes before hashing arrives at exactly
+    # this identity — the same one strict reconstruction inside the
+    # after-validator would recompute from the unsafe bar.
+    canonical_identity = build_bar_identity(canonical_bar)
+
+    try:
+        evidence = _make_evidence(bar=unsafe_bar, bar_identity=canonical_identity)
+    except ValidationError:
+        return  # outright rejection of the type/content disagreement is acceptable too
+    assert build_bar_identity(evidence.bar) == evidence.bar_identity
+    assert type(evidence.bar.open) is float
+    assert type(evidence.bar.high) is float
+    assert type(evidence.bar.low) is float
+    assert type(evidence.bar.close) is float
+    assert type(evidence.bar.volume) is float
+
+
+# --- Finding 2 regression: schema_version must satisfy strict, exact int
+# boundary semantics — coercible values ('1', True, 1.0) reaching the
+# after-validator already normalized to int 1 must never pass ---
+
+
+@pytest.mark.parametrize("bad_schema_version", ["1", True, 1.0])
+def test_schema_version_coercible_types_rejected(bad_schema_version):
+    with pytest.raises(ValidationError):
+        _make_evidence(schema_version=bad_schema_version)
+
+
+# --- adversarial: nearby symbol/bar_identity/decision_time coercions must
+# not weaken the contract now that strict boundary semantics are required ---
+
+
+def test_symbol_non_str_rejected():
+    with pytest.raises(ValidationError):
+        _make_evidence(symbol=12345)
+
+
+def test_bar_identity_non_str_rejected():
+    with pytest.raises(ValidationError):
+        _make_evidence(bar_identity=12345)
+
+
+def test_decision_time_iso_string_rejected():
+    with pytest.raises(ValidationError):
+        _make_evidence(decision_time="2026-07-19T13:45:00+00:00")

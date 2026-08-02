@@ -90,7 +90,7 @@ class MarketContextBarEvidence(BaseModel):
     bound bar — the same self-check ExposureLedgerSnapshot performs for
     the evidence it binds."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     schema_version: int
     symbol: str
@@ -144,4 +144,16 @@ class MarketContextBarEvidence(BaseModel):
                 "MarketContextBarEvidence.bar_identity does not match its recomputed "
                 f"content identity: {self.bar_identity!r} != {expected_bar_identity!r}"
             )
+
+        # Store the reconstructed canonical instances, not the caller-supplied
+        # ones: strict Bar/Timeframe reconstruction can canonicalize a field
+        # (e.g. int OHLCV -> float) while leaving the original instance's raw
+        # values untouched, which would otherwise let accepted evidence retain
+        # a bar for which build_bar_identity(self.bar) disagrees with
+        # self.bar_identity even though the *canonical* recomputation matched.
+        # object.__setattr__ is the documented way to normalize a field from
+        # inside a frozen model's mode="after" validator; frozen enforcement
+        # against later external mutation is unaffected.
+        object.__setattr__(self, "timeframe", canonical_timeframe)
+        object.__setattr__(self, "bar", canonical_bar)
         return self
