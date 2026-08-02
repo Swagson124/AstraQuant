@@ -36,10 +36,10 @@ Add one authoritative, read-only production path that retrieves the exact persis
 - Modify `src/tradebot/execution/admission/phase7b_signal_intake_store.py`
 - Modify `tests/test_phase7b_signal_intake.py`
 
-- [ ] Add a red regression proving signal intake and the shared authority produce identical canonical JSON/hash for the committed version-1 policy.
-- [ ] Replace the store's private policy canonicalization with the shared pure authority without changing trigger/envelope payload identity or persistence ordering.
-- [ ] Preserve all existing replay/corruption checks and the stable hash `dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1`.
-- [ ] Run focused intake and policy-authority tests.
+- [x] Add a red regression proving signal intake and the shared authority produce identical canonical JSON/hash for the committed version-1 policy.
+- [x] Replace the store's private policy canonicalization with the shared pure authority without changing trigger/envelope payload identity or persistence ordering.
+- [x] Preserve all existing replay/corruption checks and the stable hash `dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1`.
+- [x] Run focused intake and policy-authority tests.
 
 ## Task 3: One-read persisted policy adapter
 

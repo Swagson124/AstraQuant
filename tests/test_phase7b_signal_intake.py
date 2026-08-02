@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+import tradebot.execution.admission.phase7b_signal_intake_store as signal_intake_module
 import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.config import DEFAULT_CONFIG_DIR, RiskConfig, load_risk_config
 from tradebot.core.identity import build_trigger_key_for_signal
@@ -239,6 +240,30 @@ def test_happy_path_creates_all_three_rows(tmp_path):
     assert record.timeframe == TIMEFRAME
     assert envelope_row["policy_hash"] == record.policy_hash == snapshot_row["policy_hash"]
     assert snapshot_row["evaluator_version"] == 1
+    conn.close()
+
+
+def test_signal_intake_uses_shared_canonical_policy_authority(tmp_path, monkeypatch):
+    calls = []
+    real_builder = signal_intake_module.build_canonical_policy
+
+    def recording_builder(policy, evaluator_version):
+        calls.append((policy, evaluator_version))
+        return real_builder(policy, evaluator_version)
+
+    monkeypatch.setattr(signal_intake_module, "build_canonical_policy", recording_builder)
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    policy_snapshot = _policy_snapshot()
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=policy_snapshot,
+        economic_expiry_at=_economic_expiry(),
+    )
+
+    assert calls == [(policy_snapshot.policy, 1)]
+    assert record.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
     conn.close()
 
 

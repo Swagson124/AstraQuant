@@ -35,9 +35,6 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from pydantic import ValidationError
-
-from tradebot.core.config import RiskConfig
 from tradebot.core.identity import build_trigger_key_for_signal
 from tradebot.core.models import Bar, Signal
 from tradebot.core.timeframe import Timeframe
@@ -58,9 +55,13 @@ from tradebot.execution.admission.phase7b_signal_intake_models import (
     TriggerConflictError,
 )
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
-from tradebot.risk.policy_authority import require_supported_evaluator_version
+from tradebot.risk.policy_authority import (
+    POLICY_CONTENT_SCHEMA_VERSION,
+    InvalidRiskPolicyError,
+    build_canonical_policy,
+    require_supported_evaluator_version,
+)
 
-_POLICY_CONTENT_SCHEMA_VERSION = 1
 _ENVELOPE_SCHEMA_VERSION = 1
 
 
@@ -169,17 +170,18 @@ def _validate_and_derive(
     # policy_hash.
     try:
         full_policy_dump = policy_snapshot.policy.model_dump()
-        policy_dump = {name: full_policy_dump[name] for name in RiskConfig.model_fields}
-    except (AttributeError, KeyError, TypeError) as exc:
+    except (AttributeError, TypeError) as exc:
         raise InvalidRiskPolicySnapshotError(
             "policy snapshot does not contain every canonical RiskConfig field"
         ) from exc
-    for field_name, value in policy_dump.items():
+    for field_name, value in full_policy_dump.items():
         if isinstance(value, float) and not math.isfinite(value):
             raise NonFinitePolicyValueError(f"policy.{field_name} is not finite: {value!r}")
     try:
-        policy_dump = RiskConfig.model_validate(policy_dump).model_dump()
-    except ValidationError as exc:
+        canonical_policy = build_canonical_policy(
+            policy_snapshot.policy, policy_snapshot.evaluator_version
+        )
+    except InvalidRiskPolicyError as exc:
         raise InvalidRiskPolicySnapshotError(
             "policy snapshot violates canonical RiskConfig semantics"
         ) from exc
@@ -216,14 +218,6 @@ def _validate_and_derive(
     payload_json = _dumps_or_raise(payload_obj, SignalIntakePersistenceInvariantError)
     payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
-    policy_obj = {
-        "schema_version": _POLICY_CONTENT_SCHEMA_VERSION,
-        "evaluator_version": policy_snapshot.evaluator_version,
-        "risk_config": policy_dump,
-    }
-    canonical_policy_json = _dumps_or_raise(policy_obj, NonFinitePolicyValueError)
-    policy_hash = hashlib.sha256(canonical_policy_json.encode("utf-8")).hexdigest()
-
     return _CanonicalContent(
         trigger_key=trigger_key,
         trigger_id=f"trg-id-{trigger_key}",
@@ -231,8 +225,8 @@ def _validate_and_derive(
         source_bar_identity=source_bar_identity,
         payload_json=payload_json,
         payload_hash=payload_hash,
-        canonical_policy_json=canonical_policy_json,
-        policy_hash=policy_hash,
+        canonical_policy_json=canonical_policy.canonical_policy_json,
+        policy_hash=canonical_policy.policy_hash,
     )
 
 
@@ -286,7 +280,7 @@ def _create(
             "first_recorded_at) VALUES (?, ?, ?, ?, ?)",
             (
                 content.policy_hash,
-                _POLICY_CONTENT_SCHEMA_VERSION,
+                POLICY_CONTENT_SCHEMA_VERSION,
                 content.canonical_policy_json,
                 policy_snapshot.evaluator_version,
                 now,
@@ -297,7 +291,7 @@ def _create(
             "risk_policy_snapshots.first_recorded_at", existing_snapshot["first_recorded_at"]
         )
         if (
-            existing_snapshot["schema_version"] != _POLICY_CONTENT_SCHEMA_VERSION
+            existing_snapshot["schema_version"] != POLICY_CONTENT_SCHEMA_VERSION
             or existing_snapshot["canonical_policy_json"] != content.canonical_policy_json
             or existing_snapshot["evaluator_version"] != policy_snapshot.evaluator_version
         ):
@@ -418,11 +412,11 @@ def _verify_replay(
             f"policy_hash {envelope_row['policy_hash']!r} with no corresponding "
             "risk_policy_snapshots row"
         )
-    if snapshot_row["schema_version"] != _POLICY_CONTENT_SCHEMA_VERSION:
+    if snapshot_row["schema_version"] != POLICY_CONTENT_SCHEMA_VERSION:
         raise PolicySnapshotConflictError(
             f"risk_policy_snapshots row at policy_hash {envelope_row['policy_hash']!r} has "
             f"schema_version {snapshot_row['schema_version']!r}, expected "
-            f"{_POLICY_CONTENT_SCHEMA_VERSION!r}"
+            f"{POLICY_CONTENT_SCHEMA_VERSION!r}"
         )
     if snapshot_row["canonical_policy_json"] != content.canonical_policy_json:
         raise PolicySnapshotConflictError(
