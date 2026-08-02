@@ -1,10 +1,16 @@
 """Real-SQLite tests for authoritative persisted strategy-signal envelope
-retrieval (Phase 7B Slice 12, Tasks 1-2)."""
+retrieval (Phase 7B Slice 12, Tasks 1-3)."""
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
+import re
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -718,3 +724,269 @@ def test_ordinary_reconstruction_rejects_trailing_newline_on_hex_shaped_fields(
     mutated = evidence.model_dump() | {field: trailing_value}
     with pytest.raises(ValidationError, match=field):
         PersistedSignalEnvelopeEvidence(**mutated)
+
+
+# --- Phase 7B Slice 12, Task 3: one-read, zero-write SQLite boundary and
+# error containment ---
+
+
+class _StatementRecordingConnection:
+    """Fake caller-owned connection that proxies `execute()` to a real
+    connection while recording every SQL statement and refusing any other
+    connection-level access, so a passing test proves `get_for_trigger`
+    issues exactly one read and never opens, closes, or transacts the
+    caller connection."""
+
+    def __init__(self, real_conn: sqlite3.Connection) -> None:
+        self._real_conn = real_conn
+        self.executed_statements: list[str] = []
+
+    def execute(self, sql: str, parameters: tuple = ()):
+        self.executed_statements.append(sql)
+        return self._real_conn.execute(sql, parameters)
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"unexpected caller connection access: {name!r}")
+
+
+class _FaultInjectingCursor:
+    """Wraps a real cursor and can raise `sqlite3.Error` at exactly one of
+    description access, `fetchone()`, or `close()`, while always recording
+    whether `close()` was actually invoked."""
+
+    def __init__(self, real_cursor: sqlite3.Cursor, fault_at: str | None) -> None:
+        self._real_cursor = real_cursor
+        self._fault_at = fault_at
+        self.close_called = False
+
+    @property
+    def description(self):
+        if self._fault_at == "description":
+            raise sqlite3.OperationalError("injected description fault")
+        return self._real_cursor.description
+
+    def fetchone(self):
+        if self._fault_at == "fetchone":
+            raise sqlite3.OperationalError("injected fetchone fault")
+        return self._real_cursor.fetchone()
+
+    def close(self) -> None:
+        self.close_called = True
+        if self._fault_at == "close":
+            raise sqlite3.OperationalError("injected close fault")
+        self._real_cursor.close()
+
+
+class _FaultInjectingConnection:
+    """Wraps a real connection and can raise `sqlite3.Error` from
+    `execute()` itself, or hand back a `_FaultInjectingCursor` that injects
+    a fault at exactly one later stage."""
+
+    def __init__(self, real_conn: sqlite3.Connection, fault_at: str | None) -> None:
+        self._real_conn = real_conn
+        self._fault_at = fault_at
+        self.last_cursor: _FaultInjectingCursor | None = None
+
+    def execute(self, sql: str, parameters: tuple = ()):
+        if self._fault_at == "execute":
+            raise sqlite3.OperationalError("injected execute fault")
+        real_cursor = self._real_conn.execute(sql, parameters)
+        self.last_cursor = _FaultInjectingCursor(real_cursor, self._fault_at)
+        return self.last_cursor
+
+
+def test_get_for_trigger_issues_exactly_one_explicit_column_select_and_no_other_access(
+    tmp_path,
+):
+    conn, trigger_key = _seeded(tmp_path)
+    before_changes = conn.total_changes
+    before_transaction = conn.in_transaction
+    fake_conn = _StatementRecordingConnection(conn)
+
+    evidence = SignalEnvelopeAdapter(fake_conn).get_for_trigger(trigger_key)
+
+    assert evidence.trigger_key == trigger_key
+    assert len(fake_conn.executed_statements) == 1
+    normalized = " ".join(fake_conn.executed_statements[0].split()).upper()
+    assert normalized.startswith("SELECT ")
+    assert "SELECT *" not in normalized
+    assert "FROM TRIGGERS AS T" in normalized
+    assert "LEFT JOIN TRIGGER_SIGNAL_ENVELOPES AS E" in normalized
+    for forbidden in (
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "PRAGMA",
+        "BEGIN",
+        "SAVEPOINT",
+        "COMMIT",
+        "ROLLBACK",
+    ):
+        assert forbidden not in normalized
+    assert conn.total_changes == before_changes
+    assert conn.in_transaction is before_transaction
+    conn.close()
+
+
+def test_cursor_closes_on_success(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    fault_conn = _FaultInjectingConnection(conn, fault_at=None)
+
+    evidence = SignalEnvelopeAdapter(fault_conn).get_for_trigger(trigger_key)
+
+    assert evidence.trigger_key == trigger_key
+    assert fault_conn.last_cursor is not None
+    assert fault_conn.last_cursor.close_called is True
+    conn.close()
+
+
+def test_cursor_closes_before_a_validation_failure_is_raised(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE triggers SET trigger_type = 'kill_switch' WHERE trigger_key = ?", (trigger_key,)
+    )
+    conn.commit()
+    fault_conn = _FaultInjectingConnection(conn, fault_at=None)
+
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="strategy_signal"):
+        SignalEnvelopeAdapter(fault_conn).get_for_trigger(trigger_key)
+
+    assert fault_conn.last_cursor is not None
+    assert fault_conn.last_cursor.close_called is True
+    conn.close()
+
+
+@pytest.mark.parametrize("fault_at", ["execute", "description", "fetchone", "close"])
+def test_sqlite_error_at_each_read_stage_is_contained_without_leaking_raw_sqlite(
+    tmp_path, fault_at
+):
+    conn, trigger_key = _seeded(tmp_path)
+    before_changes = conn.total_changes
+    before_transaction = conn.in_transaction
+    fault_conn = _FaultInjectingConnection(conn, fault_at)
+
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError) as excinfo:
+        SignalEnvelopeAdapter(fault_conn).get_for_trigger(trigger_key)
+
+    assert isinstance(excinfo.value.__cause__, sqlite3.Error)
+    if fault_at != "execute":
+        assert fault_conn.last_cursor is not None
+        assert fault_conn.last_cursor.close_called is True
+    assert conn.total_changes == before_changes
+    assert conn.in_transaction is before_transaction
+    conn.execute("SELECT 1")
+    conn.close()
+
+
+def test_production_query_has_explicit_aliased_columns_and_exactly_one_left_join():
+    source = textwrap.dedent(inspect.getsource(SignalEnvelopeAdapter.get_for_trigger))
+    tree = ast.parse(source)
+    execute_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "execute"
+    ]
+    assert len(execute_calls) == 1
+    sql_arg = execute_calls[0].args[0]
+    assert isinstance(sql_arg, ast.Constant) and isinstance(sql_arg.value, str)
+    sql = " ".join(sql_arg.value.split())
+
+    assert sql.upper().count(" JOIN ") == 1
+    assert "LEFT JOIN trigger_signal_envelopes AS e ON e.trigger_key = t.trigger_key" in sql
+    assert "FROM triggers AS t" in sql
+    for forbidden_join in ("INNER JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN"):
+        assert forbidden_join not in sql.upper()
+
+    select_clause = sql[len("SELECT ") : sql.upper().index(" FROM ")]
+    assert "*" not in select_clause
+    columns = [column.strip() for column in select_clause.split(",")]
+    assert len(columns) >= 2
+    column_pattern = re.compile(r"^[a-z]\.[a-z_]+ AS [a-z_]+$")
+    assert all(column_pattern.fullmatch(column) for column in columns), columns
+
+
+def test_signal_envelope_adapter_guards_remain_active_under_python_dash_o(tmp_path):
+    db_path = tmp_path / "opt_journal.sqlite3"
+    script = textwrap.dedent("""
+        import sys
+        sys.path.insert(0, {src!r})
+        import sqlite3
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+        from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config
+        from tradebot.core.models import Bar, Signal, SignalAction
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.phase7b_signal_intake_models import (
+            RiskPolicySnapshotInput,
+        )
+        from tradebot.execution.admission.phase7b_signal_intake_store import (
+            Phase7BSignalIntakeStore,
+        )
+        from tradebot.execution.admission.schema import init_schema
+        from tradebot.execution.signal_envelope_adapter import (
+            SignalEnvelopeAdapter,
+            SignalEnvelopeAdapterIntegrityError,
+        )
+
+        timeframe = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
+        end = datetime(2026, 7, 20, 14, 30, 0, tzinfo=UTC)
+        start = end - timedelta(minutes=15)
+        bar = Bar(symbol="SPY", timeframe=timeframe, start=start, end=end, open=1.0, high=1.0,
+                   low=1.0, close=1.0, volume=1.0, is_partial=False)
+        signal = Signal(strategy_id="s", symbol="SPY", timeframe=timeframe,
+                         action=SignalAction.ENTER_LONG, decision_time=end)
+
+        db_path = Path({db_path!r})
+        conn = open_connection(db_path)
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+        record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+            signal=signal, source_bar=bar,
+            policy_snapshot=RiskPolicySnapshotInput(
+                evaluator_version=1, policy=load_risk_config(DEFAULT_CONFIG_DIR)
+            ),
+            economic_expiry_at=end + timedelta(hours=1),
+        )
+        trigger_key = record.trigger_key
+
+        conn.execute(
+            "UPDATE triggers SET trigger_type = 'kill_switch' WHERE trigger_key = ?",
+            (trigger_key,),
+        )
+        conn.commit()
+        try:
+            SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+        except SignalEnvelopeAdapterIntegrityError:
+            pass
+        else:
+            raise SystemExit("expected SignalEnvelopeAdapterIntegrityError for wrong trigger_type")
+        conn.close()
+
+        memory_conn = sqlite3.connect(":memory:")
+        try:
+            SignalEnvelopeAdapter(memory_conn).get_for_trigger("trigger")
+        except SignalEnvelopeAdapterIntegrityError as exc:
+            if not isinstance(exc.__cause__, sqlite3.OperationalError):
+                raise SystemExit("expected chained sqlite3.OperationalError cause")
+        else:
+            raise SystemExit("expected SignalEnvelopeAdapterIntegrityError for unavailable schema")
+        memory_conn.close()
+
+        print("OK")
+        """).format(
+        src=str(Path(__file__).resolve().parents[1] / "src"),
+        db_path=str(db_path),
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout

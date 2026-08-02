@@ -245,3 +245,55 @@ def test_oto_submitter_contains_no_raw_sqlite_access():
 def test_account_activity_adapter_contains_no_raw_sqlite_access():
     text = (SRC_ROOT / "execution" / "account_activity_adapter.py").read_text(encoding="utf-8")
     assert "import sqlite3" not in text
+
+
+# --- signal_envelope_adapter purity (Phase 7B Slice 12, Task 3) ---
+#
+# execution/signal_envelope_adapter.py retrieves one persisted
+# strategy-signal envelope through exactly one caller-owned SQLite read.
+# It must never gain a config/YAML loader, strategy implementation, risk
+# evaluator, broker, filesystem, environment, clock-read, network, or
+# connection-factory dependency — any of those would let it silently
+# depend on mutable current state instead of independently persisted
+# evidence. Enforced as an exact import allowlist (deny-by-default), not a
+# denylist, matching test_risk_policy_authority_is_pure_and_has_no_io_surface
+# above.
+
+
+def test_signal_envelope_adapter_has_no_config_strategy_risk_broker_or_clock_surface():
+    path = SRC_ROOT / "execution" / "signal_envelope_adapter.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    forbidden_calls: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"open", "getenv"}:
+                forbidden_calls.append((node.func.id, node.lineno))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "now",
+                "utcnow",
+                "connect",
+                "time",
+            }:
+                forbidden_calls.append((node.func.attr, node.lineno))
+
+    assert set(imported_modules) == {
+        "__future__",
+        "hashlib",
+        "json",
+        "re",
+        "sqlite3",
+        "datetime",
+        "typing",
+        "pydantic",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+    }, f"signal_envelope_adapter.py has an unexpected import surface: {imported_modules}"
+    assert (
+        forbidden_calls == []
+    ), f"signal_envelope_adapter.py makes forbidden calls: {forbidden_calls}"
