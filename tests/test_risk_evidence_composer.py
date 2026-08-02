@@ -43,6 +43,7 @@ from tradebot.execution.exposure_ledger_adapter import (
 from tradebot.execution.journal import OrderJournal, list_orders_using_connection
 from tradebot.execution.risk_evidence_composer import (
     RiskEvidenceComposer,
+    RiskEvidenceComposerConnectionClosedError,
     RiskEvidenceComposerError,
     RiskEvidenceComposerJournalReadError,
     RiskEvidenceComposerNotInTransactionError,
@@ -329,6 +330,18 @@ def test_compose_for_trigger_rejects_a_connection_without_an_active_transaction(
             )
     finally:
         conn.close()
+
+
+def test_compose_for_trigger_wraps_a_real_closed_connections_in_transaction_read(tmp_path):
+    db_path, trigger_key, _ = _seeded_fixture(tmp_path)
+    conn = open_connection(db_path)
+    conn.close()
+
+    with pytest.raises(RiskEvidenceComposerConnectionClosedError) as raised:
+        RiskEvidenceComposer(conn).compose_for_trigger(
+            trigger_key, broker_evidence=_broker_evidence(), evaluated_at=_evaluated_at()
+        )
+    assert isinstance(raised.value.__cause__, sqlite3.ProgrammingError)
 
 
 # --- journal-read error translation ---

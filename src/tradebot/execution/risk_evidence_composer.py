@@ -59,6 +59,11 @@ class RiskEvidenceComposerNotInTransactionError(RiskEvidenceComposerError):
     not yet inside an active caller-owned transaction."""
 
 
+class RiskEvidenceComposerConnectionClosedError(RiskEvidenceComposerError):
+    """Wraps a raw sqlite3.ProgrammingError raised by reading
+    `conn.in_transaction` on an already-closed caller-owned connection."""
+
+
 class RiskEvidenceComposerJournalReadError(RiskEvidenceComposerError):
     """Wraps a raw sqlite3.Error raised by the composer's own
     list_orders_using_connection() call — its only error-translation
@@ -90,7 +95,14 @@ class RiskEvidenceComposer:
             raise RiskEvidenceComposerError("trigger_key must be exact nonempty text")
         _require_utc("evaluated_at", evaluated_at)
 
-        if not self._conn.in_transaction:
+        try:
+            in_transaction = self._conn.in_transaction
+        except sqlite3.ProgrammingError as exc:
+            raise RiskEvidenceComposerConnectionClosedError(
+                "could not read in_transaction on the caller-owned connection"
+            ) from exc
+
+        if not in_transaction:
             raise RiskEvidenceComposerNotInTransactionError(
                 "RiskEvidenceComposer requires a connection with an already-active, "
                 "caller-owned transaction — it never begins one itself"
