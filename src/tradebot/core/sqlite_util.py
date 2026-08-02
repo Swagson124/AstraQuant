@@ -7,8 +7,13 @@ row that violates a declared FOREIGN KEY. That defeats the entire point of
 declaring FKs (Phase 7 architecture review, item 13). This module makes
 that gap structurally hard to reintroduce: every component that needs a
 raw sqlite3 connection (execution/admission/store.py's TradingUnitOfWork,
-the portfolio adapter's read transaction, the account-activity applier)
-calls `open_connection()` — never `sqlite3.connect()` directly.
+the account-activity applier, and any caller of
+execution/risk_evidence_composer.py's RiskEvidenceComposer) calls
+`open_connection()` — never `sqlite3.connect()` directly. PortfolioAdapter,
+BrokerEvidenceAdapter, and RiskEvidenceComposer itself never call
+`open_connection()`: the first two never touch SQLite at all, and
+RiskEvidenceComposer only reads through a connection its caller already
+opened and began a transaction on.
 
 Kept a Phase 7 concern deliberately: execution/journal.py predates this
 module and manages its own connection lifecycle (WAL + synchronous=NORMAL,
