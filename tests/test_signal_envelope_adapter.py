@@ -1,8 +1,9 @@
 """Real-SQLite tests for authoritative persisted strategy-signal envelope
-retrieval (Phase 7B Slice 12, Task 1)."""
+retrieval (Phase 7B Slice 12, Tasks 1-2)."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -63,6 +64,28 @@ def _seeded(tmp_path: Path) -> tuple[sqlite3.Connection, str]:
         economic_expiry_at=BAR_END + timedelta(hours=1),
     )
     return conn, record.trigger_key
+
+
+def _load_payload(conn: sqlite3.Connection, trigger_key: str) -> dict:
+    row = conn.execute(
+        "SELECT payload_json FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+    ).fetchone()
+    return json.loads(row[0])
+
+
+def _set_payload(
+    conn: sqlite3.Connection, trigger_key: str, payload: dict, *, canonical: bool = True
+) -> None:
+    text = (
+        json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        if canonical
+        else json.dumps(payload, sort_keys=False, indent=2)
+    )
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET payload_json = ? WHERE trigger_key = ?",
+        (text, trigger_key),
+    )
+    conn.commit()
 
 
 def test_reads_one_trigger_bound_signal_envelope_without_writes(tmp_path):
@@ -184,6 +207,19 @@ def test_timeframe_round_trip_mismatch_fails_closed(tmp_path):
     conn.close()
 
 
+def test_timeframe_with_trailing_newline_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET timeframe = '15minute:session_open\n' "
+        "WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="not a valid persisted"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
 def test_unsupported_action_fails_closed(tmp_path):
     conn, trigger_key = _seeded(tmp_path)
     conn.execute(
@@ -247,3 +283,438 @@ def test_closed_caller_connection_error_is_translated_without_reopening_it():
     assert isinstance(excinfo.value.__cause__, sqlite3.ProgrammingError)
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute("SELECT 1")
+
+
+# --- Phase 7B Slice 12, Task 2: canonical payload and identity agreement ---
+
+
+def test_envelope_schema_version_wrong_value_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET schema_version = 2 WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="envelope_schema_version"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_zero_timeframe_amount_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET timeframe = '0minute:session_open' "
+        "WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="positive"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_overlong_timeframe_amount_digit_string_fails_closed_without_raw_exception(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET timeframe = ? WHERE trigger_key = ?",
+        ("9" * 5000 + "minute:session_open", trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="digit") as excinfo:
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    assert not isinstance(excinfo.value.__cause__, ValueError)
+    conn.close()
+
+
+def test_timeframe_amount_exceeding_maximum_bound_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET timeframe = '999999minute:session_open' "
+        "WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="maximum"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize("field", ["source_signal_key", "control_epoch_id", "liquidation_batch_id"])
+def test_alternate_trigger_identity_must_be_null(tmp_path, field):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute(
+        f"UPDATE triggers SET {field} = 'fake-identity' WHERE trigger_key = ?", (trigger_key,)
+    )
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = ON")
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match=field):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_trigger_id_disagreement_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE triggers SET trigger_id = 'trg-id-not-the-real-key' WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="trigger_id"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("mutation_field", "mutation_value"),
+    [
+        ("strategy_id", "other_strategy"),
+        ("symbol", "QQQ"),
+        ("action", "exit_long"),
+        ("decision_time", "2026-07-20T15:30:00+00:00"),
+    ],
+)
+def test_payload_field_disagrees_with_persisted_column_fails_closed(
+    tmp_path, mutation_field, mutation_value
+):
+    conn, trigger_key = _seeded(tmp_path)
+    payload = _load_payload(conn, trigger_key)
+    payload[mutation_field] = mutation_value
+    _set_payload(conn, trigger_key, payload)
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match=f"payload {mutation_field}"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_reason_wrong_type_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    payload = _load_payload(conn, trigger_key)
+    payload["reason"] = 5
+    _set_payload(conn, trigger_key, payload)
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="reason"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_missing_field_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    payload = _load_payload(conn, trigger_key)
+    del payload["reason"]
+    _set_payload(conn, trigger_key, payload)
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="exactly the persisted"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_extra_field_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    payload = _load_payload(conn, trigger_key)
+    payload["unexpected_extra_field"] = "nope"
+    _set_payload(conn, trigger_key, payload)
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="exactly the persisted"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize("schema_version", [2, "1", True])
+def test_payload_schema_version_wrong_value_or_type_fails_closed(tmp_path, schema_version):
+    conn, trigger_key = _seeded(tmp_path)
+    payload = _load_payload(conn, trigger_key)
+    payload["schema_version"] = schema_version
+    _set_payload(conn, trigger_key, payload)
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="schema_version"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "mutate_timeframe",
+    [
+        lambda tf: tf | {"amount": tf["amount"] + 1},
+        lambda tf: tf | {"unit": "hour"},
+        lambda tf: tf | {"anchor": "calendar"},
+        lambda tf: tf | {"amount": True},
+        lambda tf: {k: v for k, v in tf.items() if k != "anchor"},
+        lambda tf: tf | {"unexpected": "nope"},
+    ],
+)
+def test_payload_timeframe_disagrees_with_persisted_timeframe_fails_closed(
+    tmp_path, mutate_timeframe
+):
+    conn, trigger_key = _seeded(tmp_path)
+    payload = _load_payload(conn, trigger_key)
+    payload["timeframe"] = mutate_timeframe(payload["timeframe"])
+    _set_payload(conn, trigger_key, payload)
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="payload timeframe"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_duplicate_key_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    canonical_json = conn.execute(
+        "SELECT payload_json FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+    ).fetchone()[0]
+    duplicated = canonical_json.replace(
+        '"schema_version":1', '"schema_version":1,"schema_version":1'
+    )
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET payload_json = ? WHERE trigger_key = ?",
+        (duplicated, trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="duplicate"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_malformed_json_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET payload_json = ? WHERE trigger_key = ?",
+        ("{not valid json", trigger_key),
+    )
+    conn.commit()
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="valid JSON"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize("wrong_shape_json", ["1", "[]", '"just a string"', "null"])
+def test_payload_wrong_shape_fails_closed(tmp_path, wrong_shape_json):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET payload_json = ? WHERE trigger_key = ?",
+        (wrong_shape_json, trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="exactly the persisted"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_noncanonical_bytes_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    payload = _load_payload(conn, trigger_key)
+    _set_payload(conn, trigger_key, payload, canonical=False)
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="canonical compact sorted JSON"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_nonfinite_constant_fails_closed_even_if_database_check_is_bypassed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    canonical_json = conn.execute(
+        "SELECT payload_json FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+    ).fetchone()[0]
+    corrupted = canonical_json.replace('"schema_version":1', '"schema_version":NaN')
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET payload_json = ? WHERE trigger_key = ?",
+        (corrupted, trigger_key),
+    )
+    conn.commit()
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="non-finite"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_payload_hash_disagreement_fails_closed(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET payload_hash = ? WHERE trigger_key = ?",
+        ("0" * 64, trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="payload_hash"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "malformed_identity",
+    [
+        "bar-" + "A" * 64,
+        "bar-" + "0" * 63,
+        "bar-" + "0" * 65,
+        "0" * 64,
+        "bar-not-hex-" + "0" * 52,
+        "bar-" + "0" * 64 + "\n",
+    ],
+)
+def test_source_bar_identity_malformed_shape_fails_closed(tmp_path, malformed_identity):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET source_bar_identity = ? WHERE trigger_key = ?",
+        (malformed_identity, trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="source_bar_identity"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "malformed_hash",
+    [
+        "A" * 64,
+        "0" * 63,
+        "0" * 65,
+        "not-a-hash-" + "0" * 53,
+        "0" * 64 + "\n",
+    ],
+)
+def test_policy_hash_malformed_shape_fails_closed(tmp_path, malformed_hash):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET policy_hash = ? WHERE trigger_key = ?",
+        (malformed_hash, trigger_key),
+    )
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = ON")
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match="policy_hash"):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("bad_decision_time", "match"),
+    [
+        ("not-a-timestamp", "ISO-8601"),
+        ("2026-07-20T15:30:00+01:00", "UTC"),
+        ("2026-07-20T14:30:00Z", "canonical"),
+        ("2026-07-20T14:30:00-00:00", "canonical"),
+        ("2026-07-20T14:30:00.000000+00:00", "canonical"),
+    ],
+)
+def test_decision_time_malformed_or_noncanonical_fails_closed(tmp_path, bad_decision_time, match):
+    conn, trigger_key = _seeded(tmp_path)
+    conn.execute(
+        "UPDATE trigger_signal_envelopes SET decision_time = ? WHERE trigger_key = ?",
+        (bad_decision_time, trigger_key),
+    )
+    conn.commit()
+    with pytest.raises(SignalEnvelopeAdapterIntegrityError, match=match):
+        SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+
+def test_unsafe_model_construct_bypasses_validation_but_ordinary_reconstruction_rejects_it(
+    tmp_path,
+):
+    conn, trigger_key = _seeded(tmp_path)
+    evidence = SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+    unsafe_dump = evidence.model_dump() | {"trigger_id": "trg-id-not-the-real-key"}
+    unsafe_evidence = PersistedSignalEnvelopeEvidence.model_construct(**unsafe_dump)
+    assert unsafe_evidence.trigger_id == "trg-id-not-the-real-key"
+
+    with pytest.raises(ValidationError, match="trigger_id"):
+        PersistedSignalEnvelopeEvidence(**unsafe_dump)
+
+
+def test_ordinary_reconstruction_rejects_trigger_key_disagreement(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    evidence = SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+    mutated = evidence.model_dump() | {"trigger_key": "trg-0000000000000000000000000000"}
+    with pytest.raises(ValidationError, match="trigger_key"):
+        PersistedSignalEnvelopeEvidence(**mutated)
+
+
+def test_ordinary_reconstruction_rejects_bool_schema_version(tmp_path):
+    conn, trigger_key = _seeded(tmp_path)
+    evidence = SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+    mutated = evidence.model_dump() | {"envelope_schema_version": True}
+    with pytest.raises(ValidationError):
+        PersistedSignalEnvelopeEvidence(**mutated)
+
+
+@pytest.mark.parametrize(
+    "unsafe_timeframe",
+    [
+        Timeframe.model_construct(amount=15, unit=TimeframeUnit.MINUTE),
+        Timeframe.model_construct(amount=15, anchor=AnchorMode.SESSION_OPEN),
+        Timeframe.model_construct(amount=15, unit="minute", anchor=AnchorMode.SESSION_OPEN),
+        Timeframe.model_construct(amount=15, unit=TimeframeUnit.MINUTE, anchor="session_open"),
+        Timeframe.model_construct(
+            amount=True, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN
+        ),
+        Timeframe.model_construct(
+            amount=0, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN
+        ),
+        Timeframe.model_construct(
+            amount=999_999, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN
+        ),
+    ],
+    ids=[
+        "missing-anchor",
+        "missing-unit",
+        "raw-string-unit",
+        "raw-string-anchor",
+        "bool-amount",
+        "zero-amount",
+        "over-bound-amount",
+    ],
+)
+def test_ordinary_reconstruction_rejects_unsafe_nested_timeframe_model_construct(
+    tmp_path, unsafe_timeframe
+):
+    conn, trigger_key = _seeded(tmp_path)
+    evidence = SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+    mutated = evidence.model_dump() | {"timeframe": unsafe_timeframe}
+    with pytest.raises(ValidationError):
+        PersistedSignalEnvelopeEvidence(**mutated)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "trigger_key",
+        "trigger_id",
+        "strategy_id",
+        "symbol",
+        "source_bar_identity",
+        "payload_json",
+        "payload_hash",
+        "policy_hash",
+    ],
+)
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_ordinary_reconstruction_rejects_empty_or_whitespace_text_fields(tmp_path, field, blank):
+    conn, trigger_key = _seeded(tmp_path)
+    evidence = SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+    mutated = evidence.model_dump() | {field: blank}
+    with pytest.raises(ValidationError):
+        PersistedSignalEnvelopeEvidence(**mutated)
+
+
+@pytest.mark.parametrize(
+    ("field", "trailing_value"),
+    [
+        ("source_bar_identity", "bar-" + "0" * 64 + "\n"),
+        ("policy_hash", "0" * 64 + "\n"),
+    ],
+)
+def test_ordinary_reconstruction_rejects_trailing_newline_on_hex_shaped_fields(
+    tmp_path, field, trailing_value
+):
+    conn, trigger_key = _seeded(tmp_path)
+    evidence = SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+    conn.close()
+
+    mutated = evidence.model_dump() | {field: trailing_value}
+    with pytest.raises(ValidationError, match=field):
+        PersistedSignalEnvelopeEvidence(**mutated)
