@@ -4,11 +4,13 @@ pure fail-closed builder."""
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import ConfigDict, ValidationError
 
 from tradebot.core.exposure_ledger import (
     EXPOSURE_LEDGER_SCHEMA_VERSION,
@@ -19,7 +21,13 @@ from tradebot.core.exposure_ledger import (
 )
 from tradebot.core.models import (
     AccountInfo,
+    Order,
+    OrderSide,
+    OrderStatus,
+    OrderType,
     Position,
+    SignalAction,
+    TimeInForce,
 )
 from tradebot.core.portfolio_snapshot import (
     BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
@@ -28,6 +36,13 @@ from tradebot.core.portfolio_snapshot import (
     PortfolioSnapshot,
     compute_account_snapshot_identity,
 )
+from tradebot.core.sqlite_util import open_connection
+from tradebot.execution.admission.phase7b_entry_reservation_store import (
+    Phase7BEntryReservationStore,
+)
+from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+from tradebot.execution.admission.schema import init_schema
+from tradebot.execution.admission.store import AdmissionStore
 from tradebot.risk.account_exclusivity import AccountExclusivityViolationError
 from tradebot.risk.broker_snapshot_authority import (
     MAX_BROKER_SNAPSHOT_AGE,
@@ -687,3 +702,791 @@ def test_builder_supports_differing_persisted_money_scales_exactly():
     )
     result = build_exposure_ledger(snapshot, obligations, evaluated_at=EVALUATED_AT)
     assert result.reserved_entry_notional == Decimal("200.75")
+
+
+# --- Task 4: SQLite exposure-ledger adapter ---
+
+
+def _insert_t1_reservation(
+    db_path: Path,
+    *,
+    trigger_key: str,
+    entry_reservation_id: str,
+    symbol: str = "SPY",
+    money_scale: int = 2,
+    original_notional: int = 450000,
+) -> None:
+    """Creates one more active entry reservation through the production T1
+    writer, reusing an already-migrated database and its 'policy-1' policy
+    row."""
+    conn = open_connection(db_path)
+    try:
+        now = datetime.now(UTC).isoformat()
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+            "VALUES (?, ?, 'strategy_signal', ?)",
+            (f"trg-id-{trigger_key}", trigger_key, now),
+        )
+        conn.execute(
+            "INSERT INTO trigger_signal_envelopes "
+            "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
+            "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
+            "economic_expiry_at, recorded_at) "
+            "VALUES (?, 1, 'strategy-1', ?, ?, ?, "
+            "'15Min', 'bar-1', '{}', 'hash', 'policy-1', ?, ?)",
+            (
+                trigger_key,
+                symbol,
+                SignalAction.ENTER_LONG.value,
+                STARTED_AT.isoformat(),
+                (STARTED_AT + timedelta(days=1)).isoformat(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    AdmissionStore(db_path=db_path).t1_decision_and_initial_reservation(
+        trigger_key=trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "strategy_id": "strategy-1",
+            "symbol": symbol,
+            "quantity_scale": 0,
+            "price_scale": 2,
+            "money_scale": money_scale,
+            "original_quantity": 10,
+            "max_limit_price": 45000,
+            "original_notional": original_notional,
+            "original_risk_amount": 4500,
+            "expires_at": (STARTED_AT + timedelta(days=1)).isoformat(),
+        },
+    )
+
+
+def _t1_reservation_database(
+    tmp_path: Path, *, money_scale: int = 2, original_notional: int = 450000
+) -> tuple[Path, str]:
+    """Creates one active entry reservation through the production T1 writer."""
+    db_path = tmp_path / "exposure-ledger.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+        conn.execute(
+            "INSERT INTO risk_policy_snapshots "
+            "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+            "first_recorded_at) "
+            "VALUES ('policy-1', 1, '{}', 1, ?)",
+            (datetime.now(UTC).isoformat(),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _insert_t1_reservation(
+        db_path,
+        trigger_key="trg-1",
+        entry_reservation_id="er-1",
+        money_scale=money_scale,
+        original_notional=original_notional,
+    )
+    return db_path, "er-1"
+
+
+def _bare_active_reservations_connection(rows: list[dict[str, object]]) -> sqlite3.Connection:
+    """A narrowly-scoped, non-production SQLite fixture for reservation
+    shapes the real migrated schema's own CHECK/UNIQUE constraints make
+    unreachable (e.g. two active rows claiming the same client order ID, or
+    an active row whose claim shape disagrees with its state) — proves the
+    adapter's own defense-in-depth read path, not a substitute for the
+    real-schema `_t1_reservation_database` tests above."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE entry_reservations ("
+        "entry_reservation_id TEXT PRIMARY KEY, symbol TEXT, state TEXT, "
+        "original_notional, money_scale, validation_revision, "
+        "claimed_client_order_id TEXT, claimed_at)"
+    )
+    for row in rows:
+        conn.execute(
+            "INSERT INTO entry_reservations ("
+            "entry_reservation_id, symbol, state, original_notional, money_scale, "
+            "validation_revision, claimed_client_order_id, claimed_at) VALUES ("
+            ":entry_reservation_id, :symbol, :state, :original_notional, :money_scale, "
+            ":validation_revision, :claimed_client_order_id, :claimed_at)",
+            row,
+        )
+    conn.commit()
+    return conn
+
+
+def _bare_row(**overrides: object) -> dict[str, object]:
+    values: dict[str, object] = {
+        "entry_reservation_id": "er-1",
+        "symbol": "SPY",
+        "state": "CLAIMED",
+        "original_notional": 450000,
+        "money_scale": 2,
+        "validation_revision": 0,
+        "claimed_client_order_id": "order-1",
+        "claimed_at": 1_700_000_000_000_000,
+    }
+    values.update(overrides)
+    return values
+
+
+def _adapter_snapshot(*, nonterminal_orders: tuple[Order, ...] = ()) -> PortfolioSnapshot:
+    base = _snapshot()
+    return base.model_copy(update={"nonterminal_orders": nonterminal_orders})
+
+
+def _nonterminal_buy(client_order_id: str, *, side: OrderSide = OrderSide.BUY) -> Order:
+    return Order(
+        client_order_id=client_order_id,
+        symbol="SPY",
+        side=side,
+        quantity=10.0,
+        order_type=OrderType.LIMIT,
+        time_in_force=TimeInForce.DAY,
+        status=OrderStatus.PENDING_SUBMIT,
+        limit_price=450.0,
+    )
+
+
+def _bypassed_order(client_order_id: object = "order-1", **overrides: object) -> Order:
+    """Builds an `Order` via `model_construct`, bypassing every Pydantic
+    validator/coercion — used to prove the adapter re-validates caller
+    evidence instead of trusting an existing `Order` instance's shape."""
+    base_fields: dict[str, object] = {
+        "client_order_id": client_order_id,
+        "symbol": "SPY",
+        "side": OrderSide.BUY,
+        "quantity": 10.0,
+        "order_type": OrderType.LIMIT,
+        "time_in_force": TimeInForce.DAY,
+        "status": OrderStatus.PENDING_SUBMIT,
+        "limit_price": 450.0,
+        "stop_price": None,
+        "broker_order_id": None,
+        "filled_quantity": 0.0,
+        "filled_avg_price": None,
+        "submitted_at": None,
+        "updated_at": None,
+    }
+    base_fields.update(overrides)
+    return Order.model_construct(**base_fields)
+
+
+def _snapshot_with_raw_nonterminal_orders(value: object) -> PortfolioSnapshot:
+    """Builds a `PortfolioSnapshot` via `model_construct` with
+    `nonterminal_orders` set to an arbitrary, unvalidated value — proves the
+    adapter fails closed even when the snapshot itself (not just one order
+    inside it) bypasses Pydantic validation."""
+    base = _adapter_snapshot()
+    fields = {name: getattr(base, name) for name in type(base).model_fields}
+    fields["nonterminal_orders"] = value
+    return PortfolioSnapshot.model_construct(**fields)
+
+
+def test_adapter_reads_active_t1_reservations_once_converts_each_money_scale_and_is_read_only(
+    tmp_path,
+):
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    db_path, _ = _t1_reservation_database(tmp_path, money_scale=3, original_notional=1234567)
+    _insert_t1_reservation(
+        db_path,
+        trigger_key="trg-2",
+        entry_reservation_id="er-2",
+        symbol="QQQ",
+        money_scale=0,
+        original_notional=999,
+    )
+    conn = open_connection(db_path)
+    try:
+        before = conn.total_changes
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        result = ExposureLedgerAdapter(conn).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+        conn.set_trace_callback(None)
+        active_selects = [s for s in statements if "FROM entry_reservations" in s]
+        assert len(active_selects) == 1
+        by_id = {
+            obligation.entry_reservation_id: obligation for obligation in result.entry_obligations
+        }
+        assert by_id["er-1"].original_notional == Decimal("1234.567")
+        assert by_id["er-1"].money_scale == 3
+        assert by_id["er-2"].original_notional == Decimal("999")
+        assert by_id["er-2"].money_scale == 0
+        assert conn.total_changes == before
+        assert conn.execute("SELECT 1").fetchone() is not None
+    finally:
+        conn.close()
+
+
+def test_adapter_keeps_full_partial_fill_reservation_and_identity_is_deterministic(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        conn.execute(
+            "UPDATE entry_reservations SET state = 'SUBMITTED' WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        conn.execute(
+            "UPDATE entry_reservations SET state = 'PARTIALLY_FILLED', "
+            "filled_quantity = 5, remaining_quantity = 5 "
+            "WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        snapshot = _adapter_snapshot(
+            nonterminal_orders=(_nonterminal_buy(record.claimed_client_order_id),)
+        )
+        adapter = ExposureLedgerAdapter(conn)
+        first = adapter.build_snapshot(snapshot, evaluated_at=EVALUATED_AT)
+        second = adapter.build_snapshot(snapshot, evaluated_at=EVALUATED_AT)
+        assert first.reserved_entry_notional == Decimal("4500.00")
+        assert first.exposure_ledger_snapshot_identity == second.exposure_ledger_snapshot_identity
+    finally:
+        conn.close()
+
+
+def test_adapter_allows_unclaimed_reserved_and_omits_terminal_rows(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        unclaimed = ExposureLedgerAdapter(conn).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+        assert unclaimed.entry_obligations[0].claimed_client_order_id is None
+        Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        conn.execute(
+            "UPDATE entry_reservations SET state = 'SUBMITTED' WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        conn.execute(
+            "UPDATE entry_reservations SET state = 'FILLED', "
+            "filled_quantity = 10, remaining_quantity = 0 "
+            "WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        terminal = ExposureLedgerAdapter(conn).build_snapshot(
+            _adapter_snapshot(), evaluated_at=EVALUATED_AT
+        )
+        assert terminal.entry_obligations == ()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "bad_order", [None, _nonterminal_buy("other"), _nonterminal_buy("order", side=OrderSide.SELL)]
+)
+def test_adapter_rejects_claimed_reservation_without_matching_nonterminal_buy_order(
+    tmp_path, bad_order
+):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        orders = (
+            ()
+            if bad_order is None
+            else (
+                (
+                    bad_order
+                    if bad_order.side is OrderSide.BUY
+                    else bad_order.model_copy(
+                        update={"client_order_id": record.claimed_client_order_id}
+                    )
+                ),
+            )
+        )
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=orders), evaluated_at=EVALUATED_AT
+            )
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_unbacked_buy_and_does_not_reduce_for_sells(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, _ = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(_nonterminal_buy("unbacked"),)),
+                evaluated_at=EVALUATED_AT,
+            )
+        result = ExposureLedgerAdapter(conn).build_snapshot(
+            _adapter_snapshot(
+                nonterminal_orders=(_nonterminal_buy("sell-1", side=OrderSide.SELL),)
+            ),
+            evaluated_at=EVALUATED_AT,
+        )
+        assert result.gross_committed_notional == Decimal("4500.00")
+    finally:
+        conn.close()
+
+
+# --- Remediation round 1: fail-closed integer storage-class evidence ---
+
+
+def test_adapter_rejects_original_notional_stored_as_sqlite_real(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path, money_scale=2)
+    conn = open_connection(db_path)
+    try:
+        conn.execute(
+            "UPDATE entry_reservations SET original_notional = 1.5 "
+            "WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        conn.commit()
+        stored_type = conn.execute(
+            "SELECT typeof(original_notional) FROM entry_reservations "
+            "WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        ).fetchone()[0]
+        assert stored_type == "real"
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(), evaluated_at=EVALUATED_AT
+            )
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_original_notional_stored_as_sqlite_text(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        # A well-formed integer literal (e.g. '450000') is auto-converted to
+        # INTEGER storage class by SQLite's own INTEGER-affinity coercion on
+        # write — only a non-numeric string actually persists as TEXT.
+        conn.execute(
+            "UPDATE entry_reservations SET original_notional = 'not-a-number' "
+            "WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        conn.commit()
+        stored_type = conn.execute(
+            "SELECT typeof(original_notional) FROM entry_reservations "
+            "WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        ).fetchone()[0]
+        assert stored_type == "text"
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(), evaluated_at=EVALUATED_AT
+            )
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_money_scale_stored_as_sqlite_real(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        conn.execute(
+            "UPDATE entry_reservations SET money_scale = 2.5 WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        )
+        conn.commit()
+        stored_type = conn.execute(
+            "SELECT typeof(money_scale) FROM entry_reservations WHERE entry_reservation_id = ?",
+            (reservation_id,),
+        ).fetchone()[0]
+        assert stored_type == "real"
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(), evaluated_at=EVALUATED_AT
+            )
+    finally:
+        conn.close()
+
+
+# `validation_revision` cannot be driven to a non-integer storage class through
+# the real migrated schema at all: `trg_entry_reservation_validation_revision_bump`
+# rejects any UPDATE that changes it other than by exactly +1 in a pure bump
+# statement (see IntegrityError "may only advance by exactly one, alone, in a
+# pure bump statement"). It is therefore exercised only via the bare
+# defense-in-depth fixture below (`test_adapter_rejects_non_exact_int_storage_
+# values_via_defense_in_depth_fixture` and `test_adapter_require_storage_int_
+# rejects_bool`), never against the real schema.
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("original_notional", 1.5),
+        ("money_scale", "2"),
+        ("validation_revision", 1.5),
+        ("claimed_at", 1.5),
+    ],
+)
+def test_adapter_rejects_non_exact_int_storage_values_via_defense_in_depth_fixture(field, value):
+    """A non-integer-affinity in-memory fixture (unlike the migrated
+    production schema's INTEGER-affinity columns) lets a REAL or TEXT
+    value round-trip through sqlite3 unmodified, exercising the adapter's
+    own storage-class check end-to-end through `build_snapshot` for shapes
+    the production schema's column affinity would otherwise coerce or the
+    schema's CHECK constraints would otherwise reject outright."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    row = _bare_row(**{field: value})
+    conn = _bare_active_reservations_connection([row])
+    try:
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(_nonterminal_buy("order-1"),)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("field", ["original_notional", "money_scale", "validation_revision"])
+def test_adapter_require_storage_int_rejects_bool(field):
+    """A Python `bool` can never actually come back from a real sqlite3
+    INTEGER column read — the DB-API layer always binds and returns it as
+    a plain `int` (proven above: `test_adapter_rejects_non_exact_int_...`
+    fixtures cannot reproduce this shape). This is therefore a direct,
+    narrowly-scoped call into the adapter's own storage-class guard, not a
+    SQLite round trip, proving the `isinstance(value, bool)` exclusion the
+    review specifically required is real and load-bearing rather than
+    dead code."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    with pytest.raises(ExposureLedgerAdapterIntegrityError):
+        ExposureLedgerAdapter._require_storage_int(True, field)
+
+
+def test_adapter_rejects_duplicate_claimed_client_order_id_via_defense_in_depth_fixture():
+    """The real migrated schema's own UNIQUE constraint on
+    `claimed_client_order_id` makes two active rows claiming the same order
+    ID unreachable in production — this bare fixture proves the adapter
+    still fails closed if that invariant is ever missing."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    conn = _bare_active_reservations_connection(
+        [
+            _bare_row(entry_reservation_id="er-1", claimed_client_order_id="dup-order"),
+            _bare_row(entry_reservation_id="er-2", claimed_client_order_id="dup-order"),
+        ]
+    )
+    try:
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(_nonterminal_buy("dup-order"),)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "row_overrides",
+    [
+        {"state": "RESERVED", "claimed_client_order_id": "order-1", "claimed_at": None},
+        {
+            "state": "RESERVED",
+            "claimed_client_order_id": None,
+            "claimed_at": 1_700_000_000_000_000,
+        },
+        {"state": "CLAIMED", "claimed_client_order_id": None},
+        {"state": "CLAIMED", "claimed_at": None},
+    ],
+)
+def test_adapter_rejects_inconsistent_reserved_vs_claimed_shapes_via_defense_in_depth_fixture(
+    row_overrides,
+):
+    """The real migrated schema's own CHECK constraint on
+    `entry_reservations` already ties `state` to the claim-field shape,
+    making these combinations unreachable in production — this bare
+    fixture proves the adapter's own read-time check independently
+    catches them."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    row = _bare_row(**row_overrides)
+    conn = _bare_active_reservations_connection([row])
+    try:
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(_nonterminal_buy("order-1"),)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+# --- Remediation round 1: bidirectional obligation/order backing ---
+
+
+def test_adapter_rejects_claimed_reservation_when_order_symbol_differs(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        mismatched_symbol_order = _nonterminal_buy(record.claimed_client_order_id).model_copy(
+            update={"symbol": "QQQ"}
+        )
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(mismatched_symbol_order,)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_terminal_buy_order_placed_in_nonterminal_orders(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        terminal_buy_order = _nonterminal_buy(record.claimed_client_order_id).model_copy(
+            update={"status": OrderStatus.FILLED}
+        )
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(terminal_buy_order,)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "corrupt_order_overrides",
+    [
+        {"client_order_id": None},
+        {"client_order_id": 12345},
+        {"client_order_id": []},
+        {"symbol": None},
+        {"symbol": []},
+        {"status": "filled"},
+        {"quantity": []},
+    ],
+)
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_adapter_rejects_bypassed_order_evidence_without_leaking_internal_errors(
+    tmp_path, corrupt_order_overrides
+):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        corrupt_order = _bypassed_order(
+            **{"client_order_id": record.claimed_client_order_id, **corrupt_order_overrides}
+        )
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(corrupt_order,)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_adapter_canonicalizes_pydantic_bypassed_buy_side_string_as_valid_backing(tmp_path):
+    """A caller-bypassed `Order.model_construct` with `side` stored as the
+    raw string "buy" (not the `OrderSide.BUY` enum member) must still
+    correctly back its claimed reservation once canonicalized — proves the
+    fix revalidates every order before filtering rather than treating every
+    bypassed instance as malformed regardless of its actual content."""
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        bypassed_buy_order = _bypassed_order(record.claimed_client_order_id, side="buy")
+        result = ExposureLedgerAdapter(conn).build_snapshot(
+            _adapter_snapshot(nonterminal_orders=(bypassed_buy_order,)),
+            evaluated_at=EVALUATED_AT,
+        )
+        assert result.reserved_entry_notional == Decimal("4500.00")
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_order_subclass_with_extra_evidence(tmp_path):
+    """Extras are untrusted evidence and must not be discarded during canonicalization."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    class OrderWithExtraEvidence(Order):
+        model_config = ConfigDict(frozen=True, extra="allow")
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        extra_order = OrderWithExtraEvidence(
+            **_nonterminal_buy(record.claimed_client_order_id).model_dump(),
+            unexpected_evidence="must-not-disappear",
+        )
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(extra_order,)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "unbacked_order_overrides",
+    [
+        {"side": "buy"},
+        {"quantity": []},
+    ],
+)
+def test_adapter_fails_closed_on_bypassed_order_with_no_claimed_obligation(
+    unbacked_order_overrides,
+):
+    """With zero active entry reservations (no claim to back at all), a
+    Pydantic-bypassed order in `nonterminal_orders` must never be silently
+    filtered out and accepted as an empty, claim-free snapshot — it must be
+    canonicalized and either recognized as an unbacked BUY or rejected
+    outright as malformed, either way raising the typed integrity error."""
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    conn = _bare_active_reservations_connection([])
+    try:
+        bypassed_order = _bypassed_order("unbacked-order", **unbacked_order_overrides)
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(bypassed_order,)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_non_iterable_nonterminal_orders_without_leaking_type_error():
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    conn = _bare_active_reservations_connection([])
+    try:
+        snapshot = _snapshot_with_raw_nonterminal_orders(12345)
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(snapshot, evaluated_at=EVALUATED_AT)
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_non_order_element_in_nonterminal_orders_without_leaking_attribute_error():
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    conn = _bare_active_reservations_connection([])
+    try:
+        snapshot = _snapshot_with_raw_nonterminal_orders(("not-an-order",))
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(snapshot, evaluated_at=EVALUATED_AT)
+    finally:
+        conn.close()
+
+
+def test_adapter_rejects_duplicate_buy_client_order_id_across_different_symbols(tmp_path):
+    from tradebot.execution.exposure_ledger_adapter import (
+        ExposureLedgerAdapter,
+        ExposureLedgerAdapterIntegrityError,
+    )
+
+    db_path, reservation_id = _t1_reservation_database(tmp_path)
+    conn = open_connection(db_path)
+    try:
+        record = Phase7BEntryReservationStore(conn).admit_entry_reservation(reservation_id)
+        legit_order = _nonterminal_buy(record.claimed_client_order_id)
+        same_id_other_symbol_order = legit_order.model_copy(update={"symbol": "QQQ"})
+        with pytest.raises(ExposureLedgerAdapterIntegrityError):
+            ExposureLedgerAdapter(conn).build_snapshot(
+                _adapter_snapshot(nonterminal_orders=(legit_order, same_id_other_symbol_order)),
+                evaluated_at=EVALUATED_AT,
+            )
+    finally:
+        conn.close()
+
+
+def test_adapter_active_states_match_the_single_python_authority():
+    """`ACTIVE_ENTRY_OBLIGATION_STATES` (risk.exposure_ledger) must be the
+    adapter's only source for which reservation states are active — proves
+    there is no second, independently-maintained literal that could drift
+    from it."""
+    from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
+
+    assert set(ExposureLedgerAdapter._ACTIVE_STATES) == ACTIVE_ENTRY_OBLIGATION_STATES
+    assert len(ExposureLedgerAdapter._ACTIVE_STATES) == len(ACTIVE_ENTRY_OBLIGATION_STATES)
