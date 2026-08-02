@@ -1,17 +1,133 @@
 """Tests for tradebot.core.identity: deterministic admission-layer
-identities (Phase 7 architecture review item 5, item 2)."""
+identities (Phase 7 architecture review item 5, item 2) and the shared
+bar-identity authority (Phase 7B Slice 13, Task 1)."""
 
 from datetime import UTC, datetime
 
 import pytest
 
 from tradebot.core.identity import (
+    build_bar_identity,
     build_expected_child_spec_id,
     build_trigger_key_for_protective_stop_breach,
     build_trigger_key_for_signal,
 )
+from tradebot.core.models import Bar
+from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 
 DECISION_TIME = datetime(2026, 7, 19, 13, 45, tzinfo=UTC)
+
+
+def _make_bar(**overrides: object) -> Bar:
+    fields: dict[str, object] = {
+        "symbol": "SPY",
+        "timeframe": Timeframe(
+            amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN
+        ),
+        "start": datetime(2026, 7, 19, 13, 30, tzinfo=UTC),
+        "end": datetime(2026, 7, 19, 13, 45, tzinfo=UTC),
+        "open": 100.0,
+        "high": 101.5,
+        "low": 99.5,
+        "close": 101.0,
+        "volume": 12345.0,
+        "is_partial": False,
+    }
+    fields.update(overrides)
+    return Bar(**fields)
+
+
+def test_build_bar_identity_is_deterministic():
+    bar = _make_bar()
+    assert build_bar_identity(bar) == build_bar_identity(bar)
+
+
+def test_build_bar_identity_pinned_fixture_hash():
+    bar = _make_bar()
+    assert build_bar_identity(bar) == (
+        "bar-d9ae61529dfb346e37b5fd85626cf8539f3f6cee3a0532aa8ecf6d632288a4bb"
+    )
+
+
+def test_build_bar_identity_sensitive_to_symbol():
+    base = build_bar_identity(_make_bar())
+    assert base != build_bar_identity(_make_bar(symbol="QQQ"))
+
+
+def test_build_bar_identity_sensitive_to_timeframe_amount():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(
+        timeframe=Timeframe(amount=30, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
+    )
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_timeframe_unit():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(
+        timeframe=Timeframe(amount=15, unit=TimeframeUnit.HOUR, anchor=AnchorMode.SESSION_OPEN)
+    )
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_timeframe_anchor():
+    base_bar = _make_bar(
+        symbol="BTC/USD",
+        timeframe=Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR),
+    )
+    session_bar = _make_bar(
+        symbol="BTC/USD",
+        timeframe=Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN),
+    )
+    assert build_bar_identity(base_bar) != build_bar_identity(session_bar)
+
+
+def test_build_bar_identity_sensitive_to_start():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(start=datetime(2026, 7, 19, 13, 31, tzinfo=UTC))
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_end():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(end=datetime(2026, 7, 19, 13, 46, tzinfo=UTC))
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_open():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(open=100.01)
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_high():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(high=101.51)
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_low():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(low=99.49)
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_close():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(close=101.01)
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_volume():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(volume=12345.01)
+    assert base != build_bar_identity(changed)
+
+
+def test_build_bar_identity_sensitive_to_is_partial():
+    base = build_bar_identity(_make_bar())
+    changed = _make_bar(is_partial=True)
+    assert base != build_bar_identity(changed)
 
 
 def test_signal_trigger_key_is_deterministic():

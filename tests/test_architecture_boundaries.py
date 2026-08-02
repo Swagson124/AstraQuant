@@ -297,3 +297,39 @@ def test_signal_envelope_adapter_has_no_config_strategy_risk_broker_or_clock_sur
     assert (
         forbidden_calls == []
     ), f"signal_envelope_adapter.py makes forbidden calls: {forbidden_calls}"
+
+
+# --- core/identity.py purity (Phase 7B Slice 13, Task 1) ---
+#
+# core/identity.py must remain a pure admission/bar-identity authority: no
+# SQLite, execution, broker, strategy, config-file, environment, clock, or
+# network I/O; no import of anything outside its own narrow stdlib +
+# core-model surface. Enforced as an exact import allowlist, matching
+# test_risk_policy_authority_is_pure_and_has_no_io_surface above.
+
+
+def test_identity_import_surface_is_pure():
+    path = SRC_ROOT / "core" / "identity.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    open_calls: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+        ):
+            open_calls.append(node.lineno)
+
+    assert set(imported_modules) == {
+        "__future__",
+        "hashlib",
+        "datetime",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+    }, f"core/identity.py has an unexpected import surface: {imported_modules}"
+    assert open_calls == [], f"core/identity.py calls open() on lines {open_calls}"
