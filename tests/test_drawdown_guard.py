@@ -135,6 +135,21 @@ def test_drawdown_beyond_limit_is_breached():
     assert result.is_breached is True
 
 
+def test_negative_zero_limit_pct_breaches_on_any_drawdown():
+    """A ``max_drawdown_circuit_breaker_pct`` of Python float ``-0.0`` is a
+    mathematically valid 0% limit -- ``PercentagePolicyField``'s ``ge=0``
+    check accepts it because ``-0.0 == 0.0`` -- but ``Decimal(str(-0.0))``
+    is the signed ``Decimal('-0.0')``. Before the fix this leaked a raw,
+    uncaught ``ValueError`` out of ``_exact_product`` instead of either a
+    correct breach decision or a ``DrawdownGuardInputError``."""
+    result = evaluate_drawdown(
+        snapshot=_snapshot(account_equity=Decimal("99999.99")),
+        risk_config=_risk_config(max_drawdown_circuit_breaker_pct=-0.0),
+        high_water_mark_equity=Decimal("100000.00"),
+    )
+    assert result.is_breached is True
+
+
 def test_equity_above_high_water_mark_is_rejected_as_stale():
     """A high_water_mark_equity strictly below current equity is
     definitionally stale -- a true high-water mark can never trail the

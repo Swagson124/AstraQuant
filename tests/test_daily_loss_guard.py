@@ -143,6 +143,21 @@ def test_zero_limit_breaches_on_any_loss():
     assert result.is_breached is True
 
 
+def test_negative_zero_limit_pct_breaches_on_any_loss():
+    """A ``daily_loss_limit_pct`` of Python float ``-0.0`` is a
+    mathematically valid 0% limit -- ``PercentagePolicyField``'s ``ge=0``
+    check accepts it because ``-0.0 == 0.0`` -- but ``Decimal(str(-0.0))``
+    is the signed ``Decimal('-0.0')``. Before the fix this leaked a raw,
+    uncaught ``ValueError`` out of ``_exact_product`` instead of either a
+    correct breach decision or a ``DailyLossGuardInputError``."""
+    result = evaluate_daily_loss(
+        snapshot=_snapshot(account_equity=Decimal("99999.99")),
+        risk_config=_risk_config(daily_loss_limit_pct=-0.0),
+        daily_baseline_equity=Decimal("100000.00"),
+    )
+    assert result.is_breached is True
+
+
 def test_hundred_percent_limit_never_breaches_before_zero_equity():
     result = evaluate_daily_loss(
         snapshot=_snapshot(account_equity=Decimal("0.01")),

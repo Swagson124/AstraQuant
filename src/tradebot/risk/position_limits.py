@@ -288,6 +288,19 @@ def _require_positive_account_equity(account_equity: Decimal) -> None:
     _require_bounded_exact_money("snapshot.account_equity", account_equity)
 
 
+def _canonical_unsigned_percent(value: Decimal) -> Decimal:
+    """Collapse a signed-zero percent Decimal (``Decimal(str(-0.0))``, the
+    exact value a ``RiskConfig`` percent field's legitimate 0% limit can
+    produce when the underlying float is negative zero) to unsigned
+    ``Decimal(0)``. A 0% limit is mathematically valid -- ``_exact_product``
+    rejects any negative *sign* bit regardless of numeric value, so a
+    caller multiplying by this Decimal must never let ``-0.0``'s sign bit
+    leak into that rejection and raise for an otherwise-valid zero limit."""
+    if value == 0:
+        return Decimal(0)
+    return value
+
+
 def _cap_notional(account_equity: Decimal, max_pct: float) -> Decimal:
     """Exact ``account_equity * max_pct / 100`` without ever performing a
     context-consulting Decimal division: the exact product's own
