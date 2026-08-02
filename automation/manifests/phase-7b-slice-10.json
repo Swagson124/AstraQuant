@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-10",
+  "objective": "Add broker-current-mark evidence and a deterministic, context-independent, broker-grounded ExposureLedger that conservatively counts every active entry reservation, with a one-read SQLite adapter and bidirectional nonterminal-BUY backing integrity gate.",
+  "baseline_commit": "8cfa20c4b3e785dac70e2135c310a32881222597",
+  "candidate_commit": "ced3afae9f6f5cc0c2f36b54154267c3782ef7b3",
+  "requirement_sources": [
+    "PROJECT.md",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-01-phase7b-slice10-exposure-ledger-evidence.md"
+  ],
+  "allowed_paths": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "PROJECT.md",
+    "automation/AUTONOMOUS_PROJECT_LOOP.md",
+    "automation/schemas/slice-manifest.schema.json",
+    "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+    "docs/superpowers/plans/2026-08-01-phase7b-slice10-exposure-ledger-evidence.md",
+    "docs/superpowers/specs/2026-07-26-autonomous-slice-loop-design.md",
+    "src/tradebot/automation/model_runner.py",
+    "src/tradebot/automation/models.py",
+    "src/tradebot/brokers/alpaca/broker.py",
+    "src/tradebot/core/exposure_ledger.py",
+    "src/tradebot/core/models.py",
+    "src/tradebot/core/portfolio_snapshot.py",
+    "src/tradebot/core/scaled_decimal.py",
+    "src/tradebot/execution/exposure_ledger_adapter.py",
+    "src/tradebot/risk/exposure_ledger.py",
+    "tests/agent_loop/test_model_runner.py",
+    "tests/agent_loop/test_models.py",
+    "tests/agent_loop/test_protocol_assets.py",
+    "tests/test_account_exclusivity.py",
+    "tests/test_alpaca_broker.py",
+    "tests/test_broker_snapshot_authority.py",
+    "tests/test_exposure_ledger.py",
+    "tests/test_models.py",
+    "tests/test_portfolio_adapter.py",
+    "tests/test_reconciliation.py",
+    "tests/test_scaled_decimal.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "src/tradebot/execution/admission/",
+    "tests/preflight/phase7b/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-7b-slice-10/cowork-audit.json",
+    "reports/agent-loop/phase-7b-slice-10/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "slice-10-focused",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_exposure_ledger.py",
+        "tests/test_scaled_decimal.py",
+        "tests/test_models.py",
+        "tests/test_alpaca_broker.py",
+        "tests/test_portfolio_adapter.py",
+        "tests/test_broker_snapshot_authority.py",
+        "tests/test_account_exclusivity.py",
+        "tests/test_reconciliation.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "phase-7b-preflight",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/preflight/phase7b"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "full-suite",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "ruff",
+        "check",
+        "."
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "black",
+        "--check",
+        "."
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "Broker position notional uses the broker's current positive mark, not average entry cost, and schema-version-2 broker identity binds that mark.",
+    "Every ledger build reuses Slice 9 broker-snapshot authority and Slice 7 account-exclusivity authority before computing exposure.",
+    "Gross committed exposure is the exact absolute marked broker-position notional plus every active reservation's full original notional; partial fills never reduce the reservation obligation.",
+    "All capital arithmetic and fixed-point conversion are deterministic and context-independent; no Inexact, Rounded, signed-zero, coercible-type, unsupported-scale, or out-of-int64 evidence is accepted.",
+    "Every claimed active reservation matches exactly one canonical nonterminal BUY order by client order ID and symbol, and every such BUY order has matching active claimed reservation evidence.",
+    "The execution adapter performs one explicit reservation SELECT and no write, transaction ownership, broker call, sizing decision, cap decision, or admission action.",
+    "The risk builder remains pure and imports no execution or broker module.",
+    "The historical routing checkpoint is preserved and its separately reviewed governance follow-up makes Medium/High routing, max_turns null, and the single end-of-Phase-7 Cowork boundary executable.",
+    "No credentials, paper-trading action, or live-trading action occurs, and Phase 7B remains incomplete after Slice 10."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify the exact candidate range from baseline through ced3afa, including every prior review finding and remediation rather than relying on worker reasoning.",
+    "Verify current-mark identity, exact conservative arithmetic, bounded fixed-point evidence, freshness/exclusivity reuse, and full-reservation counting under low ambient Decimal precision.",
+    "Verify the one-read adapter's bidirectional BUY backing, strict canonical order reconstruction, typed integrity failures, and zero-write behavior.",
+    "Verify risk purity, absence of sizing/cap/admission authority, and absence of broker mutation, credentials, paper, or live actions.",
+    "Verify the historical governance commit and its corrective follow-up are separately authorized, internally consistent, schema-valid, and preserve prior evidence."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Submit the single consolidated Phase 7 audit bundle to Cowork Opus Max only after 7B, 7C, and 7D are technically complete.",
+    "Provide credentials or permissions if a future external service requires them.",
+    "Evaluate Gate A and Gate B at their roadmap boundaries.",
+    "Authorize any future live-trading transition explicitly in that session."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-01-phase7b-slice10-exposure-ledger-evidence.md",
+      "headings": [
+        "## Global constraints",
+        "### Task 1: Bind broker current marks into position and snapshot evidence",
+        "### Task 2: Add immutable ExposureLedger DTOs and canonical identity",
+        "### Task 3: Implement the pure conservative ledger builder",
+        "### Task 4: Add the one-read execution adapter and obligation/order integrity gate",
+        "### Task 5: Documentation, deterministic gates, and exact-candidate review",
+        "## Explicit exclusions"
+      ],
+      "max_bytes": 32768
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "20.00",
+    "max_context_bytes": 32768
+  },
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}

@@ -259,7 +259,7 @@ git diff --check
 
 Run scoped Semgrep security/default/secrets rules against all changed source and test files. Never expose broker credentials to a gate.
 
-- [ ] **Step 3: Obtain independent Codex High exact-candidate review**
+- [x] **Step 3: Obtain independent Codex High exact-candidate review**
 
 The reviewer must verify conservative accounting, exact Decimal/scaling behavior, fresh broker authority, account exclusivity, bidirectional order backing, identity completeness, zero I/O in `risk/`, and the explicit lack of admission authority.
 
@@ -267,7 +267,7 @@ The reviewer must verify conservative accounting, exact Decimal/scaling behavior
 
 Each remediation receives only the finding packet and affected files. Rerun every invalidated gate and obtain a fresh exact-candidate review.
 
-- [ ] **Step 5: Commit and push the exact approved paths**
+- [x] **Step 5: Commit and push the exact approved paths**
 
 Use message: `feat: add Phase 7B broker-grounded exposure ledger evidence`.
 
