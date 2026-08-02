@@ -79,14 +79,35 @@ class KillSwitchFileCommand(BaseModel):
         return value
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """`object_pairs_hook` for `json.loads`: Python's `json` module
+    otherwise silently keeps only the *last* value for a duplicate JSON
+    object key, which could let a hostile or corrupted kill-switch file
+    smuggle a second, unreviewed value past a human skimming the file's
+    first occurrence of a key. Fails closed instead."""
+    seen: set[str] = set()
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        seen.add(key)
+        result[key] = value
+    return result
+
+
 def parse_kill_switch_file_content(text: str) -> KillSwitchFileCommand:
     """Pure parse: the file's raw text to one validated
     `KillSwitchFileCommand`. Raises `KillSwitchFileMalformedError` for
-    invalid JSON, a wrong/missing field, or a non-UTC timestamp -- never a
-    raw `json.JSONDecodeError`/`ValidationError`."""
+    invalid JSON, a duplicate object key, a wrong/missing field, or a
+    non-UTC timestamp -- never a raw
+    `json.JSONDecodeError`/`ValueError`/`ValidationError`."""
     try:
-        raw = json.loads(text)
-    except json.JSONDecodeError as exc:
+        raw = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as exc:
+        # json.JSONDecodeError is itself a ValueError subclass, and
+        # _reject_duplicate_keys above raises a plain ValueError for a
+        # duplicate key -- both malformed-content cases are handled
+        # identically here.
         raise KillSwitchFileMalformedError(f"kill-switch file is not valid JSON: {exc}") from exc
     if type(raw) is not dict:
         raise KillSwitchFileMalformedError(
@@ -166,11 +187,13 @@ def apply_kill_switch_file_state(
             reason=command.reason,
         )
 
-    latest_row = store.get_latest_kill_switch_epoch()
-    if latest_row is None:
-        return None
-    return store.deactivate_control_epoch(
-        control_epoch_id=latest_row.control_epoch_id,
+    # DEACTIVATE: a single atomic store call that selects-and-deactivates
+    # the sole active kill_switch epoch inside one transaction. Never
+    # composed from a separate get_*_kill_switch_epoch() read followed by
+    # a second, separately-transacted deactivate_control_epoch() call --
+    # that would leave a genuine select-then-deactivate TOCTOU window for
+    # a concurrent activation between the two.
+    return store.deactivate_active_kill_switch(
         deactivated_at=command.requested_at,
         operator=command.operator,
         justification=command.reason,

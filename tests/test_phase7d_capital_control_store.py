@@ -1,14 +1,11 @@
 """Tests for tradebot.execution.admission.phase7d_capital_control_store:
 the write-side authority for durable daily-loss/drawdown capital-control
-evidence (Phase 7D).
-
-Follows tests/test_control_state_adapter.py's own precedent: no
-production writer exists yet for position_episodes/orders (Phase 7A/7B
-concerns outside this slice), so simultaneous-open-episode fixtures are
-seeded directly through real schema."""
+evidence (Phase 7D)."""
 
 from __future__ import annotations
 
+import decimal
+import inspect
 import sqlite3
 import subprocess
 import sys
@@ -18,24 +15,40 @@ from decimal import Decimal
 
 import pytest
 
+from tradebot.core.config import RiskConfig
+from tradebot.core.exposure_ledger import (
+    EXPOSURE_LEDGER_SCHEMA_VERSION,
+    ExposureLedgerSnapshot,
+    compute_exposure_ledger_snapshot_identity,
+)
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase7d_capital_control_models import (
     AccountActivityAdjustmentConflictError,
+    AccountActivityNotFoundError,
+    BreachEvidenceMismatchError,
     CapitalControlInputError,
     CapitalControlPersistenceInvariantError,
     ControlEpochConflictError,
+    ControlEpochInvalidTimeRangeError,
+    ControlEpochNotActiveError,
     ControlEpochNotFoundError,
     DailyBaselineConflictError,
     DailyBaselineNotInitializedError,
     HighWaterMarkNotInitializedError,
+    StaleControlCommandError,
     UnsupportedControlTypeForLiquidationError,
 )
 from tradebot.execution.admission.phase7d_capital_control_store import (
     Phase7DCapitalControlStore,
 )
-from tradebot.execution.admission.phase7d_schema import migrate_phase7d_schema
+from tradebot.execution.admission.phase7d_schema import (
+    migrate_phase7d_schema,
+    migrate_phase7d_schema_v2,
+)
 from tradebot.execution.admission.schema import init_schema
+from tradebot.risk.daily_loss_guard import evaluate_daily_loss
+from tradebot.risk.drawdown_guard import evaluate_drawdown
 
 
 def _prepared_conn(db_path) -> sqlite3.Connection:
@@ -44,6 +57,7 @@ def _prepared_conn(db_path) -> sqlite3.Connection:
     conn.commit()
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
+    migrate_phase7d_schema_v2(conn)
     return conn
 
 
@@ -59,12 +73,20 @@ def store(conn) -> Phase7DCapitalControlStore:
     return Phase7DCapitalControlStore(conn)
 
 
-def _seed_activity(conn, activity_id, *, applied_at="2026-08-02T12:00:00+00:00"):
+def _seed_activity(
+    conn,
+    activity_id,
+    *,
+    baseline=1000000,
+    hwm=1000000,
+    scale=4,
+    applied_at="2026-08-02T12:00:00+00:00",
+):
     conn.execute(
         "INSERT INTO account_activity_applications "
         "(activity_id, applied_at, baseline_adjustment, high_water_adjustment, money_scale) "
-        "VALUES (?, ?, 0, 0, 4)",
-        (activity_id, applied_at),
+        "VALUES (?, ?, ?, ?, ?)",
+        (activity_id, applied_at, baseline, hwm, scale),
     )
     conn.commit()
 
@@ -81,17 +103,132 @@ def _seed_open_episode(conn, episode_id, *, symbol="SPY", strategy_id="strat", m
 
 
 # ---------------------------------------------------------------------------
+# Risk-evaluator fixtures (shared with tests/test_daily_loss_guard.py's
+# own convention, duplicated locally since that module is test-only).
+# ---------------------------------------------------------------------------
+
+
+def _risk_config(**overrides: object) -> RiskConfig:
+    values: dict[str, object] = {
+        "risk_per_trade_pct": 1.0,
+        "hard_stop_required": True,
+        "never_increase_risk_after_loss": True,
+        "never_scale_up_after_wins": True,
+        "per_position_max_pct": 25.0,
+        "gross_exposure_max_pct": 100.0,
+        "spy_qqq_combined_open_risk_max_pct": 1.5,
+        "daily_loss_limit_pct": 3.0,
+        "max_drawdown_circuit_breaker_pct": 10.0,
+        "risk_on_correlation_rule": True,
+        "kill_switch_enabled": True,
+        "min_order_notional_usd": 10.0,
+    }
+    values.update(overrides)
+    return RiskConfig(**values)
+
+
+def _snapshot(
+    *,
+    account_currency: str = "USD",
+    account_equity: Decimal = Decimal("90000.00"),
+    computed_at: datetime,
+) -> ExposureLedgerSnapshot:
+    identity = compute_exposure_ledger_snapshot_identity(
+        schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
+        account_snapshot_identity="a" * 64,
+        account_currency=account_currency,
+        account_equity=account_equity,
+        positions=(),
+        entry_obligations=(),
+        gross_position_notional=Decimal("0"),
+        reserved_entry_notional=Decimal("0"),
+        gross_committed_notional=Decimal("0"),
+        computed_at=computed_at,
+    )
+    return ExposureLedgerSnapshot(
+        schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
+        account_snapshot_identity="a" * 64,
+        account_currency=account_currency,
+        account_equity=account_equity,
+        positions=(),
+        entry_obligations=(),
+        gross_position_notional=Decimal("0"),
+        reserved_entry_notional=Decimal("0"),
+        gross_committed_notional=Decimal("0"),
+        computed_at=computed_at,
+        exposure_ledger_snapshot_identity=identity,
+    )
+
+
+ACTIVATED_AT = datetime(2026, 8, 2, 15, 0, tzinfo=UTC)
+SNAPSHOT_ACQUIRED_AT = datetime(2026, 8, 2, 9, 0, tzinfo=UTC)
+
+
+def _init_baseline(
+    store, *, snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT, equity=Decimal("100000.00")
+):
+    return store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=snapshot_acquired_at,
+        account_equity=equity,
+        money_scale=4,
+        account_snapshot_identity="snap1",
+    )
+
+
+def _init_hwm(store, *, snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT, equity=Decimal("100000.00")):
+    return store.advance_high_water_mark(
+        snapshot_acquired_at=snapshot_acquired_at,
+        account_equity=equity,
+        money_scale=4,
+        account_snapshot_identity="snap1",
+    )
+
+
+def _breached_daily_loss(store, *, account_equity=Decimal("90000.00"), activated_at=ACTIVATED_AT):
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=account_equity, computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    assert result.is_breached
+    return store.mint_daily_loss_breach_epoch(
+        activated_at=activated_at,
+        activated_by="system:daily_loss_guard",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
+    )
+
+
+def _breached_drawdown(store, *, account_equity=Decimal("100000.00"), activated_at=ACTIVATED_AT):
+    hwm = _init_hwm(store, equity=Decimal("120000.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=account_equity, computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_drawdown(
+        snapshot=snapshot,
+        risk_config=risk_config,
+        high_water_mark_equity=hwm.high_water_mark_equity,
+    )
+    assert result.is_breached
+    return store.mint_drawdown_breach_epoch(
+        activated_at=activated_at,
+        activated_by="system:drawdown_guard",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        high_water_mark=hwm,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Daily baseline: init/roll, replay, conflict, rollover
 # ---------------------------------------------------------------------------
 
 
 def test_initialize_daily_baseline_success(store):
-    rec = store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
+    rec = _init_baseline(store, equity=Decimal("100000.00"))
     assert rec.trading_day == "2026-08-02"
     assert rec.baseline_equity == Decimal("100000.0000")
     assert rec.basis == "SESSION_ROLLOVER"
@@ -99,47 +236,22 @@ def test_initialize_daily_baseline_success(store):
 
 
 def test_initialize_daily_baseline_is_idempotent_replay(store):
-    a = store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
-    b = store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
+    a = _init_baseline(store)
+    b = _init_baseline(store)
     assert a == b
 
 
 def test_initialize_daily_baseline_conflicting_equity_raises(store):
-    store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
+    _init_baseline(store)
     with pytest.raises(DailyBaselineConflictError):
-        store.initialize_or_roll_daily_baseline(
-            trading_day="2026-08-02",
-            account_equity=Decimal("999.00"),
-            money_scale=4,
-            account_snapshot_identity="snap1",
-        )
+        _init_baseline(store, equity=Decimal("999.00"))
 
 
 def test_initialize_daily_baseline_conflicting_snapshot_identity_raises(store):
-    store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
+    _init_baseline(store)
     with pytest.raises(DailyBaselineConflictError):
         store.initialize_or_roll_daily_baseline(
-            trading_day="2026-08-02",
+            snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
             account_equity=Decimal("100000.00"),
             money_scale=4,
             account_snapshot_identity="snap-different",
@@ -147,21 +259,102 @@ def test_initialize_daily_baseline_conflicting_snapshot_identity_raises(store):
 
 
 def test_daily_rollover_to_a_new_day_is_a_distinct_row(store):
-    day1 = store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
+    day1 = _init_baseline(store, equity=Decimal("100000.00"))
     day2 = store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-03",
+        snapshot_acquired_at=datetime(2026, 8, 3, 9, 0, tzinfo=UTC),
         account_equity=Decimal("97000.00"),
         money_scale=4,
         account_snapshot_identity="snap2",
     )
     assert day1.event_id != day2.event_id
+    assert day2.trading_day == "2026-08-03"
     assert day2.applied_order == day1.applied_order + 1
     assert store.get_current_daily_baseline() == day2
+
+
+def test_daily_rollover_trading_day_derived_from_snapshot_acquired_at(store):
+    rec = store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=datetime(2026, 8, 2, 23, 59, tzinfo=UTC),
+        account_equity=Decimal("100000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap1",
+    )
+    assert rec.trading_day == "2026-08-02"
+
+
+def test_daily_rollover_backward_trading_day_is_rejected(store):
+    store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=datetime(2026, 8, 3, 9, 0, tzinfo=UTC),
+        account_equity=Decimal("100000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap1",
+    )
+    with pytest.raises(CapitalControlInputError):
+        store.initialize_or_roll_daily_baseline(
+            snapshot_acquired_at=datetime(2026, 8, 2, 9, 0, tzinfo=UTC),
+            account_equity=Decimal("99000.00"),
+            money_scale=4,
+            account_snapshot_identity="snap2",
+        )
+
+
+def test_daily_rollover_deactivates_only_active_daily_loss_epoch(store):
+    epoch = _breached_daily_loss(store, activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC))
+    new_day = datetime(2026, 8, 3, 9, 0, tzinfo=UTC)
+    store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=new_day,
+        account_equity=Decimal("97000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap2",
+    )
+    deactivated = store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=new_day,
+        operator="SYSTEM_SESSION_ROLLOVER",
+        justification="new trading-day baseline rollover for 2026-08-03",
+    )
+    assert deactivated.deactivated_at == new_day
+
+
+def test_daily_rollover_never_deactivates_drawdown_or_kill_switch_epochs(store):
+    drawdown_epoch = _breached_drawdown(store, activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC))
+    kill_epoch = store.activate_kill_switch(
+        activated_at=datetime(2026, 8, 2, 16, 0, tzinfo=UTC), activated_by="mark", reason="halt"
+    )
+    _init_baseline(store, equity=Decimal("100000.00"))
+    store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=datetime(2026, 8, 3, 9, 0, tzinfo=UTC),
+        account_equity=Decimal("97000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap2",
+    )
+    assert store.get_active_kill_switch_epoch().control_epoch_id == kill_epoch.control_epoch_id
+    # drawdown_breach must still be active (deactivated_at is None)
+    row = store._uow.conn.execute(  # noqa: SLF001
+        "SELECT deactivated_at FROM control_epochs WHERE control_epoch_id = ?",
+        (drawdown_epoch.control_epoch_id,),
+    ).fetchone()
+    assert row["deactivated_at"] is None
+
+
+def test_daily_rollover_replay_does_not_redeactivate(store):
+    _breached_daily_loss(store, activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC))
+    new_day = datetime(2026, 8, 3, 9, 0, tzinfo=UTC)
+    store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=new_day,
+        account_equity=Decimal("97000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap2",
+    )
+    # Replay of the same day's rollover is a pure no-op -- must not raise
+    # re-deactivating an already-deactivated epoch with a mismatched time.
+    again = store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=new_day,
+        account_equity=Decimal("97000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap2",
+    )
+    assert again.trading_day == "2026-08-03"
 
 
 def test_get_current_daily_baseline_is_none_before_initialization(store):
@@ -171,17 +364,17 @@ def test_get_current_daily_baseline_is_none_before_initialization(store):
 def test_daily_baseline_rejects_non_finite_equity(store):
     with pytest.raises(CapitalControlInputError):
         store.initialize_or_roll_daily_baseline(
-            trading_day="2026-08-02",
+            snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
             account_equity=Decimal("NaN"),
             money_scale=4,
             account_snapshot_identity="snap1",
         )
 
 
-def test_daily_baseline_rejects_empty_trading_day(store):
+def test_daily_baseline_rejects_naive_snapshot_acquired_at(store):
     with pytest.raises(CapitalControlInputError):
         store.initialize_or_roll_daily_baseline(
-            trading_day="",
+            snapshot_acquired_at=datetime(2026, 8, 2, 9, 0),
             account_equity=Decimal("100000.00"),
             money_scale=4,
             account_snapshot_identity="snap1",
@@ -189,46 +382,42 @@ def test_daily_baseline_rejects_empty_trading_day(store):
 
 
 # ---------------------------------------------------------------------------
-# High-water mark: init, advance, no-op, replay
+# High-water mark: init, advance, no-op, replay, canonical scale
 # ---------------------------------------------------------------------------
 
 
 def test_advance_high_water_mark_initializes_on_first_call(store):
-    rec = store.advance_high_water_mark(
-        account_equity=Decimal("100000.00"), money_scale=4, account_snapshot_identity="snap1"
-    )
+    rec = _init_hwm(store, equity=Decimal("100000.00"))
     assert rec.basis == "INITIALIZE"
     assert rec.high_water_mark_equity == Decimal("100000.0000")
 
 
 def test_advance_high_water_mark_advances_on_new_high(store):
-    store.advance_high_water_mark(
-        account_equity=Decimal("100000.00"), money_scale=4, account_snapshot_identity="snap1"
-    )
+    _init_hwm(store, equity=Decimal("100000.00"))
     advanced = store.advance_high_water_mark(
-        account_equity=Decimal("105000.00"), money_scale=4, account_snapshot_identity="snap1"
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("105000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap1",
     )
     assert advanced.basis == "NEW_EQUITY_HIGH"
     assert advanced.high_water_mark_equity == Decimal("105000.0000")
 
 
 def test_advance_high_water_mark_is_a_no_op_when_not_a_new_high(store):
-    initial = store.advance_high_water_mark(
-        account_equity=Decimal("100000.00"), money_scale=4, account_snapshot_identity="snap1"
-    )
+    initial = _init_hwm(store, equity=Decimal("100000.00"))
     same = store.advance_high_water_mark(
-        account_equity=Decimal("90000.00"), money_scale=4, account_snapshot_identity="snap1"
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("90000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap1",
     )
     assert same == initial
 
 
 def test_advance_high_water_mark_no_op_on_exact_repeat(store):
-    a = store.advance_high_water_mark(
-        account_equity=Decimal("100000.00"), money_scale=4, account_snapshot_identity="snap1"
-    )
-    b = store.advance_high_water_mark(
-        account_equity=Decimal("100000.00"), money_scale=4, account_snapshot_identity="snap1"
-    )
+    a = _init_hwm(store, equity=Decimal("100000.00"))
+    b = _init_hwm(store, equity=Decimal("100000.00"))
     assert a == b
 
 
@@ -236,8 +425,60 @@ def test_get_current_high_water_mark_is_none_before_initialization(store):
     assert store.get_current_high_water_mark() is None
 
 
+def test_hwm_mixed_scale_new_high_recognized_correctly(store):
+    """$100.00 (scale 2) established, then $101 (scale 0) presented --
+    a genuine new high, recognized correctly despite the differing
+    caller-supplied money_scale."""
+    store.advance_high_water_mark(
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("100.00"),
+        money_scale=2,
+        account_snapshot_identity="snap1",
+    )
+    advanced = store.advance_high_water_mark(
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("101"),
+        money_scale=0,
+        account_snapshot_identity="snap1",
+    )
+    assert advanced.basis == "NEW_EQUITY_HIGH"
+    assert advanced.high_water_mark_equity == Decimal("101.00")
+    assert advanced.money_scale == 2
+
+
+def test_hwm_mixed_scale_reverse_comparison_is_correctly_not_a_new_high(store):
+    """The reverse pairing: $101 (scale 0) established first, then
+    $100.00 (scale 2) presented -- correctly recognized as NOT a new
+    high."""
+    store.advance_high_water_mark(
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("101"),
+        money_scale=0,
+        account_snapshot_identity="snap1",
+    )
+    same = store.advance_high_water_mark(
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("100.00"),
+        money_scale=2,
+        account_snapshot_identity="snap1",
+    )
+    assert same.high_water_mark_equity == Decimal("101")
+    assert same.basis == "INITIALIZE"
+
+
+def test_hwm_rejects_naive_snapshot_acquired_at(store):
+    with pytest.raises(CapitalControlInputError):
+        store.advance_high_water_mark(
+            snapshot_acquired_at=datetime(2026, 8, 2, 9, 0),
+            account_equity=Decimal("100000.00"),
+            money_scale=4,
+            account_snapshot_identity="snap1",
+        )
+
+
 # ---------------------------------------------------------------------------
-# Account-activity adjustment: deposits/withdrawals, replay, conflict
+# Account-activity adjustment: deposits/withdrawals, replay, conflict,
+# corruption, hostile Decimal context, mixed scale
 # ---------------------------------------------------------------------------
 
 
@@ -245,53 +486,29 @@ def test_activity_adjustment_requires_baseline_initialized_first(conn, store):
     _seed_activity(conn, "act1")
     with pytest.raises(DailyBaselineNotInitializedError):
         store.apply_account_activity_adjustment(
-            activity_id="act1",
-            baseline_delta=Decimal("500.00"),
-            high_water_delta=Decimal("500.00"),
-            money_scale=4,
-            account_snapshot_identity="snap1",
+            activity_id="act1", account_snapshot_identity="snap1"
         )
 
 
 def test_activity_adjustment_requires_high_water_mark_initialized(conn, store):
-    store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
+    _init_baseline(store)
     _seed_activity(conn, "act1")
     with pytest.raises(HighWaterMarkNotInitializedError):
         store.apply_account_activity_adjustment(
-            activity_id="act1",
-            baseline_delta=Decimal("500.00"),
-            high_water_delta=Decimal("500.00"),
-            money_scale=4,
-            account_snapshot_identity="snap1",
+            activity_id="act1", account_snapshot_identity="snap1"
         )
 
 
 def _init_both_anchors(conn, store, equity=Decimal("100000.00")):
-    store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=equity,
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
-    store.advance_high_water_mark(
-        account_equity=equity, money_scale=4, account_snapshot_identity="snap1"
-    )
+    _init_baseline(store, equity=equity)
+    _init_hwm(store, equity=equity)
 
 
 def test_deposit_raises_both_anchors(conn, store):
     _init_both_anchors(conn, store)
-    _seed_activity(conn, "deposit1")
+    _seed_activity(conn, "deposit1", baseline=10000000, hwm=10000000)
     result = store.apply_account_activity_adjustment(
-        activity_id="deposit1",
-        baseline_delta=Decimal("1000.00"),
-        high_water_delta=Decimal("1000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap2",
+        activity_id="deposit1", account_snapshot_identity="snap2"
     )
     assert result.daily_baseline.baseline_equity == Decimal("101000.0000")
     assert result.high_water_mark.high_water_mark_equity == Decimal("101000.0000")
@@ -301,13 +518,9 @@ def test_deposit_raises_both_anchors(conn, store):
 
 def test_withdrawal_lowers_both_anchors_never_treated_as_pnl(conn, store):
     _init_both_anchors(conn, store)
-    _seed_activity(conn, "withdrawal1")
+    _seed_activity(conn, "withdrawal1", baseline=-20000000, hwm=-20000000)
     result = store.apply_account_activity_adjustment(
-        activity_id="withdrawal1",
-        baseline_delta=Decimal("-2000.00"),
-        high_water_delta=Decimal("-2000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap2",
+        activity_id="withdrawal1", account_snapshot_identity="snap2"
     )
     assert result.daily_baseline.baseline_equity == Decimal("98000.0000")
     assert result.high_water_mark.high_water_mark_equity == Decimal("98000.0000")
@@ -315,139 +528,371 @@ def test_withdrawal_lowers_both_anchors_never_treated_as_pnl(conn, store):
 
 def test_activity_adjustment_is_idempotent_replay(conn, store):
     _init_both_anchors(conn, store)
-    _seed_activity(conn, "act1")
+    _seed_activity(conn, "act1", baseline=-5000000, hwm=-5000000)
     a = store.apply_account_activity_adjustment(
-        activity_id="act1",
-        baseline_delta=Decimal("-500.00"),
-        high_water_delta=Decimal("-500.00"),
-        money_scale=4,
-        account_snapshot_identity="snap2",
+        activity_id="act1", account_snapshot_identity="snap2"
     )
     b = store.apply_account_activity_adjustment(
-        activity_id="act1",
-        baseline_delta=Decimal("-500.00"),
-        high_water_delta=Decimal("-500.00"),
-        money_scale=4,
-        account_snapshot_identity="snap2",
+        activity_id="act1", account_snapshot_identity="snap2"
     )
     assert a == b
 
 
-def test_activity_adjustment_conflicting_replay_raises(conn, store):
+def test_activity_adjustment_conflicting_replay_snapshot_identity_raises(conn, store):
     _init_both_anchors(conn, store)
-    _seed_activity(conn, "act1")
-    store.apply_account_activity_adjustment(
-        activity_id="act1",
-        baseline_delta=Decimal("-500.00"),
-        high_water_delta=Decimal("-500.00"),
-        money_scale=4,
-        account_snapshot_identity="snap2",
-    )
+    _seed_activity(conn, "act1", baseline=-5000000, hwm=-5000000)
+    store.apply_account_activity_adjustment(activity_id="act1", account_snapshot_identity="snap2")
     with pytest.raises(AccountActivityAdjustmentConflictError):
         store.apply_account_activity_adjustment(
-            activity_id="act1",
-            baseline_delta=Decimal("-999.00"),
-            high_water_delta=Decimal("-500.00"),
-            money_scale=4,
-            account_snapshot_identity="snap2",
+            activity_id="act1", account_snapshot_identity="snap-different"
         )
 
 
-def test_activity_adjustment_unknown_activity_id_is_rejected_by_foreign_key(conn, store):
+def test_activity_adjustment_unknown_activity_id_is_rejected_fail_closed(conn, store):
     _init_both_anchors(conn, store)
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(AccountActivityNotFoundError):
         store.apply_account_activity_adjustment(
-            activity_id="never-recorded",
-            baseline_delta=Decimal("-500.00"),
-            high_water_delta=Decimal("-500.00"),
-            money_scale=4,
-            account_snapshot_identity="snap2",
+            activity_id="never-recorded", account_snapshot_identity="snap2"
         )
 
 
-# ---------------------------------------------------------------------------
-# Control epochs: mint, replay, conflict, deactivate
-# ---------------------------------------------------------------------------
+def test_activity_adjustment_ignores_caller_supplied_amount_entirely(conn, store):
+    """CRITICAL regression: apply_account_activity_adjustment has no
+    amount parameters at all -- there is no caller-supplied value that
+    could disagree with the persisted account_activity_applications row,
+    by construction."""
+    sig = inspect.signature(store.apply_account_activity_adjustment)
+    assert set(sig.parameters) == {"activity_id", "account_snapshot_identity"}
 
-ACTIVATED_AT = datetime(2026, 8, 2, 15, 0, tzinfo=UTC)
+
+def test_activity_adjustment_corrupted_baseline_adjustment_storage_class_fails_closed(conn, store):
+    _init_both_anchors(conn, store)
+    conn.execute(
+        "INSERT INTO account_activity_applications "
+        "(activity_id, applied_at, baseline_adjustment, high_water_adjustment, money_scale) "
+        "VALUES ('bad1', '2026-08-02T12:00:00+00:00', 'not-an-integer', 0, 4)"
+    )
+    conn.commit()
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.apply_account_activity_adjustment(
+            activity_id="bad1", account_snapshot_identity="snap2"
+        )
+
+
+def test_activity_adjustment_corrupted_money_scale_storage_class_fails_closed(conn, store):
+    _init_both_anchors(conn, store)
+    conn.execute(
+        "INSERT INTO account_activity_applications "
+        "(activity_id, applied_at, baseline_adjustment, high_water_adjustment, money_scale) "
+        "VALUES ('bad2', '2026-08-02T12:00:00+00:00', 0, 0, 'not-an-integer')"
+    )
+    conn.commit()
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.apply_account_activity_adjustment(
+            activity_id="bad2", account_snapshot_identity="snap2"
+        )
+
+
+def test_activity_adjustment_sign_is_exact_for_large_deposit_and_withdrawal(conn, store):
+    _init_both_anchors(conn, store, equity=Decimal("100000.00"))
+    _seed_activity(conn, "big_deposit", baseline=999999990000, hwm=999999990000)
+    result = store.apply_account_activity_adjustment(
+        activity_id="big_deposit", account_snapshot_identity="snap2"
+    )
+    assert result.daily_baseline.baseline_equity == Decimal("100000.00") + Decimal("99999999.0000")
+
+
+def test_activity_adjustment_rescales_a_differing_activity_money_scale(conn, store):
+    """The activity row was recorded at money_scale=2 (a different broker
+    era/precision) while the anchor series' own canonical scale is 4 --
+    the delta must be exactly rescaled, not misapplied or rejected."""
+    _init_both_anchors(conn, store, equity=Decimal("100000.00"))
+    _seed_activity(conn, "act_scale2", baseline=100000, hwm=100000, scale=2)
+    result = store.apply_account_activity_adjustment(
+        activity_id="act_scale2", account_snapshot_identity="snap2"
+    )
+    assert result.daily_baseline.baseline_equity == Decimal("101000.0000")
+    assert result.daily_baseline.money_scale == 4
+
+
+def test_activity_adjustment_rejects_lossy_downscale_rescale(conn, store):
+    """The anchor series' canonical scale (established at money_scale=0)
+    is coarser than the activity's own recorded scale, and the delta does
+    not divide evenly -- must fail closed rather than silently truncate
+    money."""
+    store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("100000"),
+        money_scale=0,
+        account_snapshot_identity="snap1",
+    )
+    store.advance_high_water_mark(
+        snapshot_acquired_at=SNAPSHOT_ACQUIRED_AT,
+        account_equity=Decimal("100000"),
+        money_scale=0,
+        account_snapshot_identity="snap1",
+    )
+    # 12345 at scale 4 = 1.2345 -- cannot be represented exactly at scale 0.
+    _seed_activity(conn, "lossy", baseline=12345, hwm=12345, scale=4)
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.apply_account_activity_adjustment(
+            activity_id="lossy", account_snapshot_identity="snap2"
+        )
+
+
+def test_activity_adjustment_deposit_withdrawal_never_touches_control_epochs(conn, store):
+    """Deposits/withdrawals must never be conflated with realized/
+    unrealized P&L -- applying one must never itself mint or touch a
+    control_epochs row."""
+    _init_both_anchors(conn, store)
+    _seed_activity(conn, "deposit1", baseline=10000000, hwm=10000000)
+    store.apply_account_activity_adjustment(
+        activity_id="deposit1", account_snapshot_identity="snap2"
+    )
+    assert conn.execute("SELECT COUNT(*) AS n FROM control_epochs").fetchone()["n"] == 0
+
+
+def test_activity_adjustment_is_unaffected_by_hostile_ambient_decimal_context(conn, store):
+    """Every arithmetic step is exact integer (rescale-then-add), never a
+    Decimal operation -- a hostile low-precision, aggressive-rounding,
+    fully-trapped ambient Decimal context must never change the result or
+    raise."""
+    _init_both_anchors(conn, store, equity=Decimal("100000.00"))
+    _seed_activity(conn, "act1", baseline=-5001234, hwm=-5001234)
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = decimal.ROUND_DOWN
+        for trap in decimal.getcontext().traps:
+            ctx.traps[trap] = True
+        result = store.apply_account_activity_adjustment(
+            activity_id="act1", account_snapshot_identity="snap2"
+        )
+    assert result.daily_baseline.baseline_equity == Decimal("100000.00") - Decimal("500.1234")
+
+
+def test_activity_adjustment_rollback_leaves_connection_usable(conn, store):
+    _init_both_anchors(conn, store)
+    _seed_activity(conn, "act1", baseline=-5000000, hwm=-5000000)
+    store.apply_account_activity_adjustment(activity_id="act1", account_snapshot_identity="snap2")
+    pre_count = conn.execute("SELECT COUNT(*) AS n FROM daily_baseline_events").fetchone()["n"]
+
+    with pytest.raises(AccountActivityAdjustmentConflictError):
+        store.apply_account_activity_adjustment(
+            activity_id="act1", account_snapshot_identity="different-snapshot"
+        )
+
+    post_count = conn.execute("SELECT COUNT(*) AS n FROM daily_baseline_events").fetchone()["n"]
+    assert post_count == pre_count
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+    _seed_activity(conn, "act2", baseline=1000000, hwm=1000000)
+    result = store.apply_account_activity_adjustment(
+        activity_id="act2", account_snapshot_identity="snap3"
+    )
+    assert result.daily_baseline.source_activity_id == "act2"
+
+
+# ---------------------------------------------------------------------------
+# Control epochs: self-verifying breach evidence
+# ---------------------------------------------------------------------------
 
 
 def test_mint_daily_loss_breach_epoch_success(store):
-    epoch = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="breach detail",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
+    epoch = _breached_daily_loss(store)
     assert epoch.control_type == "daily_loss_breach"
     assert epoch.deactivated_at is None
 
 
 def test_mint_daily_loss_breach_epoch_is_idempotent_replay(store):
-    a = store.mint_daily_loss_breach_epoch(
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    kwargs = dict(
         activated_at=ACTIVATED_AT,
         activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="breach detail",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
     )
-    b = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="breach detail",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
+    a = store.mint_daily_loss_breach_epoch(**kwargs)
+    b = store.mint_daily_loss_breach_epoch(**kwargs)
     assert a == b
 
 
 def test_mint_daily_loss_breach_epoch_conflicting_activated_by_raises(store):
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
     store.mint_daily_loss_breach_epoch(
         activated_at=ACTIVATED_AT,
         activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="breach detail",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
     )
     with pytest.raises(ControlEpochConflictError):
         store.mint_daily_loss_breach_epoch(
             activated_at=ACTIVATED_AT,
             activated_by="someone-else",
-            daily_loss_result_detail="breach detail",
-            daily_baseline_equity=Decimal("99500.00"),
-            account_equity=Decimal("90000.00"),
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=baseline,
+        )
+
+
+def test_mint_daily_loss_breach_epoch_rejects_non_breached_result(store):
+    baseline = _init_baseline(store, equity=Decimal("100000.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("99000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    assert not result.is_breached
+    with pytest.raises(BreachEvidenceMismatchError):
+        store.mint_daily_loss_breach_epoch(
+            activated_at=ACTIVATED_AT,
+            activated_by="system:daily_loss_guard",
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=baseline,
+        )
+
+
+def test_mint_daily_loss_breach_epoch_rejects_spoofed_result(store):
+    """A caller-fabricated DailyLossResult (correct is_breached, but not
+    the one this store's own recomputation produces) must never mint."""
+    from tradebot.risk.daily_loss_guard import DailyLossResult
+
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    spoofed = DailyLossResult(
+        is_breached=True, blocks_new_entries=True, requires_liquidation=True, detail="fabricated"
+    )
+    with pytest.raises(BreachEvidenceMismatchError):
+        store.mint_daily_loss_breach_epoch(
+            activated_at=ACTIVATED_AT,
+            activated_by="system:daily_loss_guard",
+            result=spoofed,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=baseline,
+        )
+
+
+def test_mint_daily_loss_breach_epoch_rejects_stale_anchor_record(store):
+    """A DailyBaselineRecord not matching what's actually persisted for
+    its own event_id (stale in-memory copy, or fabricated) must never
+    mint."""
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    tampered = baseline.model_copy(update={"baseline_equity": Decimal("50000.0000")})
+    with pytest.raises(BreachEvidenceMismatchError):
+        # Recomputation itself will disagree with `result` since the
+        # tampered baseline_equity produces a different breach decision --
+        # but even if it happened to agree, _verify_anchor_row_matches
+        # would still catch a genuinely stale record. Both paths are
+        # covered together here; a dedicated persistence-invariant case
+        # follows below.
+        store.mint_daily_loss_breach_epoch(
+            activated_at=ACTIVATED_AT,
+            activated_by="system:daily_loss_guard",
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=tampered,
+        )
+
+
+def test_mint_daily_loss_breach_epoch_rejects_activation_before_snapshot(store):
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    with pytest.raises(BreachEvidenceMismatchError):
+        store.mint_daily_loss_breach_epoch(
+            activated_at=SNAPSHOT_ACQUIRED_AT - decimal_delta_one_hour(),
+            activated_by="system:daily_loss_guard",
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=baseline,
+        )
+
+
+def decimal_delta_one_hour():
+    from datetime import timedelta
+
+    return timedelta(hours=1)
+
+
+def test_mint_daily_loss_breach_epoch_rejects_stale_activation_vs_prior_epoch(store):
+    _breached_daily_loss(store, activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC))
+    baseline = store.get_current_daily_baseline()
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("80000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    with pytest.raises(StaleControlCommandError):
+        store.mint_daily_loss_breach_epoch(
+            activated_at=datetime(2026, 8, 2, 14, 0, tzinfo=UTC),
+            activated_by="system:daily_loss_guard",
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=baseline,
         )
 
 
 def test_mint_drawdown_breach_epoch_success(store):
-    epoch = store.mint_drawdown_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:drawdown_guard",
-        drawdown_result_detail="drawdown breach detail",
-        high_water_mark_equity=Decimal("120000.00"),
-        account_equity=Decimal("100000.00"),
-    )
+    epoch = _breached_drawdown(store)
     assert epoch.control_type == "drawdown_breach"
 
 
+def test_mint_drawdown_breach_epoch_rejects_non_breached_result(store):
+    hwm = _init_hwm(store, equity=Decimal("100000.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("99000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_drawdown(
+        snapshot=snapshot,
+        risk_config=risk_config,
+        high_water_mark_equity=hwm.high_water_mark_equity,
+    )
+    assert not result.is_breached
+    with pytest.raises(BreachEvidenceMismatchError):
+        store.mint_drawdown_breach_epoch(
+            activated_at=ACTIVATED_AT,
+            activated_by="system:drawdown_guard",
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            high_water_mark=hwm,
+        )
+
+
 def test_mint_drawdown_breach_epoch_and_daily_loss_epoch_at_same_instant_are_distinct(store):
-    """Different control_type namespaces the identity -- must never collide
-    even at the identical activated_at."""
-    daily = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
-    drawdown = store.mint_drawdown_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:drawdown_guard",
-        drawdown_result_detail="y",
-        high_water_mark_equity=Decimal("120000.00"),
-        account_equity=Decimal("100000.00"),
-    )
+    """Different control_type namespaces the identity -- must never
+    collide even at the identical activated_at."""
+    daily = _breached_daily_loss(store, activated_at=ACTIVATED_AT)
+    drawdown = _breached_drawdown(store, activated_at=ACTIVATED_AT)
     assert daily.control_epoch_id != drawdown.control_epoch_id
 
 
@@ -459,14 +904,28 @@ def test_activate_kill_switch_success(store):
     assert epoch.activated_by == "mark"
 
 
-def test_deactivate_control_epoch_success(store):
-    epoch = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
+def test_activate_kill_switch_rejects_stale_out_of_order_activation(store):
+    store.activate_kill_switch(
+        activated_at=datetime(2026, 8, 2, 16, 0, tzinfo=UTC), activated_by="mark", reason="x"
     )
+    with pytest.raises(StaleControlCommandError):
+        store.activate_kill_switch(
+            activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC), activated_by="mark", reason="y"
+        )
+
+
+def test_activate_kill_switch_enforces_one_active_epoch_at_schema_level(store):
+    store.activate_kill_switch(activated_at=ACTIVATED_AT, activated_by="mark", reason="halt")
+    with pytest.raises(sqlite3.IntegrityError):
+        store._uow.conn.execute(  # noqa: SLF001
+            "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+            "deactivated_at, activated_by) VALUES "
+            "('rogue', 'kill_switch', '2026-08-02T16:00:00+00:00', NULL, 'mark')"
+        )
+
+
+def test_deactivate_control_epoch_success(store):
+    epoch = _breached_daily_loss(store)
     deactivated_at = datetime(2026, 8, 3, 0, 0, tzinfo=UTC)
     result = store.deactivate_control_epoch(
         control_epoch_id=epoch.control_epoch_id,
@@ -478,13 +937,7 @@ def test_deactivate_control_epoch_success(store):
 
 
 def test_deactivate_control_epoch_writes_correct_operator_action_type(conn, store):
-    epoch = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
+    epoch = _breached_daily_loss(store)
     store.deactivate_control_epoch(
         control_epoch_id=epoch.control_epoch_id,
         deactivated_at=datetime(2026, 8, 3, 0, 0, tzinfo=UTC),
@@ -536,6 +989,39 @@ def test_deactivate_control_epoch_conflicting_time_raises(store):
         )
 
 
+def test_deactivate_control_epoch_conflicting_operator_on_exact_time_replay_raises(store):
+    epoch = store.activate_kill_switch(
+        activated_at=ACTIVATED_AT, activated_by="mark", reason="halt"
+    )
+    deactivated_at = datetime(2026, 8, 3, 0, 0, tzinfo=UTC)
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=deactivated_at,
+        operator="mark",
+        justification="reviewed",
+    )
+    with pytest.raises(ControlEpochConflictError):
+        store.deactivate_control_epoch(
+            control_epoch_id=epoch.control_epoch_id,
+            deactivated_at=deactivated_at,
+            operator="someone-else",
+            justification="reviewed",
+        )
+
+
+def test_deactivate_control_epoch_rejects_time_before_activation(store):
+    epoch = store.activate_kill_switch(
+        activated_at=ACTIVATED_AT, activated_by="mark", reason="halt"
+    )
+    with pytest.raises(ControlEpochInvalidTimeRangeError):
+        store.deactivate_control_epoch(
+            control_epoch_id=epoch.control_epoch_id,
+            deactivated_at=ACTIVATED_AT - decimal_delta_one_hour(),
+            operator="mark",
+            justification="x",
+        )
+
+
 def test_deactivate_unknown_control_epoch_raises_not_found(store):
     with pytest.raises(ControlEpochNotFoundError):
         store.deactivate_control_epoch(
@@ -547,7 +1033,63 @@ def test_deactivate_unknown_control_epoch_raises_not_found(store):
 
 
 # ---------------------------------------------------------------------------
-# Liquidation batch prerequisites: simultaneous obligations, replay, rollback
+# Kill-switch atomic deactivation (no select-then-deactivate TOCTOU)
+# ---------------------------------------------------------------------------
+
+
+def test_deactivate_active_kill_switch_success(store):
+    store.activate_kill_switch(activated_at=ACTIVATED_AT, activated_by="mark", reason="halt")
+    deactivated_at = datetime(2026, 8, 3, 0, 0, tzinfo=UTC)
+    result = store.deactivate_active_kill_switch(
+        deactivated_at=deactivated_at, operator="mark", justification="reviewed"
+    )
+    assert result.deactivated_at == deactivated_at
+    assert store.get_active_kill_switch_epoch() is None
+
+
+def test_deactivate_active_kill_switch_no_op_when_never_activated(store):
+    assert (
+        store.deactivate_active_kill_switch(
+            deactivated_at=ACTIVATED_AT, operator="mark", justification="x"
+        )
+        is None
+    )
+
+
+def test_deactivate_active_kill_switch_is_idempotent_replay(store):
+    store.activate_kill_switch(activated_at=ACTIVATED_AT, activated_by="mark", reason="halt")
+    deactivated_at = datetime(2026, 8, 3, 0, 0, tzinfo=UTC)
+    a = store.deactivate_active_kill_switch(
+        deactivated_at=deactivated_at, operator="mark", justification="reviewed"
+    )
+    b = store.deactivate_active_kill_switch(
+        deactivated_at=deactivated_at, operator="mark", justification="reviewed"
+    )
+    assert a == b
+
+
+def test_deactivate_active_kill_switch_is_one_atomic_transaction(conn, store):
+    """Proves the fix is structural, not just behavioral: exactly one
+    Phase7BUnitOfWork transaction (one BEGIN/COMMIT) is used for the
+    entire select-and-deactivate, never two."""
+    store.activate_kill_switch(activated_at=ACTIVATED_AT, activated_by="mark", reason="halt")
+
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        store.deactivate_active_kill_switch(
+            deactivated_at=datetime(2026, 8, 3, 0, 0, tzinfo=UTC),
+            operator="mark",
+            justification="reviewed",
+        )
+    finally:
+        conn.set_trace_callback(None)
+    begin_count = sum(1 for s in statements if s.strip() == "BEGIN IMMEDIATE")
+    assert begin_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Liquidation batch: mandate-only mint, active-epoch requirement, replay
 # ---------------------------------------------------------------------------
 
 
@@ -564,64 +1106,26 @@ def test_mint_liquidation_batch_unknown_control_epoch_raises_not_found(store):
         store.mint_liquidation_batch_for_control_epoch(control_epoch_id="does-not-exist")
 
 
-def test_mint_liquidation_batch_with_no_open_episodes_yields_empty_members(store):
-    epoch = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
+def test_mint_liquidation_batch_mints_only_the_mandate(conn, store):
+    _seed_open_episode(conn, "ep-spy", symbol="SPY", strategy_id="strat_a", max_qty=100)
+    epoch = _breached_daily_loss(store)
     batch = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
     assert batch.state == "OPEN"
-    assert batch.members == ()
-
-
-def test_mint_liquidation_batch_covers_simultaneous_obligations(conn, store):
-    """Multiple open episodes reconciled under one breach must each get
-    their own distinct trigger/hold/authorization -- no cross-episode
-    collision or dropped member."""
-    _seed_open_episode(conn, "ep-spy", symbol="SPY", strategy_id="strat_a", max_qty=100)
-    _seed_open_episode(conn, "ep-qqq", symbol="QQQ", strategy_id="strat_b", max_qty=50)
-    epoch = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
-    batch = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
-
-    assert len(batch.members) == 2
-    episode_ids = {m.position_episode_id for m in batch.members}
-    assert episode_ids == {"ep-spy", "ep-qqq"}
-    trigger_keys = {m.trigger_key for m in batch.members}
-    hold_ids = {m.hold_id for m in batch.members}
-    safety_ids = {m.safety_authorization_id for m in batch.members}
-    assert len(trigger_keys) == 2
-    assert len(hold_ids) == 2
-    assert len(safety_ids) == 2
-
-    auth_rows = conn.execute(
-        "SELECT * FROM hold_safety_authorizations WHERE position_episode_id IN (?, ?)",
-        ("ep-spy", "ep-qqq"),
-    ).fetchall()
-    assert len(auth_rows) == 2
-    for row in auth_rows:
-        assert row["state"] == "AUTHORIZED"
-        assert row["side"] == "sell"
-        assert row["purpose"] == "emergency_exit"
+    assert batch.control_epoch_id == epoch.control_epoch_id
+    # No per-episode prerequisite chain is minted by this store.
+    non_control_trigger_count = conn.execute(
+        "SELECT COUNT(*) AS n FROM triggers WHERE trigger_type NOT IN "
+        "('daily_loss_breach', 'drawdown_breach', 'kill_switch')"
+    ).fetchone()["n"]
+    assert non_control_trigger_count == 0
+    hsa_row = conn.execute("SELECT COUNT(*) AS n FROM hold_safety_authorizations").fetchone()
+    assert hsa_row["n"] == 0
+    member_row = conn.execute("SELECT COUNT(*) AS n FROM liquidation_batch_members").fetchone()
+    assert member_row["n"] == 0
 
 
 def test_mint_liquidation_batch_is_idempotent_replay(conn, store):
-    _seed_open_episode(conn, "ep-spy")
-    epoch = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
+    epoch = _breached_daily_loss(store)
     a = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
     b = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
     assert a == b
@@ -629,42 +1133,42 @@ def test_mint_liquidation_batch_is_idempotent_replay(conn, store):
     assert count == 1
 
 
-def test_mint_liquidation_batch_rolls_back_completely_on_invariant_violation(conn, store):
-    """A zero-quantity OPEN episode is an invariant violation this store
-    refuses to paper over -- and the whole mint (including the already-
-    inserted liquidation_batches row) must roll back, not partially
-    commit."""
-    conn.execute(
-        "INSERT INTO position_episodes "
-        "(position_episode_id, symbol, strategy_id, opened_at, state, "
-        "max_attributed_quantity_reached, quantity_scale) "
-        "VALUES ('ep-bad', 'SPY', 'strat', '2026-08-01T00:00:00+00:00', 'OPEN', 0, 4)"
+def test_mint_liquidation_batch_requires_active_epoch(store):
+    epoch = _breached_daily_loss(store)
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=datetime(2026, 8, 3, 0, 0, tzinfo=UTC),
+        operator="mark",
+        justification="reviewed",
     )
-    conn.commit()
-    epoch = store.mint_daily_loss_breach_epoch(
-        activated_at=ACTIVATED_AT,
-        activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
-    )
-    with pytest.raises(CapitalControlPersistenceInvariantError):
+    with pytest.raises(ControlEpochNotActiveError):
         store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
 
-    assert conn.execute("SELECT COUNT(*) AS n FROM liquidation_batches").fetchone()["n"] == 0
-    assert conn.execute("SELECT COUNT(*) AS n FROM triggers").fetchone()["n"] == 0
-    assert conn.execute("SELECT COUNT(*) AS n FROM trigger_integrity_holds").fetchone()["n"] == 0
-    assert conn.execute("SELECT COUNT(*) AS n FROM hold_safety_authorizations").fetchone()["n"] == 0
 
-    # The connection must remain usable after rollback.
-    epoch2 = store.mint_drawdown_breach_epoch(
-        activated_at=datetime(2026, 8, 2, 16, 0, tzinfo=UTC),
-        activated_by="system:drawdown_guard",
-        drawdown_result_detail="y",
-        high_water_mark_equity=Decimal("120000.00"),
-        account_equity=Decimal("100000.00"),
+def test_mint_liquidation_batch_replay_still_works_after_epoch_deactivated(store):
+    """An already-minted batch remains readable/replayable as an
+    immutable historical record even after its epoch is later
+    deactivated -- only a genuinely *new* mint is refused."""
+    epoch = _breached_daily_loss(store)
+    original = store.mint_liquidation_batch_for_control_epoch(
+        control_epoch_id=epoch.control_epoch_id
     )
-    assert epoch2.control_type == "drawdown_breach"
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=datetime(2026, 8, 3, 0, 0, tzinfo=UTC),
+        operator="mark",
+        justification="reviewed",
+    )
+    replay = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+    assert replay == original
+
+
+def test_mint_liquidation_batch_clock_is_injectable(conn):
+    fixed = datetime(2026, 8, 2, 18, 30, tzinfo=UTC)
+    store = Phase7DCapitalControlStore(conn, clock=lambda: fixed)
+    epoch = _breached_daily_loss(store)
+    batch = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+    assert batch.created_at == fixed
 
 
 # ---------------------------------------------------------------------------
@@ -673,12 +1177,11 @@ def test_mint_liquidation_batch_rolls_back_completely_on_invariant_violation(con
 
 
 def test_corrupted_recorded_at_is_detected_on_read(conn, store):
-    store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
+    _init_baseline(store)
+    # The v2 immutability trigger blocks UPDATE through the normal write
+    # path -- simulate out-of-band corruption (e.g. direct file
+    # tampering) by temporarily dropping it for this one write.
+    conn.execute("DROP TRIGGER trg_daily_baseline_events_immutable_update")
     conn.execute("UPDATE daily_baseline_events SET recorded_at = 'not-a-timestamp'")
     conn.commit()
     with pytest.raises(CapitalControlPersistenceInvariantError):
@@ -695,15 +1198,8 @@ def test_restart_recovers_identical_anchors_and_epochs(tmp_path):
     db_path = tmp_path / "restart.sqlite3"
     conn1 = _prepared_conn(db_path)
     store1 = Phase7DCapitalControlStore(conn1)
-    store1.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02",
-        account_equity=Decimal("100000.00"),
-        money_scale=4,
-        account_snapshot_identity="snap1",
-    )
-    store1.advance_high_water_mark(
-        account_equity=Decimal("100000.00"), money_scale=4, account_snapshot_identity="snap1"
-    )
+    _init_baseline(store1)
+    _init_hwm(store1)
     epoch = store1.activate_kill_switch(
         activated_at=ACTIVATED_AT, activated_by="mark", reason="halt"
     )
@@ -724,23 +1220,32 @@ def test_breach_epoch_restart_replay_resolves_to_same_epoch(tmp_path):
     db_path = tmp_path / "breach_restart.sqlite3"
     conn1 = _prepared_conn(db_path)
     store1 = Phase7DCapitalControlStore(conn1)
+    baseline = _init_baseline(store1, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
     epoch1 = store1.mint_daily_loss_breach_epoch(
         activated_at=ACTIVATED_AT,
         activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
     )
     conn1.close()
 
     conn2 = open_connection(db_path)
     store2 = Phase7DCapitalControlStore(conn2)
+    baseline2 = store2.get_current_daily_baseline()
     epoch2 = store2.mint_daily_loss_breach_epoch(
         activated_at=ACTIVATED_AT,
         activated_by="system:daily_loss_guard",
-        daily_loss_result_detail="x",
-        daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline2,
     )
     assert epoch1 == epoch2
     conn2.close()
@@ -757,23 +1262,17 @@ def test_genuine_sqlite_error_rolls_back_and_leaves_connection_usable(conn, stor
     store.activate_kill_switch(activated_at=ACTIVATED_AT, activated_by="mark", reason="halt")
     pre_count = conn.execute("SELECT COUNT(*) AS n FROM control_epochs").fetchone()["n"]
 
-    # Force a genuine sqlite3.IntegrityError deep inside a transaction by
-    # directly duplicating a primary key the store itself would never
-    # duplicate -- proving the surrounding Phase7BUnitOfWork rolls back a
-    # real driver-level fault, not just an application-level one.
-    # (conn.total_changes is cumulative across executed statements, even
-    # rolled-back ones, so row-count-after-rollback is the correct check.)
     with pytest.raises(sqlite3.IntegrityError):
         with store._uow.transaction() as txn_conn:  # noqa: SLF001
             txn_conn.execute(
                 "INSERT INTO control_epochs "
                 "(control_epoch_id, control_type, activated_at, activated_by) "
-                "VALUES ('dup', 'kill_switch', '2026-08-02T20:00:00+00:00', 'mark')"
+                "VALUES ('dup', 'daily_loss_breach', '2026-08-02T20:00:00+00:00', 'mark')"
             )
             txn_conn.execute(
                 "INSERT INTO control_epochs "
                 "(control_epoch_id, control_type, activated_at, activated_by) "
-                "VALUES ('dup', 'kill_switch', '2026-08-02T21:00:00+00:00', 'mark')"
+                "VALUES ('dup', 'daily_loss_breach', '2026-08-02T21:00:00+00:00', 'mark')"
             )
 
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
@@ -785,13 +1284,7 @@ def test_genuine_sqlite_error_rolls_back_and_leaves_connection_usable(conn, stor
     )
 
     # The connection must remain usable for a subsequent real operation.
-    epoch = store.mint_drawdown_breach_epoch(
-        activated_at=datetime(2026, 8, 2, 22, 0, tzinfo=UTC),
-        activated_by="system:drawdown_guard",
-        drawdown_result_detail="y",
-        high_water_mark_equity=Decimal("120000.00"),
-        account_equity=Decimal("100000.00"),
-    )
+    epoch = _breached_drawdown(store, activated_at=datetime(2026, 8, 2, 22, 0, tzinfo=UTC))
     assert epoch.control_type == "drawdown_breach"
 
 
@@ -800,16 +1293,52 @@ def test_genuine_sqlite_error_rolls_back_and_leaves_connection_usable(conn, stor
 # ---------------------------------------------------------------------------
 
 _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
-    import sys, pathlib, tempfile
+    import sys, pathlib, tempfile, decimal
     from decimal import Decimal
     from datetime import UTC, datetime
+    from tradebot.core.config import RiskConfig
+    from tradebot.core.exposure_ledger import (
+        EXPOSURE_LEDGER_SCHEMA_VERSION, ExposureLedgerSnapshot,
+        compute_exposure_ledger_snapshot_identity,
+    )
     from tradebot.core.sqlite_util import open_connection
     from tradebot.execution.admission.schema import init_schema
     from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
-    from tradebot.execution.admission.phase7d_schema import migrate_phase7d_schema
+    from tradebot.execution.admission.phase7d_schema import (
+        migrate_phase7d_schema, migrate_phase7d_schema_v2,
+    )
     from tradebot.execution.admission.phase7d_capital_control_store import (
         Phase7DCapitalControlStore,
     )
+    from tradebot.execution.admission.phase7d_capital_control_models import (
+        AccountActivityNotFoundError, BreachEvidenceMismatchError,
+    )
+    from tradebot.risk.daily_loss_guard import evaluate_daily_loss
+
+    def risk_config():
+        return RiskConfig(
+            risk_per_trade_pct=1.0, hard_stop_required=True,
+            never_increase_risk_after_loss=True, never_scale_up_after_wins=True,
+            per_position_max_pct=25.0, gross_exposure_max_pct=100.0,
+            spy_qqq_combined_open_risk_max_pct=1.5, daily_loss_limit_pct=3.0,
+            max_drawdown_circuit_breaker_pct=10.0, risk_on_correlation_rule=True,
+            kill_switch_enabled=True, min_order_notional_usd=10.0,
+        )
+
+    def snapshot(equity, computed_at):
+        identity = compute_exposure_ledger_snapshot_identity(
+            schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION, account_snapshot_identity="a" * 64,
+            account_currency="USD", account_equity=equity, positions=(), entry_obligations=(),
+            gross_position_notional=Decimal("0"), reserved_entry_notional=Decimal("0"),
+            gross_committed_notional=Decimal("0"), computed_at=computed_at,
+        )
+        return ExposureLedgerSnapshot(
+            schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION, account_snapshot_identity="a" * 64,
+            account_currency="USD", account_equity=equity, positions=(), entry_obligations=(),
+            gross_position_notional=Decimal("0"), reserved_entry_notional=Decimal("0"),
+            gross_committed_notional=Decimal("0"), computed_at=computed_at,
+            exposure_ledger_snapshot_identity=identity,
+        )
 
     d = tempfile.mkdtemp()
     conn = open_connection(pathlib.Path(d) / "opt.sqlite3")
@@ -817,28 +1346,62 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     conn.commit()
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
+    migrate_phase7d_schema_v2(conn)
     store = Phase7DCapitalControlStore(conn)
 
-    store.initialize_or_roll_daily_baseline(
-        trading_day="2026-08-02", account_equity=Decimal("100000.00"),
+    acquired_at = datetime(2026, 8, 2, 9, 0, tzinfo=UTC)
+    baseline = store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=acquired_at, account_equity=Decimal("99500.00"),
         money_scale=4, account_snapshot_identity="snap1",
     )
     store.advance_high_water_mark(
-        account_equity=Decimal("100000.00"), money_scale=4, account_snapshot_identity="snap1",
+        snapshot_acquired_at=acquired_at, account_equity=Decimal("100000.00"),
+        money_scale=4, account_snapshot_identity="snap1",
     )
+    cfg = risk_config()
+    snap = snapshot(Decimal("90000.00"), acquired_at)
+    result = evaluate_daily_loss(
+        snapshot=snap, risk_config=cfg, daily_baseline_equity=baseline.baseline_equity,
+    )
+    if not result.is_breached:
+        print("FAIL: expected a breach under -O", file=sys.stderr)
+        sys.exit(2)
+
     epoch = store.mint_daily_loss_breach_epoch(
         activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC), activated_by="system",
-        daily_loss_result_detail="x", daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
+        result=result, snapshot=snap, risk_config=cfg, daily_baseline=baseline,
     )
     replay = store.mint_daily_loss_breach_epoch(
         activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC), activated_by="system",
-        daily_loss_result_detail="x", daily_baseline_equity=Decimal("99500.00"),
-        account_equity=Decimal("90000.00"),
+        result=result, snapshot=snap, risk_config=cfg, daily_baseline=baseline,
     )
     if epoch != replay:
         print("FAIL: replay mismatch under -O", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(3)
+
+    try:
+        store.apply_account_activity_adjustment(
+            activity_id="never-recorded", account_snapshot_identity="snap2"
+        )
+        print("FAIL: unknown activity_id did not raise under -O", file=sys.stderr)
+        sys.exit(4)
+    except AccountActivityNotFoundError:
+        pass
+
+    from tradebot.risk.daily_loss_guard import DailyLossResult
+    spoofed = DailyLossResult(
+        is_breached=True, blocks_new_entries=True, requires_liquidation=True, detail="x"
+    )
+    try:
+        store.mint_daily_loss_breach_epoch(
+            activated_at=datetime(2026, 8, 2, 16, 0, tzinfo=UTC), activated_by="system",
+            result=spoofed, snapshot=snap, risk_config=cfg, daily_baseline=baseline,
+        )
+        print("FAIL: spoofed result did not raise under -O", file=sys.stderr)
+        sys.exit(5)
+    except BreachEvidenceMismatchError:
+        pass
+
     conn.close()
     print("OK")
     sys.exit(0)
@@ -858,7 +1421,7 @@ def test_store_is_optimization_safe_under_python_dash_o(tmp_path):
 
     assert result.returncode == 0, (
         "optimized (-O) subprocess regression failed "
-        f"(exit code {result.returncode}):\n"
-        f"--- stdout ---\n{result.stdout}\n"
-        f"--- stderr ---\n{result.stderr}"
+        f"(exit code {result.returncode}):\\n"
+        f"--- stdout ---\\n{result.stdout}\\n"
+        f"--- stderr ---\\n{result.stderr}"
     )

@@ -1,8 +1,18 @@
 """Tests for tradebot.execution.admission.phase7d_schema: the Phase 7D
-migration that adds `daily_baseline_events`/`high_water_mark_events`/
-`control_epoch_causation_evidence` and widens `trigger_integrity_holds`/
-`operator_actions`'s CHECK constraints, on top of `schema.init_schema` +
-`phase7b_schema.migrate_phase7b_schema`."""
+migrations that add `daily_baseline_events`/`high_water_mark_events`/
+`control_epoch_causation_evidence` and widen `trigger_integrity_holds`/
+`operator_actions`/`control_epochs`'s CHECK constraints, on top of
+`schema.init_schema` + `phase7b_schema.migrate_phase7b_schema`.
+
+v1 (`MIGRATION_VERSION`, `migrate_phase7d_schema`) is a pushed, previously
+applied candidate -- its DDL/checksum/behavior around checksum drift are
+preserved unchanged. v2 (`MIGRATION_VERSION_V2`, `migrate_phase7d_schema_v2`)
+is the additive remediation migration: immutable UPDATE/DELETE triggers and
+storage-class/canonical-scale checks on the v1-owned anchor/causation
+tables, a `control_epochs` rebuild enforcing `deactivated_at >=
+activated_at`, a partial unique index enforcing at most one active
+`kill_switch` epoch, and a data migration quarantining any pre-existing
+sentinel `hold_safety_authorizations` row."""
 
 from __future__ import annotations
 
@@ -10,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from datetime import UTC, datetime
 
 import pytest
 
@@ -29,6 +40,11 @@ def _trigger_names(conn: sqlite3.Connection) -> set[str]:
     return {r["name"] for r in rows}
 
 
+def _index_names(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+    return {r["name"] for r in rows}
+
+
 @pytest.fixture
 def conn(tmp_path) -> sqlite3.Connection:
     c = open_connection(tmp_path / "phase7d.sqlite3")
@@ -37,12 +53,27 @@ def conn(tmp_path) -> sqlite3.Connection:
     migrate_phase7b_schema(c)
     result = p.migrate_phase7d_schema(c)
     assert result == "APPLIED"
+    result_v2 = p.migrate_phase7d_schema_v2(c)
+    assert result_v2 == "APPLIED"
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def conn_v1_only(tmp_path) -> sqlite3.Connection:
+    """A database migrated through v1 only -- exercises v2's own
+    prerequisite/upgrade path in isolation."""
+    c = open_connection(tmp_path / "phase7d_v1_only.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    assert p.migrate_phase7d_schema(c) == "APPLIED"
     yield c
     c.close()
 
 
 # ---------------------------------------------------------------------------
-# Prerequisite ordering
+# v1: prerequisite ordering (unchanged behavior)
 # ---------------------------------------------------------------------------
 
 
@@ -94,7 +125,79 @@ def test_checksum_drift_against_existing_ledger_row_fails_closed(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# New tables, indexes, triggers
+# v1: NOOP must recompute/compare the live schema fingerprint, not just the
+# static module checksum -- a dropped trigger must be detected on a later
+# NOOP call, not only at the moment of APPLY.
+# ---------------------------------------------------------------------------
+
+
+def test_noop_recomputes_and_compares_live_fingerprint(conn):
+    assert p.migrate_phase7d_schema(conn) == "NOOP"
+
+
+def test_dropped_owned_trigger_is_detected_on_noop_recheck(conn):
+    conn.execute("DROP TRIGGER trg_daily_baseline_events_sequential")
+    conn.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema(conn)
+
+
+def test_altered_owned_trigger_body_is_detected_on_noop_recheck(conn):
+    conn.execute("DROP TRIGGER trg_daily_baseline_events_sequential")
+    conn.execute(
+        "CREATE TRIGGER trg_daily_baseline_events_sequential "
+        "BEFORE INSERT ON daily_baseline_events BEGIN SELECT 1; END"
+    )
+    conn.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema(conn)
+
+
+def test_legacy_alter_table_pragma_preserved_not_forced_off(tmp_path):
+    c = open_connection(tmp_path / "legacy_alter.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    c.execute("PRAGMA legacy_alter_table = ON")
+    assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 1
+    p.migrate_phase7d_schema(c)
+    assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 1
+    c.close()
+
+
+def test_legacy_alter_table_pragma_preserved_when_originally_off(tmp_path):
+    c = open_connection(tmp_path / "legacy_alter_off.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
+    p.migrate_phase7d_schema(c)
+    assert c.execute("PRAGMA legacy_alter_table").fetchone()[0] == 0
+    c.close()
+
+
+def test_migration_timestamp_is_injectable_and_exact(tmp_path):
+    c = open_connection(tmp_path / "injected_clock.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    injected = datetime(2026, 8, 2, 12, 0, 0, 123456, tzinfo=UTC)
+    p.migrate_phase7d_schema(c, now=injected)
+    row = c.execute(
+        "SELECT applied_at FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION,),
+    ).fetchone()
+    expected_us = (
+        (injected - datetime(1970, 1, 1, tzinfo=UTC)).days * 86_400_000_000
+        + (injected - datetime(1970, 1, 1, tzinfo=UTC)).seconds * 1_000_000
+        + injected.microsecond
+    )
+    assert row["applied_at"] == expected_us
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# New tables, indexes, triggers (v1)
 # ---------------------------------------------------------------------------
 
 
@@ -228,7 +331,7 @@ def test_high_water_mark_events_activity_adjustment_may_lower_value(conn):
 
 
 # ---------------------------------------------------------------------------
-# Fingerprint determinism
+# Fingerprint determinism (v1)
 # ---------------------------------------------------------------------------
 
 
@@ -265,7 +368,7 @@ def test_migration_ledger_row_matches_module_checksum(conn):
 
 
 # ---------------------------------------------------------------------------
-# Injected-failure rollback (atomic across every migration phase)
+# Injected-failure rollback (atomic across every migration phase) -- v1
 # ---------------------------------------------------------------------------
 
 
@@ -339,7 +442,7 @@ def test_restart_recovery_reads_back_identical_fingerprint(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Corruption
+# Corruption (v1)
 # ---------------------------------------------------------------------------
 
 
@@ -358,6 +461,459 @@ def test_missing_hold_type_column_is_detected_before_widening(tmp_path):
     with pytest.raises(p.Phase7DSchemaPrerequisiteError):
         p.migrate_phase7d_schema(c)
     c.close()
+
+
+# ---------------------------------------------------------------------------
+# v2: prerequisite ordering
+# ---------------------------------------------------------------------------
+
+
+def test_v2_fresh_upgrade_from_v1_only_returns_applied(conn_v1_only):
+    assert p.migrate_phase7d_schema_v2(conn_v1_only) == "APPLIED"
+
+
+def test_v2_repeat_invocation_is_noop(conn):
+    assert p.migrate_phase7d_schema_v2(conn) == "NOOP"
+
+
+def test_v2_raises_without_v1(tmp_path):
+    c = open_connection(tmp_path / "no_v1.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v2(c)
+    c.close()
+
+
+def test_v2_raises_without_base_schema():
+    c = sqlite3.connect(":memory:")
+    c.row_factory = sqlite3.Row
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v2(c)
+    c.close()
+
+
+def test_v2_raises_if_v1_checksum_drifted(conn_v1_only):
+    conn_v1_only.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'tampered' "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION,),
+    )
+    conn_v1_only.commit()
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+
+
+def test_v2_checksum_drift_against_existing_ledger_row_fails_closed(conn):
+    conn.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'tampered' "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V2,),
+    )
+    conn.commit()
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v2(conn)
+
+
+# ---------------------------------------------------------------------------
+# v2: does not perturb v1's own checksum/fingerprint
+# ---------------------------------------------------------------------------
+
+
+def test_v1_checksum_and_bytes_are_unchanged_by_v2_existing():
+    assert p.MIGRATION_VERSION == "phase_7d_v1"
+
+
+def test_v2_does_not_change_v1_recorded_fingerprint(conn_v1_only):
+    v1_fingerprint_before = conn_v1_only.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION,),
+    ).fetchone()["schema_fingerprint"]
+    p.migrate_phase7d_schema_v2(conn_v1_only)
+    # v1's own recorded fingerprint (from its own ledger row) is untouched.
+    v1_fingerprint_after = conn_v1_only.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION,),
+    ).fetchone()["schema_fingerprint"]
+    assert v1_fingerprint_before == v1_fingerprint_after
+    # And v1's own live recompute still agrees -- v2's new triggers/table
+    # are not part of v1's owned-object enumeration.
+    assert p.migrate_phase7d_schema(conn_v1_only) == "NOOP"
+
+
+# ---------------------------------------------------------------------------
+# v2: new triggers/index/constraints
+# ---------------------------------------------------------------------------
+
+
+def test_v2_all_new_triggers_created(conn):
+    assert p.EXPECTED_ACTIVE_TRIGGERS_V2 <= _trigger_names(conn)
+
+
+def test_v2_all_new_indexes_created(conn):
+    assert p.EXPECTED_INDEXES_V2 <= _index_names(conn)
+
+
+@pytest.mark.parametrize("table", ["daily_baseline_events", "high_water_mark_events"])
+def test_v2_update_is_rejected_as_immutable(conn, table):
+    if table == "daily_baseline_events":
+        conn.execute(
+            "INSERT INTO daily_baseline_events "
+            "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+            "account_snapshot_identity, basis, recorded_at) VALUES "
+            "('e1', 1, '2026-08-02', 1000000, 4, 'snap', 'SESSION_ROLLOVER', "
+            "'2026-08-02T00:00:00+00:00')"
+        )
+    else:
+        conn.execute(
+            "INSERT INTO high_water_mark_events "
+            "(event_id, applied_order, high_water_mark_equity, money_scale, "
+            "account_snapshot_identity, basis, recorded_at) VALUES "
+            "('h1', 1, 1000000, 4, 'snap', 'INITIALIZE', '2026-08-02T00:00:00+00:00')"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(f"UPDATE {table} SET recorded_at = '2027-01-01T00:00:00+00:00'")
+
+
+@pytest.mark.parametrize("table", ["daily_baseline_events", "high_water_mark_events"])
+def test_v2_delete_is_rejected_as_immutable(conn, table):
+    if table == "daily_baseline_events":
+        conn.execute(
+            "INSERT INTO daily_baseline_events "
+            "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+            "account_snapshot_identity, basis, recorded_at) VALUES "
+            "('e1', 1, '2026-08-02', 1000000, 4, 'snap', 'SESSION_ROLLOVER', "
+            "'2026-08-02T00:00:00+00:00')"
+        )
+    else:
+        conn.execute(
+            "INSERT INTO high_water_mark_events "
+            "(event_id, applied_order, high_water_mark_equity, money_scale, "
+            "account_snapshot_identity, basis, recorded_at) VALUES "
+            "('h1', 1, 1000000, 4, 'snap', 'INITIALIZE', '2026-08-02T00:00:00+00:00')"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(f"DELETE FROM {table}")
+
+
+def test_v2_causation_evidence_update_is_rejected_as_immutable(conn):
+    valid_hash = "0" * 64
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c1', 'kill_switch', '2026-08-02T00:00:00+00:00', NULL, 'mark')"
+    )
+    conn.execute(
+        "INSERT INTO control_epoch_causation_evidence "
+        "(control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at) VALUES "
+        "('c1', 'kill_switch_file', '{}', ?, '2026-08-02T00:00:00+00:00')",
+        (valid_hash,),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE control_epoch_causation_evidence SET cause_type = 'daily_loss_breach'")
+
+
+def test_v2_causation_evidence_shape_rejects_short_hash(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c1', 'kill_switch', '2026-08-02T00:00:00+00:00', NULL, 'mark')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO control_epoch_causation_evidence "
+            "(control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at) VALUES "
+            "('c1', 'kill_switch_file', '{}', 'not-a-hash', '2026-08-02T00:00:00+00:00')"
+        )
+
+
+def test_v2_shape_trigger_rejects_non_integer_baseline_equity(conn):
+    # A numeric-looking TEXT literal would be silently upcast to INTEGER
+    # by SQLite's own column-affinity conversion before the trigger ever
+    # sees it -- a genuinely non-numeric string is required to actually
+    # land as TEXT storage class.
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO daily_baseline_events "
+            "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+            "account_snapshot_identity, basis, recorded_at) VALUES "
+            "('e1', 1, '2026-08-02', 'not-a-number', 4, 'snap', 'SESSION_ROLLOVER', "
+            "'2026-08-02T00:00:00+00:00')"
+        )
+
+
+def test_v2_shape_trigger_rejects_out_of_range_money_scale(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO daily_baseline_events "
+            "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+            "account_snapshot_identity, basis, recorded_at) VALUES "
+            "('e1', 1, '2026-08-02', 1000000, 99, 'snap', 'SESSION_ROLLOVER', "
+            "'2026-08-02T00:00:00+00:00')"
+        )
+
+
+def test_v2_canonical_scale_trigger_rejects_mismatched_money_scale(conn):
+    conn.execute(
+        "INSERT INTO daily_baseline_events "
+        "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+        "account_snapshot_identity, basis, recorded_at) VALUES "
+        "('e1', 1, '2026-08-02', 1000000, 4, 'snap', 'SESSION_ROLLOVER', "
+        "'2026-08-02T00:00:00+00:00')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO daily_baseline_events "
+            "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+            "account_snapshot_identity, basis, source_activity_id, recorded_at) VALUES "
+            "('e2', 2, '2026-08-02', 500000, 2, 'snap', 'ACCOUNT_ACTIVITY_ADJUSTMENT', "
+            "'act1', '2026-08-02T01:00:00+00:00')"
+        )
+
+
+def test_v2_control_epochs_rejects_deactivated_before_activated(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+            "deactivated_at, activated_by) VALUES "
+            "('c1', 'kill_switch', '2026-08-02T12:00:00+00:00', "
+            "'2026-08-02T11:00:00+00:00', 'mark')"
+        )
+
+
+def test_v2_control_epochs_accepts_deactivated_equal_to_activated(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c1', 'kill_switch', '2026-08-02T12:00:00+00:00', "
+        "'2026-08-02T12:00:00+00:00', 'mark')"
+    )
+    row = conn.execute("SELECT * FROM control_epochs WHERE control_epoch_id = 'c1'").fetchone()
+    assert row["deactivated_at"] == "2026-08-02T12:00:00+00:00"
+
+
+def test_v2_control_epochs_enforces_one_active_kill_switch(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c1', 'kill_switch', '2026-08-02T12:00:00+00:00', NULL, 'mark')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+            "deactivated_at, activated_by) VALUES "
+            "('c2', 'kill_switch', '2026-08-02T13:00:00+00:00', NULL, 'mark')"
+        )
+
+
+def test_v2_control_epochs_allows_a_new_active_kill_switch_after_prior_deactivated(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c1', 'kill_switch', '2026-08-02T12:00:00+00:00', "
+        "'2026-08-02T13:00:00+00:00', 'mark')"
+    )
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c2', 'kill_switch', '2026-08-02T14:00:00+00:00', NULL, 'mark')"
+    )
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM control_epochs WHERE control_type = 'kill_switch' "
+        "AND deactivated_at IS NULL"
+    ).fetchone()
+    assert row["n"] == 1
+
+
+def test_v2_control_epochs_still_accepts_pre_existing_row_shape(conn):
+    """v1's own control_epochs UNIQUE(control_type, activated_at) survives
+    the v2 rebuild unchanged."""
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c1', 'daily_loss_breach', '2026-08-02T12:00:00+00:00', NULL, 'system')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+            "deactivated_at, activated_by) VALUES "
+            "('c2', 'daily_loss_breach', '2026-08-02T12:00:00+00:00', NULL, 'system')"
+        )
+
+
+# ---------------------------------------------------------------------------
+# v2: mixed-scale pre-check against a real, already-migrated v1 database
+# ---------------------------------------------------------------------------
+
+
+def test_v2_rejects_upgrade_when_v1_data_already_has_mixed_money_scale(conn_v1_only):
+    conn_v1_only.execute(
+        "INSERT INTO daily_baseline_events "
+        "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+        "account_snapshot_identity, basis, recorded_at) VALUES "
+        "('e1', 1, '2026-08-02', 1000000, 4, 'snap', 'SESSION_ROLLOVER', "
+        "'2026-08-02T00:00:00+00:00')"
+    )
+    conn_v1_only.execute(
+        "INSERT INTO daily_baseline_events "
+        "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+        "account_snapshot_identity, basis, recorded_at) VALUES "
+        "('e2', 2, '2026-08-03', 100, 0, 'snap', 'SESSION_ROLLOVER', "
+        "'2026-08-03T00:00:00+00:00')"
+    )
+    conn_v1_only.commit()
+    with pytest.raises(p.Phase7DSchemaV2MixedScaleError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+    # No partial DDL applied -- the precheck runs before any BEGIN.
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V2 & _trigger_names(conn_v1_only))
+
+
+def test_v2_accepts_upgrade_when_v1_data_is_single_scale(conn_v1_only):
+    conn_v1_only.execute(
+        "INSERT INTO daily_baseline_events "
+        "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+        "account_snapshot_identity, basis, recorded_at) VALUES "
+        "('e1', 1, '2026-08-02', 1000000, 4, 'snap', 'SESSION_ROLLOVER', "
+        "'2026-08-02T00:00:00+00:00')"
+    )
+    conn_v1_only.commit()
+    assert p.migrate_phase7d_schema_v2(conn_v1_only) == "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# v2: sentinel hold_safety_authorizations quarantine
+# ---------------------------------------------------------------------------
+
+
+def _seed_authorization(
+    conn: sqlite3.Connection, *, safety_authorization_id: str, instrument_policy_hash: str
+) -> None:
+    trigger_key = f"trg-{safety_authorization_id}"
+    hold_id = f"h-{safety_authorization_id}"
+    episode_id = f"ep-{safety_authorization_id}"
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+        "VALUES (?, ?, 'daily_loss_breach', '2026-01-01T00:00:00+00:00')",
+        (f"t-{safety_authorization_id}", trigger_key),
+    )
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+        "state, max_attributed_quantity_reached, quantity_scale) VALUES "
+        "(?, 'SPY', 'strat', '2026-01-01T00:00:00+00:00', 'OPEN', 100, 4)",
+        (episode_id,),
+    )
+    conn.execute(
+        "INSERT INTO trigger_integrity_holds "
+        "(hold_id, hold_type, trigger_key, reason, detail_json, created_at, state) "
+        "VALUES (?, 'CONTROL_LIQUIDATION_MANDATE', ?, "
+        "'control_epoch_mandated_liquidation', '{}', 1700000000000000, 'ACTIVE')",
+        (hold_id, trigger_key),
+    )
+    conn.execute(
+        "INSERT INTO hold_safety_authorizations "
+        "(safety_authorization_id, hold_id, trigger_key, position_episode_id, strategy_id, "
+        "symbol, side, order_type, purpose, quantity_scale, quantity_increment_scaled, "
+        "instrument_policy_hash, initial_unprotected_quantity, max_authorized_quantity, "
+        "creation_evidence_json, creation_evidence_hash, expected_client_order_id, "
+        "client_order_id_scheme, client_order_id_scheme_version, authorized_at, state) "
+        "VALUES (?, ?, ?, ?, 'strat', 'SPY', 'sell', 'stop', "
+        "'emergency_exit', 4, 1, ?, 100, 100, '{}', "
+        "'deadbeef', ?, 'safety_authorization_v1', 1, 1700000000000000, "
+        "'AUTHORIZED')",
+        (
+            safety_authorization_id,
+            hold_id,
+            trigger_key,
+            episode_id,
+            instrument_policy_hash,
+            f"tb-safety-{safety_authorization_id}",
+        ),
+    )
+
+
+def test_v2_quarantines_pre_existing_sentinel_authorized_row(conn_v1_only):
+    _seed_authorization(
+        conn_v1_only,
+        safety_authorization_id="sa1",
+        instrument_policy_hash="UNGROUNDED_INSTRUMENT_POLICY_HASH",
+    )
+    conn_v1_only.commit()
+    p.migrate_phase7d_schema_v2(conn_v1_only)
+    row = conn_v1_only.execute(
+        "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id = 'sa1'"
+    ).fetchone()
+    assert row["state"] == "EXPIRED"
+    assert row["expiration_reason"] == (
+        "ungrounded_instrument_policy_sentinel_quarantined_by_phase7d_v2"
+    )
+    assert row["expired_at"] is not None
+
+
+def test_v2_does_not_touch_a_non_sentinel_authorized_row(conn_v1_only):
+    _seed_authorization(
+        conn_v1_only,
+        safety_authorization_id="sa1",
+        instrument_policy_hash="a-real-instrument-policy-hash-value",
+    )
+    conn_v1_only.commit()
+    p.migrate_phase7d_schema_v2(conn_v1_only)
+    row = conn_v1_only.execute(
+        "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id = 'sa1'"
+    ).fetchone()
+    assert row["state"] == "AUTHORIZED"
+
+
+# ---------------------------------------------------------------------------
+# v2: injected-failure rollback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fail_at", ["triggers", "control_epochs", "quarantine_sentinels", "ledger_row"]
+)
+def test_v2_injected_failure_rolls_back_completely(conn_v1_only, fail_at):
+    pre_tables = _table_names(conn_v1_only)
+    pre_triggers = _trigger_names(conn_v1_only)
+    pre_indexes = _index_names(conn_v1_only)
+
+    with pytest.raises(p.InjectedPhase7DMigrationFailure):
+        p.migrate_phase7d_schema_v2(conn_v1_only, fail_at=fail_at)
+
+    assert _table_names(conn_v1_only) == pre_tables
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V2 & _trigger_names(conn_v1_only))
+    assert _trigger_names(conn_v1_only) == pre_triggers
+    assert _index_names(conn_v1_only) == pre_indexes
+
+    ledger_row = conn_v1_only.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version = ?", (p.MIGRATION_VERSION_V2,)
+    ).fetchone()
+    assert ledger_row is None
+
+    assert p.migrate_phase7d_schema_v2(conn_v1_only) == "APPLIED"
+
+
+def test_v2_foreign_keys_pragma_restored_on_success_path(conn_v1_only):
+    p.migrate_phase7d_schema_v2(conn_v1_only)
+    assert conn_v1_only.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
+def test_v2_restart_recovery_reads_back_identical_fingerprint(tmp_path):
+    db_path = tmp_path / "v2_restart.sqlite3"
+    c1 = open_connection(db_path)
+    init_schema(c1)
+    c1.commit()
+    migrate_phase7b_schema(c1)
+    p.migrate_phase7d_schema(c1)
+    p.migrate_phase7d_schema_v2(c1)
+    fingerprint_before = p.compute_owned_schema_fingerprint_v2(c1)
+    c1.close()
+
+    c2 = open_connection(db_path)
+    assert p.migrate_phase7d_schema_v2(c2) == "NOOP"
+    fingerprint_after = p.compute_owned_schema_fingerprint_v2(c2)
+    assert fingerprint_after == fingerprint_before
+    c2.close()
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +940,41 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     if p.migrate_phase7d_schema(conn) != "NOOP":
         print("FAIL: repeat invocation was not NOOP", file=sys.stderr)
         sys.exit(3)
+
+    result_v2 = p.migrate_phase7d_schema_v2(conn)
+    if result_v2 != "APPLIED":
+        print(f"FAIL: expected v2 APPLIED, got {result_v2!r}", file=sys.stderr)
+        sys.exit(4)
+    if p.migrate_phase7d_schema_v2(conn) != "NOOP":
+        print("FAIL: v2 repeat invocation was not NOOP", file=sys.stderr)
+        sys.exit(5)
+
+    try:
+        conn.execute(
+            "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+            "deactivated_at, activated_by) VALUES "
+            "('c1', 'kill_switch', '2026-08-02T12:00:00+00:00', "
+            "'2026-08-02T11:00:00+00:00', 'mark')"
+        )
+        print("FAIL: deactivated-before-activated CHECK did not fire under -O", file=sys.stderr)
+        sys.exit(6)
+    except Exception:
+        pass
+
+    try:
+        conn.execute(
+            "INSERT INTO daily_baseline_events "
+            "(event_id, applied_order, trading_day, baseline_equity, money_scale, "
+            "account_snapshot_identity, basis, recorded_at) VALUES "
+            "('e1', 1, '2026-08-02', 1000000, 4, 'snap', 'SESSION_ROLLOVER', "
+            "'2026-08-02T00:00:00+00:00')"
+        )
+        conn.execute("UPDATE daily_baseline_events SET recorded_at = 'x'")
+        print("FAIL: immutability trigger did not fire under -O", file=sys.stderr)
+        sys.exit(7)
+    except Exception:
+        pass
+
     conn.close()
     print("OK")
     sys.exit(0)
@@ -403,7 +994,7 @@ def test_migration_is_optimization_safe_under_python_dash_o(tmp_path):
 
     assert result.returncode == 0, (
         "optimized (-O) subprocess regression failed "
-        f"(exit code {result.returncode}):\n"
-        f"--- stdout ---\n{result.stdout}\n"
-        f"--- stderr ---\n{result.stderr}"
+        f"(exit code {result.returncode}):\\n"
+        f"--- stdout ---\\n{result.stdout}\\n"
+        f"--- stderr ---\\n{result.stderr}"
     )

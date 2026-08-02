@@ -307,14 +307,43 @@ def _rebuild_operator_actions(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE operator_actions_phase7d_new RENAME TO operator_actions")
 
 
-def migrate_phase7d_schema(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
+def _exact_epoch_microseconds(value: datetime) -> int:
+    """Exact integer conversion of a UTC datetime to microseconds since
+    the Unix epoch -- pure integer field arithmetic, never a float
+    multiplication (`total_seconds() * 1e6`, which can lose precision at
+    real-world magnitudes)."""
+    delta = value - datetime(1970, 1, 1, tzinfo=UTC)
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
+class Phase7DSchemaFingerprintDriftError(Exception):
+    """Raised on a NOOP re-invocation when the live, freshly recomputed
+    Phase-7D-owned schema fingerprint disagrees with the fingerprint
+    recorded at the original APPLIED call -- proves a dropped/altered
+    trigger, index, or table is detected on every subsequent call, not
+    just at the moment it was applied."""
+
+
+def migrate_phase7d_schema(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
     """Idempotent Phase 7D migration entry point. Returns `"APPLIED"` the
     first time it runs against a given database, `"NOOP"` on every
-    subsequent call. Raises `Phase7DMigrationDriftError` if a prior
-    application's recorded checksum disagrees with this module's current
-    `MIGRATION_CHECKSUM`, and `Phase7DSchemaPrerequisiteError` if
-    `schema.init_schema`/`phase7b_schema.migrate_phase7b_schema` have not
+    subsequent call -- and on every NOOP call, recomputes the live
+    Phase-7D-owned schema fingerprint and compares it against the one
+    recorded at APPLY time, raising `Phase7DSchemaFingerprintDriftError`
+    if a trigger/table/index was dropped or altered out from under this
+    migration since (a stale static-checksum check alone would miss this,
+    since `MIGRATION_CHECKSUM` only ever reflects this module's own
+    source, never the live database). Raises `Phase7DMigrationDriftError`
+    if a prior application's recorded checksum disagrees with this
+    module's current `MIGRATION_CHECKSUM`, and `Phase7DSchemaPrerequisiteError`
+    if `schema.init_schema`/`phase7b_schema.migrate_phase7b_schema` have not
     already run on this connection.
+
+    `now` is an injectable clock seam (defaults to a real UTC wall-clock
+    read only if omitted) -- this module never reads the clock via a
+    hidden internal call.
 
     `fail_at` is a test-only instrumentation seam (one of `"new_tables"`,
     `"triggers"`, `"trigger_integrity_holds"`, `"operator_actions"`,
@@ -330,7 +359,8 @@ def migrate_phase7d_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
         )
 
     existing = conn.execute(
-        "SELECT migration_checksum FROM schema_migrations WHERE migration_version = ?",
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
         (MIGRATION_VERSION,),
     ).fetchone()
     if existing is not None:
@@ -339,6 +369,14 @@ def migrate_phase7d_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
                 f"schema_migrations row for {MIGRATION_VERSION!r} has checksum "
                 f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM!r}"
             )
+        live_fingerprint = compute_owned_schema_fingerprint(conn)
+        if live_fingerprint != existing["schema_fingerprint"]:
+            raise Phase7DSchemaFingerprintDriftError(
+                f"live Phase-7D-owned schema fingerprint {live_fingerprint!r} disagrees with "
+                f"the fingerprint {existing['schema_fingerprint']!r} recorded when "
+                f"{MIGRATION_VERSION!r} was applied -- a table/index/trigger this migration "
+                "owns was dropped or altered outside this migration"
+            )
         return "NOOP"
 
     # PRAGMA foreign_keys is a no-op once a transaction is already open
@@ -346,8 +384,12 @@ def migrate_phase7d_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
     # (needed so ALTER TABLE RENAME does not try to rewrite other tables'
     # trigger bodies against the momentarily-dropped old table -- observed
     # empirically to raise "no such table" against trg_attempt_insert_
-    # blocked_by_hold otherwise) must both be set before BEGIN.
+    # blocked_by_hold otherwise) must both be set before BEGIN, and both
+    # restored to the caller's own original value afterward -- never
+    # forced to a hardcoded OFF, which would silently discard a caller's
+    # own legacy_alter_table intent.
     original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    original_legacy_alter_table = conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
     conn.execute("PRAGMA foreign_keys = OFF")
     conn.execute("PRAGMA legacy_alter_table = ON")
     try:
@@ -377,9 +419,7 @@ def migrate_phase7d_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
                     f"phase7d migration produced foreign-key violations: {violations}"
                 )
 
-            now_us = int(
-                (datetime.now(UTC) - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds() * 1e6
-            )
+            now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
             conn.execute(
                 "INSERT INTO schema_migrations "
                 "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
@@ -401,13 +441,15 @@ def migrate_phase7d_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
             conn.commit()
     finally:
         conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
-        conn.execute("PRAGMA legacy_alter_table = OFF")
+        conn.execute(
+            f"PRAGMA legacy_alter_table = {'ON' if original_legacy_alter_table else 'OFF'}"
+        )
     return "APPLIED"
 
 
-def owned_trigger_names() -> set[str]:
+def owned_trigger_names(ddl_list: list[str] | None = None) -> set[str]:
     names = set()
-    for stmt in TRIGGER_DDL:
+    for stmt in TRIGGER_DDL if ddl_list is None else ddl_list:
         s = stmt.strip()
         if not s.startswith("CREATE TRIGGER"):
             continue
@@ -419,9 +461,9 @@ def owned_trigger_names() -> set[str]:
     return names
 
 
-def owned_table_names() -> set[str]:
+def owned_table_names(ddl_list: list[str] | None = None) -> set[str]:
     names = set()
-    for stmt in NEW_TABLE_DDL:
+    for stmt in NEW_TABLE_DDL if ddl_list is None else ddl_list:
         s = stmt.strip()
         if not s.startswith("CREATE TABLE"):
             continue
@@ -433,9 +475,9 @@ def owned_table_names() -> set[str]:
     return names
 
 
-def owned_index_names() -> set[str]:
+def owned_index_names(ddl_list: list[str] | None = None) -> set[str]:
     names = set()
-    for stmt in NEW_TABLE_DDL:
+    for stmt in NEW_TABLE_DDL if ddl_list is None else ddl_list:
         s = stmt.strip()
         if s.startswith("CREATE UNIQUE INDEX") or s.startswith("CREATE INDEX"):
             tokens = s.split()
@@ -468,3 +510,372 @@ def compute_owned_schema_fingerprint(conn: sqlite3.Connection) -> str:
     return hashlib.sha256(
         "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
     ).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Phase 7D v2: additive remediation migration, sequenced strictly after v1.
+#
+# `MIGRATION_VERSION` (v1, above) is a pushed, potentially-already-applied
+# candidate (`4359c71`) -- every byte of its DDL, `MIGRATION_CHECKSUM`, and
+# `MIGRATION_VERSION` string are left completely untouched here, so no
+# database that already ran v1 ever drifts. Every new schema object this
+# remediation requires (immutable UPDATE/DELETE triggers and exact
+# storage-class/canonical-scale checks on the three v1-owned anchor/
+# causation tables; a `control_epochs` CHECK enforcing
+# `deactivated_at >= activated_at`; a partial unique index enforcing at
+# most one active `kill_switch` epoch) is instead a second, independent,
+# additive migration -- its own checksum, its own schema_fingerprint, its
+# own schema_migrations ledger row, gated on v1 having already applied
+# with an unchanged checksum.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V2 = "phase_7d_v2"
+
+_SENTINEL_INSTRUMENT_POLICY_HASH = "UNGROUNDED_INSTRUMENT_POLICY_HASH"
+"""The exact transparent placeholder the pre-remediation store minted into
+`hold_safety_authorizations.instrument_policy_hash` -- never a disguised
+hash of real content. v2's migration finds and quarantines any such row
+still `state = 'AUTHORIZED'` (see `_quarantine_sentinel_safety_authorizations`)."""
+
+
+class Phase7DSchemaV2MixedScaleError(Exception):
+    """Raised when `daily_baseline_events`/`high_water_mark_events`
+    already contains rows persisted at more than one `money_scale` before
+    v2 ever runs -- the pre-v2 store could write a fresh caller-supplied
+    `money_scale` on every call with no canonical-series enforcement at
+    all, so a real, already-migrated v1 database could genuinely have
+    mixed scales. v2 never silently picks or rewrites a canonical scale
+    for pre-existing financial history -- this requires manual operator
+    remediation first."""
+
+
+IMMUTABILITY_TRIGGER_DDL_V2: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_daily_baseline_events_immutable_update
+    BEFORE UPDATE ON daily_baseline_events
+    BEGIN
+        SELECT RAISE(ABORT, 'daily_baseline_events rows are immutable -- append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_daily_baseline_events_immutable_delete
+    BEFORE DELETE ON daily_baseline_events
+    BEGIN
+        SELECT RAISE(ABORT, 'daily_baseline_events rows are immutable -- append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_high_water_mark_events_immutable_update
+    BEFORE UPDATE ON high_water_mark_events
+    BEGIN
+        SELECT RAISE(ABORT, 'high_water_mark_events rows are immutable -- append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_high_water_mark_events_immutable_delete
+    BEFORE DELETE ON high_water_mark_events
+    BEGIN
+        SELECT RAISE(ABORT, 'high_water_mark_events rows are immutable -- append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_control_epoch_causation_evidence_immutable_update
+    BEFORE UPDATE ON control_epoch_causation_evidence
+    BEGIN
+        SELECT RAISE(ABORT,
+            'control_epoch_causation_evidence rows are immutable -- append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_control_epoch_causation_evidence_immutable_delete
+    BEFORE DELETE ON control_epoch_causation_evidence
+    BEGIN
+        SELECT RAISE(ABORT,
+            'control_epoch_causation_evidence rows are immutable -- append-only');
+    END
+    """,
+]
+
+SHAPE_TRIGGER_DDL_V2: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_daily_baseline_events_shape
+    BEFORE INSERT ON daily_baseline_events
+    BEGIN
+        SELECT RAISE(ABORT, 'daily_baseline_events.baseline_equity must be a stored INTEGER')
+            WHERE typeof(NEW.baseline_equity) != 'integer';
+        SELECT RAISE(ABORT, 'daily_baseline_events.applied_order must be a stored INTEGER')
+            WHERE typeof(NEW.applied_order) != 'integer';
+        SELECT RAISE(ABORT,
+            'daily_baseline_events.money_scale must be a stored INTEGER between 0 and 8')
+            WHERE typeof(NEW.money_scale) != 'integer'
+                OR NEW.money_scale < 0 OR NEW.money_scale > 8;
+        SELECT RAISE(ABORT,
+            'daily_baseline_events: money_scale must match the series canonical scale')
+            WHERE EXISTS (
+                SELECT 1 FROM daily_baseline_events WHERE money_scale != NEW.money_scale
+            );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_high_water_mark_events_shape
+    BEFORE INSERT ON high_water_mark_events
+    BEGIN
+        SELECT RAISE(ABORT,
+            'high_water_mark_events.high_water_mark_equity must be a stored INTEGER')
+            WHERE typeof(NEW.high_water_mark_equity) != 'integer';
+        SELECT RAISE(ABORT, 'high_water_mark_events.applied_order must be a stored INTEGER')
+            WHERE typeof(NEW.applied_order) != 'integer';
+        SELECT RAISE(ABORT,
+            'high_water_mark_events.money_scale must be a stored INTEGER between 0 and 8')
+            WHERE typeof(NEW.money_scale) != 'integer'
+                OR NEW.money_scale < 0 OR NEW.money_scale > 8;
+        SELECT RAISE(ABORT,
+            'high_water_mark_events: money_scale must match the series canonical scale')
+            WHERE EXISTS (
+                SELECT 1 FROM high_water_mark_events WHERE money_scale != NEW.money_scale
+            );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_control_epoch_causation_evidence_shape
+    BEFORE INSERT ON control_epoch_causation_evidence
+    BEGIN
+        SELECT RAISE(ABORT,
+            'control_epoch_causation_evidence.evidence_hash must be a 64-char sha256 hex digest')
+            WHERE typeof(NEW.evidence_hash) != 'text' OR length(NEW.evidence_hash) != 64;
+    END
+    """,
+]
+
+_CONTROL_EPOCHS_REBUILD_DDL_V2 = """
+    CREATE TABLE control_epochs_phase7d_v2_new (
+        control_epoch_id TEXT PRIMARY KEY,
+        control_type TEXT NOT NULL CHECK (control_type IN
+            ('daily_loss_breach', 'drawdown_breach', 'kill_switch')),
+        activated_at TEXT NOT NULL,
+        deactivated_at TEXT,
+        activated_by TEXT,
+        UNIQUE (control_type, activated_at),
+        CHECK (deactivated_at IS NULL OR deactivated_at >= activated_at)
+    )
+"""
+
+_ONE_ACTIVE_KILL_SWITCH_INDEX_DDL_V2 = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_kill_switch_epoch "
+    "ON control_epochs(control_type) WHERE control_type = 'kill_switch' "
+    "AND deactivated_at IS NULL"
+)
+
+MIGRATION_CHECKSUM_V2: str = hashlib.sha256(
+    "\n".join(
+        IMMUTABILITY_TRIGGER_DDL_V2
+        + SHAPE_TRIGGER_DDL_V2
+        + [_CONTROL_EPOCHS_REBUILD_DDL_V2, _ONE_ACTIVE_KILL_SWITCH_INDEX_DDL_V2]
+    ).encode("utf-8")
+).hexdigest()
+
+
+def _rebuild_control_epochs(conn: sqlite3.Connection) -> None:
+    if not _table_exists(conn, "control_epochs"):
+        raise Phase7DSchemaPrerequisiteError(
+            "control_epochs does not exist -- schema.init_schema(conn) must run before "
+            "migrate_phase7d_schema_v2(conn) on this connection"
+        )
+    columns = _table_column_names(conn, "control_epochs")
+    required = {
+        "control_epoch_id",
+        "control_type",
+        "activated_at",
+        "deactivated_at",
+        "activated_by",
+    }
+    if not required <= columns:
+        raise Phase7DSchemaPrerequisiteError(
+            "control_epochs is missing an expected column -- an unexpected schema shape for "
+            "this migration to widen"
+        )
+    conn.execute(_CONTROL_EPOCHS_REBUILD_DDL_V2)
+    conn.execute(
+        "INSERT INTO control_epochs_phase7d_v2_new "
+        "(control_epoch_id, control_type, activated_at, deactivated_at, activated_by) "
+        "SELECT control_epoch_id, control_type, activated_at, deactivated_at, activated_by "
+        "FROM control_epochs"
+    )
+    conn.execute("DROP TABLE control_epochs")
+    conn.execute("ALTER TABLE control_epochs_phase7d_v2_new RENAME TO control_epochs")
+    conn.execute(_ONE_ACTIVE_KILL_SWITCH_INDEX_DDL_V2)
+
+
+def _quarantine_sentinel_safety_authorizations(conn: sqlite3.Connection, *, now_us: int) -> int:
+    """Finds any `hold_safety_authorizations` row a pre-remediation store
+    minted with the transparent `instrument_policy_hash` sentinel and
+    still `state = 'AUTHORIZED'`, and transitions it to `EXPIRED` --
+    schema-legal without any CHECK widening (`EXPIRED` already existed).
+    Such a row was never truthfully grounded in real per-instrument
+    policy and must never remain consumable as if it were. No-op (and no
+    error) if `hold_safety_authorizations` does not exist yet on this
+    connection (Phase 7B schema not migrated) or contains no such row."""
+    if not _table_exists(conn, "hold_safety_authorizations"):
+        return 0
+    cursor = conn.execute(
+        "UPDATE hold_safety_authorizations SET state = 'EXPIRED', expired_at = ?, "
+        "expiration_reason = "
+        "'ungrounded_instrument_policy_sentinel_quarantined_by_phase7d_v2' "
+        "WHERE instrument_policy_hash = ? AND state = 'AUTHORIZED'",
+        (now_us, _SENTINEL_INSTRUMENT_POLICY_HASH),
+    )
+    return cursor.rowcount
+
+
+EXPECTED_ACTIVE_TRIGGERS_V2: set[str] = owned_trigger_names(
+    IMMUTABILITY_TRIGGER_DDL_V2 + SHAPE_TRIGGER_DDL_V2
+)
+EXPECTED_INDEXES_V2: set[str] = {"idx_one_active_kill_switch_epoch"}
+_OWNED_REBUILT_TABLES_V2: set[str] = {"control_epochs"}
+
+
+def compute_owned_schema_fingerprint_v2(conn: sqlite3.Connection) -> str:
+    """The v2 analog of `compute_owned_schema_fingerprint`, scoped only to
+    v2-owned/widened objects -- kept entirely separate from the v1
+    function so v1's own already-recorded fingerprint (computed before v2
+    ever existed) is never perturbed by v2's introduction."""
+    owned = sorted(EXPECTED_ACTIVE_TRIGGERS_V2 | EXPECTED_INDEXES_V2 | _OWNED_REBUILT_TABLES_V2)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase7d_schema_v2(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
+    """Idempotent Phase 7D v2 migration entry point -- must run strictly
+    after `migrate_phase7d_schema` (v1) has already `"APPLIED"` on this
+    connection with an unchanged `MIGRATION_CHECKSUM` (raises
+    `Phase7DSchemaPrerequisiteError`/`Phase7DMigrationDriftError`
+    otherwise). Returns `"APPLIED"` the first time it runs, `"NOOP"` on
+    every subsequent call (recomputing and comparing the live v2-owned
+    schema fingerprint every time, exactly like v1). Raises
+    `Phase7DSchemaV2MixedScaleError` fail-closed, before touching any
+    schema, if `daily_baseline_events`/`high_water_mark_events` already
+    contains rows at more than one `money_scale` (a real possibility
+    against an already-migrated v1 database, since v1's store had no
+    canonical-scale enforcement at all).
+
+    `now` is an injectable clock seam (defaults to a real UTC wall-clock
+    read only if omitted).
+
+    `fail_at` is a test-only instrumentation seam (one of `"triggers"`,
+    `"control_epochs"`, `"quarantine_sentinels"`, `"ledger_row"`) proving
+    atomic rollback at each migration phase. Never set by any production
+    caller.
+    """
+    if not _table_exists(conn, "schema_migrations"):
+        raise Phase7DSchemaPrerequisiteError(
+            "schema.init_schema(conn) must run before migrate_phase7d_schema_v2(conn) on this "
+            "connection"
+        )
+    v1_row = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version = ?",
+        (MIGRATION_VERSION,),
+    ).fetchone()
+    if v1_row is None:
+        raise Phase7DSchemaPrerequisiteError(
+            f"migrate_phase7d_schema(conn) ({MIGRATION_VERSION!r}) must run before "
+            "migrate_phase7d_schema_v2(conn) on this connection"
+        )
+    if v1_row["migration_checksum"] != MIGRATION_CHECKSUM:
+        raise Phase7DMigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION!r} has checksum "
+            f"{v1_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM!r}"
+        )
+
+    existing = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    if existing is not None:
+        if existing["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+            raise Phase7DMigrationDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
+                f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+            )
+        live_fingerprint = compute_owned_schema_fingerprint_v2(conn)
+        if live_fingerprint != existing["schema_fingerprint"]:
+            raise Phase7DSchemaFingerprintDriftError(
+                f"live Phase-7D-v2-owned schema fingerprint {live_fingerprint!r} disagrees "
+                f"with the fingerprint {existing['schema_fingerprint']!r} recorded when "
+                f"{MIGRATION_VERSION_V2!r} was applied -- a table/index/trigger v2 owns was "
+                "dropped or altered outside this migration"
+            )
+        return "NOOP"
+
+    for table in ("daily_baseline_events", "high_water_mark_events"):
+        distinct = conn.execute(f"SELECT COUNT(DISTINCT money_scale) AS n FROM {table}").fetchone()[
+            "n"
+        ]
+        if distinct > 1:
+            raise Phase7DSchemaV2MixedScaleError(
+                f"{table} already contains rows persisted at more than one money_scale -- "
+                "migrate_phase7d_schema_v2 refuses to silently pick or rewrite a canonical "
+                "scale for pre-existing, real financial history; this requires manual "
+                "operator remediation before the canonical-scale invariant can be enforced"
+            )
+
+    original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    original_legacy_alter_table = conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in IMMUTABILITY_TRIGGER_DDL_V2 + SHAPE_TRIGGER_DDL_V2:
+                conn.execute(stmt)
+            if fail_at == "triggers":
+                raise InjectedPhase7DMigrationFailure("triggers")
+
+            _rebuild_control_epochs(conn)
+            if fail_at == "control_epochs":
+                raise InjectedPhase7DMigrationFailure("control_epochs")
+
+            now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+            _quarantine_sentinel_safety_authorizations(conn, now_us=now_us)
+            if fail_at == "quarantine_sentinels":
+                raise InjectedPhase7DMigrationFailure("quarantine_sentinels")
+
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(
+                    f"phase7d v2 migration produced foreign-key violations: {violations}"
+                )
+
+            conn.execute(
+                "INSERT INTO schema_migrations "
+                "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+                "application_version) VALUES (?, ?, ?, ?, ?)",
+                (
+                    MIGRATION_VERSION_V2,
+                    MIGRATION_CHECKSUM_V2,
+                    compute_owned_schema_fingerprint_v2(conn),
+                    now_us,
+                    MIGRATION_VERSION_V2,
+                ),
+            )
+            if fail_at == "ledger_row":
+                raise InjectedPhase7DMigrationFailure("ledger_row")
+        except Exception:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+    finally:
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
+        conn.execute(
+            f"PRAGMA legacy_alter_table = {'ON' if original_legacy_alter_table else 'OFF'}"
+        )
+    return "APPLIED"

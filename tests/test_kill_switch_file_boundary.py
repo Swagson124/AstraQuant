@@ -15,11 +15,18 @@ import pytest
 
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
-from tradebot.execution.admission.phase7d_capital_control_models import ControlEpochConflictError
+from tradebot.execution.admission.phase7d_capital_control_models import (
+    ControlEpochConflictError,
+    ControlEpochInvalidTimeRangeError,
+    StaleControlCommandError,
+)
 from tradebot.execution.admission.phase7d_capital_control_store import (
     Phase7DCapitalControlStore,
 )
-from tradebot.execution.admission.phase7d_schema import migrate_phase7d_schema
+from tradebot.execution.admission.phase7d_schema import (
+    migrate_phase7d_schema,
+    migrate_phase7d_schema_v2,
+)
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.kill_switch_file_boundary import (
     KillSwitchFileCommand,
@@ -37,6 +44,7 @@ def store(tmp_path) -> Phase7DCapitalControlStore:
     conn.commit()
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
+    migrate_phase7d_schema_v2(conn)
     s = Phase7DCapitalControlStore(conn)
     yield s
     conn.close()
@@ -180,6 +188,26 @@ def test_parse_rejects_unparseable_requested_at_text():
                 }
             )
         )
+
+
+def test_parse_rejects_duplicate_json_keys():
+    text = (
+        '{"command": "ACTIVATE", "operator": "mark", "operator": "someone-else", '
+        '"reason": "x", "requested_at": "2026-08-02T12:00:00+00:00"}'
+    )
+    with pytest.raises(KillSwitchFileMalformedError):
+        parse_kill_switch_file_content(text)
+
+
+def test_parse_rejects_duplicate_json_keys_even_when_values_are_identical():
+    """Even an identical duplicate value is rejected -- the file's shape
+    itself is malformed, not merely its resolved values."""
+    text = (
+        '{"command": "ACTIVATE", "command": "ACTIVATE", "operator": "mark", '
+        '"reason": "x", "requested_at": "2026-08-02T12:00:00+00:00"}'
+    )
+    with pytest.raises(KillSwitchFileMalformedError):
+        parse_kill_switch_file_content(text)
 
 
 def test_parse_rejects_extra_unknown_fields():
@@ -362,6 +390,94 @@ def test_apply_deactivate_with_conflicting_time_raises(store, tmp_path):
         apply_kill_switch_file_state(store, path)
 
 
+def test_apply_deactivate_before_activation_time_raises(store, tmp_path):
+    """A stale/out-of-order DEACTIVATE command requesting a time before
+    the active epoch's own activated_at is rejected fail-closed."""
+    path = tmp_path / "KILL_SWITCH"
+    _write(
+        path,
+        command="ACTIVATE",
+        operator="mark",
+        reason="manual halt",
+        requested_at="2026-08-02T12:00:00+00:00",
+    )
+    apply_kill_switch_file_state(store, path)
+
+    _write(
+        path,
+        command="DEACTIVATE",
+        operator="mark",
+        reason="stale",
+        requested_at="2026-08-02T11:00:00+00:00",
+    )
+    with pytest.raises(ControlEpochInvalidTimeRangeError):
+        apply_kill_switch_file_state(store, path)
+    active = store.get_active_kill_switch_epoch()
+    assert active is not None
+
+
+def test_apply_activate_rejects_stale_out_of_order_activation(store, tmp_path):
+    path = tmp_path / "KILL_SWITCH"
+    _write(
+        path,
+        command="ACTIVATE",
+        operator="mark",
+        reason="manual halt",
+        requested_at="2026-08-02T12:00:00+00:00",
+    )
+    apply_kill_switch_file_state(store, path)
+    _write(
+        path,
+        command="DEACTIVATE",
+        operator="mark",
+        reason="resolved",
+        requested_at="2026-08-02T13:00:00+00:00",
+    )
+    apply_kill_switch_file_state(store, path)
+
+    _write(
+        path,
+        command="ACTIVATE",
+        operator="mark",
+        reason="stale re-activation",
+        requested_at="2026-08-02T11:00:00+00:00",
+    )
+    with pytest.raises(StaleControlCommandError):
+        apply_kill_switch_file_state(store, path)
+
+
+def test_apply_deactivate_is_one_atomic_transaction_no_toctou(store, tmp_path):
+    """The boundary composes deactivate_active_kill_switch -- a single
+    store call -- never a separate get-then-deactivate pair across two
+    transactions."""
+    path = tmp_path / "KILL_SWITCH"
+    _write(
+        path,
+        command="ACTIVATE",
+        operator="mark",
+        reason="manual halt",
+        requested_at="2026-08-02T12:00:00+00:00",
+    )
+    apply_kill_switch_file_state(store, path)
+
+    conn = store._uow.conn  # noqa: SLF001
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        _write(
+            path,
+            command="DEACTIVATE",
+            operator="mark",
+            reason="resolved",
+            requested_at="2026-08-02T13:00:00+00:00",
+        )
+        apply_kill_switch_file_state(store, path)
+    finally:
+        conn.set_trace_callback(None)
+    begin_count = sum(1 for s in statements if s.strip() == "BEGIN IMMEDIATE")
+    assert begin_count == 1
+
+
 def test_apply_deactivate_when_never_activated_is_a_no_op(store, tmp_path):
     path = tmp_path / "KILL_SWITCH"
     _write(
@@ -411,7 +527,9 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     from tradebot.core.sqlite_util import open_connection
     from tradebot.execution.admission.schema import init_schema
     from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
-    from tradebot.execution.admission.phase7d_schema import migrate_phase7d_schema
+    from tradebot.execution.admission.phase7d_schema import (
+        migrate_phase7d_schema, migrate_phase7d_schema_v2,
+    )
     from tradebot.execution.admission.phase7d_capital_control_store import (
         Phase7DCapitalControlStore,
     )
@@ -425,6 +543,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     conn.commit()
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
+    migrate_phase7d_schema_v2(conn)
     store = Phase7DCapitalControlStore(conn)
 
     path = pathlib.Path(d) / "KILL_SWITCH"
@@ -445,6 +564,27 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
         sys.exit(3)
     except KillSwitchFileMalformedError:
         pass
+
+    dup_key_text = (
+        '{"command": "DEACTIVATE", "operator": "mark", "operator": "x", '
+        '"reason": "y", "requested_at": "2026-08-02T13:00:00+00:00"}'
+    )
+    path.write_text(dup_key_text)
+    try:
+        apply_kill_switch_file_state(store, path)
+        print("FAIL: duplicate JSON key did not raise under -O", file=sys.stderr)
+        sys.exit(4)
+    except KillSwitchFileMalformedError:
+        pass
+
+    path.write_text(json.dumps({
+        "command": "DEACTIVATE", "operator": "mark", "reason": "resolved",
+        "requested_at": "2026-08-02T13:00:00+00:00",
+    }))
+    r3 = apply_kill_switch_file_state(store, path)
+    if r3 is None or r3.deactivated_at is None:
+        print("FAIL: deactivation did not apply under -O", file=sys.stderr)
+        sys.exit(5)
 
     conn.close()
     print("OK")

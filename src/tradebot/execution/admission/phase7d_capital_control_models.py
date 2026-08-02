@@ -75,28 +75,16 @@ class ControlEpochRecord(BaseModel):
     activated_by: str | None
 
 
-class LiquidationBatchMemberRecord(BaseModel):
-    """One reconciled open `position_episodes` row's liquidation
-    prerequisites: its dedicated trigger, integrity hold, and safety
-    authorization -- everything the objective requires except
-    `safety_consumption_evidence` itself, which requires a live
-    broker/exposure-ledger verifier this store does not have (see
-    `Phase7DCapitalControlStore.mint_liquidation_batch_for_control_epoch`'s
-    own docstring)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    position_episode_id: str
-    symbol: str
-    strategy_id: str
-    trigger_key: str
-    hold_id: str
-    safety_authorization_id: str
-
-
 class LiquidationBatchRecord(BaseModel):
-    """One `liquidation_batches` row plus every reconciled member it
-    covers."""
+    """One `liquidation_batches` row -- the immutable liquidation mandate
+    a `daily_loss_breach`/`drawdown_breach` control epoch authorizes.
+    Deliberately carries no member/HSA data: this store mints only the
+    non-dispatchable batch/mandate itself; reconciling it against fresh,
+    broker-grounded open-position evidence and minting per-episode
+    triggers/holds/safety-authorizations is the still-unbuilt, final
+    trusted orchestrator's job (see
+    `Phase7DCapitalControlStore.mint_liquidation_batch_for_control_epoch`'s
+    own docstring for the full carry-forward)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -104,7 +92,6 @@ class LiquidationBatchRecord(BaseModel):
     control_epoch_id: str
     created_at: datetime
     state: Literal["OPEN", "COMPLETE"]
-    members: tuple[LiquidationBatchMemberRecord, ...]
 
 
 class CapitalControlError(Exception):
@@ -138,6 +125,14 @@ class AccountActivityAdjustmentConflictError(CapitalControlError):
     values."""
 
 
+class AccountActivityNotFoundError(CapitalControlError):
+    """Raised when `apply_account_activity_adjustment` is given an
+    `activity_id` with no matching, already-persisted
+    `account_activity_applications` row. This store never accepts a
+    caller-supplied adjustment amount -- only a reference to an amount
+    some other, earlier, idempotent write already committed."""
+
+
 class ControlEpochConflictError(CapitalControlError):
     """Raised when an already-persisted `control_epochs`/
     `control_epoch_causation_evidence` row disagrees with a freshly
@@ -149,10 +144,41 @@ class ControlEpochNotFoundError(CapitalControlError):
     exist."""
 
 
+class ControlEpochNotActiveError(CapitalControlError):
+    """Raised when new liquidation-batch work is requested against a
+    control epoch that has already been deactivated -- a deactivated
+    epoch can never authorize *new* liquidation work, even if it was
+    active when the underlying breach occurred. An already-minted batch
+    for a since-deactivated epoch remains readable/replayable as an
+    immutable historical record; only a genuinely new mint is refused."""
+
+
+class ControlEpochInvalidTimeRangeError(CapitalControlError):
+    """Raised when a requested `deactivated_at` precedes the epoch's own
+    `activated_at` -- an epoch can never be deactivated before it began."""
+
+
+class StaleControlCommandError(CapitalControlError):
+    """Raised when an activation command's `activated_at` is older than
+    the most recently known epoch of the same `control_type` -- a stale
+    or out-of-order command (e.g. a kill-switch file re-applied after a
+    newer one already superseded it) is rejected fail-closed rather than
+    minting a second, out-of-order epoch alongside a newer one."""
+
+
 class UnsupportedControlTypeForLiquidationError(CapitalControlError):
     """Raised when a liquidation batch is requested for a control epoch
     whose control_type never mandates liquidation (`kill_switch` alone --
     see `risk.control_state`'s own docstring)."""
+
+
+class BreachEvidenceMismatchError(CapitalControlError):
+    """Raised when a caller-supplied `DailyLossResult`/`DrawdownResult`
+    does not match the canonical result this store independently
+    recomputes from the caller-supplied snapshot/risk_config/anchor, or
+    when the supplied anchor record disagrees with what is actually
+    persisted -- an arbitrary or stale string/Decimal can never mint a
+    control epoch."""
 
 
 class CapitalControlPersistenceInvariantError(CapitalControlError):
