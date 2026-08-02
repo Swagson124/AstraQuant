@@ -85,15 +85,26 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+from tradebot.brokers.base import BrokerInterface
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
 from tradebot.core.models import OrderSide, OrderType, SignalAction
-from tradebot.core.portfolio_snapshot import PortfolioSnapshot
-from tradebot.core.scaled_decimal import floor_quantity, from_scaled_int
+from tradebot.core.portfolio_snapshot import (
+    BrokerOnlyEvidence,
+    PortfolioSnapshot,
+    merge_broker_and_journal_evidence,
+)
+from tradebot.core.scaled_decimal import (
+    RoundingDirection,
+    floor_quantity,
+    from_scaled_int,
+    to_scaled_int,
+)
 from tradebot.execution.admission.phase7b_close_reservation_models import (
     AmbiguousEmergencyExitKindError,
     CloseReservationBasisMismatchError,
     CloseReservationBlockedByHoldError,
     CloseReservationExpiredError,
+    CloseReservationJournalReadError,
     CloseReservationKindMismatchError,
     CloseReservationNotFoundError,
     CloseReservationRecord,
@@ -114,7 +125,6 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     OrderSpecificationInvalidError,
     OrderSpecificationMismatchError,
     OrderSpecificationRequiredError,
-    PortfolioSnapshotEvidenceInvalidError,
     PositionEpisodeMismatchError,
     PositionEpisodeNotFoundError,
     PositionEpisodeNotOpenError,
@@ -122,6 +132,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     PreexistingOrderConflictError,
     ReleaseReasonNotPermittedError,
     ReservationPersistenceInvariantError,
+    SafetyAuthorizationExpiredAtEvaluationError,
     SafetyAuthorizationNotEligibleError,
     SafetyAuthorizationNotFoundError,
     UnsupportedMarketTypeForCloseAdmissionError,
@@ -129,7 +140,12 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
 )
 from tradebot.execution.admission.phase7b_schema import new_id, now_epoch_us
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
+from tradebot.execution.broker_evidence_adapter import (
+    DEFAULT_MAX_SNAPSHOT_RETRIES,
+    BrokerEvidenceAdapter,
+)
 from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
+from tradebot.execution.journal import list_orders_using_connection
 
 # trg_close_reservation_claim_gate's exact ordinary-path RAISE(ABORT, ...)
 # message fragment (phase7b_schema.TRIGGER_DDL) — the sole authority for
@@ -186,33 +202,31 @@ def _datetime_to_epoch_us(value: datetime) -> int:
     return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
 
 
-def _reconstruct_portfolio_snapshot(value: object) -> PortfolioSnapshot:
-    """Rejects anything that is not an exact `PortfolioSnapshot` instance
-    with exactly its declared field set, then re-runs ordinary strict
-    top-level validation over its own raw fields. This module does not
-    itself call the broker or independently re-derive nested Position/Order/
-    AccountInfo content — it trusts that a caller-supplied `PortfolioSnapshot`
-    was produced through the documented `BrokerEvidenceAdapter.acquire()` +
-    `merge_broker_and_journal_evidence()` acceptance path (the same
-    provenance boundary `execution.coherent_risk_evidence_bundle` records);
-    this call only defeats a `model_construct`/`model_copy(update=...)`
-    bypass of the top-level object and re-verifies its own self-consistent
-    `account_snapshot_identity` via ordinary construction."""
-    if type(value) is not PortfolioSnapshot:
-        raise PortfolioSnapshotEvidenceInvalidError(
-            f"portfolio_snapshot must be an exact PortfolioSnapshot instance, got {value!r}"
-        )
-    if set(value.__dict__) != set(PortfolioSnapshot.model_fields):
-        raise PortfolioSnapshotEvidenceInvalidError(
-            "portfolio_snapshot does not contain the exact declared PortfolioSnapshot fields"
-        )
-    field_values = {name: getattr(value, name) for name in PortfolioSnapshot.model_fields}
+def _merge_journal_evidence(
+    conn: sqlite3.Connection, broker_evidence: BrokerOnlyEvidence
+) -> PortfolioSnapshot:
+    """The second half of the one production admission-time acquisition path
+    (CRITICAL 1): `broker_evidence` must already have been acquired via
+    `BrokerEvidenceAdapter.acquire()` *before* the caller-owned SQLite
+    transaction this `conn` belongs to was opened — see
+    `admit_ordinary_close_reservation`'s docstring. This function only reads
+    journal evidence through that same already-open transaction
+    (`list_orders_using_connection`) and combines it with the broker
+    evidence via the same pure `merge_broker_and_journal_evidence` authority
+    `execution.risk_evidence_composer.RiskEvidenceComposer` uses. There is no
+    public parameter anywhere in this module through which a caller can hand
+    in a `PortfolioSnapshot` (or any other DTO) as a substitute for this
+    acquisition — the only way to influence what this call sees is to
+    control what the configured `BrokerInterface`/journal actually report,
+    which is the whole point: coherence proofs on a caller-supplied DTO can
+    never establish provenance, only self-consistency."""
     try:
-        return PortfolioSnapshot.model_validate(field_values, strict=True)
-    except ValueError as exc:
-        raise PortfolioSnapshotEvidenceInvalidError(
-            f"portfolio_snapshot failed canonical reconstruction: {exc}"
+        journal_orders = list_orders_using_connection(conn)
+    except sqlite3.Error as exc:
+        raise CloseReservationJournalReadError(
+            "journal read failed while acquiring closable-quantity evidence"
         ) from exc
+    return merge_broker_and_journal_evidence(broker_evidence, journal_orders)
 
 
 def _broker_long_quantity_scaled(
@@ -232,34 +246,109 @@ def _broker_long_quantity_scaled(
     return floor_quantity(quantity_decimal, quantity_scale)
 
 
-def _sum_other_close_obligations(
-    conn: sqlite3.Connection,
+def _live_sell_order_exposure_scaled(
+    portfolio_snapshot: PortfolioSnapshot,
     *,
-    position_episode_id: str,
-    exclude_close_reservation_id: str,
+    symbol: str,
     quantity_scale: int,
+    exclude_client_order_ids: frozenset[str],
 ) -> int:
-    """Sums `remaining_quantity` for every other RESERVED/CLAIMED close
-    reservation against the same position_episode_id, in the same
-    caller-owned transaction this admission call itself runs in — so a
-    concurrent close obligation already committed inside this same
-    transaction's view is always accounted for. A row found at a disagreeing
-    quantity_scale is corrupt persisted data, never silently summed."""
-    rows = conn.execute(
-        "SELECT remaining_quantity, quantity_scale FROM close_reservations "
-        "WHERE position_episode_id = ? AND close_reservation_id != ? "
+    """Conservative (ceiling-rounded) still-live SELL exposure for `symbol`
+    from `portfolio_snapshot.nonterminal_orders` — the already-merged,
+    already-de-duplicated-by-client_order_id broker-open-orders +
+    journal-only-nonterminal-orders view `merge_broker_and_journal_evidence`
+    produces (a mirrored broker+journal row at the same client_order_id
+    counts once; a cancellation-pending order is `OrderStatus.PENDING_CANCEL`
+    — non-terminal, per `core.models.OrderStatus.is_terminal` — and is
+    therefore always included here, fail-closed, until it is genuinely
+    terminal). Each order's own still-unfilled remainder
+    (`quantity - filled_quantity`) is summed, not its original full
+    quantity, since any already-filled portion is already reflected in the
+    broker-reported position this sums against. `exclude_client_order_ids`
+    removes every order that already backs an active close_reservations row
+    counted separately by the caller, so a CLAIMED reservation and its own
+    backing order are never double counted."""
+    total = Decimal(0)
+    for order in portfolio_snapshot.nonterminal_orders:
+        if order.symbol != symbol or order.side != OrderSide.SELL:
+            continue
+        if order.client_order_id in exclude_client_order_ids:
+            continue
+        remaining = Decimal(str(order.quantity)) - Decimal(str(order.filled_quantity))
+        if remaining > 0:
+            total += remaining
+    if total == 0:
+        return 0
+    return to_scaled_int(total, quantity_scale, RoundingDirection.CEIL)
+
+
+def _symbol_wide_committed_sell_quantity_scaled(
+    conn: sqlite3.Connection,
+    portfolio_snapshot: PortfolioSnapshot,
+    *,
+    symbol: str,
+    quantity_scale: int,
+    exclude_close_reservation_id: str,
+) -> int:
+    """CRITICAL 2's conservative, de-duplicated, symbol-wide (not merely
+    same-episode) closable-quantity authority: the total SELL exposure
+    already committed against `symbol`'s broker-grounded long holding,
+    before admitting `exclude_close_reservation_id`'s own SELL. Combines,
+    with no double counting:
+
+    - every other active (RESERVED/CLAIMED) close_reservations row for this
+      *symbol* — across every position_episode_id, not just the reservation
+      being admitted's own episode — read in the same caller-owned
+      transaction this admission call itself runs in, so a concurrent close
+      obligation already committed inside this same transaction's view is
+      always accounted for;
+    - every still-live SELL order for this symbol from
+      `portfolio_snapshot.nonterminal_orders` (broker open orders, journal-
+      only nonterminal orders, and cancellation-pending orders alike — see
+      `_live_sell_order_exposure_scaled`), excluding any order that already
+      backs one of the close_reservations rows just summed (its
+      `claimed_client_order_id`), so a CLAIMED reservation and its own
+      backing order are never double counted.
+
+    A close_reservations row found at a disagreeing quantity_scale for the
+    same symbol is corrupt persisted data — a genuine capital-safety
+    ambiguity this module cannot silently resolve by summing anyway — and
+    fails closed via `ReservationPersistenceInvariantError` rather than
+    admitting anything.
+    """
+    reservation_rows = conn.execute(
+        "SELECT close_reservation_id, remaining_quantity, quantity_scale, claimed_client_order_id, "
+        "state FROM close_reservations WHERE symbol = ? AND close_reservation_id != ? "
         "AND state IN ('RESERVED', 'CLAIMED')",
-        (position_episode_id, exclude_close_reservation_id),
+        (symbol, exclude_close_reservation_id),
     ).fetchall()
-    total = 0
-    for row in rows:
+
+    reservation_total = 0
+    backing_client_order_ids: set[str] = set()
+    for row in reservation_rows:
         if row["quantity_scale"] != quantity_scale:
             raise ReservationPersistenceInvariantError(
-                f"close_reservations for position_episode {position_episode_id!r} disagree on "
-                f"quantity_scale: found {row['quantity_scale']!r}, expected {quantity_scale!r}"
+                f"close_reservations for symbol {symbol!r} disagree on quantity_scale: found "
+                f"{row['quantity_scale']!r} on {row['close_reservation_id']!r}, expected "
+                f"{quantity_scale!r}"
             )
-        total += row["remaining_quantity"]
-    return total
+        if row["state"] == "CLAIMED" and row["claimed_client_order_id"] is None:
+            raise ReservationPersistenceInvariantError(
+                f"close_reservation {row['close_reservation_id']!r} is CLAIMED but has no "
+                "claimed_client_order_id — corrupt persisted state, refusing to compute "
+                "closable quantity from it"
+            )
+        reservation_total += row["remaining_quantity"]
+        if row["claimed_client_order_id"] is not None:
+            backing_client_order_ids.add(row["claimed_client_order_id"])
+
+    order_total = _live_sell_order_exposure_scaled(
+        portfolio_snapshot,
+        symbol=symbol,
+        quantity_scale=quantity_scale,
+        exclude_client_order_ids=frozenset(backing_client_order_ids),
+    )
+    return reservation_total + order_total
 
 
 def _parse_utc_timestamp(field_label: str, raw_value: str | None) -> datetime:
@@ -450,10 +539,28 @@ def _require_order_type_supported_for_market(symbol: str, order_type: OrderType)
 
 class Phase7BCloseReservationStore:
     """Public API. Owns exactly one Phase7BUnitOfWork per caller-supplied
-    connection; never opens or closes the connection itself."""
+    connection; never opens or closes the connection itself.
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    `broker` is a mandatory configured `BrokerInterface` dependency (CRITICAL
+    1) — the same structural, non-forgeable broker-evidence acquisition
+    convention `execution.risk_evidence_composer.RiskEvidenceComposer`
+    already requires. There is no code path anywhere in this class through
+    which a caller can hand in a pre-built `PortfolioSnapshot` (or any other
+    portfolio DTO) in place of this acquisition; `admit_ordinary_close_
+    reservation` always calls this broker (via `BrokerEvidenceAdapter`) and
+    the caller-owned transaction's own journal read itself. All broker
+    access stays behind `BrokerInterface`; only a fake broker belongs in
+    tests."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        broker: BrokerInterface,
+        *,
+        max_broker_retries: int = DEFAULT_MAX_SNAPSHOT_RETRIES,
+    ) -> None:
         self._uow = Phase7BUnitOfWork(conn)
+        self._broker_evidence_adapter = BrokerEvidenceAdapter(broker, max_broker_retries)
 
     def get_close_reservation(self, close_reservation_id: str) -> CloseReservationRecord | None:
         row = self._uow.conn.execute(
@@ -758,25 +865,34 @@ class Phase7BCloseReservationStore:
         self,
         close_reservation_id: str,
         *,
-        portfolio_snapshot: PortfolioSnapshot,
         evaluated_at: datetime,
     ) -> CloseReservationRecord:
         """Admits a RESERVED ordinary strategy-exit close reservation into a
         pending_submit MARKET SELL order, or idempotently verifies a replay
         of an already-CLAIMED one.
 
-        `portfolio_snapshot` must be the exact, caller-acquired
-        `PortfolioSnapshot` evidence (see `_reconstruct_portfolio_snapshot`'s
-        docstring for the exact provenance boundary this module can and
-        cannot prove) — never a caller-asserted raw quantity. Before this
-        call ever creates an order, it independently recomputes the
-        broker-grounded long quantity still available to close for the
-        reservation's symbol, net of every other outstanding
-        RESERVED/CLAIMED close obligation against the same
-        position_episode_id, and refuses admission outright — no order row,
-        no state mutation — if that available quantity cannot cover the
-        reservation's own `remaining_quantity` (including a flat/short/zero
-        broker holding, which always resolves to zero available quantity).
+        This call is the sole production acquisition point for the
+        broker-grounded portfolio evidence it evaluates (CRITICAL 1) — there
+        is no `portfolio_snapshot` parameter, or any other way, for a caller
+        to substitute its own DTO. `self._broker_evidence_adapter.acquire()`
+        (a mandatory, constructor-configured `BrokerEvidenceAdapter` over a
+        real `BrokerInterface`) always runs first, before the caller-owned
+        SQLite transaction even opens; journal evidence is then read through
+        that same transaction and combined via the same
+        `merge_broker_and_journal_evidence` authority
+        `execution.risk_evidence_composer.RiskEvidenceComposer` uses. Before
+        this call ever creates an order, it independently recomputes the
+        symbol-wide conservative closable quantity still available for the
+        reservation's symbol (CRITICAL 2 — `_symbol_wide_committed_sell_
+        quantity_scaled`: every other active close obligation for this
+        symbol across every position_episode_id, plus every still-live SELL
+        order from broker-open-orders/journal-nonterminal/cancellation-
+        pending evidence, de-duplicated against any order that already backs
+        one of those reservations), and refuses admission outright — no
+        order row, no state mutation — if that available quantity cannot
+        cover the reservation's own `remaining_quantity` (including a
+        flat/short/zero broker holding, which always resolves to zero
+        available quantity).
 
         `evaluated_at` is the one caller-supplied/captured canonical UTC
         evaluation time this call uses to check both
@@ -787,9 +903,10 @@ class Phase7BCloseReservationStore:
         applies to an already-CLAIMED replay: an order already exists: this
         call only re-verifies its recorded identity."""
         _require_utc("evaluated_at", evaluated_at)
-        canonical_portfolio_snapshot = _reconstruct_portfolio_snapshot(portfolio_snapshot)
+        broker_evidence = self._broker_evidence_adapter.acquire()
 
         with self._uow.transaction() as conn:
+            canonical_portfolio_snapshot = _merge_journal_evidence(conn, broker_evidence)
             reservation_row = conn.execute(
                 "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
                 (close_reservation_id,),
@@ -885,21 +1002,23 @@ class Phase7BCloseReservationStore:
                         f"no positive long holding for symbol {symbol!r} — refusing to admit an "
                         "EXIT_LONG close with no order created"
                     )
-                other_reserved = _sum_other_close_obligations(
+                other_committed = _symbol_wide_committed_sell_quantity_scaled(
                     conn,
-                    position_episode_id=reservation_row["position_episode_id"],
-                    exclude_close_reservation_id=close_reservation_id,
+                    canonical_portfolio_snapshot,
+                    symbol=symbol,
                     quantity_scale=quantity_scale,
+                    exclude_close_reservation_id=close_reservation_id,
                 )
-                available_scaled = broker_quantity_scaled - other_reserved
+                available_scaled = broker_quantity_scaled - other_committed
                 if reservation_row["remaining_quantity"] > available_scaled:
                     raise InsufficientClosableQuantityError(
                         f"close_reservation {close_reservation_id!r} requests "
                         f"remaining_quantity={reservation_row['remaining_quantity']!r} but only "
                         f"{available_scaled!r} (scaled at quantity_scale={quantity_scale!r}) is "
                         f"safely closable: broker long quantity={broker_quantity_scaled!r} minus "
-                        f"{other_reserved!r} already reserved by other close obligations against "
-                        f"the same position_episode_id"
+                        f"{other_committed!r} already committed to other SELL obligations "
+                        f"(close reservations across every episode, broker open orders, and "
+                        f"journal-nonterminal orders) for symbol {symbol!r}"
                     )
 
             if state == "CLAIMED":
@@ -1158,6 +1277,16 @@ class Phase7BCloseReservationStore:
                     f"no hold_safety_authorizations row for {safety_authorization_id!r}"
                 )
             self._validate_authorization_basis(reservation_row, hsa_row)
+            if state == "RESERVED" and hsa_row["expires_at"] is not None:
+                evaluated_at_us = _datetime_to_epoch_us(evaluated_at)
+                if hsa_row["expires_at"] <= evaluated_at_us:
+                    raise SafetyAuthorizationExpiredAtEvaluationError(
+                        f"hold_safety_authorizations {safety_authorization_id!r} expires_at "
+                        f"{hsa_row['expires_at']!r} (epoch us) is at or before canonical "
+                        f"evaluated_at={evaluated_at.isoformat()!r} "
+                        f"({evaluated_at_us!r} epoch us) — refusing to admit close_reservation "
+                        f"{close_reservation_id!r}, no order created"
+                    )
             if order_type.value != hsa_row["order_type"]:
                 raise OrderSpecificationMismatchError(
                     f"order_type {order_type.value!r} disagrees with "
