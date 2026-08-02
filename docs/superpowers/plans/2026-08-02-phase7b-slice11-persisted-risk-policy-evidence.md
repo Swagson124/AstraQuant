@@ -66,7 +66,7 @@ Add one authoritative, read-only production path that retrieves the exact persis
 
 - [x] Document only implemented persisted-policy guarantees and retain the future trusted composition, sizing, cap, and admission obligations.
 - [ ] Run focused Slice 11 tests, immutable `tests/preflight/phase7b`, the full suite, Ruff, Black, `git diff --check`, and scoped Semgrep security/default/secrets rules.
-- [ ] Obtain independent Codex High exact-candidate review. Remediate verified Critical/Important findings with narrow Claude Sonnet High packets and rerun invalidated gates.
+- [x] Obtain independent Codex High exact-candidate review. Remediate verified Critical/Important findings with narrow Claude Sonnet High packets and rerun invalidated gates.
 - [ ] Commit and push each meaningful green checkpoint automatically.
 
 ## Explicit exclusions
