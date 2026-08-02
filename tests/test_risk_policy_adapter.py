@@ -134,25 +134,68 @@ def test_missing_envelope_or_snapshot_fails_closed(tmp_path):
     conn.close()
 
 
+def _set_policy_json_noncanonical(conn, policy_hash):
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET canonical_policy_json = canonical_policy_json || ' ' "
+        "WHERE policy_hash = ?",
+        (policy_hash,),
+    )
+
+
+def _set_schema_version_real(conn, policy_hash):
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET schema_version = 1.5 WHERE policy_hash = ?",
+        (policy_hash,),
+    )
+
+
+def _set_evaluator_version_two(conn, policy_hash):
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET evaluator_version = 2 WHERE policy_hash = ?",
+        (policy_hash,),
+    )
+
+
+def _set_evaluator_version_real(conn, policy_hash):
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET evaluator_version = 1.5 WHERE policy_hash = ?",
+        (policy_hash,),
+    )
+
+
+def _set_first_recorded_naive(conn, policy_hash):
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET first_recorded_at = '2026-08-02T01:00:00' "
+        "WHERE policy_hash = ?",
+        (policy_hash,),
+    )
+
+
+def _set_first_recorded_non_utc(conn, policy_hash):
+    conn.execute(
+        "UPDATE risk_policy_snapshots SET first_recorded_at = '2026-08-02T01:00:00+01:00' "
+        "WHERE policy_hash = ?",
+        (policy_hash,),
+    )
+
+
 @pytest.mark.parametrize(
-    ("assignment", "match"),
+    ("mutator", "match"),
     [
-        ("canonical_policy_json = canonical_policy_json || ' '", "canonical"),
-        ("schema_version = 1.5", "schema"),
-        ("evaluator_version = 2", "evaluator"),
-        ("evaluator_version = 1.5", "evaluator"),
-        ("first_recorded_at = '2026-08-02T01:00:00'", "UTC"),
-        ("first_recorded_at = '2026-08-02T01:00:00+01:00'", "UTC"),
+        (_set_policy_json_noncanonical, "canonical"),
+        (_set_schema_version_real, "schema"),
+        (_set_evaluator_version_two, "evaluator"),
+        (_set_evaluator_version_real, "evaluator"),
+        (_set_first_recorded_naive, "UTC"),
+        (_set_first_recorded_non_utc, "UTC"),
     ],
 )
-def test_corrupt_snapshot_evidence_fails_closed(tmp_path, assignment, match):
+def test_corrupt_snapshot_evidence_fails_closed(tmp_path, mutator, match):
     conn, trigger_key = _seeded(tmp_path)
     policy_hash = conn.execute(
         "SELECT policy_hash FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
     ).fetchone()[0]
-    conn.execute(
-        f"UPDATE risk_policy_snapshots SET {assignment} WHERE policy_hash = ?", (policy_hash,)
-    )
+    mutator(conn, policy_hash)
     conn.commit()
 
     with pytest.raises(RiskPolicyAdapterIntegrityError, match=match):
