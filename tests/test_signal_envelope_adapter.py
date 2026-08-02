@@ -345,13 +345,39 @@ def test_timeframe_amount_exceeding_maximum_bound_fails_closed(tmp_path):
     conn.close()
 
 
+def _set_source_signal_key(conn, trigger_key):
+    conn.execute(
+        "UPDATE triggers SET source_signal_key = 'fake-identity' WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+
+
+def _set_control_epoch_id(conn, trigger_key):
+    conn.execute(
+        "UPDATE triggers SET control_epoch_id = 'fake-identity' WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+
+
+def _set_liquidation_batch_id(conn, trigger_key):
+    conn.execute(
+        "UPDATE triggers SET liquidation_batch_id = 'fake-identity' WHERE trigger_key = ?",
+        (trigger_key,),
+    )
+
+
+_ALTERNATE_TRIGGER_IDENTITY_MUTATORS = {
+    "source_signal_key": _set_source_signal_key,
+    "control_epoch_id": _set_control_epoch_id,
+    "liquidation_batch_id": _set_liquidation_batch_id,
+}
+
+
 @pytest.mark.parametrize("field", ["source_signal_key", "control_epoch_id", "liquidation_batch_id"])
 def test_alternate_trigger_identity_must_be_null(tmp_path, field):
     conn, trigger_key = _seeded(tmp_path)
     conn.execute("PRAGMA foreign_keys = OFF")
-    conn.execute(
-        f"UPDATE triggers SET {field} = 'fake-identity' WHERE trigger_key = ?", (trigger_key,)
-    )
+    _ALTERNATE_TRIGGER_IDENTITY_MUTATORS[field](conn, trigger_key)
     conn.commit()
     conn.execute("PRAGMA foreign_keys = ON")
     with pytest.raises(SignalEnvelopeAdapterIntegrityError, match=field):
