@@ -561,3 +561,127 @@ def test_position_limits_import_surface_is_pure():
     assert (
         forbidden_calls == []
     ), f"risk/position_limits.py makes forbidden calls: {forbidden_calls}"
+
+
+# --- Phase 7D pure evaluator/boundary import purity ---
+#
+# risk.daily_loss_guard, risk.drawdown_guard, and risk.control_state must
+# never gain a SQLite, execution, broker, filesystem, environment, or
+# network dependency, matching test_position_limits_import_surface_is_pure
+# above exactly.
+
+
+def _pure_module_import_surface(path: Path) -> tuple[list[str], list[tuple[str, int]]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    forbidden_calls: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"open", "getenv"}:
+                forbidden_calls.append((node.func.id, node.lineno))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "now",
+                "utcnow",
+                "connect",
+                "time",
+            }:
+                forbidden_calls.append((node.func.attr, node.lineno))
+    return imported_modules, forbidden_calls
+
+
+def _assert_pure_import_surface(relative_path: str, expected_modules: set[str]) -> None:
+    path = SRC_ROOT / relative_path
+    imported_modules, forbidden_calls = _pure_module_import_surface(path)
+    assert (
+        set(imported_modules) == expected_modules
+    ), f"{relative_path} has an unexpected import surface: {imported_modules}"
+    forbidden_roots = {"sqlite3", "tradebot.brokers", "tradebot.execution", "os", "socket"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], f"{relative_path} imports forbidden I/O surface: {offenders}"
+    assert forbidden_calls == [], f"{relative_path} makes forbidden calls: {forbidden_calls}"
+
+
+def test_daily_loss_guard_import_surface_is_pure():
+    _assert_pure_import_surface(
+        "risk/daily_loss_guard.py",
+        {
+            "__future__",
+            "decimal",
+            "pydantic",
+            "tradebot.core.config",
+            "tradebot.core.exposure_ledger",
+            "tradebot.risk.position_limits",
+        },
+    )
+
+
+def test_drawdown_guard_import_surface_is_pure():
+    _assert_pure_import_surface(
+        "risk/drawdown_guard.py",
+        {
+            "__future__",
+            "decimal",
+            "pydantic",
+            "tradebot.core.config",
+            "tradebot.core.exposure_ledger",
+            "tradebot.risk.position_limits",
+        },
+    )
+
+
+def test_control_state_import_surface_is_pure():
+    _assert_pure_import_surface(
+        "risk/control_state.py",
+        {
+            "__future__",
+            "datetime",
+            "typing",
+            "pydantic",
+        },
+    )
+
+
+# --- execution/control_state_adapter.py purity (Phase 7D) ---
+#
+# ControlStateAdapter reads control_epochs over one caller-owned
+# connection; it must never call a broker or open its own connection.
+# Mirrors test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection.
+
+
+def test_control_state_adapter_cannot_call_a_broker_or_open_a_connection():
+    path = SRC_ROOT / "execution" / "control_state_adapter.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+
+    assert set(imported_modules) == {
+        "__future__",
+        "sqlite3",
+        "datetime",
+        "pydantic",
+        "tradebot.risk.control_state",
+    }, f"execution/control_state_adapter.py has an unexpected import surface: {imported_modules}"
+    forbidden_roots = {"tradebot.brokers", "tradebot.core.sqlite_util"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], (
+        f"execution/control_state_adapter.py imports forbidden broker/connection surface: "
+        f"{offenders}"
+    )
