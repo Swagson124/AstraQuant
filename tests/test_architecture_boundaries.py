@@ -663,6 +663,8 @@ def test_spy_qqq_open_risk_guard_import_surface_is_pure():
             "pydantic",
             "tradebot.core.config",
             "tradebot.core.exposure_ledger",
+            "tradebot.core.spy_qqq_open_risk_evidence",
+            "tradebot.risk.position_limits",
         },
     )
 
@@ -676,6 +678,7 @@ def test_risk_on_correlation_guard_import_surface_is_pure():
             "typing",
             "pydantic",
             "tradebot.core.config",
+            "tradebot.core.exposure_ledger",
             "tradebot.core.models",
         },
     )

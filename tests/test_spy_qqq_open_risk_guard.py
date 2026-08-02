@@ -2,24 +2,37 @@
 
 evaluate_spy_qqq_open_risk/require_spy_qqq_open_risk decide only whether
 the combined SPY+QQQ open risk (exact stop-distance-based dollar risk,
-never notional alone) -- existing evidence plus an optional candidate's
-own contribution -- would exceed RiskConfig.spy_qqq_combined_open_risk_max_pct
+never notional alone) -- existing SPY/QQQ positions, the account-bound
+snapshot's active entry-reservation risk, and a mandatory candidate's own
+contribution -- would exceed RiskConfig.spy_qqq_combined_open_risk_max_pct
 as a percent of account equity. Everything else (sizing, ATR, notional
 caps, correlation, daily loss, drawdown, kill switch, orchestration,
 production invocation) is out of scope.
+
+DTO self-verification for PositionStopRiskEvidence/SpyQqqEntryRiskEvidence/
+SpyQqqOpenRiskSnapshot lives in tests/test_spy_qqq_open_risk_evidence.py --
+this file only exercises the evaluator's own decisions.
 """
 
 from __future__ import annotations
 
 import decimal
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
 
 from tradebot.core.config import RiskConfig
-from tradebot.risk.spy_qqq_open_risk_guard import (
+from tradebot.core.models import Position
+from tradebot.core.spy_qqq_open_risk_evidence import (
+    SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
     PositionStopRiskEvidence,
+    SpyQqqEntryRiskEvidence,
+    SpyQqqOpenRiskSnapshot,
+    compute_spy_qqq_open_risk_snapshot_identity,
+)
+from tradebot.risk.spy_qqq_open_risk_guard import (
     SpyQqqOpenRiskFinding,
     SpyQqqOpenRiskFindingKind,
     SpyQqqOpenRiskInputError,
@@ -28,6 +41,8 @@ from tradebot.risk.spy_qqq_open_risk_guard import (
     evaluate_spy_qqq_open_risk,
     require_spy_qqq_open_risk,
 )
+
+EVALUATED_AT = datetime(2026, 8, 2, 12, 0, tzinfo=UTC)
 
 # --- shared fixtures ---
 
@@ -62,73 +77,73 @@ def _evidence(**overrides: object) -> PositionStopRiskEvidence:
     return PositionStopRiskEvidence(**values)
 
 
-# --- PositionStopRiskEvidence self-verification ---
-
-
-def test_evidence_computes_open_risk_amount_exactly():
-    evidence = _evidence(
-        quantity=Decimal("10"), stop_distance=Decimal("2.5"), open_risk_amount=Decimal("25.0")
+def _noop_candidate() -> PositionStopRiskEvidence:
+    """A candidate for a symbol outside SPY/QQQ -- the mandatory, always-
+    required documented no-op stand-in for "no real candidate" (candidate
+    is never optional; see evaluate_spy_qqq_open_risk's own contract)."""
+    return _evidence(
+        symbol="GLD",
+        quantity=Decimal("1"),
+        stop_distance=Decimal("1.00"),
+        open_risk_amount=Decimal("1.00"),
     )
-    assert evidence.open_risk_amount == Decimal("25.0")
 
 
-def test_evidence_rejects_mismatched_open_risk_amount():
-    with pytest.raises(ValidationError):
-        _evidence(
-            quantity=Decimal("10"), stop_distance=Decimal("2.5"), open_risk_amount=Decimal("1.00")
-        )
-
-
-@pytest.mark.parametrize("field_name", ["quantity", "stop_distance", "open_risk_amount"])
-@pytest.mark.parametrize(
-    "bad_value",
-    [Decimal("0"), Decimal("-1"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")],
-)
-def test_evidence_rejects_non_positive_or_non_finite_fields(field_name, bad_value):
-    values = {
+def _entry_risk(**overrides: object) -> SpyQqqEntryRiskEvidence:
+    values: dict[str, object] = {
+        "entry_reservation_id": "er-1",
         "symbol": "SPY",
-        "quantity": Decimal("100"),
-        "stop_distance": Decimal("5.00"),
-        "open_risk_amount": Decimal("500.00"),
+        "state": "RESERVED",
+        "original_risk_amount": Decimal("0.00"),
+        "money_scale": 2,
     }
-    values[field_name] = bad_value
-    with pytest.raises(ValidationError):
-        PositionStopRiskEvidence(**values)
+    values.update(overrides)
+    return SpyQqqEntryRiskEvidence(**values)
 
 
-@pytest.mark.parametrize("symbol", ["", "   ", " SPY", "SPY "])
-def test_evidence_rejects_invalid_symbol(symbol):
-    with pytest.raises(ValidationError):
-        _evidence(symbol=symbol)
-
-
-def test_evidence_is_frozen_and_rejects_unknown_fields():
-    evidence = _evidence()
-    with pytest.raises(ValidationError):
-        evidence.symbol = "QQQ"
-    with pytest.raises(ValidationError):
-        PositionStopRiskEvidence(**(evidence.model_dump() | {"unexpected": True}))
+def _snapshot(
+    *,
+    account_equity: Decimal = Decimal("100000.00"),
+    active_entry_risk: tuple[SpyQqqEntryRiskEvidence, ...] = (),
+    account_snapshot_identity: str = "a" * 64,
+    computed_at: datetime = EVALUATED_AT,
+) -> SpyQqqOpenRiskSnapshot:
+    identity = compute_spy_qqq_open_risk_snapshot_identity(
+        schema_version=SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
+        account_snapshot_identity=account_snapshot_identity,
+        account_equity=account_equity,
+        active_entry_risk=active_entry_risk,
+        computed_at=computed_at,
+    )
+    return SpyQqqOpenRiskSnapshot(
+        schema_version=SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
+        account_snapshot_identity=account_snapshot_identity,
+        account_equity=account_equity,
+        active_entry_risk=active_entry_risk,
+        computed_at=computed_at,
+        snapshot_identity=identity,
+    )
 
 
 # --- admissible cases ---
 
 
-def test_no_existing_no_candidate_is_admissible():
+def test_no_existing_no_active_entries_noop_candidate_is_admissible():
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(),
-        candidate=None,
+        snapshot=_snapshot(),
+        existing_positions=(),
+        candidate=_noop_candidate(),
     )
     assert isinstance(result, SpyQqqOpenRiskResult)
     assert result.findings == ()
 
 
-def test_under_cap_with_existing_and_candidate_is_admissible():
+def test_under_cap_with_existing_position_and_candidate_is_admissible():
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
+        snapshot=_snapshot(),
+        existing_positions=(
             _evidence(
                 symbol="SPY",
                 quantity=Decimal("100"),
@@ -150,8 +165,8 @@ def test_under_cap_with_existing_and_candidate_is_admissible():
 def test_exact_equality_at_cap_is_admissible():
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
+        snapshot=_snapshot(),
+        existing_positions=(
             _evidence(
                 symbol="SPY",
                 open_risk_amount=Decimal("1000.00"),
@@ -176,8 +191,8 @@ def test_non_spy_qqq_candidate_is_a_documented_no_op():
     evaluated."""
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
+        snapshot=_snapshot(),
+        existing_positions=(
             _evidence(
                 symbol="SPY",
                 open_risk_amount=Decimal("1000.00"),
@@ -195,32 +210,33 @@ def test_non_spy_qqq_candidate_is_a_documented_no_op():
     assert result.findings == ()
 
 
-def test_candidate_none_with_existing_risk_still_evaluated():
+def test_active_entry_risk_from_snapshot_is_included_even_with_noop_candidate():
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.5),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
-            _evidence(
-                symbol="SPY",
-                open_risk_amount=Decimal("1000.00"),
-                quantity=Decimal("200"),
-                stop_distance=Decimal("5.00"),
-            ),
+        snapshot=_snapshot(
+            active_entry_risk=(
+                _entry_risk(
+                    entry_reservation_id="er-1",
+                    symbol="SPY",
+                    original_risk_amount=Decimal("1000.00"),
+                ),
+            )
         ),
-        candidate=None,
+        existing_positions=(),
+        candidate=_noop_candidate(),
     )
-    # existing 1000 > cap (0.5% of 100000 = 500)
+    # active entry risk 1000 > cap (0.5% of 100000 = 500)
     assert len(result.findings) == 1
 
 
 # --- breach cases ---
 
 
-def test_breach_from_existing_alone():
+def test_breach_from_existing_positions_alone():
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
+        snapshot=_snapshot(),
+        existing_positions=(
             _evidence(
                 symbol="SPY",
                 open_risk_amount=Decimal("600.00"),
@@ -234,7 +250,7 @@ def test_breach_from_existing_alone():
                 stop_distance=Decimal("10.00"),
             ),
         ),
-        candidate=None,
+        candidate=_noop_candidate(),
     )
     assert [f.kind for f in result.findings] == [
         SpyQqqOpenRiskFindingKind.SPY_QQQ_COMBINED_OPEN_RISK_CAP_EXCEEDED
@@ -246,11 +262,30 @@ def test_breach_from_existing_alone():
     assert finding.cap_open_risk_amount == Decimal("1000.00")
 
 
+def test_breach_from_active_entry_risk_alone():
+    result = evaluate_spy_qqq_open_risk(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
+        snapshot=_snapshot(
+            active_entry_risk=(
+                _entry_risk(
+                    entry_reservation_id="er-1",
+                    symbol="QQQ",
+                    original_risk_amount=Decimal("1100.00"),
+                ),
+            )
+        ),
+        existing_positions=(),
+        candidate=_noop_candidate(),
+    )
+    assert len(result.findings) == 1
+    assert result.findings[0].existing_open_risk_amount == Decimal("1100.00")
+
+
 def test_breach_from_candidate_pushing_over_cap():
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
+        snapshot=_snapshot(),
+        existing_positions=(
             _evidence(
                 symbol="SPY",
                 open_risk_amount=Decimal("900.00"),
@@ -272,63 +307,212 @@ def test_breach_from_candidate_pushing_over_cap():
     assert finding.resulting_open_risk_amount == Decimal("1100.00")
 
 
-def test_zero_cap_with_any_existing_risk_breaches():
+def test_zero_cap_with_any_existing_position_risk_breaches():
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.0),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(_evidence(symbol="SPY"),),
-        candidate=None,
+        snapshot=_snapshot(),
+        existing_positions=(_evidence(symbol="SPY"),),
+        candidate=_noop_candidate(),
     )
     assert len(result.findings) == 1
     assert result.findings[0].cap_open_risk_amount == Decimal("0")
 
 
-# --- shorts / exits / no-op cases ---
+def test_negative_zero_cap_with_any_existing_position_risk_breaches():
+    """spy_qqq_combined_open_risk_max_pct == -0.0 (a mathematically valid
+    0% cap PercentagePolicyField admits) must behave identically to
+    max_pct == 0.0 -- not leak a raw ValueError from _exact_product's
+    hostile-negative-sign-bit defense (Phase 7 policy-fast remediation,
+    reusing risk.position_limits._canonical_unsigned_percent, the exact
+    fix Phase 7D's daily-loss/drawdown guards already applied)."""
+    result = evaluate_spy_qqq_open_risk(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=-0.0),
+        snapshot=_snapshot(),
+        existing_positions=(_evidence(symbol="SPY"),),
+        candidate=_noop_candidate(),
+    )
+    assert len(result.findings) == 1
+    assert result.findings[0].cap_open_risk_amount == Decimal("0")
 
 
-def test_short_position_evidence_contributes_symmetrically_regardless_of_direction():
-    """Open risk is direction-agnostic: a short position's stop-loss risk
-    (measured the same way, quantity * stop_distance) counts identically
-    to a long position's."""
-    long_result = evaluate_spy_qqq_open_risk(
-        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
-            _evidence(
-                symbol="SPY",
-                open_risk_amount=Decimal("500.00"),
-                quantity=Decimal("100"),
-                stop_distance=Decimal("5.00"),
-            ),
-        ),
-        candidate=None,
+def test_negative_zero_cap_is_admissible_with_no_open_risk_at_all():
+    result = evaluate_spy_qqq_open_risk(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=-0.0),
+        snapshot=_snapshot(),
+        existing_positions=(),
+        candidate=_noop_candidate(),
+    )
+    assert result.findings == ()
+
+
+# --- derived-product domain: real approved ATR-sized operands must never
+# be wrongly rejected by an overly tight scale bound ---
+
+
+def test_approved_atr_sized_candidate_with_wide_derived_scale_is_admitted():
+    """quantity=405.00000368 (scale 8) * stop_distance=2.469135780 (scale
+    9, a real ATR-derived stop distance -- atr_stop_sizing.
+    compute_atr_stop_distance's own atr*atr_multiple can legitimately reach
+    up to 16 fractional digits) == exact risk 999.99999998641967040 (scale
+    17). A scale-8-only bound (naively reused from the persisted-money
+    domain) would wrongly reject this genuinely approved, exact value."""
+    quantity = Decimal("405.00000368")
+    stop_distance = Decimal("2.469135780")
+    open_risk_amount = quantity * stop_distance
+    assert open_risk_amount == Decimal("999.99999998641967040")
+    candidate = PositionStopRiskEvidence(
+        symbol="QQQ",
+        quantity=quantity,
+        stop_distance=stop_distance,
+        open_risk_amount=open_risk_amount,
+    )
+    result = evaluate_spy_qqq_open_risk(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
+        snapshot=_snapshot(),
+        existing_positions=(),
+        candidate=candidate,
+    )
+    assert result.findings == ()
+    assert (
+        require_spy_qqq_open_risk(
+            risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=candidate,
+        ).findings
+        == ()
+    )
+
+
+@pytest.mark.parametrize(
+    ("atr", "atr_multiple", "reference_price"),
+    [
+        (Decimal("1.00000001"), Decimal("2.00000001"), Decimal("500.00")),
+        (Decimal("0.00000001"), Decimal("99999999.99999999"), Decimal("500.00")),
+        (Decimal("12.34567890"), Decimal("3.00000000"), Decimal("500.00")),
+    ],
+)
+def test_composes_with_every_supported_atr_sizing_scale(atr, atr_multiple, reference_price):
+    """Every supported risk.atr_stop_sizing scale (both operands bounded to
+    8 fractional digits, matching core.scaled_decimal.MAX_SUPPORTED_SCALE)
+    must compose through this guard without a false rejection."""
+    from tradebot.risk.atr_stop_sizing import compute_atr_stop_distance
+
+    stop = compute_atr_stop_distance(
+        atr=atr, atr_multiple=atr_multiple, reference_price=reference_price
+    )
+    quantity = Decimal("1.00000001")
+    open_risk_amount = quantity * stop.stop_distance
+    candidate = PositionStopRiskEvidence(
+        symbol="SPY",
+        quantity=quantity,
+        stop_distance=stop.stop_distance,
+        open_risk_amount=open_risk_amount,
+    )
+    result = evaluate_spy_qqq_open_risk(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=100.0),
+        snapshot=_snapshot(account_equity=Decimal("100000.00")),
+        existing_positions=(),
+        candidate=candidate,
+    )
+    assert isinstance(result, SpyQqqOpenRiskResult)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "hostile"),
+    [
+        ("quantity", Decimal("1E+1000000000")),
+        ("stop_distance", Decimal("1E+1000000000")),
+        ("open_risk_amount", Decimal("1E+1000000000")),
+        ("quantity", Decimal(f"1E-{10**7}")),
+        ("stop_distance", Decimal(f"1E-{10**7}")),
+        ("open_risk_amount", Decimal(f"1E-{10**7}")),
+    ],
+)
+def test_hostile_exponent_or_digit_dos_is_still_rejected_despite_wider_scale_bound(
+    monkeypatch, field_name, hostile
+):
+    """Widening the derived-scale bound (see the approved-ATR-candidate
+    test above) must never reopen the hostile-exponent DoS defense: an
+    adversarial exponent orders of magnitude beyond any real ATR-derived
+    value is still rejected before exact arithmetic ever runs."""
+    _forbid_exact_arithmetic(monkeypatch)
+    bad_evidence = _evidence(symbol="QQQ").model_copy(update={field_name: hostile})
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=bad_evidence,
+        )
+
+
+# --- short/long symmetry: correct producer-side normalization ---
+
+
+def test_evidence_rejects_a_raw_negative_quantity_a_short_positions_producer_must_normalize_first():
+    """PositionStopRiskEvidence.quantity is the unsigned magnitude of
+    exposure at risk, direction-agnostic by design -- a short position's
+    raw signed core.models.Position.quantity (negative) must never be
+    passed straight through; any real producer must normalize it (e.g. via
+    abs()) first, exactly as risk.exposure_ledger's own position_notional
+    producer already does (Decimal(quantity).copy_abs()). Proven here by
+    asserting the DTO itself rejects the raw negative value outright,
+    rather than by comparing two identical long fixtures (the previous
+    version of this test's false assurance)."""
+    with pytest.raises(ValidationError):
+        _evidence(quantity=Decimal("-100"))
+
+
+def test_short_position_normalized_via_abs_contributes_identically_to_an_equal_magnitude_long():
+    """Open risk is direction-agnostic: once a genuine short broker
+    Position's negative quantity has been correctly normalized (abs()) to
+    build evidence, it contributes exactly the same open-risk amount as an
+    otherwise-identical long position at the same magnitude."""
+    short_position = Position(
+        symbol="SPY", quantity=-100.0, avg_entry_price=400.0, current_price=410.0
+    )
+    assert short_position.quantity < 0
+    normalized_quantity = Decimal(str(short_position.quantity)).copy_abs()
+    assert normalized_quantity == Decimal("100")
+    stop_distance = Decimal("5.00")
+    short_evidence = PositionStopRiskEvidence(
+        symbol="SPY",
+        quantity=normalized_quantity,
+        stop_distance=stop_distance,
+        open_risk_amount=normalized_quantity * stop_distance,
+    )
+    long_evidence = _evidence(
+        symbol="SPY",
+        quantity=Decimal("100"),
+        stop_distance=stop_distance,
+        open_risk_amount=Decimal("500.00"),
     )
     short_result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(
-            _evidence(
-                symbol="SPY",
-                open_risk_amount=Decimal("500.00"),
-                quantity=Decimal("100"),
-                stop_distance=Decimal("5.00"),
-            ),
-        ),
-        candidate=None,
+        snapshot=_snapshot(),
+        existing_positions=(short_evidence,),
+        candidate=_noop_candidate(),
     )
-    assert long_result.findings == short_result.findings == ()
+    long_result = evaluate_spy_qqq_open_risk(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
+        snapshot=_snapshot(),
+        existing_positions=(long_evidence,),
+        candidate=_noop_candidate(),
+    )
+    assert short_result.findings == long_result.findings == ()
+    assert short_evidence.open_risk_amount == long_evidence.open_risk_amount
 
 
 def test_exited_position_is_absence_of_evidence_not_zero_entry():
     """A fully closed position contributes nothing -- proven by simply
-    omitting it from existing_open_risk, matching core.models.Position's
-    own 'flat is absence' convention. A zero-quantity entry is rejected
-    outright (see test_evidence_rejects_non_positive_or_non_finite_fields)."""
+    omitting it from existing_positions, matching core.models.Position's
+    own 'flat is absence' convention."""
     result = evaluate_spy_qqq_open_risk(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(),
-        candidate=None,
+        snapshot=_snapshot(),
+        existing_positions=(),
+        candidate=_noop_candidate(),
     )
     assert result.findings == ()
 
@@ -340,63 +524,69 @@ def test_non_risk_config_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config={"spy_qqq_combined_open_risk_max_pct": 1.5},
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(),
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_candidate_is_mandatory_none_is_rejected():
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=_snapshot(),
+            existing_positions=(),
             candidate=None,
         )
 
 
-@pytest.mark.parametrize(
-    "bad_equity",
-    [Decimal("0"), Decimal("-1"), Decimal("NaN"), Decimal("Infinity"), 100000, 100000.0, "100000"],
-)
-def test_invalid_account_equity_is_rejected(bad_equity):
+def test_candidate_must_be_evidence_instance():
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=bad_equity,
-            existing_open_risk=(),
-            candidate=None,
-        )
-
-
-def test_existing_open_risk_must_be_a_tuple():
-    with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
-            risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=[_evidence()],
-            candidate=None,
-        )
-
-
-def test_existing_open_risk_with_non_spy_qqq_symbol_is_rejected():
-    with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
-            risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(_evidence(symbol="BTC/USD"),),
-            candidate=None,
-        )
-
-
-def test_existing_open_risk_element_must_be_evidence_instance():
-    with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
-            risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=("not-evidence",),
-            candidate=None,
-        )
-
-
-def test_candidate_must_be_evidence_instance_or_none():
-    with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
-            risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(),
+            snapshot=_snapshot(),
+            existing_positions=(),
             candidate="not-evidence",
+        )
+
+
+def test_snapshot_must_be_a_snapshot_instance():
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot={"account_equity": Decimal("100000.00")},
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_must_be_a_tuple():
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=_snapshot(),
+            existing_positions=[_evidence()],
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_with_non_spy_qqq_symbol_is_rejected():
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=_snapshot(),
+            existing_positions=(_evidence(symbol="BTC/USD"),),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_element_must_be_evidence_instance():
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=_snapshot(),
+            existing_positions=("not-evidence",),
+            candidate=_noop_candidate(),
         )
 
 
@@ -409,9 +599,9 @@ def test_unsafe_risk_config_bypass_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=bad_config,
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(),
-            candidate=None,
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=_noop_candidate(),
         )
 
 
@@ -422,9 +612,9 @@ def test_unsafe_risk_config_model_copy_extra_field_bypass_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=bad_config,
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(),
-            candidate=None,
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=_noop_candidate(),
         )
 
 
@@ -438,9 +628,9 @@ def test_unsafe_existing_evidence_model_construct_bypass_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(bad_evidence,),
-            candidate=None,
+            snapshot=_snapshot(),
+            existing_positions=(bad_evidence,),
+            candidate=_noop_candidate(),
         )
 
 
@@ -450,9 +640,9 @@ def test_unsafe_existing_evidence_model_copy_extra_field_bypass_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(bad_evidence,),
-            candidate=None,
+            snapshot=_snapshot(),
+            existing_positions=(bad_evidence,),
+            candidate=_noop_candidate(),
         )
 
 
@@ -466,9 +656,75 @@ def test_unsafe_candidate_evidence_bypass_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(),
+            snapshot=_snapshot(),
+            existing_positions=(),
             candidate=bad_evidence,
+        )
+
+
+def test_unsafe_snapshot_model_construct_bypass_is_rejected():
+    good = _snapshot()
+    bad_snapshot = SpyQqqOpenRiskSnapshot.model_construct(
+        **(good.__dict__ | {"account_equity": Decimal("999999999.00")})
+    )
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=bad_snapshot,
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_unsafe_snapshot_model_copy_extra_field_bypass_is_rejected():
+    bad_snapshot = _snapshot().model_copy(update={"unexpected_field": "smuggled"})
+    assert "unexpected_field" in vars(bad_snapshot)
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=bad_snapshot,
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_unsafe_snapshot_nested_entry_risk_model_construct_bypass_is_rejected():
+    """A bypassed nested SpyQqqEntryRiskEvidence smuggled into an otherwise
+    real snapshot must still fail the snapshot's own recomputed identity
+    check on reconstruction, since it changes the entry's content without
+    updating the snapshot's own recorded snapshot_identity."""
+    bad_entry = SpyQqqEntryRiskEvidence.model_construct(
+        entry_reservation_id="er-bad",
+        symbol="SPY",
+        state="RESERVED",
+        original_risk_amount=Decimal("999999.00"),
+        money_scale=2,
+    )
+    good = _snapshot()
+    bad_snapshot = SpyQqqOpenRiskSnapshot.model_construct(
+        **(good.__dict__ | {"active_entry_risk": (bad_entry,)})
+    )
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=bad_snapshot,
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_snapshot_with_duplicate_active_entry_risk_ids_smuggled_via_bypass_is_rejected():
+    good_entry = _entry_risk(entry_reservation_id="er-1", symbol="SPY")
+    good = _snapshot(active_entry_risk=(good_entry,))
+    bad_snapshot = SpyQqqOpenRiskSnapshot.model_construct(
+        **(good.__dict__ | {"active_entry_risk": (good_entry, good_entry)})
+    )
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            snapshot=bad_snapshot,
+            existing_positions=(),
+            candidate=_noop_candidate(),
         )
 
 
@@ -491,9 +747,9 @@ def test_hostile_exponent_account_equity_is_rejected_before_exact_arithmetic(mon
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=hostile,
-            existing_open_risk=(),
-            candidate=None,
+            snapshot=_snapshot(account_equity=hostile),
+            existing_positions=(),
+            candidate=_noop_candidate(),
         )
 
 
@@ -507,9 +763,9 @@ def test_hostile_exponent_existing_evidence_field_is_rejected_before_exact_arith
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(bad_evidence,),
-            candidate=None,
+            snapshot=_snapshot(),
+            existing_positions=(bad_evidence,),
+            candidate=_noop_candidate(),
         )
 
 
@@ -523,8 +779,8 @@ def test_hostile_exponent_candidate_evidence_field_is_rejected_before_exact_arit
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(),
+            snapshot=_snapshot(),
+            existing_positions=(),
             candidate=bad_evidence,
         )
 
@@ -544,9 +800,9 @@ def test_decimal_subclass_existing_evidence_field_is_rejected(monkeypatch, hosti
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(bad_evidence,),
-            candidate=None,
+            snapshot=_snapshot(),
+            existing_positions=(bad_evidence,),
+            candidate=_noop_candidate(),
         )
 
 
@@ -557,9 +813,9 @@ def test_decimal_subclass_account_equity_is_rejected(monkeypatch):
     with pytest.raises(SpyQqqOpenRiskInputError):
         evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(),
-            account_equity=hostile_subclass,
-            existing_open_risk=(),
-            candidate=None,
+            snapshot=_snapshot(account_equity=hostile_subclass),
+            existing_positions=(),
+            candidate=_noop_candidate(),
         )
 
 
@@ -574,8 +830,8 @@ def test_evaluate_is_exact_under_low_precision_trapping_context():
         ctx.traps[decimal.InvalidOperation] = True
         result = evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(
+            snapshot=_snapshot(),
+            existing_positions=(
                 _evidence(
                     symbol="SPY",
                     open_risk_amount=Decimal("1234.56"),
@@ -583,7 +839,7 @@ def test_evaluate_is_exact_under_low_precision_trapping_context():
                     stop_distance=Decimal("10.00"),
                 ),
             ),
-            candidate=None,
+            candidate=_noop_candidate(),
         )
     assert result.findings == ()
 
@@ -604,8 +860,8 @@ def test_evaluate_is_identical_across_all_ambient_rounding_modes_at_low_precisio
     def _run() -> SpyQqqOpenRiskResult:
         return evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(
+            snapshot=_snapshot(),
+            existing_positions=(
                 _evidence(
                     symbol="SPY",
                     open_risk_amount=Decimal("1500.00"),
@@ -613,7 +869,7 @@ def test_evaluate_is_identical_across_all_ambient_rounding_modes_at_low_precisio
                     stop_distance=Decimal("5.00"),
                 ),
             ),
-            candidate=None,
+            candidate=_noop_candidate(),
         )
 
     baseline = _run()
@@ -639,8 +895,8 @@ def test_evaluate_is_correct_with_every_decimal_trap_enabled():
             ctx.traps[trap] = True
         result = evaluate_spy_qqq_open_risk(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(
+            snapshot=_snapshot(),
+            existing_positions=(
                 _evidence(
                     symbol="SPY",
                     open_risk_amount=Decimal("1100.00"),
@@ -648,7 +904,7 @@ def test_evaluate_is_correct_with_every_decimal_trap_enabled():
                     stop_distance=Decimal("5.00"),
                 ),
             ),
-            candidate=None,
+            candidate=_noop_candidate(),
         )
     assert len(result.findings) == 1
 
@@ -685,9 +941,9 @@ def test_result_is_frozen_and_rejects_unknown_fields():
 def test_require_returns_admissible_result():
     result = require_spy_qqq_open_risk(
         risk_config=_risk_config(),
-        account_equity=Decimal("100000.00"),
-        existing_open_risk=(),
-        candidate=None,
+        snapshot=_snapshot(),
+        existing_positions=(),
+        candidate=_noop_candidate(),
     )
     assert result.findings == ()
 
@@ -696,9 +952,9 @@ def test_require_raises_violation_error_with_result_attached():
     with pytest.raises(SpyQqqOpenRiskViolationError) as excinfo:
         require_spy_qqq_open_risk(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.0),
-            account_equity=Decimal("100000.00"),
-            existing_open_risk=(_evidence(symbol="SPY"),),
-            candidate=None,
+            snapshot=_snapshot(),
+            existing_positions=(_evidence(symbol="SPY"),),
+            candidate=_noop_candidate(),
         )
     assert (
         excinfo.value.result.findings[0].kind

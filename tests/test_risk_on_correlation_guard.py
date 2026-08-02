@@ -3,19 +3,23 @@
 evaluate_risk_on_correlation/require_risk_on_correlation decide only
 whether a candidate's ENTER_LONG action for a symbol in
 RiskConfig.risk_on_symbols must be blocked because SPY and QQQ are both
-currently long. Everything else (sizing, ATR, notional caps, open risk,
-daily loss, drawdown, kill switch, orchestration, production invocation)
-is out of scope.
+currently committed long -- a real broker Position, or an active
+(non-terminal) entry-reservation obligation still pending fill.
+Everything else (sizing, ATR, notional caps, open risk, daily loss,
+drawdown, kill switch, orchestration, production invocation) is out of
+scope.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
 
 from tradebot.core.config import RiskConfig
+from tradebot.core.exposure_ledger import EntryExposureObligation
 from tradebot.core.models import Position, SignalAction
 from tradebot.risk.risk_on_correlation_guard import (
     RiskOnCorrelationFinding,
@@ -70,6 +74,20 @@ def _both_long() -> tuple[Position, ...]:
     )
 
 
+def _obligation(**overrides: object) -> EntryExposureObligation:
+    values: dict[str, object] = {
+        "entry_reservation_id": "res-1",
+        "symbol": "SPY",
+        "state": "RESERVED",
+        "original_notional": Decimal("100.00"),
+        "money_scale": 2,
+        "validation_revision": 0,
+        "claimed_client_order_id": None,
+    }
+    values.update(overrides)
+    return EntryExposureObligation(**values)
+
+
 # --- the core blocking case ---
 
 
@@ -77,6 +95,7 @@ def test_both_long_blocks_enter_long_on_default_risk_on_symbol():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=_both_long(),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -96,6 +115,7 @@ def test_both_long_does_not_block_enter_long_outside_risk_on_symbols():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=_both_long(),
+        active_entry_obligations=(),
         candidate_symbol="GLD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -111,6 +131,7 @@ def test_both_long_does_not_block_enter_long_on_spy_or_qqq_itself():
         result = evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=_both_long(),
+            active_entry_obligations=(),
             candidate_symbol=symbol,
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -124,6 +145,7 @@ def test_spy_flat_does_not_block():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=(_position(symbol="QQQ", quantity=50.0),),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -134,6 +156,7 @@ def test_qqq_flat_does_not_block():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=(_position(symbol="SPY", quantity=100.0),),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -144,6 +167,7 @@ def test_no_positions_at_all_does_not_block():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=(),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -157,6 +181,7 @@ def test_spy_short_qqq_long_does_not_block():
             _position(symbol="SPY", quantity=-100.0),
             _position(symbol="QQQ", quantity=50.0),
         ),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -170,6 +195,7 @@ def test_both_short_does_not_block():
             _position(symbol="SPY", quantity=-100.0),
             _position(symbol="QQQ", quantity=-50.0),
         ),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -183,6 +209,7 @@ def test_both_long_does_not_block_enter_short():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=_both_long(),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_SHORT,
     )
@@ -193,6 +220,7 @@ def test_both_long_does_not_block_exit_long():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=_both_long(),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.EXIT_LONG,
     )
@@ -203,6 +231,7 @@ def test_both_long_does_not_block_exit_short():
     result = evaluate_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=_both_long(),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.EXIT_SHORT,
     )
@@ -217,21 +246,233 @@ def test_expanded_risk_on_symbols_blocks_gld_too():
     result = evaluate_risk_on_correlation(
         risk_config=config,
         current_positions=_both_long(),
+        active_entry_obligations=(),
         candidate_symbol="GLD",
         candidate_action=SignalAction.ENTER_LONG,
     )
     assert len(result.findings) == 1
 
 
-def test_empty_risk_on_symbols_never_blocks():
-    config = _risk_config(risk_on_symbols=())
+def test_empty_risk_on_symbols_is_rejected_at_config_construction():
+    """RiskConfig itself must never admit an empty risk_on_symbols -- that
+    would silently disable the correlation rule entirely (Phase 7 policy-
+    fast remediation, config hardening)."""
+    with pytest.raises(ValidationError):
+        _risk_config(risk_on_symbols=())
+
+
+def test_bypassed_empty_risk_on_symbols_is_rejected_fail_closed_not_treated_as_noop():
+    """Even a model_construct bypass smuggling an empty risk_on_symbols past
+    ordinary validation must be rejected fail-closed by this evaluator's own
+    canonical reconstruction -- never silently treated as "no risk-on
+    symbols configured, so nothing to block"."""
+    bypassed = RiskConfig.model_construct(**(_risk_config().model_dump() | {"risk_on_symbols": ()}))
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=bypassed,
+            current_positions=_both_long(),
+            active_entry_obligations=(),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+# --- conservative committed-long stance: active entry obligations ---
+
+
+def test_spy_position_plus_qqq_pending_entry_obligation_blocks():
+    """SPY broker-long plus an active, still-pending QQQ long entry
+    reservation (no broker Position yet) must be treated as both being
+    committed long -- a position alone is insufficient evidence."""
     result = evaluate_risk_on_correlation(
-        risk_config=config,
-        current_positions=_both_long(),
+        risk_config=_risk_config(),
+        current_positions=(_position(symbol="SPY", quantity=100.0),),
+        active_entry_obligations=(_obligation(entry_reservation_id="res-qqq", symbol="QQQ"),),
+        candidate_symbol="BTC/USD",
+        candidate_action=SignalAction.ENTER_LONG,
+    )
+    assert len(result.findings) == 1
+    assert result.findings[0].kind == RiskOnCorrelationFindingKind.RISK_ON_CORRELATION_BLOCKED
+
+
+def test_both_pending_entry_obligations_with_no_positions_at_all_blocks():
+    """Neither SPY nor QQQ has a broker Position yet, but both have an
+    active, still-pending long entry reservation -- this must still count
+    as both being committed long."""
+    result = evaluate_risk_on_correlation(
+        risk_config=_risk_config(),
+        current_positions=(),
+        active_entry_obligations=(
+            _obligation(entry_reservation_id="res-spy", symbol="SPY"),
+            _obligation(entry_reservation_id="res-qqq", symbol="QQQ"),
+        ),
+        candidate_symbol="BTC/USD",
+        candidate_action=SignalAction.ENTER_LONG,
+    )
+    assert len(result.findings) == 1
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["RESERVED", "CLAIMED", "SUBMITTED", "PARTIALLY_FILLED", "UNCONFIRMED", "CANCELLATION_PENDING"],
+)
+def test_every_active_obligation_state_counts_as_committed_long(state):
+    claimed_fields: dict[str, object] = {}
+    if state != "RESERVED":
+        claimed_fields = {"claimed_client_order_id": "coid-1"}
+    result = evaluate_risk_on_correlation(
+        risk_config=_risk_config(),
+        current_positions=(_position(symbol="SPY", quantity=100.0),),
+        active_entry_obligations=(
+            _obligation(
+                entry_reservation_id="res-qqq", symbol="QQQ", state=state, **claimed_fields
+            ),
+        ),
+        candidate_symbol="BTC/USD",
+        candidate_action=SignalAction.ENTER_LONG,
+    )
+    assert len(result.findings) == 1
+
+
+def test_obligation_for_unrelated_symbol_does_not_block():
+    """An active entry obligation for a symbol other than SPY/QQQ (e.g. a
+    pending BTC/USD entry itself) is irrelevant to this rule's stance
+    determination -- a documented no-op, not an error."""
+    result = evaluate_risk_on_correlation(
+        risk_config=_risk_config(),
+        current_positions=(_position(symbol="SPY", quantity=100.0),),
+        active_entry_obligations=(_obligation(entry_reservation_id="res-btc", symbol="BTC/USD"),),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
     assert result.findings == ()
+
+
+def test_terminal_filled_obligation_is_rejected_fail_closed():
+    """FILLED means a real Position now exists and must be supplied there
+    instead -- a caller smuggling a terminal obligation in as if it were
+    still active is rejected, not silently ignored or silently trusted."""
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(_position(symbol="SPY", quantity=100.0),),
+            active_entry_obligations=(
+                _obligation(
+                    entry_reservation_id="res-qqq",
+                    symbol="QQQ",
+                    state="FILLED",
+                    claimed_client_order_id="coid-1",
+                ),
+            ),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+def test_terminal_released_obligation_is_rejected_fail_closed():
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(_position(symbol="SPY", quantity=100.0),),
+            active_entry_obligations=(
+                _obligation(entry_reservation_id="res-qqq", symbol="QQQ", state="RELEASED"),
+            ),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+def test_active_entry_obligations_must_be_a_tuple():
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(),
+            active_entry_obligations=[_obligation()],
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+def test_active_entry_obligation_element_must_be_obligation_instance():
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(),
+            active_entry_obligations=("not-an-obligation",),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+def test_duplicate_entry_reservation_id_in_active_entry_obligations_is_rejected():
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(),
+            active_entry_obligations=(
+                _obligation(entry_reservation_id="res-dup", symbol="SPY"),
+                _obligation(entry_reservation_id="res-dup", symbol="SPY"),
+            ),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+def test_duplicate_claimed_client_order_id_in_active_entry_obligations_is_rejected():
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(),
+            active_entry_obligations=(
+                _obligation(
+                    entry_reservation_id="res-1",
+                    symbol="SPY",
+                    state="CLAIMED",
+                    claimed_client_order_id="coid-shared",
+                ),
+                _obligation(
+                    entry_reservation_id="res-2",
+                    symbol="QQQ",
+                    state="CLAIMED",
+                    claimed_client_order_id="coid-shared",
+                ),
+            ),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+def test_unsafe_obligation_model_construct_bypass_is_rejected():
+    bad_obligation = EntryExposureObligation.model_construct(
+        entry_reservation_id="res-bad",
+        symbol="QQQ",
+        state="RESERVED",
+        original_notional=object(),
+        money_scale=2,
+        validation_revision=0,
+        claimed_client_order_id=None,
+    )
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(_position(symbol="SPY", quantity=100.0),),
+            active_entry_obligations=(bad_obligation,),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+
+
+def test_unsafe_obligation_model_copy_extra_field_bypass_is_rejected():
+    bad_obligation = _obligation(symbol="QQQ").model_copy(update={"unexpected_field": "smuggled"})
+    assert "unexpected_field" in vars(bad_obligation)
+    with pytest.raises(RiskOnCorrelationInputError):
+        evaluate_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(_position(symbol="SPY", quantity=100.0),),
+            active_entry_obligations=(bad_obligation,),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
 
 
 # --- fail-closed input validation ---
@@ -242,6 +483,7 @@ def test_non_risk_config_is_rejected():
         evaluate_risk_on_correlation(
             risk_config={"risk_on_symbols": ("BTC/USD",)},
             current_positions=(),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -252,6 +494,7 @@ def test_current_positions_must_be_a_tuple():
         evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=[_position()],
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -262,6 +505,7 @@ def test_current_positions_element_must_be_position_instance():
         evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=("not-a-position",),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -275,6 +519,7 @@ def test_duplicate_symbol_in_current_positions_is_rejected():
                 _position(symbol="SPY", quantity=10.0),
                 _position(symbol="SPY", quantity=20.0),
             ),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -286,6 +531,7 @@ def test_invalid_candidate_symbol_is_rejected(bad_symbol):
         evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=_both_long(),
+            active_entry_obligations=(),
             candidate_symbol=bad_symbol,
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -297,6 +543,7 @@ def test_invalid_candidate_action_is_rejected(bad_action):
         evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=_both_long(),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=bad_action,
         )
@@ -312,6 +559,7 @@ def test_unsafe_risk_config_bypass_is_rejected():
         evaluate_risk_on_correlation(
             risk_config=bad_config,
             current_positions=_both_long(),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -325,6 +573,7 @@ def test_unsafe_risk_config_model_copy_extra_field_bypass_is_rejected():
         evaluate_risk_on_correlation(
             risk_config=bad_config,
             current_positions=_both_long(),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -338,6 +587,7 @@ def test_unsafe_position_model_construct_bypass_is_rejected():
         evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=(bad_position, _position(symbol="QQQ", quantity=50.0)),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -350,6 +600,7 @@ def test_unsafe_position_model_copy_extra_field_bypass_is_rejected():
         evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=(bad_position, _position(symbol="QQQ", quantity=50.0)),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -367,6 +618,7 @@ def test_unsafe_position_model_copy_smuggled_quantity_would_flip_stance_is_rejec
         evaluate_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=(bad_position, _position(symbol="QQQ", quantity=50.0)),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -403,6 +655,7 @@ def test_require_returns_admissible_result():
     result = require_risk_on_correlation(
         risk_config=_risk_config(),
         current_positions=(),
+        active_entry_obligations=(),
         candidate_symbol="BTC/USD",
         candidate_action=SignalAction.ENTER_LONG,
     )
@@ -414,6 +667,7 @@ def test_require_raises_violation_error_with_result_attached():
         require_risk_on_correlation(
             risk_config=_risk_config(),
             current_positions=_both_long(),
+            active_entry_obligations=(),
             candidate_symbol="BTC/USD",
             candidate_action=SignalAction.ENTER_LONG,
         )
@@ -421,3 +675,14 @@ def test_require_raises_violation_error_with_result_attached():
         excinfo.value.result.findings[0].kind
         == RiskOnCorrelationFindingKind.RISK_ON_CORRELATION_BLOCKED
     )
+
+
+def test_require_blocks_using_pending_entry_obligation_evidence_too():
+    with pytest.raises(RiskOnCorrelationViolationError):
+        require_risk_on_correlation(
+            risk_config=_risk_config(),
+            current_positions=(_position(symbol="SPY", quantity=100.0),),
+            active_entry_obligations=(_obligation(entry_reservation_id="res-qqq", symbol="QQQ"),),
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )

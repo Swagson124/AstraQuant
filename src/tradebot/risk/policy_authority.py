@@ -1,5 +1,6 @@
 """Authority for the one risk-evaluator version this codebase is allowed to
-run against.
+run against, and for every policy-content schema version this codebase can
+still verify.
 
 Pure module: no SQLite, filesystem, environment, network, or clock I/O, and
 no dependency on execution/ or brokers/ (tests/test_architecture_boundaries.py
@@ -8,6 +9,20 @@ is answered in exactly one place, with explicit type/value checks rather than
 coercion or bare ``assert`` — the latter would silently disappear under
 ``python -O`` (PYTHONOPTIMIZE strips assert statements), which is
 unacceptable for a safety gate.
+
+**Policy-content schema versioning.** ``RiskConfig`` itself is not frozen in
+shape forever — the Phase 7 policy-fast slice added ``risk_on_symbols`` — but
+a policy's canonical JSON/hash *is* forever, because it is what every
+already-persisted ``risk_policy_snapshots`` row's ``policy_hash`` proves.
+Silently folding a newly added ``RiskConfig`` field into "the" canonical
+payload (as the Phase 7 policy-fast slice's first cut did, before this
+remediation) breaks that promise: an old row stamped ``schema_version=1``
+can no longer replay to its own historically committed hash, because
+"schema version 1" would retroactively mean two different JSON shapes.
+Each policy-content schema version therefore owns its own fixed, explicit
+``risk_config`` field list (below) — never "every field ``RiskConfig``
+happens to declare today" — so a schema version's canonical bytes can never
+change after the fact, only a new schema version can extend the shape.
 """
 
 from __future__ import annotations
@@ -22,7 +37,50 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from tradebot.core.config import RiskConfig
 
-POLICY_CONTENT_SCHEMA_VERSION = 1
+POLICY_CONTENT_SCHEMA_VERSION_V1 = 1
+"""The original policy-content schema (Phase 7B Slice 8): every RiskConfig
+field that existed before the Phase 7 policy-fast slice — deliberately
+excludes ``risk_on_symbols``, forever, regardless of what value a supplied
+RiskConfig instance carries for that field. Frozen: never edit this tuple."""
+
+POLICY_CONTENT_SCHEMA_VERSION_V2 = 2
+"""The current policy-content schema (Phase 7 policy-fast slice
+remediation): schema version 1's fields plus ``risk_on_symbols``."""
+
+LATEST_POLICY_CONTENT_SCHEMA_VERSION = POLICY_CONTENT_SCHEMA_VERSION_V2
+"""The schema version this codebase builds *new* canonical policy evidence
+at. Never use this to verify already-persisted evidence — that must always
+use the evidence's own persisted ``schema_version`` column, whatever it is,
+so historical rows keep verifying forever."""
+
+_POLICY_CONTENT_SCHEMA_VERSION_V1_FIELDS: tuple[str, ...] = (
+    "risk_per_trade_pct",
+    "hard_stop_required",
+    "never_increase_risk_after_loss",
+    "never_scale_up_after_wins",
+    "per_position_max_pct",
+    "gross_exposure_max_pct",
+    "spy_qqq_combined_open_risk_max_pct",
+    "daily_loss_limit_pct",
+    "max_drawdown_circuit_breaker_pct",
+    "risk_on_correlation_rule",
+    "kill_switch_enabled",
+    "min_order_notional_usd",
+)
+_POLICY_CONTENT_SCHEMA_VERSION_V2_FIELDS: tuple[str, ...] = (
+    *_POLICY_CONTENT_SCHEMA_VERSION_V1_FIELDS,
+    "risk_on_symbols",
+)
+
+_SCHEMA_VERSION_RISK_CONFIG_FIELDS: dict[int, tuple[str, ...]] = {
+    POLICY_CONTENT_SCHEMA_VERSION_V1: _POLICY_CONTENT_SCHEMA_VERSION_V1_FIELDS,
+    POLICY_CONTENT_SCHEMA_VERSION_V2: _POLICY_CONTENT_SCHEMA_VERSION_V2_FIELDS,
+}
+
+SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS = frozenset(_SCHEMA_VERSION_RISK_CONFIG_FIELDS)
+
+_RISK_ON_SYMBOLS_DEFAULT: tuple[str, ...] = RiskConfig.model_fields["risk_on_symbols"].default
+
 SUPPORTED_RISK_EVALUATOR_VERSION = 1
 
 
@@ -67,18 +125,69 @@ class PolicyVerificationError(RiskPolicyAuthorityError):
     """Raised when persisted policy evidence is malformed or inconsistent."""
 
 
-def _canonical_components(policy: object, evaluator_version: object) -> tuple[RiskConfig, str, str]:
+class UnsupportedPolicyContentSchemaVersionError(RiskPolicyAuthorityError):
+    """Raised by ``require_supported_policy_content_schema_version`` for any
+    value other than one of the exact integers in
+    ``SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS``."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+        self.supported_versions = SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS
+        super().__init__(
+            f"unsupported policy content schema version {value!r}; this codebase can only "
+            f"build or verify schema versions {sorted(SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS)!r}"
+        )
+
+
+def require_supported_policy_content_schema_version(value: object) -> int:
+    """Return ``value`` unchanged only when it is exactly one of the
+    currently-supported policy-content schema version integers.
+
+    Never coerces, matching ``require_supported_evaluator_version``'s own
+    contract: a ``bool`` (an ``int`` subclass), a numerically-equal
+    ``float``/``str``, or any integer outside
+    ``SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS`` is rejected.
+    """
+    if type(value) is not int or value not in SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS:
+        raise UnsupportedPolicyContentSchemaVersionError(value)
+    return value
+
+
+def _canonical_components(
+    policy: object, evaluator_version: object, schema_version: object
+) -> tuple[RiskConfig, str, str]:
     require_supported_evaluator_version(evaluator_version)
+    require_supported_policy_content_schema_version(schema_version)
     if not isinstance(policy, RiskConfig):
         raise InvalidRiskPolicyError("policy must be a RiskConfig instance")
     try:
         dumped = policy.model_dump()
         canonical_fields = {name: dumped[name] for name in RiskConfig.model_fields}
         canonical_policy = RiskConfig.model_validate(canonical_fields)
+    except (AttributeError, KeyError, TypeError, ValueError, ValidationError) as exc:
+        raise InvalidRiskPolicyError("policy violates canonical RiskConfig semantics") from exc
+    if (
+        schema_version == POLICY_CONTENT_SCHEMA_VERSION_V1
+        and canonical_policy.risk_on_symbols != _RISK_ON_SYMBOLS_DEFAULT
+    ):
+        raise InvalidRiskPolicyError(
+            "policy content schema version 1 predates risk_on_symbols and can only represent "
+            f"its own default value {_RISK_ON_SYMBOLS_DEFAULT!r}, "
+            f"got {canonical_policy.risk_on_symbols!r}"
+        )
+    payload_field_names = _SCHEMA_VERSION_RISK_CONFIG_FIELDS[schema_version]
+    if set(payload_field_names) - set(RiskConfig.model_fields):
+        raise InvalidRiskPolicyError(
+            "policy content schema version field registry has drifted from RiskConfig's own "
+            "declared fields"
+        )
+    try:
+        full_risk_config_dump = canonical_policy.model_dump()
+        payload_risk_config = {name: full_risk_config_dump[name] for name in payload_field_names}
         payload = {
-            "schema_version": POLICY_CONTENT_SCHEMA_VERSION,
+            "schema_version": schema_version,
             "evaluator_version": evaluator_version,
-            "risk_config": canonical_policy.model_dump(),
+            "risk_config": payload_risk_config,
         }
         canonical_json = json.dumps(
             payload,
@@ -107,11 +216,11 @@ class CanonicalRiskPolicy(BaseModel):
     def _verify_content(self) -> CanonicalRiskPolicy:
         if (
             type(self.schema_version) is not int
-            or self.schema_version != POLICY_CONTENT_SCHEMA_VERSION
+            or self.schema_version not in SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS
         ):
             raise ValueError("unsupported canonical policy schema version")
         canonical_policy, canonical_json, policy_hash = _canonical_components(
-            self.risk_config, self.evaluator_version
+            self.risk_config, self.evaluator_version, self.schema_version
         )
         if type(self.risk_config) is not RiskConfig or self.risk_config != canonical_policy:
             raise ValueError("risk_config is not exact canonical RiskConfig evidence")
@@ -122,11 +231,23 @@ class CanonicalRiskPolicy(BaseModel):
         return self
 
 
-def build_canonical_policy(policy: object, evaluator_version: object) -> CanonicalRiskPolicy:
-    """Validate and derive the one canonical versioned policy payload."""
-    canonical_policy, canonical_json, policy_hash = _canonical_components(policy, evaluator_version)
+def build_canonical_policy(
+    policy: object,
+    evaluator_version: object,
+    *,
+    schema_version: object = LATEST_POLICY_CONTENT_SCHEMA_VERSION,
+) -> CanonicalRiskPolicy:
+    """Validate and derive one canonical versioned policy payload, at
+    ``schema_version`` (default: :data:`LATEST_POLICY_CONTENT_SCHEMA_VERSION`,
+    the version this codebase builds all new evidence at). Pass an explicit
+    older ``POLICY_CONTENT_SCHEMA_VERSION_V*`` only to reproduce or verify a
+    historically persisted evidence's exact bytes — never for new evidence.
+    """
+    canonical_policy, canonical_json, policy_hash = _canonical_components(
+        policy, evaluator_version, schema_version
+    )
     return CanonicalRiskPolicy(
-        schema_version=POLICY_CONTENT_SCHEMA_VERSION,
+        schema_version=schema_version,
         evaluator_version=evaluator_version,
         risk_config=canonical_policy,
         canonical_policy_json=canonical_json,
@@ -159,8 +280,10 @@ def verify_persisted_policy(
         raise PolicyVerificationError("canonical policy JSON must be exact text")
     if type(policy_hash) is not str or re.fullmatch(r"[0-9a-f]{64}", policy_hash) is None:
         raise PolicyVerificationError("policy hash must be lowercase SHA-256 text")
-    if type(schema_version) is not int or schema_version != POLICY_CONTENT_SCHEMA_VERSION:
-        raise PolicyVerificationError("unsupported persisted policy schema version")
+    try:
+        require_supported_policy_content_schema_version(schema_version)
+    except UnsupportedPolicyContentSchemaVersionError as exc:
+        raise PolicyVerificationError("unsupported persisted policy schema version") from exc
     try:
         require_supported_evaluator_version(evaluator_version)
     except UnsupportedRiskEvaluatorVersionError as exc:
@@ -192,8 +315,15 @@ def verify_persisted_policy(
         raise PolicyVerificationError("embedded and stored evaluator versions disagree")
     try:
         risk_config = RiskConfig.model_validate(payload["risk_config"])
-        evidence = build_canonical_policy(risk_config, evaluator_version)
-    except (ValidationError, InvalidRiskPolicyError, UnsupportedRiskEvaluatorVersionError) as exc:
+        evidence = build_canonical_policy(
+            risk_config, evaluator_version, schema_version=schema_version
+        )
+    except (
+        ValidationError,
+        InvalidRiskPolicyError,
+        UnsupportedRiskEvaluatorVersionError,
+        UnsupportedPolicyContentSchemaVersionError,
+    ) as exc:
         raise PolicyVerificationError("persisted risk_config is invalid") from exc
     if canonical_policy_json != evidence.canonical_policy_json:
         raise PolicyVerificationError("persisted policy JSON is not canonical")
