@@ -11,23 +11,37 @@ less open risk than a small, loosely-stopped one at the same notional;
 conflating the two would silently mis-price the real 1.5% budget this
 cap exists to enforce.
 
-:class:`PositionStopRiskEvidence` is the narrow, self-verifying evidence
-unit this module consumes: one existing SPY/QQQ position's or active
-entry reservation's exact ``quantity``/``stop_distance``/(self-checked)
-``open_risk_amount``. Provenance of that evidence -- which broker
-position or reservation it came from, how fresh its stop distance is --
-is a future execution-adapter's job (the same "caller-supplied evidence"
-boundary ``risk.atr_stop_sizing``/``risk.position_limits`` already draw
-for ATR/candidate-notional evidence); nothing here builds it from a
-broker or SQLite read.
+Two evidence inputs, both imported from ``core.spy_qqq_open_risk_evidence``
+(never redefined here):
 
-:func:`evaluate_spy_qqq_open_risk` sums every supplied existing SPY/QQQ
-open-risk contribution, adds the proposed candidate's own contribution
-only when the candidate itself is for SPY or QQQ (a candidate for any
-other symbol, e.g. BTC/USD, cannot affect this cap and is a documented
-no-op), and compares the exact result against
-``account_equity * spy_qqq_combined_open_risk_max_pct / 100`` -- equality
-at the cap is admissible, only a strict excess is a finding.
+- ``existing_positions: tuple[PositionStopRiskEvidence, ...]`` -- every
+  currently-open SPY/QQQ *position*'s own stop-distance-based open risk.
+  Provenance (which broker position, how fresh its stop distance) remains a
+  future execution-adapter's job (the same "caller-supplied evidence"
+  boundary ``risk.atr_stop_sizing``/``risk.position_limits`` already draw);
+  nothing here builds it from a broker or SQLite read.
+- ``snapshot: SpyQqqOpenRiskSnapshot`` -- one account-bound, self-verifying
+  evidence unit built by ``execution.spy_qqq_open_risk_adapter.
+  SpyQqqOpenRiskAdapter`` binding the account's own equity together with
+  the *complete*, same-transaction active SPY/QQQ entry-reservation risk
+  set (``entry_reservations.original_risk_amount``). This closes the gap a
+  bare ``account_equity: Decimal`` plus an arbitrary caller-assembled tuple
+  previously left open: a caller could inflate equity or omit a real active
+  reservation with no way for this evaluator to detect either -- binding
+  both into one self-verifying identity removes that degree of freedom.
+
+``candidate: PositionStopRiskEvidence`` is mandatory (never ``None``): an
+entry-admission verdict must always be evaluated against an explicit
+candidate, never silently skipped. A candidate for any symbol other than
+SPY/QQQ (e.g. BTC/USD) contributes zero to this cap -- a documented no-op,
+not an error, since it genuinely cannot affect this cap.
+
+:func:`evaluate_spy_qqq_open_risk` sums every existing SPY/QQQ position's
+open risk, every active SPY/QQQ entry-reservation's risk from ``snapshot``,
+and the candidate's own contribution, then compares the exact result
+against ``snapshot.account_equity * spy_qqq_combined_open_risk_max_pct /
+100`` -- equality at the cap is admissible, only a strict excess is a
+finding.
 
 Performs no I/O, imports no execution or broker module, and makes no
 per-position/gross-notional, correlation, daily-loss, drawdown, or
@@ -46,84 +60,70 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import TypeVar
 
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from tradebot.core.config import RiskConfig
 from tradebot.core.exposure_ledger import _exact_product, _exact_sum
+from tradebot.core.spy_qqq_open_risk_evidence import (
+    PositionStopRiskEvidence,
+    SpyQqqEntryRiskEvidence,
+    SpyQqqOpenRiskSnapshot,
+)
+from tradebot.risk.position_limits import _canonical_unsigned_percent
+
+__all__ = [
+    "PositionStopRiskEvidence",
+    "SpyQqqEntryRiskEvidence",
+    "SpyQqqOpenRiskSnapshot",
+    "SpyQqqOpenRiskFinding",
+    "SpyQqqOpenRiskFindingKind",
+    "SpyQqqOpenRiskInputError",
+    "SpyQqqOpenRiskResult",
+    "SpyQqqOpenRiskViolationError",
+    "evaluate_spy_qqq_open_risk",
+    "require_spy_qqq_open_risk",
+]
 
 _CanonicalModelT = TypeVar("_CanonicalModelT", bound=BaseModel)
 
 _SPY_QQQ_SYMBOLS = frozenset({"SPY", "QQQ"})
 
-_MAX_EXACT_MONEY_INTEGER_DIGITS = 19
-"""Matches ``core.scaled_decimal.MAX_SCALED_INT``'s digit count
-(``2**63 - 1``) and ``risk.position_limits``'s own bound: the
-repository's persisted-money magnitude boundary for a signed 64-bit
-SQLite ``INTEGER`` column."""
+_INTEGER_DIGIT_BOUND = 11
+"""Shared bound on the number of digits to the left of the decimal point
+every money-shaped Decimal this module accepts may have -- matches
+``risk.position_limits``'s own persisted-money magnitude bound (a signed
+64-bit SQLite INTEGER at money_scale=8 caps an integer part at 19-8=11
+digits), generalized here to fields whose legitimate fractional precision
+differs (see per-field scale constants below). Not itself a fractional
+scale -- combined with each field's own max fractional scale to derive
+that field's total digit budget."""
 
-_MAX_EXACT_MONEY_FRACTIONAL_SCALE = 8
-"""Matches ``core.scaled_decimal.MAX_SUPPORTED_SCALE``."""
+_QUANTITY_MAX_FRACTIONAL_SCALE = 8
+"""Matches ``core.scaled_decimal.MAX_SUPPORTED_SCALE``: a real position's
+or candidate's quantity is never scaled finer than this in this codebase."""
+
+_STOP_DISTANCE_MAX_FRACTIONAL_SCALE = 16
+"""A stop distance may itself be the exact product of two independently
+<=8-fractional-scale Decimals (``risk.atr_stop_sizing.
+compute_atr_stop_distance``: ``atr * atr_multiple``, each bounded to
+``atr_stop_sizing._MAX_EXACT_DECIMAL_FRACTIONAL_SCALE`` == 8) -- so a
+genuine, non-hostile stop_distance can carry up to 16 fractional digits.
+Bounding this field to the same scale-8 domain ``quantity``/persisted
+money use would wrongly reject that real, approved sizing output."""
+
+_OPEN_RISK_AMOUNT_MAX_FRACTIONAL_SCALE = 24
+"""``open_risk_amount = quantity * stop_distance`` exactly: its fractional
+scale is the *sum* of the two operands' own max fractional scales (8 + 16),
+never independently re-bounded to a coarser, persisted-money-only domain --
+that would reject a real, exact, approved derived value (e.g. quantity
+405.00000368 * stop_distance 2.469135780 == 999.99999998641967040, scale
+17, well within this bound but outside a naively-reused scale-8 bound)."""
 
 
 class SpyQqqOpenRiskInputError(ValueError):
     """Raised for any malformed, non-canonical, hostile-exponent, or
     otherwise invalid input to this module, before any capital math
     runs."""
-
-
-class PositionStopRiskEvidence(BaseModel):
-    """One existing SPY/QQQ position's or active entry reservation's
-    authoritative open-risk contribution, or a proposed candidate's own
-    contribution: the exact dollar amount that would be lost if exactly
-    ``quantity`` units were stopped out at exactly ``stop_distance`` per
-    unit -- never notional alone. Self-verifying: construction recomputes
-    and compares ``open_risk_amount`` against the exact product of
-    ``quantity`` and ``stop_distance``, so ordinary construction can never
-    produce evidence whose stored amount disagrees with its own content
-    (the same self-check pattern ``core.exposure_ledger.SymbolExposure``
-    uses for ``total_notional``).
-
-    A flat/fully-exited position is the *absence* of evidence, not a
-    zero-quantity entry -- matching ``core.models.Position``'s own "a flat
-    position is the absence of a Position" convention -- so ``quantity``
-    and ``stop_distance`` must both be strictly positive.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    symbol: str
-    quantity: Decimal
-    stop_distance: Decimal
-    open_risk_amount: Decimal
-
-    @model_validator(mode="after")
-    def _validate(self) -> PositionStopRiskEvidence:
-        if not self.symbol.strip() or self.symbol != self.symbol.strip():
-            raise ValueError(
-                f"PositionStopRiskEvidence.symbol must be a non-empty, whitespace-trimmed "
-                f"str, got {self.symbol!r}"
-            )
-        for name, value in (
-            ("quantity", self.quantity),
-            ("stop_distance", self.stop_distance),
-            ("open_risk_amount", self.open_risk_amount),
-        ):
-            if type(value) is not Decimal or not value.is_finite():
-                raise ValueError(
-                    f"PositionStopRiskEvidence.{name} must be a finite Decimal, got {value!r}"
-                )
-            if value <= 0:
-                raise ValueError(
-                    f"PositionStopRiskEvidence.{name} must be strictly positive, got {value!r}"
-                )
-        expected = _exact_product(self.quantity, self.stop_distance)
-        if self.open_risk_amount != expected:
-            raise ValueError(
-                "PositionStopRiskEvidence.open_risk_amount must equal quantity * "
-                f"stop_distance exactly, got {self.open_risk_amount!r} != {expected!r} "
-                f"({self.quantity!r} * {self.stop_distance!r})"
-            )
-        return self
 
 
 class SpyQqqOpenRiskFindingKind(StrEnum):
@@ -199,26 +199,39 @@ def _reconstruct_canonical(
         return None
 
 
-def _require_bounded_exact_money(name: str, value: Decimal) -> None:
+def _require_bounded_exact_decimal(name: str, value: Decimal, max_fractional_scale: int) -> None:
     """Cheaply reject a Decimal whose exponent or coefficient falls
-    outside the repository's persisted-money domain, using only integer
+    outside this field's own bounded domain, using only integer
     length/exponent comparisons -- never ``10 ** exponent`` -- before any
     of this module's own exact arithmetic runs (same defense
-    ``risk.position_limits._require_bounded_exact_money`` performs)."""
+    ``risk.position_limits._require_bounded_exact_money`` performs, here
+    generalized to a per-field fractional-scale budget rather than one
+    shared scale-8 bound -- see the module-level scale constants)."""
     if type(value) is not Decimal or not value.is_finite():
         raise SpyQqqOpenRiskInputError(f"{name} must be a finite Decimal, got {value!r}")
     _sign, digits, exponent = value.as_tuple()
     if not isinstance(exponent, int):
         raise SpyQqqOpenRiskInputError(f"{name} must have a finite integer exponent, got {value!r}")
-    if -exponent > _MAX_EXACT_MONEY_FRACTIONAL_SCALE:
+    if -exponent > max_fractional_scale:
         raise SpyQqqOpenRiskInputError(
-            f"{name} has more fractional precision than the persisted-money domain "
-            f"supports, got {value!r}"
+            f"{name} has more fractional precision than its supported domain allows "
+            f"(max {max_fractional_scale} fractional digits), got {value!r}"
         )
-    if len(digits) + exponent + _MAX_EXACT_MONEY_FRACTIONAL_SCALE > _MAX_EXACT_MONEY_INTEGER_DIGITS:
+    # The +max_fractional_scale term cancels out of both sides of the
+    # original "scaled integer digit count" comparison
+    # (len(digits) + exponent + scale > INTEGER_DIGIT_BOUND + scale), left
+    # here as the simplified len(digits) + exponent > _INTEGER_DIGIT_BOUND.
+    if len(digits) + exponent > _INTEGER_DIGIT_BOUND:
         raise SpyQqqOpenRiskInputError(
-            f"{name} exceeds the persisted-money magnitude domain, got {value!r}"
+            f"{name} exceeds the supported magnitude domain, got {value!r}"
         )
+
+
+_FIELD_MAX_FRACTIONAL_SCALE = {
+    "quantity": _QUANTITY_MAX_FRACTIONAL_SCALE,
+    "stop_distance": _STOP_DISTANCE_MAX_FRACTIONAL_SCALE,
+    "open_risk_amount": _OPEN_RISK_AMOUNT_MAX_FRACTIONAL_SCALE,
+}
 
 
 def _preflight_evidence_money_fields(name: str, value: object) -> bool:
@@ -228,12 +241,14 @@ def _preflight_evidence_money_fields(name: str, value: object) -> bool:
     whose own ``model_validator`` recomputes ``quantity * stop_distance``
     with ``_exact_product`` and has no such guard for adversarially large
     operands."""
-    for field_name in ("quantity", "stop_distance", "open_risk_amount"):
+    for field_name, max_fractional_scale in _FIELD_MAX_FRACTIONAL_SCALE.items():
         field_value = getattr(value, field_name, None)
         if type(field_value) is not Decimal:
             return False
         try:
-            _require_bounded_exact_money(f"{name}.{field_name}", field_value)
+            _require_bounded_exact_decimal(
+                f"{name}.{field_name}", field_value, max_fractional_scale
+            )
         except SpyQqqOpenRiskInputError:
             return False
     return True
@@ -263,70 +278,141 @@ def _require_bounded_positive_decimal(name: str, value: object) -> Decimal:
         raise SpyQqqOpenRiskInputError(f"{name} must be a finite Decimal, got {value!r}")
     if value <= 0:
         raise SpyQqqOpenRiskInputError(f"{name} must be strictly positive, got {value!r}")
-    _require_bounded_exact_money(name, value)
+    _require_bounded_exact_decimal(name, value, _QUANTITY_MAX_FRACTIONAL_SCALE)
     return value
 
 
 def _cap_open_risk_amount(account_equity: Decimal, max_pct: float) -> Decimal:
     """Exact ``account_equity * max_pct / 100`` without ever performing a
     context-consulting Decimal division (same trick
-    ``risk.position_limits._cap_notional`` uses)."""
-    product = _exact_product(account_equity, Decimal(str(max_pct)))
+    ``risk.position_limits._cap_notional`` uses).
+
+    ``max_pct`` is canonicalized through ``risk.position_limits.
+    _canonical_unsigned_percent`` first: a legitimate 0% cap
+    (``spy_qqq_combined_open_risk_max_pct == -0.0``, a real value
+    ``PercentagePolicyField`` admits) converts via ``Decimal(str(-0.0))``
+    into the *signed* ``Decimal('-0.0')``, whose sign bit
+    ``_exact_product``'s hostile-Decimal defense rejects unconditionally
+    even though the value is not actually negative -- the same
+    negative-zero-percent leak Phase 7D's daily-loss/drawdown guards fixed
+    (reusing their exact remedy here rather than reimplementing it)."""
+    canonical_pct = _canonical_unsigned_percent(Decimal(str(max_pct)))
+    product = _exact_product(account_equity, canonical_pct)
     sign, digits, exponent = product.as_tuple()
     return Decimal((sign, digits, exponent - 2))
+
+
+def _reconstruct_canonical_snapshot(value: object) -> SpyQqqOpenRiskSnapshot:
+    """Strictly re-derive ``snapshot`` as a genuine
+    ``SpyQqqOpenRiskSnapshot``, including every nested
+    ``SpyQqqEntryRiskEvidence`` -- defeating a ``model_construct``/
+    ``model_copy(update=...)`` bypass on the snapshot itself or on any
+    entry nested inside it, and re-running the snapshot's own identity
+    self-check (``SpyQqqOpenRiskSnapshot`` recomputes and compares
+    ``snapshot_identity`` at validation time, so a tampered nested entry
+    or a smuggled equity value that disagrees with the recorded identity
+    is rejected here, not silently trusted)."""
+    if type(value) is not SpyQqqOpenRiskSnapshot:
+        raise SpyQqqOpenRiskInputError(
+            f"snapshot must be a SpyQqqOpenRiskSnapshot instance, got {value!r}"
+        )
+    if not _has_exact_declared_field_shape(value, SpyQqqOpenRiskSnapshot):
+        raise SpyQqqOpenRiskInputError("snapshot does not satisfy canonical field shape")
+    if type(value.active_entry_risk) is not tuple:
+        raise SpyQqqOpenRiskInputError("snapshot.active_entry_risk must be an exact tuple")
+    canonical_entries: list[SpyQqqEntryRiskEvidence] = []
+    for index, item in enumerate(value.active_entry_risk):
+        if type(item) is not SpyQqqEntryRiskEvidence:
+            raise SpyQqqOpenRiskInputError(
+                f"snapshot.active_entry_risk[{index}] must be a SpyQqqEntryRiskEvidence "
+                f"instance, got {item!r}"
+            )
+        if not _has_exact_declared_field_shape(item, SpyQqqEntryRiskEvidence):
+            raise SpyQqqOpenRiskInputError(
+                f"snapshot.active_entry_risk[{index}] does not satisfy canonical field shape"
+            )
+        canonical_item = _reconstruct_canonical(item, SpyQqqEntryRiskEvidence)
+        if canonical_item is None:
+            raise SpyQqqOpenRiskInputError(
+                f"snapshot.active_entry_risk[{index}] must satisfy canonical "
+                "SpyQqqEntryRiskEvidence semantics"
+            )
+        _require_bounded_exact_decimal(
+            f"snapshot.active_entry_risk[{index}].original_risk_amount",
+            canonical_item.original_risk_amount,
+            _OPEN_RISK_AMOUNT_MAX_FRACTIONAL_SCALE,
+        )
+        canonical_entries.append(canonical_item)
+
+    try:
+        equity = value.account_equity
+    except AttributeError as exc:
+        raise SpyQqqOpenRiskInputError("snapshot.account_equity is missing") from exc
+    _require_bounded_positive_decimal("snapshot.account_equity", equity)
+
+    canonical_snapshot = _reconstruct_canonical(value, SpyQqqOpenRiskSnapshot)
+    if canonical_snapshot is None:
+        raise SpyQqqOpenRiskInputError(
+            "snapshot must satisfy canonical SpyQqqOpenRiskSnapshot semantics"
+        )
+    return canonical_snapshot
 
 
 def evaluate_spy_qqq_open_risk(
     *,
     risk_config: RiskConfig,
-    account_equity: Decimal,
-    existing_open_risk: tuple[PositionStopRiskEvidence, ...],
-    candidate: PositionStopRiskEvidence | None,
+    snapshot: SpyQqqOpenRiskSnapshot,
+    existing_positions: tuple[PositionStopRiskEvidence, ...],
+    candidate: PositionStopRiskEvidence,
 ) -> SpyQqqOpenRiskResult:
     """Return the complete, deterministic set of SPY+QQQ combined
     open-risk cap findings for one candidate. Never raises for a breach --
     only :class:`SpyQqqOpenRiskInputError` for malformed input.
 
-    ``existing_open_risk`` must contain one :class:`PositionStopRiskEvidence`
-    per contributing SPY or QQQ position/active entry reservation -- every
-    entry's ``symbol`` must be exactly ``"SPY"`` or ``"QQQ"``, fail-closed
-    otherwise, since this evaluator's entire contract is SPY/QQQ-specific.
-    ``candidate`` is optional and, when supplied for any other symbol
-    (e.g. a BTC/USD entry), contributes nothing to this cap -- a documented
-    no-op, not an error, since a non-SPY/QQQ candidate genuinely cannot
-    affect this cap.
+    ``snapshot`` binds the account's equity together with the complete,
+    same-transaction active SPY/QQQ entry-reservation risk set -- a caller
+    cannot independently inflate equity or omit a real active reservation
+    without changing (and thus invalidating) the snapshot's own recorded
+    identity. ``existing_positions`` must contain one
+    :class:`PositionStopRiskEvidence` per contributing SPY or QQQ
+    *position* -- every entry's ``symbol`` must be exactly ``"SPY"`` or
+    ``"QQQ"``, fail-closed otherwise. ``candidate`` is mandatory (never
+    ``None``) and, when supplied for any other symbol (e.g. a BTC/USD
+    entry), contributes nothing to this cap -- a documented no-op, not an
+    error, since a non-SPY/QQQ candidate genuinely cannot affect this cap.
     """
     canonical_config = _reconstruct_canonical(risk_config, RiskConfig)
     if canonical_config is None:
         raise SpyQqqOpenRiskInputError("risk_config must satisfy canonical RiskConfig semantics")
-    canonical_equity = _require_bounded_positive_decimal("account_equity", account_equity)
+    canonical_snapshot = _reconstruct_canonical_snapshot(snapshot)
 
-    if type(existing_open_risk) is not tuple:
-        raise SpyQqqOpenRiskInputError("existing_open_risk must be supplied as an exact tuple")
+    if type(existing_positions) is not tuple:
+        raise SpyQqqOpenRiskInputError("existing_positions must be supplied as an exact tuple")
 
     canonical_existing: list[PositionStopRiskEvidence] = []
-    for index, item in enumerate(existing_open_risk):
-        canonical_item = _reconstruct_canonical_evidence(item, f"existing_open_risk[{index}]")
+    for index, item in enumerate(existing_positions):
+        canonical_item = _reconstruct_canonical_evidence(item, f"existing_positions[{index}]")
         if canonical_item.symbol not in _SPY_QQQ_SYMBOLS:
             raise SpyQqqOpenRiskInputError(
-                f"existing_open_risk[{index}].symbol must be 'SPY' or 'QQQ', "
+                f"existing_positions[{index}].symbol must be 'SPY' or 'QQQ', "
                 f"got {canonical_item.symbol!r}"
             )
         canonical_existing.append(canonical_item)
 
-    if candidate is None:
-        candidate_amount = Decimal(0)
+    canonical_candidate = _reconstruct_canonical_evidence(candidate, "candidate")
+    if canonical_candidate.symbol in _SPY_QQQ_SYMBOLS:
+        candidate_amount = canonical_candidate.open_risk_amount
     else:
-        canonical_candidate = _reconstruct_canonical_evidence(candidate, "candidate")
-        if canonical_candidate.symbol in _SPY_QQQ_SYMBOLS:
-            candidate_amount = canonical_candidate.open_risk_amount
-        else:
-            candidate_amount = Decimal(0)
+        candidate_amount = Decimal(0)
 
-    existing_sum = _exact_sum(item.open_risk_amount for item in canonical_existing)
+    existing_position_sum = _exact_sum(item.open_risk_amount for item in canonical_existing)
+    existing_entry_sum = _exact_sum(
+        entry.original_risk_amount for entry in canonical_snapshot.active_entry_risk
+    )
+    existing_sum = _exact_sum((existing_position_sum, existing_entry_sum))
     resulting = _exact_sum((existing_sum, candidate_amount))
     cap = _cap_open_risk_amount(
-        canonical_equity, canonical_config.spy_qqq_combined_open_risk_max_pct
+        canonical_snapshot.account_equity, canonical_config.spy_qqq_combined_open_risk_max_pct
     )
 
     findings: list[SpyQqqOpenRiskFinding] = []
@@ -341,7 +427,7 @@ def evaluate_spy_qqq_open_risk(
                 detail=(
                     f"resulting SPY+QQQ combined open risk {resulting} exceeds the cap {cap} "
                     f"({canonical_config.spy_qqq_combined_open_risk_max_pct}% of account equity "
-                    f"{canonical_equity})"
+                    f"{canonical_snapshot.account_equity})"
                 ),
             )
         )
@@ -352,16 +438,16 @@ def evaluate_spy_qqq_open_risk(
 def require_spy_qqq_open_risk(
     *,
     risk_config: RiskConfig,
-    account_equity: Decimal,
-    existing_open_risk: tuple[PositionStopRiskEvidence, ...],
-    candidate: PositionStopRiskEvidence | None,
+    snapshot: SpyQqqOpenRiskSnapshot,
+    existing_positions: tuple[PositionStopRiskEvidence, ...],
+    candidate: PositionStopRiskEvidence,
 ) -> SpyQqqOpenRiskResult:
     """Return the admissible :class:`SpyQqqOpenRiskResult`, or raise
     :class:`SpyQqqOpenRiskViolationError` fail-closed."""
     result = evaluate_spy_qqq_open_risk(
         risk_config=risk_config,
-        account_equity=account_equity,
-        existing_open_risk=existing_open_risk,
+        snapshot=snapshot,
+        existing_positions=existing_positions,
         candidate=candidate,
     )
     if result.findings:

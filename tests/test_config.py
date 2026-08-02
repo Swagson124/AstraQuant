@@ -345,9 +345,24 @@ def test_risk_config_rejects_spy_or_qqq_in_risk_on_symbols(reserved_symbol):
         )
 
 
-def test_risk_config_accepts_empty_risk_on_symbols():
-    risk = RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=[]))
-    assert risk.risk_on_symbols == ()
+def test_risk_config_rejects_empty_risk_on_symbols():
+    """An empty set would silently disable the correlation rule entirely."""
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=[]))
+
+
+def test_risk_config_rejects_risk_on_symbols_missing_mandatory_baseline():
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=["GLD"]))
+
+
+@pytest.mark.parametrize(
+    "bad_symbols",
+    [["btc/usd"], ["Btc/Usd"], ["spy"], ["qqq"], ["BTC/usd", "GLD"]],
+)
+def test_risk_config_rejects_lowercase_or_mixed_case_risk_on_symbols(bad_symbols):
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate(_risk_config_dict(risk_on_symbols=sorted(bad_symbols)))
 
 
 def test_risk_config_rejects_non_string_risk_on_symbol():

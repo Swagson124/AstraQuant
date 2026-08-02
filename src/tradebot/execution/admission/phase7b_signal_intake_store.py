@@ -56,8 +56,9 @@ from tradebot.execution.admission.phase7b_signal_intake_models import (
 )
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.risk.policy_authority import (
-    POLICY_CONTENT_SCHEMA_VERSION,
+    LATEST_POLICY_CONTENT_SCHEMA_VERSION,
     InvalidRiskPolicyError,
+    UnsupportedPolicyContentSchemaVersionError,
     build_canonical_policy,
     require_supported_evaluator_version,
 )
@@ -104,6 +105,21 @@ def _parse_persisted_utc_timestamp(field_label: str, raw_value: str | None) -> d
 
 
 @dataclass(frozen=True)
+class _IdentityContent:
+    """Every identity/hash value this operation needs that is independent
+    of which policy-content schema version ultimately applies -- computed
+    exactly once per call, before either the create or replay path is
+    known."""
+
+    trigger_key: str
+    trigger_id: str
+    timeframe_text: str
+    source_bar_identity: str
+    payload_json: str
+    payload_hash: str
+
+
+@dataclass(frozen=True)
 class _CanonicalContent:
     trigger_key: str
     trigger_id: str
@@ -115,15 +131,23 @@ class _CanonicalContent:
     policy_hash: str
 
 
-def _validate_and_derive(
+def _validate_and_derive_identity(
     signal: Signal,
     source_bar: Bar,
     policy_snapshot: RiskPolicySnapshotInput,
     economic_expiry_at: datetime,
-) -> _CanonicalContent:
+) -> _IdentityContent:
     """Pure computation, no I/O: validates every input and derives every
-    identity/hash value this operation needs — before anything touches the
-    database (plan §6.1 step 1)."""
+    identity/hash value this operation needs that does not depend on which
+    policy-content schema version applies (plan §6.1 step 1). Which schema
+    version applies is only known after the database is consulted (a new
+    trigger always uses the latest version; a replay must match whichever
+    version its trigger's evidence was originally persisted under) — see
+    :func:`_derive_policy_content`, deliberately kept separate from this
+    function so a replay of a genuinely older, still-supported
+    policy-content schema version is verified against its own historical
+    bytes, never forced to match the latest version's shape.
+    """
     require_supported_evaluator_version(policy_snapshot.evaluator_version)
     if signal.symbol != source_bar.symbol:
         raise SignalBarSymbolMismatchError(
@@ -154,10 +178,10 @@ def _validate_and_derive(
         if not math.isfinite(value):
             raise NonFiniteBarValueError(f"source_bar.{field_name} is not finite: {value!r}")
 
-    # Canonical policy content is built from only RiskConfig's own declared
-    # fields — never a subclass's or extra fields — so a RiskConfig subclass
-    # (or an extra subclass field) can never affect canonical_policy_json or
-    # policy_hash.
+    # Every canonical-policy-content precondition that does not depend on
+    # which schema version applies is still checked here, up front — only
+    # the schema-version-scoped build itself (build_canonical_policy) is
+    # deferred to _derive_policy_content.
     try:
         full_policy_dump = policy_snapshot.policy.model_dump()
     except (AttributeError, TypeError) as exc:
@@ -167,14 +191,6 @@ def _validate_and_derive(
     for field_name, value in full_policy_dump.items():
         if isinstance(value, float) and not math.isfinite(value):
             raise NonFinitePolicyValueError(f"policy.{field_name} is not finite: {value!r}")
-    try:
-        canonical_policy = build_canonical_policy(
-            policy_snapshot.policy, policy_snapshot.evaluator_version
-        )
-    except InvalidRiskPolicyError as exc:
-        raise InvalidRiskPolicySnapshotError(
-            "policy snapshot violates canonical RiskConfig semantics"
-        ) from exc
 
     if economic_expiry_at.tzinfo is None or economic_expiry_at.utcoffset() != timedelta(0):
         raise EconomicExpiryNotAfterDecisionTimeError(
@@ -208,16 +224,42 @@ def _validate_and_derive(
     payload_json = _dumps_or_raise(payload_obj, SignalIntakePersistenceInvariantError)
     payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
-    return _CanonicalContent(
+    return _IdentityContent(
         trigger_key=trigger_key,
         trigger_id=f"trg-id-{trigger_key}",
         timeframe_text=timeframe_text,
         source_bar_identity=source_bar_identity,
         payload_json=payload_json,
         payload_hash=payload_hash,
-        canonical_policy_json=canonical_policy.canonical_policy_json,
-        policy_hash=canonical_policy.policy_hash,
     )
+
+
+def _derive_policy_content(
+    policy_snapshot: RiskPolicySnapshotInput, *, schema_version: object
+) -> tuple[str, str]:
+    """Build ``(canonical_policy_json, policy_hash)`` at exactly
+    ``schema_version`` -- :data:`LATEST_POLICY_CONTENT_SCHEMA_VERSION` for a
+    brand-new trigger, or whichever schema version an existing trigger's
+    persisted ``risk_policy_snapshots`` row already recorded, for a replay.
+    Never silently substitutes the latest version for an older one still
+    in :data:`~tradebot.risk.policy_authority.
+    SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS` — that would make a genuinely
+    historical row's replay fail to reproduce its own committed bytes.
+    """
+    try:
+        canonical_policy = build_canonical_policy(
+            policy_snapshot.policy, policy_snapshot.evaluator_version, schema_version=schema_version
+        )
+    except InvalidRiskPolicyError as exc:
+        raise InvalidRiskPolicySnapshotError(
+            "policy snapshot violates canonical RiskConfig semantics"
+        ) from exc
+    except UnsupportedPolicyContentSchemaVersionError as exc:
+        raise PolicySnapshotConflictError(
+            f"risk_policy_snapshots row references unsupported schema_version "
+            f"{schema_version!r}"
+        ) from exc
+    return canonical_policy.canonical_policy_json, canonical_policy.policy_hash
 
 
 def _row_to_record(
@@ -270,7 +312,7 @@ def _create(
             "first_recorded_at) VALUES (?, ?, ?, ?, ?)",
             (
                 content.policy_hash,
-                POLICY_CONTENT_SCHEMA_VERSION,
+                LATEST_POLICY_CONTENT_SCHEMA_VERSION,
                 content.canonical_policy_json,
                 policy_snapshot.evaluator_version,
                 now,
@@ -281,7 +323,7 @@ def _create(
             "risk_policy_snapshots.first_recorded_at", existing_snapshot["first_recorded_at"]
         )
         if (
-            existing_snapshot["schema_version"] != POLICY_CONTENT_SCHEMA_VERSION
+            existing_snapshot["schema_version"] != LATEST_POLICY_CONTENT_SCHEMA_VERSION
             or existing_snapshot["canonical_policy_json"] != content.canonical_policy_json
             or existing_snapshot["evaluator_version"] != policy_snapshot.evaluator_version
         ):
@@ -339,7 +381,6 @@ def _create(
 
 
 def _verify_replay(
-    conn: sqlite3.Connection,
     *,
     signal: Signal,
     policy_snapshot: RiskPolicySnapshotInput,
@@ -347,6 +388,7 @@ def _verify_replay(
     content: _CanonicalContent,
     trigger_row: sqlite3.Row,
     envelope_row: sqlite3.Row,
+    snapshot_row: sqlite3.Row,
 ) -> SignalIntakeRecord:
     trigger_mismatches: dict[str, tuple[object, object]] = {}
     if trigger_row["trigger_id"] != content.trigger_id:
@@ -393,21 +435,12 @@ def _verify_replay(
         "trigger_signal_envelopes.recorded_at", envelope_row["recorded_at"]
     )
 
-    snapshot_row = conn.execute(
-        "SELECT * FROM risk_policy_snapshots WHERE policy_hash = ?", (envelope_row["policy_hash"],)
-    ).fetchone()
-    if snapshot_row is None:
-        raise SignalIntakePersistenceInvariantError(
-            f"trigger_signal_envelopes row for trigger_key {content.trigger_key!r} references "
-            f"policy_hash {envelope_row['policy_hash']!r} with no corresponding "
-            "risk_policy_snapshots row"
-        )
-    if snapshot_row["schema_version"] != POLICY_CONTENT_SCHEMA_VERSION:
-        raise PolicySnapshotConflictError(
-            f"risk_policy_snapshots row at policy_hash {envelope_row['policy_hash']!r} has "
-            f"schema_version {snapshot_row['schema_version']!r}, expected "
-            f"{POLICY_CONTENT_SCHEMA_VERSION!r}"
-        )
+    # snapshot_row's own schema_version already determined which schema
+    # version _derive_policy_content built `content` at (see
+    # record_strategy_signal) -- a persisted row at an older, still-
+    # supported schema version (e.g. schema_version=1, predating
+    # risk_on_symbols) is therefore compared against content rebuilt at
+    # that same historical version, not silently forced to the latest.
     if snapshot_row["canonical_policy_json"] != content.canonical_policy_json:
         raise PolicySnapshotConflictError(
             f"risk_policy_snapshots row at policy_hash {envelope_row['policy_hash']!r} has "
@@ -447,17 +480,27 @@ class Phase7BSignalIntakeStore:
         policy_snapshot: RiskPolicySnapshotInput,
         economic_expiry_at: datetime,
     ) -> SignalIntakeRecord:
-        content = _validate_and_derive(signal, source_bar, policy_snapshot, economic_expiry_at)
+        identity = _validate_and_derive_identity(
+            signal, source_bar, policy_snapshot, economic_expiry_at
+        )
         with self._uow.transaction() as conn:
             trigger_row = conn.execute(
-                "SELECT * FROM triggers WHERE trigger_key = ?", (content.trigger_key,)
+                "SELECT * FROM triggers WHERE trigger_key = ?", (identity.trigger_key,)
             ).fetchone()
             envelope_row = conn.execute(
                 "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
-                (content.trigger_key,),
+                (identity.trigger_key,),
             ).fetchone()
 
             if trigger_row is None and envelope_row is None:
+                canonical_policy_json, policy_hash = _derive_policy_content(
+                    policy_snapshot, schema_version=LATEST_POLICY_CONTENT_SCHEMA_VERSION
+                )
+                content = _CanonicalContent(
+                    **vars(identity),
+                    canonical_policy_json=canonical_policy_json,
+                    policy_hash=policy_hash,
+                )
                 return _create(
                     conn,
                     signal=signal,
@@ -466,17 +509,35 @@ class Phase7BSignalIntakeStore:
                     content=content,
                 )
             if trigger_row is not None and envelope_row is not None:
+                snapshot_row = conn.execute(
+                    "SELECT * FROM risk_policy_snapshots WHERE policy_hash = ?",
+                    (envelope_row["policy_hash"],),
+                ).fetchone()
+                if snapshot_row is None:
+                    raise SignalIntakePersistenceInvariantError(
+                        f"trigger_signal_envelopes row for trigger_key {identity.trigger_key!r} "
+                        f"references policy_hash {envelope_row['policy_hash']!r} with no "
+                        "corresponding risk_policy_snapshots row"
+                    )
+                canonical_policy_json, policy_hash = _derive_policy_content(
+                    policy_snapshot, schema_version=snapshot_row["schema_version"]
+                )
+                content = _CanonicalContent(
+                    **vars(identity),
+                    canonical_policy_json=canonical_policy_json,
+                    policy_hash=policy_hash,
+                )
                 return _verify_replay(
-                    conn,
                     signal=signal,
                     policy_snapshot=policy_snapshot,
                     economic_expiry_at=economic_expiry_at,
                     content=content,
                     trigger_row=trigger_row,
                     envelope_row=envelope_row,
+                    snapshot_row=snapshot_row,
                 )
             raise SignalIntakePersistenceInvariantError(
-                f"trigger_key {content.trigger_key!r} has a triggers row "
+                f"trigger_key {identity.trigger_key!r} has a triggers row "
                 f"({trigger_row is not None}) and trigger_signal_envelopes row "
                 f"({envelope_row is not None}) in disagreement — PHASE_7B_ARCHITECTURE.md:117 "
                 "requires atomic co-creation, and neither state is adoptable/backfillable after "

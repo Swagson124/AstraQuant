@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+import tradebot.execution.admission.phase7b_signal_intake_store as signal_intake_module
 from tradebot.core.config import DEFAULT_CONFIG_DIR, RiskConfig, load_risk_config
 from tradebot.core.models import Bar, Signal, SignalAction
 from tradebot.core.sqlite_util import open_connection
@@ -23,7 +24,7 @@ from tradebot.execution.risk_policy_adapter import (
     RiskPolicyAdapter,
     RiskPolicyAdapterIntegrityError,
 )
-from tradebot.risk.policy_authority import build_canonical_policy
+from tradebot.risk.policy_authority import POLICY_CONTENT_SCHEMA_VERSION_V1, build_canonical_policy
 
 TIMEFRAME = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
 BAR_START = datetime(2026, 7, 20, 14, 15, tzinfo=UTC)
@@ -66,6 +67,98 @@ def _seeded(tmp_path: Path) -> tuple[sqlite3.Connection, str]:
     return conn, record.trigger_key
 
 
+def _seeded_historical_v1(tmp_path: Path) -> tuple[sqlite3.Connection, str, str]:
+    """A trigger/envelope/snapshot seeded directly at policy-content schema
+    version 1 (the byte-for-byte historical shape predating
+    risk_on_symbols), never through record_strategy_signal (which only
+    ever writes the latest version today) -- simulating a genuinely
+    pre-remediation persisted row."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    init_schema(conn)
+    migrate_phase7b_schema(conn)
+    signal = Signal(
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        timeframe=TIMEFRAME,
+        action=SignalAction.ENTER_LONG,
+        decision_time=BAR_END,
+        reason="test",
+    )
+    bar = Bar(
+        symbol="SPY",
+        timeframe=TIMEFRAME,
+        start=BAR_START,
+        end=BAR_END,
+        open=450.0,
+        high=451.0,
+        low=449.0,
+        close=450.5,
+        volume=10_000.0,
+        is_partial=False,
+    )
+    expiry = BAR_END + timedelta(hours=1)
+    policy_snapshot = RiskPolicySnapshotInput(
+        evaluator_version=1, policy=load_risk_config(DEFAULT_CONFIG_DIR)
+    )
+    identity = signal_intake_module._validate_and_derive_identity(
+        signal, bar, policy_snapshot, expiry
+    )
+    canonical_policy_json, policy_hash = signal_intake_module._derive_policy_content(
+        policy_snapshot, schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1
+    )
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots "
+        "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+        "first_recorded_at) VALUES (?, ?, ?, ?, ?)",
+        (policy_hash, POLICY_CONTENT_SCHEMA_VERSION_V1, canonical_policy_json, 1, now),
+    )
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, source_signal_key, "
+        "control_epoch_id, liquidation_batch_id, created_at) "
+        "VALUES (?, ?, 'strategy_signal', NULL, NULL, NULL, ?)",
+        (identity.trigger_id, identity.trigger_key, now),
+    )
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
+        "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
+        "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            identity.trigger_key,
+            signal.strategy_id,
+            signal.symbol,
+            signal.action.value,
+            signal.decision_time.isoformat(),
+            identity.timeframe_text,
+            identity.source_bar_identity,
+            identity.payload_json,
+            identity.payload_hash,
+            policy_hash,
+            expiry.isoformat(),
+            now,
+        ),
+    )
+    conn.commit()
+    return conn, identity.trigger_key, policy_hash
+
+
+def test_reads_a_genuinely_historical_schema_version_one_trigger(tmp_path):
+    """RiskPolicyAdapter must still verify a real pre-remediation
+    schema-version-1 persisted row forever, not just the latest version
+    record_strategy_signal writes today."""
+    conn, trigger_key, policy_hash = _seeded_historical_v1(tmp_path)
+
+    evidence = RiskPolicyAdapter(conn).get_for_trigger(trigger_key)
+
+    assert evidence.schema_version == 1
+    assert evidence.policy_hash == policy_hash
+    assert policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    assert evidence.risk_config == load_risk_config(DEFAULT_CONFIG_DIR)
+    conn.close()
+
+
 def test_reads_one_trigger_bound_canonical_policy_without_writes(tmp_path):
     conn, trigger_key = _seeded(tmp_path)
     statements = []
@@ -78,7 +171,7 @@ def test_reads_one_trigger_bound_canonical_policy_without_writes(tmp_path):
     conn.set_trace_callback(None)
     assert evidence.trigger_key == trigger_key
     assert (
-        evidence.policy_hash == "67ab7d68f1864fb433d7e3e2c6d9a5fef4b995d8c8b3119c4e05766020b8ab90"
+        evidence.policy_hash == "df6f78e0d5a741b8d84b57af5984cd0b874745183fb0a5d15b7dedff587486b9"
     )
     assert evidence.risk_config == load_risk_config(DEFAULT_CONFIG_DIR)
     assert evidence.first_recorded_at.tzinfo is not None
@@ -217,7 +310,7 @@ def test_malformed_or_noncanonical_policy_json_fails_closed(tmp_path, corruption
         corrupted = "1"
     elif corruption == "duplicate":
         corrupted = canonical_json.replace(
-            '"schema_version":1', '"schema_version":1,"schema_version":1'
+            '"schema_version":2', '"schema_version":2,"schema_version":2'
         )
     elif corruption == "missing":
         payload = json.loads(canonical_json)
@@ -291,7 +384,7 @@ def test_evidence_constructor_rejects_unsafe_nested_risk_config():
         PersistedRiskPolicyEvidence(
             trigger_key="trigger",
             policy_hash=policy.policy_hash,
-            schema_version=1,
+            schema_version=2,
             evaluator_version=1,
             risk_config=unsafe,
             canonical_policy_json=policy.canonical_policy_json,

@@ -67,6 +67,16 @@ class Settings(BaseModel):
     logging: LoggingConfig
 
 
+_MANDATORY_RISK_ON_BASELINE_SYMBOLS: frozenset[str] = frozenset({"BTC/USD"})
+"""The risk-on correlation rule's mandatory current-version baseline
+(SPEC.md's original concrete target: "no new BTC longs"). RiskConfig.
+risk_on_symbols may never omit this — an empty or BTC/USD-less set would
+silently disable or narrow the rule below what this version requires.
+Removing it entirely from the mandatory baseline is a future versioned
+policy decision (see risk.policy_authority's schema versioning), never a
+silent config edit."""
+
+
 class RiskConfig(BaseModel):
     """Risk policy parameters (config/risk.yaml). See PROJECT.md §6."""
 
@@ -130,10 +140,23 @@ class RiskConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_risk_on_symbols(self) -> RiskConfig:
         symbols = self.risk_on_symbols
+        if not symbols:
+            raise ValueError(
+                "risk_on_symbols must not be empty — an empty set would silently disable the "
+                "risk-on correlation rule entirely. Removing this version's mandatory baseline "
+                f"({sorted(_MANDATORY_RISK_ON_BASELINE_SYMBOLS)!r}) is itself a versioned policy "
+                "decision (see risk.policy_authority's schema versioning), never a silent config "
+                "edit"
+            )
         for symbol in symbols:
             if not symbol.strip() or symbol != symbol.strip():
                 raise ValueError(
                     f"risk_on_symbols entries must be non-empty, whitespace-trimmed, got {symbol!r}"
+                )
+            if symbol != symbol.upper():
+                raise ValueError(
+                    "risk_on_symbols entries must be canonical uppercase instrument tickers "
+                    f"(no lowercase aliases), got {symbol!r}"
                 )
         if len(set(symbols)) != len(symbols):
             raise ValueError(f"risk_on_symbols must not contain duplicates, got {symbols!r}")
@@ -144,6 +167,13 @@ class RiskConfig(BaseModel):
             raise ValueError(
                 "risk_on_symbols must not contain SPY or QQQ — their combined exposure is "
                 f"governed by spy_qqq_combined_open_risk_max_pct instead, got {sorted(reserved)!r}"
+            )
+        missing_baseline = _MANDATORY_RISK_ON_BASELINE_SYMBOLS - set(symbols)
+        if missing_baseline:
+            raise ValueError(
+                "risk_on_symbols must contain this version's mandatory baseline "
+                f"{sorted(_MANDATORY_RISK_ON_BASELINE_SYMBOLS)!r}, got {symbols!r} — removing "
+                "the baseline is a versioned policy decision, never a silent config edit"
             )
         return self
 

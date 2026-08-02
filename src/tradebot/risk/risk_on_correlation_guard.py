@@ -8,13 +8,31 @@ question an explicit, config-hashed value instead of vibes; whether GLD
 and/or USO belong in that set is documented on the field itself as an open
 Phase 9 hypothesis, never assumed here.
 
-This evaluator composes directly with two already-existing evidence
-authorities rather than inventing new ones:
+This evaluator composes directly with existing evidence authorities rather
+than inventing new ones:
 
 - ``core.models.Position`` -- the broker-reported position DTO ("a flat
   position is the absence of a Position, not a zero-quantity one",
-  ``quantity`` negative for a short) -- supplies SPY/QQQ's current long/
-  short/flat stance.
+  ``quantity`` negative for a short) -- supplies SPY/QQQ's current broker-
+  confirmed long/short/flat stance. A pending, nonterminal SELL/exit order
+  never changes ``Position.quantity`` until it actually fills (that is what
+  "broker-confirmed" means here), so a pending exit can never, by
+  construction, reduce this rule's stance before it is genuinely filled.
+- ``core.exposure_ledger.EntryExposureObligation`` -- the same active
+  entry-reservation evidence ``risk.exposure_ledger``/
+  ``execution.exposure_ledger_adapter`` already produce (one obligation per
+  still-active ``entry_reservations`` row, each already reconciled 1:1
+  against its own backing nonterminal BUY order by
+  ``ExposureLedgerAdapter._validate_order_backing`` before it ever reaches
+  a caller) -- supplies SPY/QQQ's *pending* long stance: a broker position
+  alone is insufficient evidence, since a real, already-admitted entry
+  reservation or in-flight BUY for SPY or QQQ commits this account to a
+  long the instant it fills, and this rule must treat that commitment as
+  already made, not wait for the fill. Every entry this codebase currently
+  admits is a long entry (``core.models.SignalAction.ENTER_SHORT``/
+  ``EXIT_SHORT`` are unused by any strategy today, see ``core.models``),
+  so an active obligation for SPY or QQQ is unambiguous long-stance
+  evidence with no separate "side" field to consult.
 - ``core.models.SignalAction`` -- the same enter/exit-long/short
   vocabulary a Strategy already emits -- supplies the candidate's own
   action, so a short entry, a long/short exit, or a candidate for a
@@ -38,11 +56,32 @@ from typing import TypeVar
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from tradebot.core.config import RiskConfig
+from tradebot.core.exposure_ledger import EntryExposureObligation
 from tradebot.core.models import Position, SignalAction
 
 _CanonicalModelT = TypeVar("_CanonicalModelT", bound=BaseModel)
 
 _SPY_QQQ_SYMBOLS = frozenset({"SPY", "QQQ"})
+
+_ACTIVE_ENTRY_OBLIGATION_STATES = frozenset(
+    {
+        "RESERVED",
+        "CLAIMED",
+        "SUBMITTED",
+        "PARTIALLY_FILLED",
+        "UNCONFIRMED",
+        "CANCELLATION_PENDING",
+    }
+)
+"""Deliberately duplicated from ``risk.exposure_ledger.
+ACTIVE_ENTRY_OBLIGATION_STATES`` rather than imported, keeping this
+module's import surface to ``tradebot.core.config``/
+``tradebot.core.exposure_ledger``/``tradebot.core.models`` plus stdlib/
+pydantic only -- the same narrowly-scoped-copy pattern
+``risk.spy_qqq_open_risk_guard`` already uses for its own
+defense-in-depth constants. FILLED and RELEASED are terminal: FILLED
+means a real Position now exists and is counted there instead, RELEASED
+means the reservation is cancelled and commits nothing."""
 
 
 class RiskOnCorrelationInputError(ValueError):
@@ -158,16 +197,65 @@ def _require_canonical_positions(value: object) -> tuple[Position, ...]:
     return tuple(canonical)
 
 
-def _is_long(current_positions: tuple[Position, ...], symbol: str) -> bool:
-    return any(
-        position.symbol == symbol and position.quantity > 0 for position in current_positions
-    )
+def _require_canonical_active_entry_obligations(
+    value: object,
+) -> tuple[EntryExposureObligation, ...]:
+    if type(value) is not tuple:
+        raise RiskOnCorrelationInputError(
+            "active_entry_obligations must be supplied as an exact tuple"
+        )
+    canonical: list[EntryExposureObligation] = []
+    seen_reservation_ids: set[str] = set()
+    seen_claimed_client_order_ids: set[str] = set()
+    for index, item in enumerate(value):
+        canonical_item = _reconstruct_canonical(item, EntryExposureObligation)
+        if canonical_item is None:
+            raise RiskOnCorrelationInputError(
+                f"active_entry_obligations[{index}] must satisfy canonical "
+                "EntryExposureObligation semantics"
+            )
+        if canonical_item.state not in _ACTIVE_ENTRY_OBLIGATION_STATES:
+            raise RiskOnCorrelationInputError(
+                f"active_entry_obligations[{index}].state {canonical_item.state!r} is not an "
+                "active entry obligation state"
+            )
+        if canonical_item.entry_reservation_id in seen_reservation_ids:
+            raise RiskOnCorrelationInputError(
+                "active_entry_obligations must not contain more than one obligation for "
+                f"entry_reservation_id {canonical_item.entry_reservation_id!r}"
+            )
+        seen_reservation_ids.add(canonical_item.entry_reservation_id)
+        if canonical_item.claimed_client_order_id is not None:
+            if canonical_item.claimed_client_order_id in seen_claimed_client_order_ids:
+                raise RiskOnCorrelationInputError(
+                    "active_entry_obligations must not contain more than one obligation "
+                    f"claimed by client_order_id {canonical_item.claimed_client_order_id!r}"
+                )
+            seen_claimed_client_order_ids.add(canonical_item.claimed_client_order_id)
+        canonical.append(canonical_item)
+    return tuple(canonical)
+
+
+def _is_long_or_committed_long(
+    current_positions: tuple[Position, ...],
+    active_entry_obligations: tuple[EntryExposureObligation, ...],
+    symbol: str,
+) -> bool:
+    """True when ``symbol`` is either a genuine broker-confirmed long
+    Position, or has at least one active entry-reservation obligation still
+    pending (every currently-admitted entry in this codebase is a long
+    entry) -- the "committed" long stance this rule must evaluate, not just
+    the already-filled one."""
+    if any(position.symbol == symbol and position.quantity > 0 for position in current_positions):
+        return True
+    return any(obligation.symbol == symbol for obligation in active_entry_obligations)
 
 
 def evaluate_risk_on_correlation(
     *,
     risk_config: RiskConfig,
     current_positions: tuple[Position, ...],
+    active_entry_obligations: tuple[EntryExposureObligation, ...],
     candidate_symbol: str,
     candidate_action: SignalAction,
 ) -> RiskOnCorrelationResult:
@@ -177,20 +265,38 @@ def evaluate_risk_on_correlation(
 
     Only an ``ENTER_LONG`` candidate whose symbol is a member of
     ``risk_config.risk_on_symbols``, while both SPY and QQQ are currently
-    long (a real ``Position`` with strictly positive ``quantity`` present
-    for each), is blocked. ``ENTER_SHORT``, ``EXIT_LONG``, ``EXIT_SHORT``,
-    a candidate symbol outside ``risk_on_symbols``, or either of SPY/QQQ
-    not currently long are all documented no-ops.
+    *committed* long -- a real ``Position`` with strictly positive
+    ``quantity``, or at least one active entry-reservation obligation still
+    pending fill -- is blocked. ``ENTER_SHORT``, ``EXIT_LONG``,
+    ``EXIT_SHORT``, a candidate symbol outside ``risk_on_symbols``, or
+    either of SPY/QQQ not currently committed long are all documented
+    no-ops. ``active_entry_obligations`` must be exactly the caller's
+    already-active (never terminal) entry-reservation evidence -- the same
+    ``core.exposure_ledger.EntryExposureObligation`` shape
+    ``risk.exposure_ledger``/``execution.exposure_ledger_adapter`` already
+    produce -- reused here rather than a bespoke tuple, so this evaluator
+    never has to invent its own vocabulary for "pending long" evidence.
+    This function only validates and folds in whatever obligations it is
+    given; it has no way to prove the supplied tuple is the *complete*
+    active set for the account -- that completeness guarantee can only
+    come from the caller sourcing it from the trusted one-read
+    ``execution.exposure_ledger_adapter.ExposureLedgerAdapter`` (or an
+    equivalent single authoritative snapshot) for the same account, not
+    from anything this pure evaluator can verify on its own. Entries for
+    symbols outside SPY/QQQ are accepted but ignored (a documented no-op),
+    never rejected, so a caller may pass its full active-obligation
+    evidence unfiltered.
     """
     canonical_config = _reconstruct_canonical(risk_config, RiskConfig)
     if canonical_config is None:
         raise RiskOnCorrelationInputError("risk_config must satisfy canonical RiskConfig semantics")
     canonical_positions = _require_canonical_positions(current_positions)
+    canonical_obligations = _require_canonical_active_entry_obligations(active_entry_obligations)
     canonical_symbol = _require_canonical_symbol("candidate_symbol", candidate_symbol)
     canonical_action = _require_canonical_signal_action(candidate_action)
 
-    spy_is_long = _is_long(canonical_positions, "SPY")
-    qqq_is_long = _is_long(canonical_positions, "QQQ")
+    spy_is_long = _is_long_or_committed_long(canonical_positions, canonical_obligations, "SPY")
+    qqq_is_long = _is_long_or_committed_long(canonical_positions, canonical_obligations, "QQQ")
 
     blocked = (
         canonical_config.risk_on_correlation_rule is True
@@ -222,6 +328,7 @@ def require_risk_on_correlation(
     *,
     risk_config: RiskConfig,
     current_positions: tuple[Position, ...],
+    active_entry_obligations: tuple[EntryExposureObligation, ...],
     candidate_symbol: str,
     candidate_action: SignalAction,
 ) -> RiskOnCorrelationResult:
@@ -230,6 +337,7 @@ def require_risk_on_correlation(
     result = evaluate_risk_on_correlation(
         risk_config=risk_config,
         current_positions=current_positions,
+        active_entry_obligations=active_entry_obligations,
         candidate_symbol=candidate_symbol,
         candidate_action=candidate_action,
     )
