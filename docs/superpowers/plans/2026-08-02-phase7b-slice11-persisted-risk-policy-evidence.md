@@ -48,12 +48,12 @@ Add one authoritative, read-only production path that retrieves the exact persis
 - Create `src/tradebot/execution/risk_policy_adapter.py`
 - Create `tests/test_risk_policy_adapter.py`
 
-- [ ] Add red real-SQLite tests for a valid strategy-signal trigger and every fail-closed seam: missing trigger, wrong trigger type, missing envelope, missing policy snapshot, hash disagreement, unsupported or deceptive storage-class schema/evaluator version, malformed JSON, duplicate JSON keys, noncanonical JSON bytes, missing/extra policy fields, non-finite values, invalid/naive/non-UTC `first_recorded_at`, and unsafe DTO bypass attempts.
-- [ ] Implement `RiskPolicyAdapter` over a caller-owned `sqlite3.Connection`. For exactly one `trigger_key`, execute one explicit-column joined `SELECT` across `triggers`, `trigger_signal_envelopes`, and `risk_policy_snapshots`.
-- [ ] Require exact SQLite storage-class Python types before validation. Require `strategy_signal`, exact equality between envelope and snapshot policy identities, current policy schema version, code-authorized evaluator version, recomputed canonical JSON/hash equality, and timezone-aware UTC `first_recorded_at`.
-- [ ] Return only immutable self-verifying evidence. Missing or corrupt evidence raises a typed adapter error; raw SQLite, JSON, Pydantic, datetime, or hash errors never leak.
-- [ ] Prove exactly one read, no INSERT/UPDATE/DELETE, no connection open/close, no transaction begin/commit/rollback, and no broker/config access.
-- [ ] Run focused adapter tests, optimized-mode tests, architecture-boundary tests, Ruff, Black, and `git diff --check`.
+- [x] Add red real-SQLite tests for a valid strategy-signal trigger and every fail-closed seam: missing trigger, wrong trigger type, missing envelope, missing policy snapshot, hash disagreement, unsupported or deceptive storage-class schema/evaluator version, malformed JSON, duplicate JSON keys, noncanonical JSON bytes, missing/extra policy fields, non-finite values, invalid/naive/non-UTC `first_recorded_at`, and unsafe DTO bypass attempts.
+- [x] Implement `RiskPolicyAdapter` over a caller-owned `sqlite3.Connection`. For exactly one `trigger_key`, execute one explicit-column joined `SELECT` across `triggers`, `trigger_signal_envelopes`, and `risk_policy_snapshots`.
+- [x] Require exact SQLite storage-class Python types before validation. Require `strategy_signal`, exact equality between envelope and snapshot policy identities, current policy schema version, code-authorized evaluator version, recomputed canonical JSON/hash equality, and timezone-aware UTC `first_recorded_at`.
+- [x] Return only immutable self-verifying evidence. Missing or corrupt evidence raises a typed adapter error; raw SQLite, JSON, Pydantic, datetime, or hash errors never leak.
+- [x] Prove exactly one read, no INSERT/UPDATE/DELETE, no connection open/close, no transaction begin/commit/rollback, and no broker/config access.
+- [x] Run focused adapter tests, optimized-mode tests, architecture-boundary tests, Ruff, Black, and `git diff --check`.
 
 ## Task 4: Documentation, gates, and exact-candidate review
 

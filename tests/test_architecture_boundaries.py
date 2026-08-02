@@ -147,6 +147,31 @@ def test_risk_policy_authority_is_pure_and_has_no_io_surface():
     assert open_calls == [], f"risk policy authority calls open() on lines {open_calls}"
 
 
+def test_risk_policy_adapter_has_no_broker_config_or_environment_io_surface():
+    path = SRC_ROOT / "execution" / "risk_policy_adapter.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules = []
+    forbidden_calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported_modules.append(node.module)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"open", "getenv"}:
+                forbidden_calls.append((node.func.id, node.lineno))
+
+    forbidden_roots = {"os", "pathlib", "socket", "subprocess", "tradebot.brokers"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == []
+    assert forbidden_calls == []
+
+
 def test_broker_snapshot_authority_is_ast_pure_and_requires_explicit_time():
     path = SRC_ROOT / "risk" / "broker_snapshot_authority.py"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
