@@ -64,7 +64,7 @@ resources trying to honor it.
 
 from __future__ import annotations
 
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
+from decimal import Decimal
 from enum import StrEnum
 
 # SQLite INTEGER is signed 64-bit.
@@ -104,24 +104,49 @@ def to_scaled_int(value: Decimal, scale: int, direction: RoundingDirection) -> i
     that would not fit in a signed 64-bit SQLite INTEGER.
     """
     scale = _require_supported_scale("to_scaled_int", scale)
+    if type(value) is not Decimal:
+        raise ValueError("to_scaled_int: value must be an exact Decimal")
     if not value.is_finite():
         raise ValueError(f"to_scaled_int: value must be finite, got {value!r}")
+    if type(direction) is not RoundingDirection:
+        raise ValueError("to_scaled_int: direction must be FLOOR or CEIL")
 
-    rounding = ROUND_FLOOR if direction is RoundingDirection.FLOOR else ROUND_CEILING
-    # A wide local precision keeps this an exact scale-and-round operation even
-    # for values well beyond the int64 bound this function ultimately rejects —
-    # the overflow check below is what enforces the real limit, not an
-    # incidental decimal.InvalidOperation from the default (28-digit) context.
-    with localcontext() as ctx:
-        ctx.prec = 60
-        scaled = value.scaleb(scale).to_integral_value(rounding=rounding)
-    result = int(scaled)
+    sign, digits, exponent = value.as_tuple()
+    scaled_exponent = exponent + scale
+    first_nonzero = next((index for index, digit in enumerate(digits) if digit), len(digits))
+
+    if scaled_exponent >= 0:
+        significant_length = len(digits) - first_nonzero
+        if significant_length == 0:
+            return 0
+        if significant_length + scaled_exponent > 19:
+            raise ValueError("to_scaled_int: result overflows a signed 64-bit SQLite INTEGER")
+        magnitude = 0
+        for digit in digits[first_nonzero:]:
+            magnitude = magnitude * 10 + digit
+        magnitude *= 10**scaled_exponent
+        remainder_nonzero = False
+    else:
+        split = len(digits) + scaled_exponent
+        if split <= 0:
+            magnitude = 0
+            remainder_nonzero = any(digits)
+        else:
+            quotient_first_nonzero = min(first_nonzero, split)
+            if split - quotient_first_nonzero > 19:
+                raise ValueError("to_scaled_int: result overflows a signed 64-bit SQLite INTEGER")
+            magnitude = 0
+            for digit in digits[quotient_first_nonzero:split]:
+                magnitude = magnitude * 10 + digit
+            remainder_nonzero = any(digits[split:])
+
+    if sign:
+        result = -(magnitude + (direction is RoundingDirection.FLOOR and remainder_nonzero))
+    else:
+        result = magnitude + (direction is RoundingDirection.CEIL and remainder_nonzero)
 
     if not (MIN_SCALED_INT <= result <= MAX_SCALED_INT):
-        raise ValueError(
-            f"to_scaled_int: {value!r} at scale={scale} produces {result}, which "
-            "overflows a signed 64-bit SQLite INTEGER"
-        )
+        raise ValueError("to_scaled_int: result overflows a signed 64-bit SQLite INTEGER")
     return result
 
 

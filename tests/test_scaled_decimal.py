@@ -214,3 +214,46 @@ def test_max_supported_scale_round_trips_exactly_at_the_int64_boundary():
     )
     assert scaled == max_int64
     assert from_scaled_int(scaled, scale=MAX_SUPPORTED_SCALE) == Decimal("92233720368.54775807")
+
+
+@pytest.mark.parametrize(
+    ("value", "direction", "expected"),
+    [
+        (Decimal("1." + "0" * 100 + "1"), RoundingDirection.CEIL, 2),
+        (Decimal("1." + "9" * 100), RoundingDirection.FLOOR, 1),
+        (Decimal("-1." + "0" * 100 + "1"), RoundingDirection.CEIL, -1),
+        (Decimal("-1." + "9" * 100), RoundingDirection.FLOOR, -2),
+    ],
+)
+def test_to_scaled_int_rounds_exactly_beyond_sixty_significant_digits(value, direction, expected):
+    assert to_scaled_int(value, scale=0, direction=direction) == expected
+
+
+def test_to_scaled_int_is_context_independent_for_long_coefficients():
+    outer_context = decimal.getcontext()
+    outer_flags_before = dict(outer_context.flags)
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2
+        ctx.traps[decimal.Inexact] = True
+        ctx.traps[decimal.Rounded] = True
+        local_flags_before = dict(ctx.flags)
+        result = to_scaled_int(
+            Decimal("1." + "0" * 100 + "1"),
+            scale=0,
+            direction=RoundingDirection.CEIL,
+        )
+        assert dict(ctx.flags) == local_flags_before
+    assert result == 2
+    assert decimal.getcontext() is outer_context
+    assert dict(outer_context.flags) == outer_flags_before
+
+
+@pytest.mark.parametrize("value", [1, 1.0, "1", True])
+def test_to_scaled_int_requires_an_exact_decimal_value(value):
+    with pytest.raises(ValueError, match="value must be an exact Decimal"):
+        to_scaled_int(value, scale=0, direction=RoundingDirection.FLOOR)
+
+
+def test_to_scaled_int_requires_an_exact_rounding_direction():
+    with pytest.raises(ValueError, match="direction must be FLOOR or CEIL"):
+        to_scaled_int(Decimal("1"), scale=0, direction="floor")
