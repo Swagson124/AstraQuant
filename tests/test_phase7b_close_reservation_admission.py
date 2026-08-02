@@ -20,12 +20,15 @@ integration.py`) already proves are real and reachable. `triggers` and
 
 from __future__ import annotations
 
+import decimal
 import hashlib
 import subprocess
 import sys
 import textwrap
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +60,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     EnvelopeMismatchError,
     EnvelopeNotFoundError,
     IdentityConflictError,
+    IncoherentBrokerEvidenceError,
     InsufficientClosableQuantityError,
     InvalidCloseReservationStateError,
     InvalidReservationQuantityError,
@@ -72,10 +76,12 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     SafetyAuthorizationExpiredAtEvaluationError,
     SafetyAuthorizationNotEligibleError,
     SafetyAuthorizationNotFoundError,
+    SellOrderExposureEvidenceInvalidError,
     UnsupportedOrderTypeForMarketError,
 )
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
+    _live_sell_order_exposure_scaled,
 )
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema, new_id, now_epoch_us
 from tradebot.execution.admission.schema import init_schema
@@ -215,6 +221,67 @@ class _SpyBroker(_FakeBroker):
     def list_open_orders(self) -> list[Order]:
         self._events.append("broker:list_open_orders")
         return super().list_open_orders()
+
+
+class _AlternatingBroker(BrokerInterface):
+    """A broker whose position reads never stabilize: each successive
+    `get_positions()` call returns the next entry from a caller-supplied
+    sequence. Mirrors `tests/test_broker_evidence_adapter.py`'s own
+    `_FakeBroker` readings convention (one logical reading consumed per
+    `get_account()` call, `get_positions()`/`list_open_orders()` read the
+    same current entry) so `BrokerEvidenceAdapter.acquire()`'s real bounded
+    double-read/retry algorithm runs unmodified against it -- this is not a
+    shortcut around that algorithm, it is a deliberately unstable input to
+    it, proving the *caller* (`Phase7BCloseReservationStore`) fails closed
+    on the genuine `is_coherent=False` result the adapter already produces
+    correctly."""
+
+    def __init__(self, readings: list[tuple]) -> None:
+        self._readings = list(readings)
+        self._read_index = 0
+        self._current = self._readings[0]
+
+    def health_check(self) -> HealthCheckResult:  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def get_account(self) -> AccountInfo:
+        idx = min(self._read_index, len(self._readings) - 1)
+        self._current = self._readings[idx]
+        self._read_index += 1
+        return self._current[0]
+
+    def get_positions(self) -> list[Position]:
+        return list(self._current[1])
+
+    def submit_order(self, order: Order) -> Order:
+        raise AssertionError("Phase7BCloseReservationStore must never submit orders itself")
+
+    def cancel_order(self, client_order_id: str) -> Order:
+        raise AssertionError("Phase7BCloseReservationStore must never cancel orders itself")
+
+    def get_order(self, client_order_id: str):  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def list_open_orders(self) -> list[Order]:
+        return list(self._current[2])
+
+    def get_nested_order(self, broker_order_id: str):  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def query_order_history(self, query):  # pragma: no cover - unused
+        raise NotImplementedError
+
+
+def _flat_then_long_alternating_broker(symbol: str = SYMBOL) -> _AlternatingBroker:
+    """Six readings for `DEFAULT_MAX_SNAPSHOT_RETRIES=3` attempts x 2 reads
+    each, alternating flat/100-share on every single read so every attempt
+    is unstable and retries are exhausted -- `is_coherent=False`, ending on
+    the final (6th) reading's own 100-share holding, the exact "ending at
+    100" probe shape."""
+    account = _account_info()
+    flat = (account, (), ())
+    long_100 = (account, (_long_position(symbol, quantity=100.0),), ())
+    return _AlternatingBroker([flat, long_100, flat, long_100, flat, long_100])
 
 
 def _broker(*, positions: tuple = (), open_orders: tuple = ()) -> _FakeBroker:
@@ -359,6 +426,25 @@ def _seed_journal_order(
     )
     conn.commit()
     conn.close()
+
+
+@contextmanager
+def _hostile_decimal_context():
+    """A caller-side ambient Decimal context deliberately hostile to any
+    context-consulting arithmetic: precision 1 (a single significant
+    digit) with every trap SQLite/Python's `decimal` module defines
+    enabled. `_live_sell_order_exposure_scaled` must compute the exact
+    aggregate SELL exposure regardless of this ambient state -- proving the
+    fix converts each order field independently via `to_scaled_int` (which
+    reads a Decimal's own `(sign, digits, exponent)` tuple directly, never
+    through context-consulting arithmetic) rather than ever performing a
+    Decimal `+`/`-` on a raw field under whatever context happens to be
+    active during the call."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        for trap in decimal.Context().traps:
+            ctx.traps[trap] = True
+        yield
 
 
 def _seed_hold_and_authorization(
@@ -836,6 +922,41 @@ def test_admit_ordinary_close_reservation_acquires_broker_evidence_before_transa
         "every broker read must be recorded before the caller-owned transaction's own "
         f"BEGIN: {events!r}"
     )
+    conn.close()
+
+
+def test_admit_ordinary_close_reservation_rejects_incoherent_broker_evidence(reserved_exit):
+    """CRITICAL 1 (remaining): a broker whose position reads never
+    stabilize (alternating flat/100 shares across every retry attempt,
+    exhausting BrokerEvidenceAdapter's own bounded retries) must never back
+    an admission decision, even though the *last* read shows a holding that
+    would otherwise be sufficient -- IncoherentBrokerEvidenceError is
+    raised immediately after acquisition, strictly before any SQLite
+    transaction opens: no BEGIN, no order row, no reservation mutation."""
+    events: list[str] = []
+    conn = open_connection(reserved_exit["db_path"])
+    conn.set_trace_callback(lambda sql: events.append(f"sql:{sql.strip().split()[0].upper()}"))
+    broker = _flat_then_long_alternating_broker()
+    store = _store(conn, broker)
+
+    with pytest.raises(IncoherentBrokerEvidenceError):
+        store.admit_ordinary_close_reservation(
+            reserved_exit["close_reservation_id"],
+            evaluated_at=EVALUATED_AT,
+        )
+    conn.set_trace_callback(None)
+
+    assert not any(
+        e == "sql:BEGIN" for e in events
+    ), f"no transaction may ever open when broker evidence is incoherent: {events!r}"
+    row = conn.execute(
+        "SELECT state, expected_client_order_id FROM close_reservations "
+        "WHERE close_reservation_id = ?",
+        (reserved_exit["close_reservation_id"],),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    assert row["expected_client_order_id"] is None
+    assert conn.execute("SELECT 1 FROM orders").fetchone() is None
     conn.close()
 
 
@@ -1325,6 +1446,166 @@ def test_admit_ordinary_exact_remaining_quantity_across_combined_obligations(tmp
     )
     assert record.state == "CLAIMED"
     conn.close()
+
+
+def test_admit_ordinary_hostile_low_precision_context_rejects_understated_fractional_aggregate(
+    tmp_path,
+):
+    """The exact reproduced probe: under a hostile prec=1, all-traps-
+    enabled ambient Decimal context, two 0.6-share still-live SELL orders
+    (one broker-open, one journal-only -- exercising both evidence sources
+    the merge produces) must aggregate to the exact 1.2 shares they really
+    represent, not a buggy context-rounded 1.0 -- leaving only 0.9 of a
+    2.1-share broker long available, so a 1.0-share close request must be
+    refused with no order created, even though a naive Decimal-arithmetic
+    aggregate under this same context would have permitted it."""
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-hostile-prec"
+    trigger_key = "trg-hostile-prec"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = _store(conn)
+    reservation = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=1_000_000,  # 1.0 share
+        expires_at=EXPIRES_AT,
+    )
+    conn.close()
+
+    _seed_journal_order(
+        db_path, client_order_id="hostile-prec-journal-1", quantity=0.6, status="submitted"
+    )
+    conn = open_connection(db_path)
+    broker = _broker(
+        positions=(_long_position(quantity=2.1),),
+        open_orders=(_sell_order("hostile-prec-broker-1", quantity=0.6),),
+    )
+    store = _store(conn, broker)
+    with _hostile_decimal_context():
+        with pytest.raises(InsufficientClosableQuantityError):
+            store.admit_ordinary_close_reservation(
+                reservation.close_reservation_id, evaluated_at=EVALUATED_AT
+            )
+    row = conn.execute(
+        "SELECT state, expected_client_order_id FROM close_reservations "
+        "WHERE close_reservation_id = ?",
+        (reservation.close_reservation_id,),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    assert row["expected_client_order_id"] is None
+    conn.close()
+
+
+def test_admit_ordinary_hostile_low_precision_context_admits_at_exact_fractional_boundary(
+    tmp_path,
+):
+    """Same setup as above, but the reservation requests exactly 0.9
+    shares -- the true remaining quantity after the real 1.2-share
+    aggregate is subtracted from a 2.1-share broker long. Equal is
+    admissible even under a hostile ambient Decimal context."""
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-hostile-prec-boundary"
+    trigger_key = "trg-hostile-prec-boundary"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+
+    conn = open_connection(db_path)
+    store = _store(conn)
+    reservation = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=900_000,  # 0.9 share -- exact boundary
+        expires_at=EXPIRES_AT,
+    )
+    conn.close()
+
+    _seed_journal_order(
+        db_path,
+        client_order_id="hostile-prec-boundary-journal-1",
+        quantity=0.6,
+        status="submitted",
+    )
+    conn = open_connection(db_path)
+    broker = _broker(
+        positions=(_long_position(quantity=2.1),),
+        open_orders=(_sell_order("hostile-prec-boundary-broker-1", quantity=0.6),),
+    )
+    store = _store(conn, broker)
+    with _hostile_decimal_context():
+        record = store.admit_ordinary_close_reservation(
+            reservation.close_reservation_id, evaluated_at=EVALUATED_AT
+        )
+    assert record.state == "CLAIMED"
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "hostile_field,hostile_value",
+    [
+        ("quantity", float("nan")),
+        ("quantity", float("inf")),
+        ("filled_quantity", float("nan")),
+        ("filled_quantity", float("inf")),
+    ],
+)
+def test_live_sell_order_exposure_rejects_nonfinite_quantity_field(hostile_field, hostile_value):
+    """A NaN/Infinity `quantity`/`filled_quantity` also cannot reach this
+    function through the real production acquisition path -- neither trips
+    `core.models.Order`'s own `<= 0`/`< 0` validator, but `core.
+    portfolio_snapshot.compute_account_snapshot_identity` itself already
+    rejects it earlier, inside `BrokerEvidenceAdapter.acquire()` (`json.
+    dumps(..., allow_nan=False)`), before `Phase7BCloseReservationStore`
+    ever runs. As with the filled>quantity case above, this proves
+    `_live_sell_order_exposure_scaled` itself still fails closed
+    (SellOrderExposureEvidenceInvalidError) directly, as genuine
+    defense-in-depth rather than a reachability assumption."""
+    hostile_order = _sell_order("hostile-nonfinite-order", quantity=1.0).model_copy(
+        update={hostile_field: hostile_value}
+    )
+    snapshot = SimpleNamespace(nonterminal_orders=(hostile_order,))
+    with pytest.raises(SellOrderExposureEvidenceInvalidError):
+        _live_sell_order_exposure_scaled(
+            snapshot,
+            symbol=SYMBOL,
+            quantity_scale=6,
+            exclude_client_order_ids=frozenset(),
+        )
+
+
+def test_live_sell_order_exposure_rejects_filled_exceeding_quantity():
+    """A broker/journal order whose filled_quantity exceeds its own
+    quantity can never actually reach this function through the real
+    production acquisition path -- `core.models.Order`'s own validator
+    blocks it at ordinary construction time, and pydantic's own nested-list
+    coercion re-validates each order again when `BrokerEvidenceAdapter.
+    acquire()` builds `BrokerOnlyEvidence`, so a caller cannot even smuggle
+    one through a fake broker in an end-to-end admission test. This proves
+    `_live_sell_order_exposure_scaled` itself still fails closed
+    (SellOrderExposureEvidenceInvalidError) on the corrupt shape directly,
+    as genuine defense-in-depth rather than a reachability assumption --
+    reached only via a `model_copy(update=...)` bypass of `Order`'s own
+    validator, exactly as `PortfolioSnapshot`'s own bypass-defense tests
+    already do elsewhere in this codebase."""
+    hostile_order = _sell_order("hostile-filled-exceeds-quantity", quantity=1.0).model_copy(
+        update={"filled_quantity": 2.0}
+    )
+    snapshot = SimpleNamespace(nonterminal_orders=(hostile_order,))
+    with pytest.raises(SellOrderExposureEvidenceInvalidError):
+        _live_sell_order_exposure_scaled(
+            snapshot,
+            symbol=SYMBOL,
+            quantity_scale=6,
+            exclude_client_order_ids=frozenset(),
+        )
 
 
 # --------------------------------------------------------------------------
@@ -2674,11 +2955,14 @@ def test_domain_exceptions_survive_python_dash_o(tmp_path):
         from datetime import UTC, datetime, timedelta
         from pathlib import Path
 
+        import decimal
+
         from tradebot.core.models import OrderType
         from tradebot.core.sqlite_util import open_connection
         from tradebot.execution.admission.phase7b_close_reservation_models import (
             CloseReservationExpiredError,
             CloseReservationNotFoundError,
+            IncoherentBrokerEvidenceError,
             InsufficientClosableQuantityError,
             NoBrokerLongHoldingForCloseError,
             OrderSpecificationInvalidError,
@@ -2813,6 +3097,155 @@ def test_domain_exceptions_survive_python_dash_o(tmp_path):
         require(
             admitted_first.claimed_client_order_id == admitted_second.claimed_client_order_id,
             "ordinary replay must be idempotent regardless of updated evidence/evaluated_at",
+        )
+
+        # -- ordinary path: incoherent broker evidence is refused before any transaction --
+        episode_id_incoh = "ep-o-incoh"
+        trigger_key_incoh = "trg-o-incoh"
+        fixtures._create_position_episode(
+            db_path,
+            position_episode_id=episode_id_incoh,
+            opened_at=datetime(2026, 7, 4, tzinfo=UTC),
+        )
+        fixtures._seed_envelope(db_path, trigger_key=trigger_key_incoh)
+        incoherent_reservation = store.create_strategy_exit_reservation(
+            trigger_key=trigger_key_incoh,
+            position_episode_id=episode_id_incoh,
+            strategy_id=fixtures.STRATEGY_ID,
+            symbol=fixtures.SYMBOL,
+            quantity_scale=6,
+            granted_quantity=100_000_000,
+            expires_at=fixtures.EXPIRES_AT,
+        )
+        alternating_broker = fixtures._flat_then_long_alternating_broker()
+        incoherent_store = Phase7BCloseReservationStore(conn, alternating_broker)
+        try:
+            incoherent_store.admit_ordinary_close_reservation(
+                incoherent_reservation.close_reservation_id,
+                evaluated_at=fixtures.EVALUATED_AT,
+            )
+            raise RuntimeError("FAILED: expected IncoherentBrokerEvidenceError")
+        except IncoherentBrokerEvidenceError:
+            pass
+        row = conn.execute(
+            "SELECT state, expected_client_order_id FROM close_reservations "
+            "WHERE close_reservation_id = ?",
+            (incoherent_reservation.close_reservation_id,),
+        ).fetchone()
+        require(
+            row["state"] == "RESERVED",
+            "incoherent broker evidence must not mutate reservation state",
+        )
+        require(
+            row["expected_client_order_id"] is None,
+            "incoherent broker evidence must not assign identity",
+        )
+
+        # -- ordinary path: hostile low-precision Decimal context still computes the exact
+        # fractional SELL aggregate, both rejecting an oversell and admitting exactly at
+        # the true boundary. A distinct symbol (GLD, not SPY) isolates this from every
+        # other SPY reservation this script has already created above -- the symbol-wide
+        # closable-quantity authority (CRITICAL 2) would otherwise also count those. --
+        prec_symbol = "GLD"
+        episode_id_prec = "ep-o-prec"
+        trigger_key_prec = "trg-o-prec"
+        fixtures._create_position_episode(
+            db_path,
+            position_episode_id=episode_id_prec,
+            symbol=prec_symbol,
+            opened_at=datetime(2026, 7, 5, tzinfo=UTC),
+        )
+        fixtures._seed_envelope(db_path, trigger_key=trigger_key_prec, symbol=prec_symbol)
+        prec_reservation_reject = store.create_strategy_exit_reservation(
+            trigger_key=trigger_key_prec,
+            position_episode_id=episode_id_prec,
+            strategy_id=fixtures.STRATEGY_ID,
+            symbol=prec_symbol,
+            quantity_scale=6,
+            granted_quantity=1_000_000,
+            expires_at=fixtures.EXPIRES_AT,
+        )
+        fixtures._seed_journal_order(
+            db_path,
+            client_order_id="opt-prec-journal-1",
+            symbol=prec_symbol,
+            quantity=0.6,
+            status="submitted",
+        )
+        prec_broker = fixtures._broker(
+            positions=(fixtures._long_position(prec_symbol, quantity=2.1),),
+            open_orders=(
+                fixtures._sell_order("opt-prec-broker-1", symbol=prec_symbol, quantity=0.6),
+            ),
+        )
+        prec_store = Phase7BCloseReservationStore(conn, prec_broker)
+        with decimal.localcontext() as ctx:
+            ctx.prec = 1
+            for trap in decimal.Context().traps:
+                ctx.traps[trap] = True
+            try:
+                prec_store.admit_ordinary_close_reservation(
+                    prec_reservation_reject.close_reservation_id,
+                    evaluated_at=fixtures.EVALUATED_AT,
+                )
+                raise RuntimeError(
+                    "FAILED: expected InsufficientClosableQuantityError under hostile precision"
+                )
+            except InsufficientClosableQuantityError:
+                pass
+        row = conn.execute(
+            "SELECT state FROM close_reservations WHERE close_reservation_id = ?",
+            (prec_reservation_reject.close_reservation_id,),
+        ).fetchone()
+        require(row["state"] == "RESERVED", "hostile-precision rejection must not mutate state")
+
+        # A second, distinct symbol (QQQ) isolates the equality-boundary probe from the
+        # first (rejected, still-RESERVED) GLD reservation above -- which, being still
+        # active, would otherwise itself count as further symbol-wide GLD exposure.
+        prec_symbol2 = "QQQ"
+        episode_id_prec2 = "ep-o-prec2"
+        trigger_key_prec2 = "trg-o-prec2"
+        fixtures._create_position_episode(
+            db_path,
+            position_episode_id=episode_id_prec2,
+            symbol=prec_symbol2,
+            opened_at=datetime(2026, 7, 6, tzinfo=UTC),
+        )
+        fixtures._seed_envelope(db_path, trigger_key=trigger_key_prec2, symbol=prec_symbol2)
+        prec_reservation_boundary = store.create_strategy_exit_reservation(
+            trigger_key=trigger_key_prec2,
+            position_episode_id=episode_id_prec2,
+            strategy_id=fixtures.STRATEGY_ID,
+            symbol=prec_symbol2,
+            quantity_scale=6,
+            granted_quantity=900_000,
+            expires_at=fixtures.EXPIRES_AT,
+        )
+        fixtures._seed_journal_order(
+            db_path,
+            client_order_id="opt-prec-journal-2",
+            symbol=prec_symbol2,
+            quantity=0.6,
+            status="submitted",
+        )
+        prec_broker2 = fixtures._broker(
+            positions=(fixtures._long_position(prec_symbol2, quantity=2.1),),
+            open_orders=(
+                fixtures._sell_order("opt-prec-broker-2", symbol=prec_symbol2, quantity=0.6),
+            ),
+        )
+        prec_store2 = Phase7BCloseReservationStore(conn, prec_broker2)
+        with decimal.localcontext() as ctx:
+            ctx.prec = 1
+            for trap in decimal.Context().traps:
+                ctx.traps[trap] = True
+            admitted_boundary = prec_store2.admit_ordinary_close_reservation(
+                prec_reservation_boundary.close_reservation_id,
+                evaluated_at=fixtures.EVALUATED_AT,
+            )
+        require(
+            admitted_boundary.state == "CLAIMED",
+            "exact fractional boundary must admit under hostile precision",
         )
 
         # -- safety-authorized path: hostile order-spec input never consumes evidence --

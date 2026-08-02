@@ -117,6 +117,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     EnvelopeMismatchError,
     EnvelopeNotFoundError,
     IdentityConflictError,
+    IncoherentBrokerEvidenceError,
     InsufficientClosableQuantityError,
     InvalidCloseReservationStateError,
     InvalidReservationQuantityError,
@@ -135,6 +136,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     SafetyAuthorizationExpiredAtEvaluationError,
     SafetyAuthorizationNotEligibleError,
     SafetyAuthorizationNotFoundError,
+    SellOrderExposureEvidenceInvalidError,
     UnsupportedMarketTypeForCloseAdmissionError,
     UnsupportedOrderTypeForMarketError,
 )
@@ -246,6 +248,41 @@ def _broker_long_quantity_scaled(
     return floor_quantity(quantity_decimal, quantity_scale)
 
 
+def _order_field_to_conservative_scaled_int(
+    client_order_id: str,
+    field_name: str,
+    value: object,
+    quantity_scale: int,
+    direction: RoundingDirection,
+) -> int:
+    """Converts one order's own `quantity`/`filled_quantity` field to a
+    scaled integer via `to_scaled_int` alone — which builds its result
+    directly from the Decimal's own `(sign, digits, exponent)` tuple, never
+    through a context-consulting arithmetic operation (`core.scaled_decimal`
+    module docstring) — so this conversion is exact and reproducible
+    regardless of the ambient Decimal context's precision, rounding mode,
+    or trap configuration. Never performs a Decimal `+`/`-` on the raw
+    field: that is exactly the operation a hostile low-precision context
+    (e.g. `prec=1`) can silently round, understating real exposure. Rejects
+    a non-exact numeric runtime type (including `bool`), a non-finite
+    (NaN/Infinity) value, and a negative value before any conversion."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SellOrderExposureEvidenceInvalidError(
+            f"order {client_order_id!r}'s {field_name} must be an exact int or float, "
+            f"got {value!r}"
+        )
+    decimal_value = Decimal(str(value))
+    if not decimal_value.is_finite():
+        raise SellOrderExposureEvidenceInvalidError(
+            f"order {client_order_id!r}'s {field_name} must be finite, got {value!r}"
+        )
+    if decimal_value < 0:
+        raise SellOrderExposureEvidenceInvalidError(
+            f"order {client_order_id!r}'s {field_name} must not be negative, got {value!r}"
+        )
+    return to_scaled_int(decimal_value, quantity_scale, direction)
+
+
 def _live_sell_order_exposure_scaled(
     portfolio_snapshot: PortfolioSnapshot,
     *,
@@ -253,33 +290,60 @@ def _live_sell_order_exposure_scaled(
     quantity_scale: int,
     exclude_client_order_ids: frozenset[str],
 ) -> int:
-    """Conservative (ceiling-rounded) still-live SELL exposure for `symbol`
-    from `portfolio_snapshot.nonterminal_orders` — the already-merged,
+    """Conservative still-live SELL exposure for `symbol` from
+    `portfolio_snapshot.nonterminal_orders` — the already-merged,
     already-de-duplicated-by-client_order_id broker-open-orders +
     journal-only-nonterminal-orders view `merge_broker_and_journal_evidence`
     produces (a mirrored broker+journal row at the same client_order_id
     counts once; a cancellation-pending order is `OrderStatus.PENDING_CANCEL`
     — non-terminal, per `core.models.OrderStatus.is_terminal` — and is
     therefore always included here, fail-closed, until it is genuinely
-    terminal). Each order's own still-unfilled remainder
-    (`quantity - filled_quantity`) is summed, not its original full
-    quantity, since any already-filled portion is already reflected in the
-    broker-reported position this sums against. `exclude_client_order_ids`
-    removes every order that already backs an active close_reservations row
-    counted separately by the caller, so a CLAIMED reservation and its own
-    backing order are never double counted."""
-    total = Decimal(0)
+    terminal). `exclude_client_order_ids` removes every order that already
+    backs an active close_reservations row counted separately by the
+    caller, so a CLAIMED reservation and its own backing order are never
+    double counted.
+
+    Each order's own `quantity` and `filled_quantity` are independently
+    converted to scaled integers — `quantity` rounded CEIL (never
+    understate the order's own gross size), `filled_quantity` rounded FLOOR
+    (never overstate how much has already filled, which would understate
+    the live remainder) — *before* any subtraction or accumulation, and
+    every subsequent step is exact Python `int` arithmetic. No Decimal `+`
+    or `-` is ever performed on a raw order field: under a hostile
+    low-precision ambient Decimal context, `Decimal('0.6') + Decimal('0.6')`
+    can itself round to `Decimal('1')` before this function ever reaches
+    `to_scaled_int`, silently understating real exposure — converting each
+    field independently first, then summing only already-integer results,
+    closes that gap entirely."""
+    total = 0
     for order in portfolio_snapshot.nonterminal_orders:
         if order.symbol != symbol or order.side != OrderSide.SELL:
             continue
         if order.client_order_id in exclude_client_order_ids:
             continue
-        remaining = Decimal(str(order.quantity)) - Decimal(str(order.filled_quantity))
-        if remaining > 0:
-            total += remaining
-    if total == 0:
-        return 0
-    return to_scaled_int(total, quantity_scale, RoundingDirection.CEIL)
+        quantity_scaled = _order_field_to_conservative_scaled_int(
+            order.client_order_id,
+            "quantity",
+            order.quantity,
+            quantity_scale,
+            RoundingDirection.CEIL,
+        )
+        filled_scaled = _order_field_to_conservative_scaled_int(
+            order.client_order_id,
+            "filled_quantity",
+            order.filled_quantity,
+            quantity_scale,
+            RoundingDirection.FLOOR,
+        )
+        if filled_scaled > quantity_scaled:
+            raise SellOrderExposureEvidenceInvalidError(
+                f"order {order.client_order_id!r} has filled_quantity "
+                f"{order.filled_quantity!r} exceeding its own quantity {order.quantity!r}"
+            )
+        remaining_scaled = quantity_scaled - filled_scaled
+        if remaining_scaled > 0:
+            total += remaining_scaled
+    return total
 
 
 def _symbol_wide_committed_sell_quantity_scaled(
@@ -877,8 +941,14 @@ class Phase7BCloseReservationStore:
         to substitute its own DTO. `self._broker_evidence_adapter.acquire()`
         (a mandatory, constructor-configured `BrokerEvidenceAdapter` over a
         real `BrokerInterface`) always runs first, before the caller-owned
-        SQLite transaction even opens; journal evidence is then read through
-        that same transaction and combined via the same
+        SQLite transaction even opens. `BrokerOnlyEvidence.is_coherent=False`
+        (the bounded double-read retry never observed two consecutive
+        identical reads before exhausting its retries) is refused outright
+        via `IncoherentBrokerEvidenceError` immediately after acquisition —
+        strictly before any transaction opens, so an unconfirmed last read
+        (e.g. a position alternating between flat and a real holding) can
+        never back an admission decision. Journal evidence is then read
+        through that same transaction and combined via the same
         `merge_broker_and_journal_evidence` authority
         `execution.risk_evidence_composer.RiskEvidenceComposer` uses. Before
         this call ever creates an order, it independently recomputes the
@@ -904,6 +974,12 @@ class Phase7BCloseReservationStore:
         call only re-verifies its recorded identity."""
         _require_utc("evaluated_at", evaluated_at)
         broker_evidence = self._broker_evidence_adapter.acquire()
+        if not broker_evidence.is_coherent:
+            raise IncoherentBrokerEvidenceError(
+                f"broker evidence for close_reservation {close_reservation_id!r} did not "
+                f"stabilize after {broker_evidence.retry_count} attempt(s) — refusing to admit "
+                "against unconfirmed evidence, no transaction opened"
+            )
 
         with self._uow.transaction() as conn:
             canonical_portfolio_snapshot = _merge_journal_evidence(conn, broker_evidence)
