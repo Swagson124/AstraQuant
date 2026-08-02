@@ -2,8 +2,8 @@
   "schema_version": 1,
   "slice_id": "phase-7b-slice-13",
   "objective": "Extract the existing bar_identity_v1 canonical hash scheme into a shared pure core.identity authority reused by signal intake, and define a new pure, self-verifying core.market_context.MarketContextBarEvidence producer/verifier binding a caller-supplied real Bar to its symbol/timeframe/decision-time and recomputed bar identity, with no ATR, stop-distance, freshness policy, persistence schema, or RiskContextService behavior.",
-  "baseline_commit": "717030c3813b0e4eb062618563744cbe4702fda3",
-  "candidate_commit": null,
+  "baseline_commit": "04e727220f7bf1b25167a5e6ae7b547a01c4e790",
+  "candidate_commit": "9f9946ba5109ee5aa411e09300f74d690b471df0",
   "requirement_sources": [
     "PROJECT.md",
     "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",

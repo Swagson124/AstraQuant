@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-13",
+  "engine": "Semgrep OSS 1.171.0",
+  "mode": "run-all",
+  "metrics": "off",
+  "completed_at": "2026-08-02T14:42:19Z",
+  "targets": 3,
+  "target_files": [
+    "src/tradebot/core/identity.py",
+    "src/tradebot/core/market_context.py",
+    "src/tradebot/execution/admission/phase7b_signal_intake_store.py"
+  ],
+  "rulesets": {
+    "p/security-audit": {"findings": 0, "errors": 0, "targets": 3},
+    "p/secrets": {"findings": 0, "errors": 0, "targets": 3},
+    "p/python": {"findings": 0, "errors": 0, "targets": 3},
+    "p/default": {"findings": 0, "errors": 0, "targets": 3},
+    "trailofbits/semgrep-rules/python": {"findings": 0, "errors": 0, "targets": 3},
+    "elttam/semgrep-rules/rules-audit/python": {"findings": 0, "errors": 0, "targets": 3},
+    "apiiro/malicious-code-ruleset/python": {"findings": 0, "errors": 0, "targets": 3}
+  },
+  "merged_sarif": {
+    "path": ".agent-loop/evidence/phase-7b-slice-13-semgrep/results/results.sarif",
+    "version": "2.1.0",
+    "findings": 0
+  },
+  "raw_output_path_ignored": ".agent-loop/evidence/phase-7b-slice-13-semgrep/",
+  "prior_attempt_archive": ".agent-loop/evidence/phase-7b-slice-13-semgrep/archive/attempt-1",
+  "remediation": {
+    "note": "Post-remediation rerun is authoritative.",
+    "transient_warning": "RPC cleanup warnings surfaced after otherwise successful exit-0 scans on the first attempt; every scan still exited 0 and the final JSON output recorded zero errors, so the warnings are treated as transient tooling noise, not scan failures.",
+    "resolution": "All seven approved configurations were rerun over exactly the three production targets after remediation of the independent-review findings; each configuration returned zero findings and zero errors, and the merged SARIF is zero-finding."
+  }
+}

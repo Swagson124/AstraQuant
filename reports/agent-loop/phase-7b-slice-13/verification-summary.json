@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-7b-slice-13",
+  "baseline_commit": "04e727220f7bf1b25167a5e6ae7b547a01c4e790",
+  "candidate_commit": "9f9946ba5109ee5aa411e09300f74d690b471df0",
+  "candidate_diff_sha256": "849b759c66bedcfbe79fb354cfd6428c72164f71a3d7d0d4b703b0e858cbbc1d",
+  "candidate_diff_bytes": 68376,
+  "manifest_sha256": "c67d2c8b798173c800dd80094724779ae05e0cc61ff893d0f965ecf41d6099ef",
+  "cowork_required": false,
+  "completed_at": "2026-08-02T14:49:18Z",
+  "gates": {
+    "slice_13_focused_normal": {"passed": 154, "skipped": 0},
+    "slice_13_focused_optimized": {"passed": 154, "skipped": 0},
+    "phase_7b_preflight": {"passed": 73, "skipped": 0},
+    "full_suite": {"passed": 1876, "skipped": 6},
+    "ruff": "PASS",
+    "black": "PASS",
+    "diff_check": "PASS",
+    "semgrep": {"configurations": 7, "targets_per_configuration": 3, "findings": 0, "errors": 0}
+  },
+  "review": {
+    "decision": "APPROVE",
+    "critical_findings": 0,
+    "important_findings": 0,
+    "findings": 0,
+    "prior_important_findings_resolved": ["canonical-nested-evidence", "coercible-schema-version"]
+  },
+  "scope_exclusions": {
+    "data_feed_provenance": false,
+    "atr_stop_distance_freshness_policy": false,
+    "risk_context_service": false,
+    "sizing_caps_admission_broker_7c_7d": false
+  },
+  "trading_actions": {
+    "credentials_accessed": false,
+    "broker_mutation": false,
+    "paper_trade": false,
+    "live_trade": false
+  }
+}

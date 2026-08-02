@@ -1,0 +1,29 @@
+{
+  "decision": "APPROVE",
+  "candidate_commit": "9f9946ba5109ee5aa411e09300f74d690b471df0",
+  "candidate_digest": "849b759c66bedcfbe79fb354cfd6428c72164f71a3d7d0d4b703b0e858cbbc1d",
+  "reviewed_range": "04e727220f7bf1b25167a5e6ae7b547a01c4e790..9f9946ba5109ee5aa411e09300f74d690b471df0",
+  "findings": [],
+  "remediation": {
+    "prior_important_findings_resolved": [
+      "canonical-nested-evidence",
+      "coercible-schema-version"
+    ],
+    "remediation_tests": {"passed_normal": 5, "passed_optimized": 5},
+    "identity_reuse_boundary_tests": {"passed_normal": 4, "passed_optimized": 4}
+  },
+  "verification": {
+    "focused_tests_normal": {"passed": 154, "skipped": 0},
+    "focused_tests_optimized": {"passed": 154, "skipped": 0},
+    "phase_7b_preflight": {"passed": 73, "skipped": 0},
+    "full_suite": {"passed": 1876, "skipped": 6},
+    "diff_check": "PASS",
+    "verified_guarantees": [
+      "byte-identical bar_identity_v1 extraction from phase7b_signal_intake_store into core.identity.build_bar_identity",
+      "shared signal-intake reuse without changing any persisted trigger/envelope byte or hash",
+      "MarketContextBarEvidence self-verification: symbol/timeframe/decision_time agreement, non-partial requirement, UTC requirement, recomputed bar_identity agreement, unsafe model_construct/model_copy rejection",
+      "pure import surface for core/identity.py and core/market_context.py under normal and optimized Python",
+      "honest scope exclusions: no DataFeed provenance, ATR, stop-distance, freshness policy, RiskContextService, sizing, cap, admission, broker, 7C, or 7D behavior introduced"
+    ]
+  }
+}
