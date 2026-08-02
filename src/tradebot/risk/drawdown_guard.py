@@ -25,16 +25,26 @@ baseline/high-water-mark *adjustments* (``equity_adjustments``,
 adapter here can truthfully assemble a live ``high_water_mark_equity``
 from a caller-owned connection today.
 
-All arithmetic is exact: it reuses
-``core.exposure_ledger._exact_product`` and compares via cross-
-multiplication (``high_water_mark * (100 - limit) >= 100 * equity``)
-rather than ever dividing, so it can never consult the ambient Decimal
-context's precision, rounding, or traps. Every unsafe nested DTO or
-config bypass (``model_construct``/``model_copy(update=...)``) is
-reconstructed through ordinary validated construction before any capital
-math runs, reusing ``risk.position_limits``'s own canonicalization
-helpers rather than duplicating that hostile-Decimal defense a second
-time.
+All arithmetic is exact: it reuses ``core.exposure_ledger._exact_product``/
+``_exact_sum`` and compares via the algebraically equivalent, subtraction-
+free form ``100 * high_water_mark >= 100 * equity + high_water_mark *
+limit`` (rather than ``high_water_mark * (100 - limit) >= 100 * equity``,
+whose ``100 - limit`` step is an ordinary Decimal subtraction that *does*
+consult the ambient context's precision/rounding/traps) so a breach
+determination can never be influenced by, or raise from, the caller's
+ambient Decimal context. Every unsafe nested DTO or config bypass
+(``model_construct``/``model_copy(update=...)``) is reconstructed through
+ordinary validated construction before any capital math runs, reusing
+``risk.position_limits``'s own canonicalization helpers rather than
+duplicating that hostile-Decimal defense a second time.
+
+A ``high_water_mark_equity`` strictly below the snapshot's current
+``account_equity`` is definitionally stale -- a true high-water mark can
+never be less than the account's current equity -- and is rejected
+fail-closed (:class:`DrawdownGuardInputError`) rather than silently
+evaluated: a caller who has not yet atomically advanced its anchor past a
+new equity high must never receive a false "not breached" answer computed
+against that stale, too-low anchor.
 """
 
 from __future__ import annotations
@@ -44,8 +54,9 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict
 
 from tradebot.core.config import RiskConfig
-from tradebot.core.exposure_ledger import ExposureLedgerSnapshot, _exact_product
+from tradebot.core.exposure_ledger import ExposureLedgerSnapshot, _exact_product, _exact_sum
 from tradebot.risk.position_limits import (
+    PositionLimitInputError,
     _reconstruct_canonical,
     _reconstruct_canonical_snapshot,
     _require_bounded_exact_money,
@@ -78,6 +89,18 @@ class DrawdownBreachError(Exception):
         super().__init__(result.detail)
 
 
+def _require_bounded_exact_money_translated(name: str, value: Decimal) -> None:
+    """Delegate to ``risk.position_limits._require_bounded_exact_money``,
+    translating its ``PositionLimitInputError`` into
+    :class:`DrawdownGuardInputError` -- a hostile-exponent anchor or
+    snapshot field must never leak the wrong evaluator's exception type
+    across this module's boundary."""
+    try:
+        _require_bounded_exact_money(name, value)
+    except PositionLimitInputError as exc:
+        raise DrawdownGuardInputError(str(exc)) from exc
+
+
 def _require_valid_high_water_mark_equity(value: object) -> Decimal:
     if type(value) is not Decimal or not value.is_finite():
         raise DrawdownGuardInputError(
@@ -87,7 +110,7 @@ def _require_valid_high_water_mark_equity(value: object) -> Decimal:
         raise DrawdownGuardInputError(
             f"high_water_mark_equity must be strictly positive, got {value!r}"
         )
-    _require_bounded_exact_money("high_water_mark_equity", value)
+    _require_bounded_exact_money_translated("high_water_mark_equity", value)
     return value
 
 
@@ -118,14 +141,31 @@ def evaluate_drawdown(
             f"snapshot.account_equity must be strictly positive, got "
             f"{canonical_snapshot.account_equity!r}"
         )
-    _require_bounded_exact_money("snapshot.account_equity", canonical_snapshot.account_equity)
+    _require_bounded_exact_money_translated(
+        "snapshot.account_equity", canonical_snapshot.account_equity
+    )
     canonical_high_water_mark = _require_valid_high_water_mark_equity(high_water_mark_equity)
 
-    threshold_factor = Decimal(100) - Decimal(
-        str(canonical_config.max_drawdown_circuit_breaker_pct)
+    if canonical_snapshot.account_equity > canonical_high_water_mark:
+        raise DrawdownGuardInputError(
+            f"high_water_mark_equity {canonical_high_water_mark} is stale: below snapshot "
+            f"account_equity {canonical_snapshot.account_equity}. The caller must atomically "
+            "advance the high-water mark to at least current equity before evaluating -- a "
+            "true high-water mark can never be less than current equity."
+        )
+
+    limit_pct = Decimal(str(canonical_config.max_drawdown_circuit_breaker_pct))
+    # Breach iff high_water_mark * (100 - limit) >= 100 * equity, rearranged
+    # to 100 * high_water_mark >= 100 * equity + high_water_mark * limit so
+    # no step ever subtracts a Decimal (which would consult the ambient
+    # context).
+    lhs = _exact_product(Decimal(100), canonical_high_water_mark)
+    rhs = _exact_sum(
+        (
+            _exact_product(Decimal(100), canonical_snapshot.account_equity),
+            _exact_product(canonical_high_water_mark, limit_pct),
+        )
     )
-    lhs = _exact_product(canonical_high_water_mark, threshold_factor)
-    rhs = _exact_product(Decimal(100), canonical_snapshot.account_equity)
     is_breached = lhs >= rhs
 
     if is_breached:

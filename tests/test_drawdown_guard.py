@@ -10,6 +10,7 @@ all out of scope.
 
 from __future__ import annotations
 
+import decimal
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -28,6 +29,7 @@ from tradebot.risk.drawdown_guard import (
     evaluate_drawdown,
     require_no_drawdown_breach,
 )
+from tradebot.risk.position_limits import PositionLimitInputError
 
 EVALUATED_AT = datetime(2026, 8, 2, 12, 0, tzinfo=UTC)
 
@@ -133,16 +135,50 @@ def test_drawdown_beyond_limit_is_breached():
     assert result.is_breached is True
 
 
-def test_equity_above_high_water_mark_is_not_breached():
-    """A stale/lagging high_water_mark_equity below current equity must
-    never be treated as a breach -- the exact cross-multiplied comparison
-    naturally never flags a new equity high as a drawdown."""
-    result = evaluate_drawdown(
+def test_equity_above_high_water_mark_is_rejected_as_stale():
+    """A high_water_mark_equity strictly below current equity is
+    definitionally stale -- a true high-water mark can never trail the
+    account's current equity -- so it must be rejected fail-closed rather
+    than silently interpreted as "not breached", which would let a caller
+    who never advanced its anchor past a new equity high later evaluate a
+    real drawdown against that stale, too-low anchor."""
+    with pytest.raises(DrawdownGuardInputError, match="stale"):
+        evaluate_drawdown(
+            snapshot=_snapshot(account_equity=Decimal("110000.00")),
+            risk_config=_risk_config(max_drawdown_circuit_breaker_pct=10.0),
+            high_water_mark_equity=Decimal("100000.00"),
+        )
+
+
+def test_new_high_then_later_drawdown_is_correctly_detected():
+    """End-to-end safety regression for the stale-anchor rejection above:
+    once the caller atomically advances the anchor to a new equity high
+    (rather than being allowed to silently evaluate against the old, stale
+    anchor), a later real drawdown measured from that true high-water mark
+    is correctly flagged -- proving the guard can never be left evaluating
+    against an anchor that understates the true peak."""
+    with pytest.raises(DrawdownGuardInputError, match="stale"):
+        evaluate_drawdown(
+            snapshot=_snapshot(account_equity=Decimal("110000.00")),
+            risk_config=_risk_config(max_drawdown_circuit_breaker_pct=10.0),
+            high_water_mark_equity=Decimal("100000.00"),
+        )
+
+    result_at_new_high = evaluate_drawdown(
         snapshot=_snapshot(account_equity=Decimal("110000.00")),
         risk_config=_risk_config(max_drawdown_circuit_breaker_pct=10.0),
-        high_water_mark_equity=Decimal("100000.00"),
+        high_water_mark_equity=Decimal("110000.00"),
     )
-    assert result.is_breached is False
+    assert result_at_new_high.is_breached is False
+
+    result_after_drawdown = evaluate_drawdown(
+        snapshot=_snapshot(account_equity=Decimal("95000.00")),
+        risk_config=_risk_config(max_drawdown_circuit_breaker_pct=10.0),
+        high_water_mark_equity=Decimal("110000.00"),
+    )
+    assert result_after_drawdown.is_breached is True
+    assert result_after_drawdown.blocks_new_entries is True
+    assert result_after_drawdown.requires_liquidation is True
 
 
 # --- require_no_drawdown_breach ---
@@ -213,6 +249,114 @@ def test_hostile_bypassed_risk_config_is_rejected():
             risk_config=bypassed,
             high_water_mark_equity=Decimal("100000.00"),
         )
+
+
+@pytest.mark.parametrize("high_water_mark", [Decimal("1E+1000000000"), Decimal("1E-1000000000")])
+def test_hostile_out_of_bound_high_water_mark_raises_exact_drawdown_error_type(high_water_mark):
+    """A hostile-exponent anchor must be rejected as
+    DrawdownGuardInputError -- never leak position_limits' own
+    PositionLimitInputError across this module's boundary."""
+    with pytest.raises(DrawdownGuardInputError) as excinfo:
+        evaluate_drawdown(
+            snapshot=_snapshot(),
+            risk_config=_risk_config(),
+            high_water_mark_equity=high_water_mark,
+        )
+    assert type(excinfo.value) is DrawdownGuardInputError
+    assert isinstance(excinfo.value.__cause__, PositionLimitInputError)
+
+
+# --- ambient Decimal context independence (Phase 7D remediation) ---
+#
+# evaluate_drawdown's breach comparison must be exact and fully
+# independent of the *caller's* ambient decimal.context -- these
+# regressions directly reproduce the pre-fix defect: under a hostile
+# low-precision, truncating context, `Decimal(100) - Decimal("3")` itself
+# gets rounded (97 -> 90 at prec=1/ROUND_DOWN), silently turning a 3%
+# drawdown limit into an effective ~10% limit and missing a genuine
+# breach.
+
+
+def test_breach_decision_matches_under_default_and_hostile_low_precision_contexts():
+    result_default = evaluate_drawdown(
+        snapshot=_snapshot(account_equity=Decimal("95000.00")),
+        risk_config=_risk_config(max_drawdown_circuit_breaker_pct=3.0),
+        high_water_mark_equity=Decimal("100000.00"),
+    )
+    assert result_default.is_breached is True
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = decimal.ROUND_DOWN
+        result_hostile = evaluate_drawdown(
+            snapshot=_snapshot(account_equity=Decimal("95000.00")),
+            risk_config=_risk_config(max_drawdown_circuit_breaker_pct=3.0),
+            high_water_mark_equity=Decimal("100000.00"),
+        )
+    assert result_hostile.is_breached is True
+
+
+def test_breach_decision_is_correct_with_every_decimal_trap_enabled():
+    """Every trap enabled (Inexact, Rounded, Subnormal, etc.) must never
+    raise a raw decimal.* exception out of evaluate_drawdown for otherwise
+    valid input -- the exact algebra performs no context-consulting
+    operation that could trip a trap."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = decimal.ROUND_DOWN
+        for trap in decimal.getcontext().traps:
+            ctx.traps[trap] = True
+        result = evaluate_drawdown(
+            snapshot=_snapshot(account_equity=Decimal("95000.00")),
+            risk_config=_risk_config(max_drawdown_circuit_breaker_pct=3.0),
+            high_water_mark_equity=Decimal("100000.00"),
+        )
+    assert result.is_breached is True
+
+
+@pytest.mark.parametrize(
+    "rounding",
+    [
+        decimal.ROUND_DOWN,
+        decimal.ROUND_UP,
+        decimal.ROUND_CEILING,
+        decimal.ROUND_FLOOR,
+        decimal.ROUND_HALF_EVEN,
+        decimal.ROUND_HALF_UP,
+        decimal.ROUND_05UP,
+    ],
+)
+def test_breach_decision_is_identical_across_ambient_rounding_modes_at_low_precision(rounding):
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = rounding
+        result = evaluate_drawdown(
+            snapshot=_snapshot(account_equity=Decimal("95000.00")),
+            risk_config=_risk_config(max_drawdown_circuit_breaker_pct=3.0),
+            high_water_mark_equity=Decimal("100000.00"),
+        )
+    assert result.is_breached is True
+
+
+def test_fractional_limit_pct_exact_boundary_is_breached():
+    """3.25% of 100000.00 is exactly 3250.00 -- equity exactly at that
+    boundary must be breached, proving the fractional percentage is used
+    exactly rather than rounded by any ambient context."""
+    result = evaluate_drawdown(
+        snapshot=_snapshot(account_equity=Decimal("96750.00")),
+        risk_config=_risk_config(max_drawdown_circuit_breaker_pct=3.25),
+        high_water_mark_equity=Decimal("100000.00"),
+    )
+    assert result.is_breached is True
+
+
+def test_fractional_limit_pct_one_cent_inside_boundary_is_not_breached():
+    result = evaluate_drawdown(
+        snapshot=_snapshot(account_equity=Decimal("96750.01")),
+        risk_config=_risk_config(max_drawdown_circuit_breaker_pct=3.25),
+        high_water_mark_equity=Decimal("100000.00"),
+    )
+    assert result.is_breached is False
 
 
 def test_result_is_frozen():
