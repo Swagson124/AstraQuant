@@ -175,18 +175,12 @@ _ONLY_RELEASE_REASON = "operator_abandonment"
 # pending_entry_partial_close to be *created* against it — claimed (an order
 # exists) and not yet terminal. FILLED belongs to the ordinary strategy_exit
 # path (the entry is done); RESERVED has no order yet at all.
-_ELIGIBLE_PARENT_STATES_FOR_CREATION = frozenset({"CLAIMED", "SUBMITTED", "PARTIALLY_FILLED"})
+_ELIGIBLE_PENDING_PARENT_STATES = frozenset({"PARTIALLY_FILLED"})
 
-# entry_reservations.state values that make a parent entry reservation
-# ineligible to back a pending_entry_partial_close *admission* — RESERVED
-# (no order/claim exists yet) or RELEASED (nothing left to close). Every
-# other state (CLAIMED, SUBMITTED, PARTIALLY_FILLED, FILLED, UNCONFIRMED,
-# CANCELLATION_PENDING) is a benign progression this admission tolerates,
-# since the reservation was already validated eligible at creation time and
-# a parent reaching FILLED between creation and admission does not
-# invalidate a close reservation already claiming a subset of its real,
-# already-filled shares.
-_INELIGIBLE_PARENT_STATES_AT_ADMISSION = frozenset({"RESERVED", "RELEASED"})
+# Fresh creation and RESERVED admission require an exact live
+# PARTIALLY_FILLED parent. A CLAIMED replay may outlive later parent
+# progression because the child SELL order already exists; its immutable
+# parent/episode binding is still verified before replay succeeds.
 
 # Order_type is fixed at 'market' for every ordinary strategy-exit close —
 # see module docstring — so only time_in_force varies by market_type.
@@ -681,6 +675,97 @@ def _row_to_record(row: sqlite3.Row) -> CloseReservationRecord:
         release_reason=row["release_reason"],
         validation_revision=row["validation_revision"],
     )
+
+
+def _require_pending_parent_child_binding(
+    conn: sqlite3.Connection,
+    reservation_row: sqlite3.Row,
+    parent_row: sqlite3.Row,
+    *,
+    require_live_parent: bool,
+) -> sqlite3.Row:
+    """Fail closed unless a pending close remains bound to its exact live parent."""
+    parent_id = parent_row["entry_reservation_id"]
+    close_id = reservation_row["close_reservation_id"]
+    if require_live_parent and (
+        parent_row["permanently_quarantined_at"] is not None
+        or parent_row["state"] not in _ELIGIBLE_PENDING_PARENT_STATES
+        or parent_row["claimed_client_order_id"] is None
+    ):
+        raise ParentEntryReservationNotEligibleError(
+            f"parent entry_reservation {parent_id!r} is not an eligible live partially-filled "
+            f"parent for close_reservation {close_id!r} (state={parent_row['state']!r}, "
+            f"permanently_quarantined_at={parent_row['permanently_quarantined_at']!r}, "
+            f"claimed_client_order_id={parent_row['claimed_client_order_id']!r})"
+        )
+
+    binding_mismatches = {
+        field: (reservation_row[field], parent_row[parent_field])
+        for field, parent_field in (
+            ("parent_entry_reservation_id", "entry_reservation_id"),
+            ("position_episode_id", "position_episode_id"),
+            ("strategy_id", "strategy_id"),
+            ("symbol", "symbol"),
+            ("quantity_scale", "quantity_scale"),
+            ("price_scale", "price_scale"),
+        )
+        if reservation_row[field] != parent_row[parent_field]
+    }
+    if binding_mismatches:
+        raise ParentEntryReservationMismatchError(
+            f"pending close_reservation {close_id!r} disagrees with parent "
+            f"entry_reservation {parent_id!r}: {binding_mismatches!r}"
+        )
+
+    quantity_fields = (
+        reservation_row["requested_quantity"],
+        reservation_row["granted_quantity"],
+        reservation_row["filled_quantity"],
+        reservation_row["remaining_quantity"],
+        reservation_row["released_quantity"],
+    )
+    if any(type(value) is not int for value in quantity_fields) or not (
+        reservation_row["requested_quantity"] > 0
+        and reservation_row["requested_quantity"] == reservation_row["granted_quantity"]
+        and reservation_row["filled_quantity"] == 0
+        and reservation_row["remaining_quantity"] == reservation_row["granted_quantity"]
+        and reservation_row["released_quantity"] == 0
+    ):
+        raise ReservationPersistenceInvariantError(
+            f"pending close_reservation {close_id!r} has a noncanonical economic/lifecycle "
+            "quantity basis"
+        )
+
+    episode_id = parent_row["position_episode_id"]
+    if episode_id is None:
+        raise ParentEntryReservationEpisodeNotLinkedError(
+            f"parent entry_reservation {parent_id!r} has no linked position_episode_id"
+        )
+    episode_row = conn.execute(
+        "SELECT * FROM position_episodes WHERE position_episode_id = ?", (episode_id,)
+    ).fetchone()
+    if episode_row is None:
+        raise PositionEpisodeNotFoundError(f"no position_episodes row for {episode_id!r}")
+    if episode_row["state"] != "OPEN":
+        raise PositionEpisodeNotOpenError(
+            f"position_episode {episode_id!r} is in state {episode_row['state']!r}, not OPEN"
+        )
+    episode_mismatches = {
+        field: (episode_row[field], expected)
+        for field, expected in (
+            ("opening_entry_reservation_id", parent_id),
+            ("strategy_id", parent_row["strategy_id"]),
+            ("symbol", parent_row["symbol"]),
+            ("quantity_scale", parent_row["quantity_scale"]),
+        )
+        if episode_row[field] != expected
+    }
+    if episode_mismatches:
+        raise ParentEntryReservationMismatchError(
+            f"position_episode {episode_id!r} does not reciprocally bind parent "
+            f"entry_reservation {parent_id!r}: {episode_mismatches!r}"
+        )
+    return episode_row
 
 
 def _parse_decision_time(raw_decision_time: str | None) -> datetime:
@@ -1469,24 +1554,6 @@ class Phase7BCloseReservationStore:
                 "AND safety_authorization_id IS NULL",
                 (trigger_key,),
             ).fetchone()
-            if existing is not None:
-                mismatches = {
-                    field: (existing[field], expected)
-                    for field, expected in (
-                        ("parent_entry_reservation_id", parent_entry_reservation_id),
-                        ("strategy_id", strategy_id),
-                        ("symbol", symbol),
-                        ("price_scale", price_scale),
-                        ("expires_at", expires_at.isoformat()),
-                    )
-                    if existing[field] != expected
-                }
-                if mismatches:
-                    raise CloseReservationBasisMismatchError(
-                        f"a close_reservations row already exists for trigger_key "
-                        f"{trigger_key!r} with a disagreeing basis: {mismatches!r}"
-                    )
-                return _row_to_record(existing)
 
             parent_row = conn.execute(
                 "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
@@ -1506,7 +1573,7 @@ class Phase7BCloseReservationStore:
                 )
             if (
                 parent_row["permanently_quarantined_at"] is not None
-                or parent_row["state"] not in _ELIGIBLE_PARENT_STATES_FOR_CREATION
+                or parent_row["state"] not in _ELIGIBLE_PENDING_PARENT_STATES
                 or parent_row["claimed_client_order_id"] is None
             ):
                 raise ParentEntryReservationNotEligibleError(
@@ -1571,12 +1638,71 @@ class Phase7BCloseReservationStore:
                     f"action={parent_envelope_row['action']!r}"
                 )
 
+            if existing is not None:
+                _require_pending_parent_child_binding(
+                    conn,
+                    existing,
+                    parent_row,
+                    require_live_parent=existing["state"] != "CLAIMED",
+                )
+                mismatches = {
+                    field: (existing[field], expected)
+                    for field, expected in (
+                        ("parent_entry_reservation_id", parent_entry_reservation_id),
+                        ("position_episode_id", position_episode_id),
+                        ("strategy_id", strategy_id),
+                        ("symbol", symbol),
+                        ("quantity_scale", parent_row["quantity_scale"]),
+                        ("price_scale", price_scale),
+                        ("expires_at", expires_at.isoformat()),
+                    )
+                    if existing[field] != expected
+                }
+                if mismatches:
+                    raise CloseReservationBasisMismatchError(
+                        f"a close_reservations row already exists for trigger_key "
+                        f"{trigger_key!r} with a disagreeing basis: {mismatches!r}"
+                    )
+                if existing["state"] == "CLAIMED":
+                    decision_time = _parse_decision_time(parent_envelope_row["decision_time"])
+                    client_order_id = generate_client_order_id(
+                        strategy_id, symbol, OrderSide.SELL, decision_time
+                    )
+                    return self._verify_ordinary_replay(
+                        conn,
+                        existing,
+                        client_order_id,
+                        decision_time,
+                        _resolve_time_in_force(symbol),
+                        parent_row["trigger_key"],
+                    )
+                if existing["state"] != "RESERVED" or any(
+                    existing[field] is not None
+                    for field in (
+                        "claimed_client_order_id",
+                        "claimed_at",
+                        "expected_client_order_id",
+                        "client_order_id_scheme",
+                        "client_order_id_scheme_version",
+                        "identity_source_type",
+                        "identity_source_id",
+                        "released_at",
+                        "release_reason",
+                    )
+                ):
+                    raise CloseReservationBasisMismatchError(
+                        f"existing pending close_reservation {existing['close_reservation_id']!r} "
+                        "has a noncanonical creation-replay lifecycle basis"
+                    )
+
             quantity_scale = parent_row["quantity_scale"]
             _filled_scaled, cap_b = _parent_fill_and_available_scaled(
                 conn,
                 canonical_portfolio_snapshot,
                 parent_row,
-                exclude_close_reservation_id="",
+                exclude_close_reservation_id=(
+                    existing["close_reservation_id"] if existing is not None else ""
+                ),
             )
             if cap_b <= 0:
                 raise ParentFillFullyReservedError(
@@ -1600,7 +1726,9 @@ class Phase7BCloseReservationStore:
                 canonical_portfolio_snapshot,
                 symbol=symbol,
                 quantity_scale=quantity_scale,
-                exclude_close_reservation_id="",
+                exclude_close_reservation_id=(
+                    existing["close_reservation_id"] if existing is not None else ""
+                ),
             )
             cap_a = broker_quantity_scaled - other_committed
 
@@ -1614,6 +1742,19 @@ class Phase7BCloseReservationStore:
                     f"parent-attributable cap={cap_b!r} of filled {_filled_scaled!r}) — refusing "
                     "to create a reservation, no mutation"
                 )
+
+            if existing is not None:
+                quantity_mismatches = {
+                    field: (existing[field], granted_quantity)
+                    for field in ("requested_quantity", "granted_quantity", "remaining_quantity")
+                    if existing[field] != granted_quantity
+                }
+                if quantity_mismatches:
+                    raise CloseReservationBasisMismatchError(
+                        f"existing pending close_reservation {existing['close_reservation_id']!r} "
+                        f"has a disagreeing economic basis: {quantity_mismatches!r}"
+                    )
+                return _row_to_record(existing)
 
             close_reservation_id = new_id("cr")
             now = _now_iso()
@@ -1750,9 +1891,9 @@ class Phase7BCloseReservationStore:
                     f"disagreeing with close_reservation {close_reservation_id!r}'s own "
                     f"({reservation_row['strategy_id']!r}, {reservation_row['symbol']!r})"
                 )
-            if (
+            if state == "RESERVED" and (
                 parent_row["permanently_quarantined_at"] is not None
-                or parent_row["state"] in _INELIGIBLE_PARENT_STATES_AT_ADMISSION
+                or parent_row["state"] not in _ELIGIBLE_PENDING_PARENT_STATES
                 or parent_row["claimed_client_order_id"] is None
             ):
                 raise ParentEntryReservationNotEligibleError(
@@ -1762,6 +1903,13 @@ class Phase7BCloseReservationStore:
                     f"permanently_quarantined_at={parent_row['permanently_quarantined_at']!r}, "
                     f"claimed_client_order_id={parent_row['claimed_client_order_id']!r})"
                 )
+
+            _require_pending_parent_child_binding(
+                conn,
+                reservation_row,
+                parent_row,
+                require_live_parent=state != "CLAIMED",
+            )
 
             parent_envelope_row = conn.execute(
                 "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
