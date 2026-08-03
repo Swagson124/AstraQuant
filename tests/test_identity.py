@@ -8,7 +8,16 @@ import pytest
 
 from tradebot.core.identity import (
     build_bar_identity,
+    build_control_epoch_id,
+    build_control_liquidation_hold_id,
+    build_daily_baseline_activity_event_id,
+    build_daily_baseline_rollover_event_id,
     build_expected_child_spec_id,
+    build_expected_client_order_id_for_safety_authorization,
+    build_high_water_mark_activity_event_id,
+    build_liquidation_batch_id,
+    build_safety_authorization_id,
+    build_trigger_key_for_control_liquidation,
     build_trigger_key_for_protective_stop_breach,
     build_trigger_key_for_signal,
 )
@@ -188,6 +197,89 @@ def test_expected_child_spec_id_differs_per_parent():
     a = build_expected_child_spec_id("tb-parent-abc", "stop_child")
     b = build_expected_child_spec_id("tb-parent-xyz", "stop_child")
     assert a != b
+
+
+def test_control_epoch_id_is_deterministic():
+    a = build_control_epoch_id("daily_loss_breach", DECISION_TIME)
+    b = build_control_epoch_id("daily_loss_breach", DECISION_TIME)
+    assert a == b
+
+
+def test_control_epoch_id_differs_by_control_type_and_time():
+    base = build_control_epoch_id("daily_loss_breach", DECISION_TIME)
+    assert base != build_control_epoch_id("drawdown_breach", DECISION_TIME)
+    assert base != build_control_epoch_id("kill_switch", DECISION_TIME)
+    other_time = datetime(2026, 7, 19, 14, 0, tzinfo=UTC)
+    assert base != build_control_epoch_id("daily_loss_breach", other_time)
+
+
+def test_control_epoch_id_requires_utc_activated_at():
+    naive = datetime(2026, 7, 19, 13, 45)
+    with pytest.raises(ValueError, match="timezone-aware UTC"):
+        build_control_epoch_id("kill_switch", naive)
+
+
+def test_liquidation_batch_id_is_deterministic_and_keyed_by_epoch():
+    a = build_liquidation_batch_id("cep-1")
+    b = build_liquidation_batch_id("cep-1")
+    assert a == b
+    assert a != build_liquidation_batch_id("cep-2")
+
+
+def test_trigger_key_for_control_liquidation_is_deterministic_and_keyed_by_both():
+    a = build_trigger_key_for_control_liquidation("cep-1", "ep-1")
+    b = build_trigger_key_for_control_liquidation("cep-1", "ep-1")
+    assert a == b
+    assert a != build_trigger_key_for_control_liquidation("cep-1", "ep-2")
+    assert a != build_trigger_key_for_control_liquidation("cep-2", "ep-1")
+
+
+def test_control_liquidation_hold_id_is_deterministic_and_keyed_by_trigger():
+    a = build_control_liquidation_hold_id("trg-1")
+    b = build_control_liquidation_hold_id("trg-1")
+    assert a == b
+    assert a != build_control_liquidation_hold_id("trg-2")
+
+
+def test_safety_authorization_id_is_deterministic_and_keyed_by_hold():
+    a = build_safety_authorization_id("hold-1")
+    b = build_safety_authorization_id("hold-1")
+    assert a == b
+    assert a != build_safety_authorization_id("hold-2")
+
+
+def test_expected_client_order_id_for_safety_authorization_is_deterministic():
+    a = build_expected_client_order_id_for_safety_authorization("sa-1")
+    b = build_expected_client_order_id_for_safety_authorization("sa-1")
+    assert a == b
+    assert a != build_expected_client_order_id_for_safety_authorization("sa-2")
+
+
+def test_daily_baseline_rollover_event_id_is_deterministic_and_keyed_by_day():
+    a = build_daily_baseline_rollover_event_id("2026-08-02")
+    b = build_daily_baseline_rollover_event_id("2026-08-02")
+    assert a == b
+    assert a != build_daily_baseline_rollover_event_id("2026-08-03")
+
+
+def test_daily_baseline_activity_event_id_is_deterministic_and_keyed_by_activity():
+    a = build_daily_baseline_activity_event_id("act-1")
+    b = build_daily_baseline_activity_event_id("act-1")
+    assert a == b
+    assert a != build_daily_baseline_activity_event_id("act-2")
+
+
+def test_high_water_mark_activity_event_id_is_deterministic_and_keyed_by_activity():
+    a = build_high_water_mark_activity_event_id("act-1")
+    b = build_high_water_mark_activity_event_id("act-1")
+    assert a == b
+    assert a != build_high_water_mark_activity_event_id("act-2")
+
+
+def test_daily_baseline_and_high_water_mark_activity_event_ids_never_collide():
+    assert build_daily_baseline_activity_event_id("act-1") != (
+        build_high_water_mark_activity_event_id("act-1")
+    )
 
 
 def test_signal_and_protective_stop_breach_key_spaces_never_collide():
