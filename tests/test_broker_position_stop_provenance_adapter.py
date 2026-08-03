@@ -44,20 +44,58 @@ def _seed_protected_position(
     reservation_symbol: str | None = None,
     reservation_episode_id: str | None = None,
     reservation_state: str = "FILLED",
+    entry_reservation_strategy_id: str | None = None,
+    entry_filled_quantity: Decimal | None = None,
+    entry_order_broker_order_id: str | None = "__default__",
+    entry_order_status: str | None = None,
     close_reservation_symbol: str | None = None,
     close_reservation_episode_id: str | None = None,
     close_reservation_kind: str = "protective_stop",
     close_reservation_state: str = "CLAIMED",
+    close_reservation_strategy_id: str | None = None,
+    close_reservation_parent_entry_reservation_id: str | None = "__default__",
+    close_granted_quantity: Decimal | None = None,
+    close_filled_quantity: Decimal = Decimal("0"),
+    close_order_broker_order_id: str | None = "__default__",
+    close_order_status: str = "submitted",
     claimed_client_order_id: str | None = "__default__",
     suffix: str = "1",
     skip_entry_reservation: bool = False,
+    include_oto_chain: bool | None = None,
+    oto_child_client_order_id: str | None = "__default__",
 ) -> dict[str, str]:
+    """Seeds a complete, durable local provenance chain: an OPEN
+    position_episode; a genuinely FILLED entry_reservations row claimed
+    against a real local BUY `orders` row (broker_order_id set); a
+    CLAIMED close_reservations row (kind `protective_stop`) claimed
+    against a real local SELL stop `orders` row (broker_order_id set);
+    an ACTIVE protective_stops row naming both; and, for the default
+    `oto_stop_attached` protection_mode, the full
+    contingent_protective_authorizations/oto_expected_children/
+    oto_children chain the resolver requires (independent-review
+    remediation, 8th round, Finding 1). Every optional override lets a
+    test break exactly one link to prove the resolver's own fail-closed
+    behavior."""
     if covered_quantity is None:
         covered_quantity = quantity
+    if entry_filled_quantity is None:
+        entry_filled_quantity = quantity
+    if close_granted_quantity is None:
+        close_granted_quantity = quantity
+    if include_oto_chain is None:
+        include_oto_chain = protection_mode == "oto_stop_attached"
     reservation_symbol = symbol if reservation_symbol is None else reservation_symbol
     close_reservation_symbol = (
         symbol if close_reservation_symbol is None else close_reservation_symbol
     )
+    entry_reservation_strategy_id = (
+        strategy_id if entry_reservation_strategy_id is None else entry_reservation_strategy_id
+    )
+    close_reservation_strategy_id = (
+        strategy_id if close_reservation_strategy_id is None else close_reservation_strategy_id
+    )
+    if entry_order_status is None:
+        entry_order_status = "filled" if reservation_state == "FILLED" else "partially_filled"
 
     trigger_key = f"trigger-{symbol.lower()}-{suffix}"
     conn.execute(
@@ -88,29 +126,53 @@ def _seed_protected_position(
     reservation_episode_id_value = (
         position_episode_id if reservation_episode_id is None else reservation_episode_id
     )
+    entry_client_order_id = f"eo-{symbol.lower()}-{suffix}"
+    resolved_entry_order_broker_order_id = (
+        f"broker-{entry_client_order_id}"
+        if entry_order_broker_order_id == "__default__"
+        else entry_order_broker_order_id
+    )
     if not skip_entry_reservation:
+        conn.execute(
+            "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+            "side, quantity, order_type, time_in_force, status, broker_order_id, "
+            "filled_quantity, created_at) "
+            "VALUES (?, ?, ?, ?, 'buy', ?, 'market', 'day', ?, ?, ?, ?)",
+            (
+                entry_client_order_id,
+                f"identity-{entry_client_order_id}",
+                strategy_id,
+                reservation_symbol,
+                float(quantity),
+                entry_order_status,
+                resolved_entry_order_broker_order_id,
+                float(entry_filled_quantity),
+                _NOW,
+            ),
+        )
         conn.execute(
             "INSERT INTO entry_reservations "
             "(entry_reservation_id, trigger_key, position_episode_id, strategy_id, symbol, "
             "quantity_scale, price_scale, money_scale, original_quantity, filled_quantity, "
             "remaining_quantity, released_quantity, max_limit_price, original_notional, "
-            "original_risk_amount, state, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)",
+            "original_risk_amount, state, claimed_client_order_id, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)",
             (
                 entry_reservation_id,
                 trigger_key,
                 reservation_episode_id_value,
-                strategy_id,
+                entry_reservation_strategy_id,
                 reservation_symbol,
                 quantity_scale,
                 price_scale,
                 price_scale,
-                _scaled(quantity, quantity_scale),
-                _scaled(quantity, quantity_scale),
+                _scaled(entry_filled_quantity, quantity_scale),
+                _scaled(entry_filled_quantity, quantity_scale),
                 _scaled(entry_price, price_scale),
                 _scaled(quantity * entry_price, price_scale),
                 _scaled(quantity * (entry_price - stop_price), price_scale),
                 reservation_state,
+                entry_client_order_id,
                 _NOW,
                 _NOW,
             ),
@@ -121,35 +183,52 @@ def _seed_protected_position(
         if claimed_client_order_id == "__default__"
         else claimed_client_order_id
     )
+    resolved_close_order_broker_order_id = (
+        f"broker-{resolved_claimed_client_order_id}"
+        if close_order_broker_order_id == "__default__"
+        else close_order_broker_order_id
+    )
     if resolved_claimed_client_order_id is not None:
         # close_reservations.claimed_client_order_id carries a FOREIGN KEY
         # against the journal's own `orders` table -- a matching row must
-        # exist first. The adapter itself never reads this local `orders`
-        # row; broker-order confirmation comes only from the caller-
-        # supplied `broker_open_orders` evidence passed to `resolve()`.
+        # exist first. Broker-order *confirmation* still comes only from
+        # the caller-supplied `broker_open_orders` evidence passed to
+        # `resolve()`; this local row is the separate, independently-
+        # verified journal record the resolver now also proves (8th
+        # round, Finding 1).
         conn.execute(
             "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
-            "side, quantity, order_type, time_in_force, status, stop_price, created_at) "
-            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'gtc', 'submitted', ?, ?)",
+            "side, quantity, order_type, time_in_force, status, stop_price, broker_order_id, "
+            "filled_quantity, created_at) "
+            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'gtc', ?, ?, ?, ?, ?)",
             (
                 resolved_claimed_client_order_id,
                 f"identity-{resolved_claimed_client_order_id}",
                 strategy_id,
                 symbol,
-                float(quantity),
+                float(close_granted_quantity),
+                close_order_status,
                 float(stop_price),
+                resolved_close_order_broker_order_id,
+                float(close_filled_quantity),
                 _NOW,
             ),
         )
 
     close_reservation_id = f"cr-{symbol.lower()}-{suffix}"
+    resolved_close_parent_entry_reservation_id = (
+        entry_reservation_id
+        if close_reservation_parent_entry_reservation_id == "__default__"
+        else close_reservation_parent_entry_reservation_id
+    )
+    close_remaining_quantity = close_granted_quantity - close_filled_quantity
     conn.execute(
         "INSERT INTO close_reservations "
         "(close_reservation_id, trigger_key, position_episode_id, parent_entry_reservation_id, "
         "reservation_kind, strategy_id, symbol, quantity_scale, price_scale, "
         "requested_quantity, granted_quantity, filled_quantity, remaining_quantity, "
         "released_quantity, state, claimed_client_order_id, created_at, expires_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
         (
             close_reservation_id,
             trigger_key,
@@ -158,15 +237,16 @@ def _seed_protected_position(
                 if close_reservation_episode_id is None
                 else close_reservation_episode_id
             ),
-            entry_reservation_id,
+            resolved_close_parent_entry_reservation_id,
             close_reservation_kind,
-            strategy_id,
+            close_reservation_strategy_id,
             close_reservation_symbol,
             quantity_scale,
             price_scale,
-            _scaled(quantity, quantity_scale),
-            _scaled(quantity, quantity_scale),
-            _scaled(quantity, quantity_scale),
+            _scaled(close_granted_quantity, quantity_scale),
+            _scaled(close_granted_quantity, quantity_scale),
+            _scaled(close_filled_quantity, quantity_scale),
+            _scaled(close_remaining_quantity, quantity_scale),
             close_reservation_state,
             resolved_claimed_client_order_id,
             _NOW,
@@ -195,6 +275,63 @@ def _seed_protected_position(
             _NOW,
         ),
     )
+
+    if include_oto_chain and not skip_entry_reservation:
+        contingent_authorization_id = f"cpa-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO contingent_protective_authorizations "
+            "(contingent_authorization_id, entry_reservation_id, position_episode_id, "
+            "parent_client_order_id, symbol, strategy_id, quantity_scale, "
+            "authorized_quantity, activated_quantity, released_quantity, converted_quantity, "
+            "state, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONVERTED', ?, ?)",
+            (
+                contingent_authorization_id,
+                entry_reservation_id,
+                position_episode_id,
+                entry_client_order_id,
+                symbol,
+                strategy_id,
+                quantity_scale,
+                _scaled(quantity, quantity_scale),
+                _scaled(quantity, quantity_scale),
+                _scaled(quantity, quantity_scale),
+                _NOW,
+                _NOW,
+            ),
+        )
+        expected_child_spec_id = f"ecs-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO oto_expected_children "
+            "(expected_child_spec_id, parent_client_order_id, contingent_authorization_id, "
+            "symbol, side, max_quantity, quantity_scale, stop_price, price_scale, "
+            "order_type, time_in_force, created_at) "
+            "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, 'stop', 'gtc', ?)",
+            (
+                expected_child_spec_id,
+                entry_client_order_id,
+                contingent_authorization_id,
+                symbol,
+                _scaled(quantity, quantity_scale),
+                quantity_scale,
+                _scaled(stop_price, price_scale),
+                price_scale,
+                _NOW,
+            ),
+        )
+        resolved_oto_child_client_order_id = (
+            resolved_claimed_client_order_id
+            if oto_child_client_order_id == "__default__"
+            else oto_child_client_order_id
+        )
+        if resolved_oto_child_client_order_id is not None:
+            conn.execute(
+                "INSERT INTO oto_children "
+                "(expected_child_spec_id, child_client_order_id, resolved_at) "
+                "VALUES (?, ?, ?)",
+                (expected_child_spec_id, resolved_oto_child_client_order_id, _NOW),
+            )
+
     conn.commit()
     return {
         "position_episode_id": position_episode_id,
@@ -203,6 +340,7 @@ def _seed_protected_position(
         "protective_stop_id": protective_stop_id,
         "trigger_key": trigger_key,
         "claimed_client_order_id": resolved_claimed_client_order_id,
+        "entry_client_order_id": entry_client_order_id,
     }
 
 
@@ -224,7 +362,11 @@ def _broker_stop_order(
     status: OrderStatus = OrderStatus.SUBMITTED,
     side: OrderSide = OrderSide.SELL,
     order_type: OrderType = OrderType.STOP,
+    broker_order_id: str | None = "__default__",
 ) -> Order:
+    resolved_broker_order_id = (
+        f"broker-{client_order_id}" if broker_order_id == "__default__" else broker_order_id
+    )
     return Order(
         client_order_id=client_order_id,
         symbol=symbol,
@@ -235,6 +377,7 @@ def _broker_stop_order(
         status=status,
         stop_price=float(stop_price),
         filled_quantity=float(filled_quantity),
+        broker_order_id=resolved_broker_order_id,
     )
 
 
@@ -306,6 +449,9 @@ class TestValidProvenanceResolves:
             covered_quantity=Decimal("10"),
             reservation_state="PARTIALLY_FILLED",
             close_reservation_state="PARTIALLY_FILLED",
+            close_granted_quantity=Decimal("13"),
+            close_filled_quantity=Decimal("3"),
+            close_order_status="partially_filled",
         )
         # The order's total quantity was originally larger; 3 shares have
         # already been sold at the stop, 10 remain resting -- exactly the
@@ -596,7 +742,7 @@ class TestBrokerGroundednessBlocks:
         )
         with pytest.raises(
             BrokerPositionStopProvenanceUnresolvedError,
-            match="unclaimed RESERVED, released, or cancellation-pending",
+            match="unclaimed RESERVED, released, cancellation-pending, or already-FILLED",
         ):
             BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), ())
 
@@ -783,3 +929,222 @@ class TestBrokerEntryPriceAuthorityBlocks:
             _position("SPY", 10.0, avg_entry_price=450.0), (order,)
         )
         assert evidence.stop_distance == Decimal("10.00")
+
+
+# --- Independent-review remediation, 8th round, Finding 1: the complete
+# local protection chain -- OTO chain rows, local order broker_order_id,
+# strategy identity, entry filled_quantity, and close reservation
+# quantity/state semantics -- must all be proven, not merely the
+# broker-order match alone. Each test below is one of the reviewer's five
+# named broken links, reproduced individually against an otherwise fully
+# valid chain (real broker Position + a live matching SELL stop order). ---
+
+
+class TestFullChainProofClosesEighthRoundFinding1:
+    def test_missing_oto_chain_blocks(self, tmp_path):
+        """The exact repro: protection_mode='oto_stop_attached' but zero
+        oto_expected_children/oto_children rows -- a claimed OTO
+        attachment with no materialized OTO expectation/resolution."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY", include_oto_chain=False)
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="no oto_expected_children row",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_oto_child_naming_a_different_order_than_the_claimed_close_blocks(self, tmp_path):
+        """The OTO chain exists, but its resolved child names a different
+        order than the close reservation's own claimed_client_order_id --
+        two disagreeing sources of the same supposed identity."""
+        conn = _connect(tmp_path)
+        conn.execute(
+            "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+            "side, quantity, order_type, time_in_force, status, stop_price, created_at) "
+            "VALUES ('co-spy-different-child', 'identity-co-spy-different-child', 'momentum', "
+            "'SPY', 'sell', 10, 'stop', 'gtc', 'submitted', 440.0, ?)",
+            (_NOW,),
+        )
+        seeded = _seed_protected_position(
+            conn, symbol="SPY", oto_child_client_order_id="co-spy-different-child"
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="resolved OTO child order",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_close_order_local_row_broker_order_id_null_blocks(self, tmp_path):
+        """The exact repro: a real, live, matching broker SELL stop order
+        exists, but the local `orders` row the close reservation claims
+        has broker_order_id=NULL -- never actually confirmed submitted,
+        only journal intent."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY", close_order_broker_order_id=None)
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="has no broker_order_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_entry_order_local_row_broker_order_id_null_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY", entry_order_broker_order_id=None)
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="entry order .* has no broker_order_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_entry_reservation_strategy_id_changed_to_different_strategy_blocks(self, tmp_path):
+        """The exact repro: entry_reservations.strategy_id substituted
+        for a different strategy than the one its own position_episode
+        actually belongs to."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            strategy_id="momentum",
+            entry_reservation_strategy_id="mean_reversion",
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="parent entry_reservations row strategy_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_close_reservation_strategy_id_changed_to_different_strategy_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            strategy_id="momentum",
+            close_reservation_strategy_id="mean_reversion",
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="close_reservations row strategy_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_close_reservation_parent_entry_reservation_id_substituted_blocks(self, tmp_path):
+        """cr.parent_entry_reservation_id substituted for a different,
+        real entry reservation than the one the protective stop itself
+        names as its own parent -- two disagreeing sources of the same
+        supposed identity."""
+        conn = _connect(tmp_path)
+        _seed_protected_position(conn, symbol="QQQ", suffix="unrelated")
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            close_reservation_parent_entry_reservation_id="er-qqq-unrelated",
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="close_reservations row parent_entry_reservation_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_entry_reservation_filled_quantity_shrunk_while_broker_and_stop_unchanged_blocks(
+        self, tmp_path
+    ):
+        """The exact repro: a FILLED entry reservation's original_
+        quantity/filled_quantity both quietly reduced from 10 to 1, while
+        the broker position and its protective stop's covered_quantity
+        both stayed at 10 -- the reservation's own record of what was
+        actually filled no longer explains the currently protected
+        quantity."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("10"),
+            entry_filled_quantity=Decimal("1"),
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="parent entry_reservations row filled_quantity",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_close_reservation_filled_state_while_broker_position_still_open_blocks(self, tmp_path):
+        """The exact repro: the close reservation's state forged to
+        FILLED with filled_quantity=granted_quantity and remaining_
+        quantity=0, while the broker still reports the full open position
+        and a fresh SUBMITTED full protective stop -- FILLED must never
+        be treated as still-active coverage."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("10"),
+            close_reservation_state="FILLED",
+            close_filled_quantity=Decimal("10"),
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="close_reservations row is in state 'FILLED'",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_close_reservation_remaining_quantity_disagrees_with_covered_quantity_blocks(
+        self, tmp_path
+    ):
+        """A CLAIMED close reservation whose own remaining_quantity no
+        longer agrees with its protective stop's covered_quantity -- a
+        partial fill/release the protective stop's own covered_quantity
+        was never updated to reflect."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("10"),
+            close_granted_quantity=Decimal("10"),
+            close_filled_quantity=Decimal("4"),
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("10"),
+            filled_quantity=Decimal("4"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="close_reservations row remaining_quantity",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_close_order_local_row_quantity_disagrees_with_matched_broker_order_blocks(
+        self, tmp_path
+    ):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY", close_order_status="partially_filled")
+        # A broker order matching identity/stop-price/resting-quantity/
+        # status, but whose *own* quantity/filled_quantity shape disagrees
+        # with the local orders row's own recorded (quantity=10,
+        # filled=0) shape -- proves the local-row-vs-broker-order
+        # cross-check, not merely resting-quantity-vs-position agreement.
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("13"),
+            filled_quantity=Decimal("3"),
+            status=OrderStatus.PARTIALLY_FILLED,
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="local orders row .* quantity",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))

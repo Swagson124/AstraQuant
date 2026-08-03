@@ -2424,6 +2424,198 @@ class TestCapitalControlArtifactsBoundToFailingGuard:
                 ownership_token="owner-2",
             )
 
+    def _copy_causally_unrelated_pair_with_causation_evidence_disguised_as_verdict(
+        self, tmp_path: Path, *, reject_via
+    ) -> tuple[Path, AdmissionVerdict]:
+        """Independent-review remediation, 8th round, Finding 2 -- the
+        exact exploit: mint a second, real, causally-*unrelated* epoch +
+        batch (a genuinely different `activated_at`, from a wholly
+        separate evaluation), copy that real pair into `db_path`, then
+        overwrite *only* its own `control_epoch_causation_evidence` row's
+        `evidence_json` (recomputing `evidence_hash` to match) so its
+        `account_snapshot_identity`/`exposure_ledger_snapshot_identity`/
+        `evaluated_at` now disguise themselves as `verdict_a`'s own values
+        -- passing every existing (5d) existence/type/linkage check and
+        (5e) causation-content check by construction, since the epoch's
+        own `activated_at` column (never previously read against
+        anything) is the only thing still betraying the substitution."""
+        from tradebot.execution.admission.phase7d_schema import IMMUTABILITY_TRIGGER_DDL_V2
+
+        db_path, verdict_a = reject_via(tmp_path)
+        other_db_path, verdict_b = reject_via(tmp_path, suffix="other")
+        assert verdict_b.control_epoch_id != verdict_a.control_epoch_id
+        assert verdict_b.evaluated_at != verdict_a.evaluated_at
+        self._copy_capital_control_artifacts(
+            other_db_path,
+            db_path,
+            control_epoch_id=verdict_b.control_epoch_id,
+            liquidation_batch_id=verdict_b.liquidation_batch_id,
+        )
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT evidence_json FROM control_epoch_causation_evidence "
+                "WHERE control_epoch_id = ?",
+                (verdict_b.control_epoch_id,),
+            ).fetchone()
+            forged_payload = json.loads(row["evidence_json"])
+            forged_payload["account_snapshot_identity"] = verdict_a.account_snapshot_identity
+            forged_payload["exposure_ledger_snapshot_identity"] = (
+                verdict_a.exposure_ledger_snapshot_identity
+            )
+            forged_payload["evaluated_at"] = verdict_a.evaluated_at.isoformat()
+            forged_json = rcs._canonical_json(forged_payload)  # noqa: SLF001
+            forged_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+
+            conn.execute("DROP TRIGGER trg_control_epoch_causation_evidence_immutable_update")
+            conn.execute(
+                "UPDATE control_epoch_causation_evidence "
+                "SET evidence_json = ?, evidence_hash = ? WHERE control_epoch_id = ?",
+                (forged_json, forged_hash, verdict_b.control_epoch_id),
+            )
+            for stmt in IMMUTABILITY_TRIGGER_DDL_V2:
+                if "control_epoch_causation_evidence" in stmt:
+                    conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._forge_and_replay(
+            db_path,
+            verdict_a,
+            column_overrides={
+                "control_epoch_id": verdict_b.control_epoch_id,
+                "liquidation_batch_id": verdict_b.liquidation_batch_id,
+            },
+            payload_overrides={
+                "control_epoch_id": verdict_b.control_epoch_id,
+                "liquidation_batch_id": verdict_b.liquidation_batch_id,
+            },
+            expected_exception=AdmissionVerdictConflictError,
+        )
+        return db_path, verdict_a
+
+    def test_daily_loss_rejection_replay_rejects_disguised_causation_at_different_activated_at(
+        self, tmp_path
+    ):
+        self._copy_causally_unrelated_pair_with_causation_evidence_disguised_as_verdict(
+            tmp_path, reject_via=self._reject_via_daily_loss
+        )
+
+    def test_drawdown_rejection_replay_rejects_disguised_causation_at_different_activated_at(
+        self, tmp_path
+    ):
+        self._copy_causally_unrelated_pair_with_causation_evidence_disguised_as_verdict(
+            tmp_path, reject_via=self._reject_via_drawdown
+        )
+
+    def test_daily_loss_rejection_replay_rejects_forged_activated_at(self, tmp_path):
+        """Independent-review remediation, 8th round, Finding 2 -- a
+        direct tamper: the verdict's own real, causally-bound
+        control_epoch_id is left completely untouched (no ID
+        substitution at all), but the `control_epochs` row it names has
+        its own `activated_at` column corrupted to a different moment.
+        Neither the verdict row nor its canonical_json/verdict_hash is
+        forged -- only the referenced epoch itself is."""
+        from tradebot.execution.admission.phase7d_schema import IDENTITY_TRIGGER_DDL_V3
+
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+
+        conn = open_connection(db_path)
+        try:
+            forged_activated_at = (verdict.evaluated_at - timedelta(hours=3)).isoformat()
+            conn.execute("DROP TRIGGER trg_control_epochs_immutable_identity")
+            conn.execute(
+                "UPDATE control_epochs SET activated_at = ? WHERE control_epoch_id = ?",
+                (forged_activated_at, verdict.control_epoch_id),
+            )
+            for stmt in IDENTITY_TRIGGER_DDL_V3:
+                conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(AdmissionVerdictConflictError):
+            service_2.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-2",
+            )
+
+    def test_daily_loss_rejection_replay_rejects_control_epoch_id_not_matching_identity(
+        self, tmp_path
+    ):
+        """Independent-review remediation, 8th round, Finding 2 -- the
+        genuine, real `control_epochs`/`control_epoch_causation_evidence`/
+        `liquidation_batches` row triple this verdict itself minted is
+        left with its own correct `activated_at` and untouched causation-
+        evidence content (so the new activated_at check and the existing
+        (5e) content check both pass) -- but its own primary-key identity
+        is renamed out-of-band to a value `build_control_epoch_id`/
+        `build_liquidation_batch_id` would never derive (`control_epochs.
+        UNIQUE(control_type, activated_at)` makes a *second*, colliding
+        row with the same activated_at impossible -- an identity rename
+        of the one real row is the only way this shape can exist at all).
+        Only the identity-recomputation check can catch this."""
+        from tradebot.execution.admission.phase7d_schema import (
+            IDENTITY_TRIGGER_DDL_V3,
+            IMMUTABILITY_TRIGGER_DDL_V2,
+        )
+
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+
+        conn = open_connection(db_path)
+        try:
+            fake_epoch_id = "cep-" + "0" * 40
+            fake_batch_id = "lb-" + "1" * 40
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP TRIGGER trg_control_epochs_immutable_identity")
+            conn.execute("DROP TRIGGER trg_control_epoch_causation_evidence_immutable_update")
+            conn.execute(
+                "UPDATE control_epochs SET control_epoch_id = ? WHERE control_epoch_id = ?",
+                (fake_epoch_id, verdict.control_epoch_id),
+            )
+            conn.execute(
+                "UPDATE control_epoch_causation_evidence SET control_epoch_id = ? "
+                "WHERE control_epoch_id = ?",
+                (fake_epoch_id, verdict.control_epoch_id),
+            )
+            conn.execute(
+                "UPDATE liquidation_batches SET control_epoch_id = ?, liquidation_batch_id = ? "
+                "WHERE liquidation_batch_id = ?",
+                (fake_epoch_id, fake_batch_id, verdict.liquidation_batch_id),
+            )
+            for stmt in IDENTITY_TRIGGER_DDL_V3:
+                conn.execute(stmt)
+            for stmt in IMMUTABILITY_TRIGGER_DDL_V2:
+                if "control_epoch_causation_evidence" in stmt:
+                    conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._forge_and_replay(
+            db_path,
+            verdict,
+            column_overrides={
+                "control_epoch_id": fake_epoch_id,
+                "liquidation_batch_id": fake_batch_id,
+            },
+            payload_overrides={
+                "control_epoch_id": fake_epoch_id,
+                "liquidation_batch_id": fake_batch_id,
+            },
+            expected_exception=AdmissionVerdictConflictError,
+        )
+
 
 def _seed_protected_spy_qqq_position(
     db_path: Path,
@@ -2557,11 +2749,27 @@ def _seed_protected_spy_qqq_position(
             ),
         )
 
+        # Independent-review remediation, 8th round, Finding 1: the
+        # resolver now requires the entry order's own local `orders` row
+        # to carry a non-null broker_order_id (proof it was actually
+        # confirmed by the broker, not just journaled intent).
+        # `_seed_local_filled_position` (called separately by the caller,
+        # before this function runs) journals `entry_client_order_id`
+        # without one, since that helper is shared by tests that never
+        # touch this resolver -- backfilled here instead of widening that
+        # shared helper's own default contract.
+        conn.execute(
+            "UPDATE orders SET broker_order_id = ? WHERE client_order_id = ?",
+            (f"broker-{entry_client_order_id}", entry_client_order_id),
+        )
+
         stop_client_order_id = f"co-{symbol.lower()}-{suffix}-stop"
+        stop_broker_order_id = f"broker-{stop_client_order_id}"
         conn.execute(
             "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
-            "side, quantity, order_type, time_in_force, status, stop_price, created_at) "
-            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'gtc', 'submitted', ?, ?)",
+            "side, quantity, order_type, time_in_force, status, stop_price, broker_order_id, "
+            "created_at) "
+            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'gtc', 'submitted', ?, ?, ?)",
             (
                 stop_client_order_id,
                 f"identity-{stop_client_order_id}",
@@ -2569,6 +2777,7 @@ def _seed_protected_spy_qqq_position(
                 symbol,
                 float(quantity),
                 float(stop_price),
+                stop_broker_order_id,
                 now,
             ),
         )
@@ -2623,6 +2832,62 @@ def _seed_protected_spy_qqq_position(
                 now,
             ),
         )
+
+        # Independent-review remediation, 8th round, Finding 1: the
+        # resolver requires the full OTO chain -- one
+        # contingent_protective_authorizations row, one materialized
+        # oto_expected_children row naming the entry order as parent, and
+        # one resolved oto_children row naming the exact stop order --
+        # for protection_mode 'oto_stop_attached'.
+        contingent_authorization_id = f"cpa-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO contingent_protective_authorizations "
+            "(contingent_authorization_id, entry_reservation_id, position_episode_id, "
+            "parent_client_order_id, symbol, strategy_id, quantity_scale, "
+            "authorized_quantity, activated_quantity, released_quantity, converted_quantity, "
+            "state, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONVERTED', ?, ?)",
+            (
+                contingent_authorization_id,
+                entry_reservation_id,
+                position_episode_id,
+                entry_client_order_id,
+                symbol,
+                strategy_id,
+                quantity_scale,
+                scaled(quantity, quantity_scale),
+                scaled(quantity, quantity_scale),
+                scaled(quantity, quantity_scale),
+                now,
+                now,
+            ),
+        )
+        expected_child_spec_id = f"ecs-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO oto_expected_children "
+            "(expected_child_spec_id, parent_client_order_id, contingent_authorization_id, "
+            "symbol, side, max_quantity, quantity_scale, stop_price, price_scale, "
+            "order_type, time_in_force, created_at) "
+            "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, 'stop', 'gtc', ?)",
+            (
+                expected_child_spec_id,
+                entry_client_order_id,
+                contingent_authorization_id,
+                symbol,
+                scaled(quantity, quantity_scale),
+                quantity_scale,
+                scaled(stop_price, price_scale),
+                price_scale,
+                now,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO oto_children "
+            "(expected_child_spec_id, child_client_order_id, resolved_at) "
+            "VALUES (?, ?, ?)",
+            (expected_child_spec_id, stop_client_order_id, now),
+        )
+
         for stmt in PHASE7B_TRIGGER_DDL:
             if re.search(r"CREATE TRIGGER (\w+)", stmt) is not None:
                 conn.execute(stmt)
@@ -2639,7 +2904,9 @@ def _broker_protective_stop_order(
     currently-live broker SELL stop order `_seed_protected_spy_qqq_
     position`'s claimed close-reservation names -- required in
     `broker_open_orders` for the resolver to ever treat a held SPY/QQQ
-    position as broker-groundedly protected."""
+    position as broker-groundedly protected. `broker_order_id` matches
+    `_seed_protected_spy_qqq_position`'s own local `orders` row exactly
+    (8th round, Finding 1: the resolver now cross-checks the two)."""
     return Order(
         client_order_id=client_order_id,
         symbol=symbol,
@@ -2649,6 +2916,7 @@ def _broker_protective_stop_order(
         time_in_force=TimeInForce.GTC,
         status=OrderStatus.SUBMITTED,
         stop_price=float(stop_price),
+        broker_order_id=f"broker-{client_order_id}",
     )
 
 

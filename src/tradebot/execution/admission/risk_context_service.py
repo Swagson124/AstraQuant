@@ -102,7 +102,9 @@ from tradebot.core.identity import (
     build_admission_verdict_id,
     build_atr_evidence_identity,
     build_bar_identity,
+    build_control_epoch_id,
     build_entry_reservation_id,
+    build_liquidation_batch_id,
     build_trigger_key_for_signal,
 )
 from tradebot.core.market_context import (
@@ -2042,7 +2044,8 @@ class RiskContextService:
         # and the batch's own control_epoch_id agrees with the verdict's.
         if verdict.control_epoch_id is not None:
             epoch_row = conn.execute(
-                "SELECT control_type FROM control_epochs WHERE control_epoch_id = ?",
+                "SELECT control_type, activated_at FROM control_epochs "
+                "WHERE control_epoch_id = ?",
                 (verdict.control_epoch_id,),
             ).fetchone()
             if epoch_row is None:
@@ -2059,6 +2062,45 @@ class RiskContextService:
                     f"{verdict.control_epoch_id!r} has control_type {epoch_row['control_type']!r}, "
                     f"disagreeing with failing guard {failing_guard!r}'s expected "
                     f"{expected_control_type!r} -- a conflicting or substituted epoch"
+                )
+
+            # Independent-review remediation, 8th round, Finding 2: (5d)'s
+            # existence/type/linkage checks above, and (5e) below's
+            # causation-evidence content match, can both be satisfied by a
+            # genuinely real, internally-consistent epoch+batch pair that
+            # was minted for a wholly different moment -- if that pair's
+            # own causation_evidence row is separately overwritten (post-
+            # mint) to copy this verdict's own account/exposure identities
+            # and evaluated_at. Neither prior check ever reads the
+            # epoch's own `activated_at` column against anything. Bind it
+            # here, exactly: production always mints with
+            # `activated_at=evaluated_at` (see `_reject_via_daily_loss`/
+            # `_reject_via_drawdown`'s own real callers), so a genuine
+            # epoch's `activated_at` always agrees with this verdict's own
+            # `evaluated_at` -- and recompute the deterministic
+            # control_epoch_id from (expected_control_type, evaluated_at)
+            # via the same identity builder the mint path itself uses, so
+            # a same-activated_at-but-wrong-identity forgery is caught
+            # too.
+            expected_activated_at = verdict.evaluated_at.isoformat()
+            if epoch_row["activated_at"] != expected_activated_at:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: control_epochs row "
+                    f"{verdict.control_epoch_id!r} has activated_at "
+                    f"{epoch_row['activated_at']!r}, disagreeing with this verdict's own "
+                    f"evaluated_at {expected_activated_at!r} -- a control epoch minted at a "
+                    "different moment can never be this verdict's own causally-bound epoch"
+                )
+            expected_control_epoch_id = build_control_epoch_id(
+                expected_control_type, verdict.evaluated_at
+            )
+            if expected_control_epoch_id != verdict.control_epoch_id:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: persisted control_epoch_id "
+                    f"{verdict.control_epoch_id!r} does not match the deterministic id "
+                    f"{expected_control_epoch_id!r} recomputed from the expected control_type "
+                    f"{expected_control_type!r} and this verdict's own evaluated_at "
+                    f"{expected_activated_at!r} -- possible identity forgery"
                 )
         if verdict.liquidation_batch_id is not None:
             batch_row = conn.execute(
@@ -2077,6 +2119,20 @@ class RiskContextService:
                     f"{verdict.liquidation_batch_id!r} belongs to control_epoch_id "
                     f"{batch_row['control_epoch_id']!r}, disagreeing with the verdict's own "
                     f"{verdict.control_epoch_id!r} -- a conflicting or substituted batch"
+                )
+            # `verdict.control_epoch_id` is already proven, above, to be
+            # the deterministic id for (expected_control_type, evaluated_
+            # at) -- recomputing the batch id from it the same way the
+            # mint path itself does catches a batch forged to a
+            # non-deterministic id even while genuinely belonging (per
+            # the `batch_row` check above) to this exact control_epoch_id.
+            expected_liquidation_batch_id = build_liquidation_batch_id(verdict.control_epoch_id)
+            if expected_liquidation_batch_id != verdict.liquidation_batch_id:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: persisted liquidation_batch_id "
+                    f"{verdict.liquidation_batch_id!r} does not match the deterministic id "
+                    f"{expected_liquidation_batch_id!r} recomputed from control_epoch_id "
+                    f"{verdict.control_epoch_id!r} -- possible identity forgery"
                 )
 
         # (5e): control_epoch_causation_evidence -- independent-review
