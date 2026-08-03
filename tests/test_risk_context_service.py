@@ -1227,6 +1227,203 @@ class TestEvaluateAndAdmitEntry:
                 ownership_token="owner-2",
             )
 
+    def test_replay_rejects_atr_acquired_at_shifted_one_second_within_freshness_bound(
+        self, tmp_path
+    ):
+        """Independent-review remediation, 5th round, Finding 2
+        reproduction: shift persisted `atr_evidence_acquired_at` backward
+        by exactly one second (still comfortably within `MAX_ATR_EVIDENCE_
+        AGE`, so the pure row-level freshness-bound check in
+        `_CanonicalVerdictPayload` cannot catch it) while leaving the
+        acquisition-inclusive `atr_evidence_identity` completely
+        unchanged -- canonical_json/verdict_hash recomputed to stay
+        internally consistent. This is an internally self-consistent but
+        economically impossible pair: changing `acquired_at` must change
+        `evidence_identity`, since `acquired_at` is part of its hashed
+        content. Replay must recompute the full identity from the freshly
+        reconstructed economics (which agree with the persisted
+        `atr_stable_evidence_identity` -- the existing stable-identity
+        check alone does not catch this) combined with this row's own
+        persisted `atr_evidence_acquired_at`, and reject the
+        disagreement."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        first = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert first.outcome == "ADMITTED"
+        assert first.atr_evidence_identity is not None
+
+        from tradebot.execution.admission.phase7e_admission_verdict_schema import (
+            TRIGGER_DDL,
+            TRIGGER_DDL_V3,
+        )
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT canonical_json FROM admission_verdicts WHERE verdict_id = ?",
+                (first.verdict_id,),
+            ).fetchone()
+            payload = json.loads(row["canonical_json"])
+            original_acquired_at = datetime.fromisoformat(payload["atr_evidence_acquired_at"])
+            shifted_acquired_at = (original_acquired_at - timedelta(seconds=1)).isoformat()
+            # atr_evidence_identity is deliberately left untouched -- an
+            # impossible pair, since a genuine identity is always
+            # recomputed from the acquired_at it was actually built with.
+            payload["atr_evidence_acquired_at"] = shifted_acquired_at
+            forged_canonical_json = rcs._canonical_json(payload)  # noqa: SLF001
+            forged_verdict_hash = hashlib.sha256(forged_canonical_json.encode("utf-8")).hexdigest()
+
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP TRIGGER trg_admission_verdict_atr_stable_identity_immutable_update")
+            conn.execute("DROP TRIGGER trg_admission_verdicts_immutable_update")
+            conn.execute(
+                "UPDATE admission_verdict_atr_stable_identity "
+                "SET atr_evidence_acquired_at = ? WHERE verdict_id = ?",
+                (shifted_acquired_at, first.verdict_id),
+            )
+            conn.execute(
+                "UPDATE admission_verdicts SET canonical_json = ?, verdict_hash = ? "
+                "WHERE verdict_id = ?",
+                (forged_canonical_json, forged_verdict_hash, first.verdict_id),
+            )
+            for stmt in TRIGGER_DDL:
+                conn.execute(stmt)
+            for stmt in TRIGGER_DDL_V3:
+                conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(AdmissionVerdictConflictError):
+            service_2.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-2",
+            )
+
+    def test_replay_rejects_when_atr_evidence_authority_finding_removed_but_later_guards_retained(
+        self, tmp_path
+    ):
+        """Independent-review remediation, 5th round, Finding 3
+        reproduction: remove only the `atr_evidence_authority`
+        guard_findings entry (and its two companion rows, nulling the
+        three canonical ATR fields) while retaining `atr_stop_sizing` and
+        every later successful guard finding, recomputing canonical_json/
+        verdict_hash to stay internally consistent. The prior all-
+        present/all-absent-together check alone cannot catch this (both
+        sides of that check are removed together, satisfied by
+        construction); only a guard-sequence-position validator that
+        requires `atr_evidence_authority` at its own deterministic index
+        -- immediately before `atr_stop_sizing` -- catches the missing/
+        reordered entry."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        first = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert first.outcome == "ADMITTED"
+        assert any(
+            finding.guard == "atr_evidence_authority" and finding.passed
+            for finding in first.guard_findings
+        )
+        assert any(finding.guard == "atr_stop_sizing" for finding in first.guard_findings)
+
+        from tradebot.execution.admission.phase7e_admission_verdict_schema import (
+            TRIGGER_DDL,
+            TRIGGER_DDL_V2,
+            TRIGGER_DDL_V3,
+        )
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT canonical_json FROM admission_verdicts WHERE verdict_id = ?",
+                (first.verdict_id,),
+            ).fetchone()
+            payload = json.loads(row["canonical_json"])
+            payload["guard_findings"] = [
+                finding
+                for finding in payload["guard_findings"]
+                if finding["guard"] != "atr_evidence_authority"
+            ]
+            payload["atr_evidence_identity"] = None
+            payload["atr_evidence_acquired_at"] = None
+            payload["atr_stable_evidence_identity"] = None
+            forged_canonical_json = rcs._canonical_json(payload)  # noqa: SLF001
+            forged_verdict_hash = hashlib.sha256(forged_canonical_json.encode("utf-8")).hexdigest()
+            forged_findings_json = json.dumps(payload["guard_findings"])
+
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP TRIGGER trg_admission_verdict_atr_evidence_immutable_delete")
+            conn.execute("DROP TRIGGER trg_admission_verdict_atr_stable_identity_immutable_delete")
+            conn.execute("DROP TRIGGER trg_admission_verdicts_immutable_update")
+            conn.execute(
+                "DELETE FROM admission_verdict_atr_evidence WHERE verdict_id = ?",
+                (first.verdict_id,),
+            )
+            conn.execute(
+                "DELETE FROM admission_verdict_atr_stable_identity WHERE verdict_id = ?",
+                (first.verdict_id,),
+            )
+            conn.execute(
+                "UPDATE admission_verdicts SET guard_findings_json = ?, canonical_json = ?, "
+                "verdict_hash = ? WHERE verdict_id = ?",
+                (
+                    forged_findings_json,
+                    forged_canonical_json,
+                    forged_verdict_hash,
+                    first.verdict_id,
+                ),
+            )
+            for stmt in TRIGGER_DDL:
+                conn.execute(stmt)
+            for stmt in TRIGGER_DDL_V2:
+                conn.execute(stmt)
+            for stmt in TRIGGER_DDL_V3:
+                conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            service_2.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-2",
+            )
+
     def test_rejects_when_existing_spy_position_lacks_stop_distance_provenance(self, tmp_path):
         db_path = tmp_path / "j.sqlite3"
         _initialize_anchors(db_path)
@@ -1536,15 +1733,17 @@ class TestHighWaterMarkCheckpointResistsHostileAccountEvidence:
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=hostile_broker, atr_provider=_FakeAtrProvider()
         )
-        # exposure_ledger.py's own equity derivation (unrelated to, and out
-        # of scope for, this checkpoint fix) still reads the same hostile,
-        # uncorrected $100,000 downstream -- so a real $150,000 high-water
-        # mark measures a genuine (if numerically confounded) >10% drawdown
-        # against it and this call deterministically rejects. This test
-        # isolates only the pre-T0 checkpoint's own durably persisted
-        # value, which must always be the real, canonically reconstructed
-        # $150,000 -- never the lying $100,000 -- regardless of that
-        # downstream outcome.
+        # Independent-review remediation, 5th round, Finding 1:
+        # exposure_ledger.py's own equity derivation now *also* canonically
+        # reconstructs the account (it no longer reads the hostile,
+        # uncorrected $100,000 downstream) -- so the real $150,000
+        # high-water mark and the real $150,000 current equity agree
+        # exactly (0% drawdown), and this call admits normally, exactly as
+        # an honest $150,000 broker reading would. This test isolates the
+        # pre-T0 checkpoint's own durably persisted value, which must
+        # always be the real, canonically reconstructed $150,000 -- never
+        # the lying $100,000 -- and additionally proves the lying string
+        # no longer causes a false downstream drawdown rejection either.
         verdict = service.evaluate_and_admit_entry(
             signal=_signal(),
             source_bar=_bar(),
@@ -1553,9 +1752,7 @@ class TestHighWaterMarkCheckpointResistsHostileAccountEvidence:
             evaluated_at=datetime.now(UTC),
             ownership_token="owner-1",
         )
-        assert verdict.outcome == "REJECTED"
-        assert verdict.rejection_reason is not None
-        assert "150000.00" in verdict.rejection_reason
+        assert verdict.outcome == "ADMITTED"
 
         conn = open_connection(db_path)
         try:
@@ -1564,6 +1761,33 @@ class TestHighWaterMarkCheckpointResistsHostileAccountEvidence:
             conn.close()
         assert advanced is not None
         assert advanced.high_water_mark_equity == Decimal("150000")
+
+    def test_hostile_lying_low_equity_string_never_triggers_false_daily_loss_breach(self, tmp_path):
+        """Independent-review remediation, 5th round, Finding 1 (CRITICAL)
+        reproduction: a hostile float subclass whose true underlying
+        equity exactly equals both the daily baseline and the high-water
+        mark, but whose own `__str__` lies with a far lower value, must
+        never cause `exposure_ledger.py`'s own equity derivation to
+        compute a false ~50% daily loss (or drawdown) and mint a control
+        epoch/liquidation batch that a real, honest $100,000 equity would
+        never trigger."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        hostile_broker = _HostileEquityBroker(true_equity=100_000.0, lying_str="50000.0")
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=hostile_broker, atr_provider=_FakeAtrProvider()
+        )
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+        assert verdict.control_epoch_id is None
+        assert verdict.liquidation_batch_id is None
 
 
 class TestExpiredSignalOrReservationNeverAdmits:

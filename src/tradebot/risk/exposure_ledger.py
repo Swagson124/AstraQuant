@@ -30,6 +30,7 @@ from tradebot.core.exposure_ledger import (
     _exact_sum,
     compute_exposure_ledger_snapshot_identity,
 )
+from tradebot.core.models import AccountInfo, Position
 from tradebot.core.portfolio_snapshot import PortfolioSnapshot
 from tradebot.risk.account_exclusivity import require_entry_safe
 from tradebot.risk.broker_snapshot_authority import require_entry_snapshot_authoritative
@@ -99,6 +100,50 @@ def _finding(
     return ExposureLedgerFinding(kind=kind, identifier=identifier, detail=detail)
 
 
+def _reconstruct_canonical_account(value: object) -> AccountInfo | None:
+    """Bottom-up reconstruction of the broker account -- the same defense
+    ``_reconstruct_canonical_obligation`` below already applies to entry
+    obligations, and ``risk.broker_snapshot_authority._reconstruct_
+    canonical_model``/``execution.admission.risk_context_service._
+    reconstruct_canonical_broker_account`` already apply to broker-account
+    evidence elsewhere in this codebase. Strict pydantic re-validation of
+    every field's *value* (never the original object identity) discards
+    any hostile subclass a ``model_construct`` bypass smuggled in (e.g. a
+    ``float`` subclass whose own ``__str__`` lies about its underlying
+    numeric value) before any equity value is ever read back out of it
+    (independent-review remediation, 5th round, Finding 1). Reaching this
+    function with a value that fails reconstruction is structurally
+    unreachable in production: ``require_entry_snapshot_authoritative``
+    (called immediately above, in ``build_exposure_ledger``) already
+    performs the identical reconstruction and raises first for any
+    account that would fail it here -- the ``None`` fallback below is
+    defense in depth only, never relied on to detect a real violation."""
+    if type(value) is not AccountInfo:
+        return None
+    try:
+        field_values = {name: getattr(value, name) for name in AccountInfo.model_fields}
+        return AccountInfo.model_validate(field_values, strict=True)
+    except (AttributeError, TypeError, ValidationError, ValueError):
+        return None
+
+
+def _reconstruct_canonical_position(value: object) -> Position | None:
+    """Same bottom-up defense as ``_reconstruct_canonical_account``,
+    applied to one broker-reported ``Position`` -- closes the identical
+    hostile-subclass gap for ``quantity``/``current_price``, both read via
+    ``Decimal(str(...))`` when computing gross committed notional. Also
+    structurally unreachable on a genuinely malformed position, for the
+    same reason: ``require_entry_snapshot_authoritative`` already
+    reconstructs every position and raises first."""
+    if type(value) is not Position:
+        return None
+    try:
+        field_values = {name: getattr(value, name) for name in Position.model_fields}
+        return Position.model_validate(field_values, strict=True)
+    except (AttributeError, TypeError, ValidationError, ValueError):
+        return None
+
+
 def _reconstruct_canonical_obligation(value: object) -> EntryExposureObligation | None:
     """Strictly re-derive ``value`` as a genuine EntryExposureObligation,
     the same defense-in-depth pattern
@@ -134,7 +179,26 @@ def build_exposure_ledger(
 
     findings: list[ExposureLedgerFinding] = []
 
-    if portfolio_snapshot.account.currency != "USD":
+    # Independent-review remediation, 5th round, Finding 1 (CRITICAL): the
+    # `require_entry_snapshot_authoritative` call above already performs a
+    # bottom-up canonical reconstruction of `portfolio_snapshot.account`
+    # internally (that is how its own identity check stays honest against
+    # a hostile float subclass whose `__str__` lies), but previously
+    # discarded that reconstruction and let every equity/notional
+    # derivation below read the original, still-hostile object via
+    # `Decimal(str(...))`. `canonical_account`/`canonical_positions` are
+    # the one reconstructed representation every computation below reads
+    # from now on -- never `portfolio_snapshot.account`/`.positions`
+    # directly.
+    canonical_account = _reconstruct_canonical_account(portfolio_snapshot.account)
+    if canonical_account is None:
+        canonical_account = portfolio_snapshot.account
+    canonical_positions = tuple(
+        _reconstruct_canonical_position(position) or position
+        for position in portfolio_snapshot.positions
+    )
+
+    if canonical_account.currency != "USD":
         findings.append(
             _finding(
                 ExposureLedgerFindingKind.NON_USD_ACCOUNT_CURRENCY,
@@ -142,7 +206,7 @@ def build_exposure_ledger(
                 "exposure ledger requires a USD-denominated account",
             )
         )
-    if portfolio_snapshot.account.equity <= 0:
+    if canonical_account.equity <= 0:
         findings.append(
             _finding(
                 ExposureLedgerFindingKind.ZERO_ACCOUNT_EQUITY,
@@ -208,7 +272,7 @@ def build_exposure_ledger(
         position.symbol: _exact_product(
             Decimal(str(position.quantity)).copy_abs(), Decimal(str(position.current_price))
         )
-        for position in portfolio_snapshot.positions
+        for position in canonical_positions
     }
 
     reserved_notionals_by_symbol: dict[str, list[Decimal]] = {}
@@ -241,12 +305,12 @@ def build_exposure_ledger(
         obligation.original_notional for obligation in sorted_obligations
     )
     gross_committed_notional = _exact_sum((gross_position_notional, reserved_entry_notional))
-    account_equity = Decimal(str(portfolio_snapshot.account.equity))
+    account_equity = Decimal(str(canonical_account.equity))
 
     identity = compute_exposure_ledger_snapshot_identity(
         schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
         account_snapshot_identity=portfolio_snapshot.account_snapshot_identity,
-        account_currency=portfolio_snapshot.account.currency,
+        account_currency=canonical_account.currency,
         account_equity=account_equity,
         positions=symbol_exposures,
         entry_obligations=sorted_obligations,
@@ -259,7 +323,7 @@ def build_exposure_ledger(
     return ExposureLedgerSnapshot(
         schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
         account_snapshot_identity=portfolio_snapshot.account_snapshot_identity,
-        account_currency=portfolio_snapshot.account.currency,
+        account_currency=canonical_account.currency,
         account_equity=account_equity,
         positions=symbol_exposures,
         entry_obligations=sorted_obligations,

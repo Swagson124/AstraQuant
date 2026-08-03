@@ -797,6 +797,75 @@ def test_builder_rejects_bypassed_obligation_with_pathological_coefficient_expon
     }
 
 
+# --- Independent-review remediation, 5th round, Finding 1 (CRITICAL):
+# hostile float-subclass broker account/position content must never leak
+# into account_equity/gross_committed_notional. ---
+
+
+class _LyingFloat(float):
+    """A `float` subclass whose own `__str__`/`__repr__` lies about its
+    underlying numeric value. Every arithmetic/comparison operation (and
+    `json.dumps`'s float encoder, which always calls `float.__repr__`
+    directly, bypassing any subclass override) still sees the true value
+    beneath -- only a naive `Decimal(str(...))`/`Decimal(repr(...))`
+    conversion is fooled."""
+
+    def __new__(cls, true_value: float, lying_str: str) -> _LyingFloat:
+        instance = super().__new__(cls, true_value)
+        instance._lying_str = lying_str
+        return instance
+
+    def __str__(self) -> str:
+        return self._lying_str
+
+    def __repr__(self) -> str:
+        return self._lying_str
+
+
+def test_builder_resists_hostile_account_equity_float_subclass():
+    """A `model_construct`-bypassed `AccountInfo` whose `equity`/`cash`/
+    `buying_power` are a `float` subclass with a lying `__str__` must
+    never leak that lie into `account_equity` -- `require_entry_snapshot_
+    authoritative` at the top of `build_exposure_ledger` already
+    canonically reconstructs this exact account internally (that is how
+    its own identity check stays honest), but previously discarded that
+    reconstruction and re-derived `account_equity` from the original,
+    still-hostile object via `Decimal(str(portfolio_snapshot.account.
+    equity))`. The true underlying equity here is $100,000; the lying
+    string claims $50,000 -- a naive conversion would understate equity by
+    half."""
+    hostile_account = AccountInfo.model_construct(
+        account_id="acct-1",
+        is_active=True,
+        is_trading_blocked=False,
+        currency="USD",
+        cash=_LyingFloat(100_000.0, "50000.0"),
+        equity=_LyingFloat(100_000.0, "50000.0"),
+        buying_power=_LyingFloat(100_000.0, "50000.0"),
+    )
+    snapshot = _snapshot(account=hostile_account)
+    result = build_exposure_ledger(snapshot, (), evaluated_at=EVALUATED_AT)
+    assert result.account_equity == Decimal("100000.0")
+    assert result.account_equity != Decimal("50000.0")
+
+
+def test_builder_resists_hostile_position_quantity_and_price_float_subclass():
+    """The identical hostile-subclass gap for a broker-reported
+    `Position`'s `quantity`/`current_price` -- both read via `Decimal(str(
+    ...))` when computing gross committed notional. True quantity is 10,
+    true current_price is $455; both lying strings claim $1."""
+    hostile_position = Position.model_construct(
+        symbol="SPY",
+        quantity=_LyingFloat(10.0, "1.0"),
+        avg_entry_price=450.0,
+        current_price=_LyingFloat(455.0, "1.0"),
+    )
+    snapshot = _snapshot(positions=(hostile_position,))
+    result = build_exposure_ledger(snapshot, (), evaluated_at=EVALUATED_AT)
+    assert result.gross_position_notional == Decimal("10") * Decimal("455.0")
+    assert result.gross_position_notional != Decimal("1")
+
+
 def test_builder_canonicalizes_equivalent_input_order_to_one_identity():
     snapshot = _snapshot(
         positions=(

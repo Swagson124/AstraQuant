@@ -97,6 +97,7 @@ from pydantic import (
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config, load_strategy_configs
 from tradebot.core.identity import (
     build_admission_verdict_id,
+    build_atr_evidence_identity,
     build_bar_identity,
     build_entry_reservation_id,
     build_trigger_key_for_signal,
@@ -447,6 +448,88 @@ def _reconstruct_canonical_broker_account(value: object) -> AccountInfo | None:
         return None
 
 
+ADMISSION_GUARD_SEQUENCE: tuple[str, ...] = (
+    "broker_snapshot_authority",
+    "account_exclusivity",
+    "control_state",
+    "daily_loss_guard",
+    "drawdown_guard",
+    "atr_evidence_authority",
+    "atr_stop_sizing",
+    "position_limits",
+    "spy_qqq_open_risk",
+    "risk_on_correlation",
+)
+"""The one deterministic order `_evaluate_and_admit_entry_in_transaction`
+always evaluates guards in (independent-review remediation, 5th round,
+Finding 3). Every persisted `guard_findings` array must be an exact
+prefix of this sequence: every entry except possibly the last must be
+`passed=True` at its own exact position; the last entry may be
+`passed=False` only for a REJECTED verdict, and only for a guard whose
+own failure path actually appends a finding at all --
+`atr_evidence_authority`/`atr_stop_sizing` never do, since their failure
+(a missing/stale/mismatched ATR answer, or a sizing failure) raises
+uncaught and rolls back the whole transaction before any verdict is ever
+persisted, so a `passed=False` entry for either is itself proof of
+forgery. This is what proves ATR authority/evidence for every ADMITTED
+verdict and every rejection that reached ATR or any later guard, from
+deterministic guard *order* alone -- never from searching for a named
+finding, which a forged row could add, remove, or reorder freely
+alongside a self-consistently recomputed canonical_json/verdict_hash."""
+
+_ATR_EVIDENCE_AUTHORITY_GUARD_INDEX = ADMISSION_GUARD_SEQUENCE.index("atr_evidence_authority")
+
+_GUARDS_NEVER_PERSISTED_AS_FAILED = frozenset({"atr_evidence_authority", "atr_stop_sizing"})
+
+
+def _validate_admission_guard_sequence(
+    guard_findings: list[_CanonicalGuardFinding], outcome: str
+) -> None:
+    """Requires `guard_findings` to be an exact prefix of
+    `ADMISSION_GUARD_SEQUENCE` -- no missing, duplicate, reordered,
+    impossible, or skipped guard, and no guard finding persisted as
+    failed unless its own failure path could actually have produced one.
+    Raises `ValueError` (surfaced by the caller as
+    `AdmissionVerdictRowIntegrityError`) on any disagreement."""
+    count = len(guard_findings)
+    if count < 1 or count > len(ADMISSION_GUARD_SEQUENCE):
+        raise ValueError(
+            f"guard_findings must contain between 1 and {len(ADMISSION_GUARD_SEQUENCE)} "
+            f"entries, got {count}"
+        )
+    for index, finding in enumerate(guard_findings):
+        expected_guard = ADMISSION_GUARD_SEQUENCE[index]
+        if finding.guard != expected_guard:
+            raise ValueError(
+                f"guard_findings[{index}].guard must be {expected_guard!r} at this "
+                f"deterministic sequence position, got {finding.guard!r}"
+            )
+        is_last = index == count - 1
+        if not is_last:
+            if not finding.passed:
+                raise ValueError(
+                    f"guard_findings[{index}] ({expected_guard!r}) must be passed=True -- only "
+                    "the final entry in the sequence may ever be False"
+                )
+            continue
+        if outcome == "ADMITTED":
+            if count != len(ADMISSION_GUARD_SEQUENCE) or not finding.passed:
+                raise ValueError(
+                    "an ADMITTED verdict must have the complete guard sequence, every entry "
+                    "passed=True"
+                )
+        else:
+            if finding.passed:
+                raise ValueError(
+                    "a REJECTED verdict's final guard_findings entry must be passed=False"
+                )
+            if expected_guard in _GUARDS_NEVER_PERSISTED_AS_FAILED:
+                raise ValueError(
+                    f"{expected_guard!r} can never be the failing guard_findings entry -- its "
+                    "own failure always raises uncaught before any verdict is persisted"
+                )
+
+
 class _CanonicalGuardFinding(BaseModel):
     """Bottom-up authoritative reconstruction of one `guard_findings_json`
     array element -- `extra=\"forbid\"` rejects any key beyond the exact
@@ -539,32 +622,31 @@ class _CanonicalVerdictPayload(BaseModel):
                 "must be either all present or all absent together"
             )
 
-        # Independent-review remediation, 4th round, Finding 2a: the
-        # persisted guard_findings array is itself immutable, hashed
-        # content -- exactly one "atr_evidence_authority" finding is ever
-        # appended to it, and only ever with passed=True (a failed ATR
-        # acquisition/binding/freshness check raises uncaught in
-        # RiskContextService, rolling back the whole transaction with no
-        # persisted verdict at all -- see
-        # _evaluate_and_admit_entry_in_transaction). Its presence therefore
-        # proves ATR evidence was genuinely acquired for this exact
-        # decision -- whether the eventual outcome was ADMITTED or a later
-        # guard's REJECTED -- and its absence proves ATR acquisition never
-        # ran (a verdict rejected by an earlier guard). The prior
-        # all-present/all-absent check above is satisfied by a forged row
-        # that nulls out all three ATR fields while leaving this finding
-        # untouched (or the reverse); this cross-check against the
-        # guard_findings' own recorded content closes that gap,
-        # independent of whether canonical_json/verdict_hash were forged
-        # to stay internally self-consistent.
-        atr_guard_ran = any(
-            finding.guard == "atr_evidence_authority" and finding.passed
-            for finding in self.guard_findings
-        )
+        # Independent-review remediation, 5th round, Finding 3: the prior
+        # (4th round, Finding 2a) check here searched guard_findings for a
+        # named "atr_evidence_authority" finding -- a forged row that
+        # removes that one finding (and its two companion rows, nulling
+        # the three ATR fields) while retaining atr_stop_sizing and every
+        # later successful guard satisfies that search-based check by
+        # construction. `_validate_admission_guard_sequence` instead
+        # requires the complete, deterministic, positional guard sequence
+        # `_evaluate_and_admit_entry_in_transaction` always produces --
+        # atr_evidence_authority can only ever be missing, reordered, or
+        # duplicated by also breaking that sequence, which this rejects
+        # unconditionally, independent of any single finding's name.
+        _validate_admission_guard_sequence(self.guard_findings, self.outcome)
+
+        # ATR presence is a direct, positional consequence of the guard
+        # sequence above -- the sequence validator guarantees that any
+        # persisted array reaching index _ATR_EVIDENCE_AUTHORITY_GUARD_
+        # INDEX has that entry `passed=True` (never a forged False, which
+        # is rejected above), so "ATR ran" reduces to sequence length
+        # alone, never a name search.
+        atr_guard_ran = len(self.guard_findings) > _ATR_EVIDENCE_AUTHORITY_GUARD_INDEX
         if atr_guard_ran != (self.atr_evidence_identity is not None):
             raise ValueError(
-                "guard_findings' atr_evidence_authority(passed=True) presence must exactly "
-                "agree with atr_evidence_identity/atr_evidence_acquired_at/"
+                "guard_findings' deterministic sequence position of atr_evidence_authority "
+                "must exactly agree with atr_evidence_identity/atr_evidence_acquired_at/"
                 "atr_stable_evidence_identity being present"
             )
 
@@ -1843,6 +1925,46 @@ class RiskContextService:
                     f"with the persisted verdict's own {verdict.atr_stable_evidence_identity!r} "
                     "-- a conflicting retry proven by changed economics/source ATR provider "
                     "evidence (acquired_at alone is never a conflict)"
+                )
+
+            # Independent-review remediation, 5th round, Finding 2:
+            # stable-identity agreement alone only proves this replay's
+            # freshly reacquired *economics* are unchanged; it says
+            # nothing about whether the persisted acquisition-inclusive
+            # atr_evidence_identity is itself internally provable, since
+            # acquired_at is never separately reconstructible from
+            # stable_identity alone (two disjoint SHA-256 hashes over
+            # different content -- one excludes acquired_at, the other
+            # requires it). Recompute the full atr_evidence_v1 identity
+            # from this same freshly reconstructed economic/provenance
+            # content, combined with the row's own persisted
+            # atr_evidence_acquired_at (never the fresh reacquisition's
+            # own, different acquired_at), and require it agrees exactly
+            # with the persisted atr_evidence_identity. A row whose
+            # acquired_at was forged -- even while remaining within the
+            # freshness bound and staying self-consistent with
+            # canonical_json/verdict_hash -- can never satisfy this,
+            # because the economics are independently proven unchanged
+            # above and acquired_at is part of the hashed content.
+            expected_full_atr_identity = build_atr_evidence_identity(
+                symbol=fresh_atr_evidence.symbol,
+                timeframe=fresh_atr_evidence.timeframe,
+                decision_time=fresh_atr_evidence.decision_time,
+                bar_identity=fresh_atr_evidence.bar_identity,
+                atr_period=fresh_atr_evidence.atr_period,
+                atr_value=fresh_atr_evidence.atr_value,
+                atr_scale=fresh_atr_evidence.atr_scale,
+                source_identity=fresh_atr_evidence.source_identity,
+                source_version=fresh_atr_evidence.source_version,
+                acquired_at=verdict.atr_evidence_acquired_at,
+            )
+            if expected_full_atr_identity != verdict.atr_evidence_identity:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: persisted atr_evidence_identity "
+                    f"{verdict.atr_evidence_identity!r} is not internally provable from the "
+                    "freshly reconstructed ATR economics combined with this row's own "
+                    f"persisted atr_evidence_acquired_at {verdict.atr_evidence_acquired_at!r} "
+                    "-- possible acquired_at tampering"
                 )
 
         return verdict

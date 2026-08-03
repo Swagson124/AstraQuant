@@ -34,6 +34,7 @@ from decimal import Decimal, DecimalException
 
 from pydantic import ValidationError
 
+from tradebot.core.models import AccountInfo
 from tradebot.core.portfolio_snapshot import PortfolioSnapshot
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.core.spy_qqq_open_risk_evidence import (
@@ -56,6 +57,33 @@ class SpyQqqOpenRiskAdapterIntegrityError(SpyQqqOpenRiskAdapterError):
     or corrupt."""
 
 
+def _reconstruct_canonical_account(value: object) -> AccountInfo | None:
+    """Bottom-up reconstruction of the broker account -- the same defense
+    ``risk.exposure_ledger._reconstruct_canonical_account``/``risk.
+    broker_snapshot_authority._reconstruct_canonical_model``/``execution.
+    admission.risk_context_service._reconstruct_canonical_broker_account``
+    already apply to broker-account evidence elsewhere in this codebase.
+    Strict pydantic re-validation of every field's *value* (never the
+    original object identity) discards any hostile subclass a
+    ``model_construct`` bypass smuggled in (e.g. a ``float`` subclass
+    whose own ``__str__`` lies about its underlying numeric value) before
+    any equity value is ever read back out of it (independent-review
+    remediation, 5th round, Finding 1). Reaching this function with a
+    value that fails reconstruction is structurally unreachable in
+    production: ``require_entry_snapshot_authoritative`` (called
+    immediately above, in ``build_snapshot``) already performs the
+    identical reconstruction and raises first for any account that would
+    fail it here -- the ``None`` fallback is defense in depth only, never
+    relied on to detect a real violation."""
+    if type(value) is not AccountInfo:
+        return None
+    try:
+        field_values = {name: getattr(value, name) for name in AccountInfo.model_fields}
+        return AccountInfo.model_validate(field_values, strict=True)
+    except (AttributeError, TypeError, ValidationError, ValueError):
+        return None
+
+
 class SpyQqqOpenRiskAdapter:
     """Builds one account-bound SPY/QQQ open-risk snapshot from one
     caller-owned SQLite connection."""
@@ -74,12 +102,25 @@ class SpyQqqOpenRiskAdapter:
         account identity/equity."""
         require_entry_snapshot_authoritative(portfolio_snapshot, evaluated_at=evaluated_at)
         require_entry_safe(portfolio_snapshot)
-        if portfolio_snapshot.account.currency != "USD":
+        # Independent-review remediation, 5th round, Finding 1: the
+        # `require_entry_snapshot_authoritative` call above already
+        # performs a bottom-up canonical reconstruction of
+        # `portfolio_snapshot.account` internally (that is how its own
+        # identity check stays honest against a hostile float subclass
+        # whose `__str__` lies), but this adapter previously discarded
+        # that reconstruction and derived `account_equity` from the
+        # original, still-hostile object via `Decimal(str(...))`.
+        # `canonical_account` is the one reconstructed representation
+        # every check/derivation below reads from now on.
+        canonical_account = _reconstruct_canonical_account(portfolio_snapshot.account)
+        if canonical_account is None:
+            canonical_account = portfolio_snapshot.account
+        if canonical_account.currency != "USD":
             raise SpyQqqOpenRiskAdapterIntegrityError(
                 "SPY/QQQ open-risk evidence requires a USD-denominated account, got "
-                f"{portfolio_snapshot.account.currency!r}"
+                f"{canonical_account.currency!r}"
             )
-        if portfolio_snapshot.account.equity <= 0:
+        if canonical_account.equity <= 0:
             raise SpyQqqOpenRiskAdapterIntegrityError(
                 "SPY/QQQ open-risk evidence requires strictly positive account equity"
             )
@@ -126,7 +167,7 @@ class SpyQqqOpenRiskAdapter:
                 "duplicate entry_reservation_id in active SPY/QQQ entry reservation evidence"
             )
 
-        account_equity = self._require_storage_equity(portfolio_snapshot)
+        account_equity = self._require_storage_equity(canonical_account)
         identity = compute_spy_qqq_open_risk_snapshot_identity(
             schema_version=SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
             account_snapshot_identity=portfolio_snapshot.account_snapshot_identity,
@@ -149,8 +190,8 @@ class SpyQqqOpenRiskAdapter:
             ) from exc
 
     @staticmethod
-    def _require_storage_equity(portfolio_snapshot: PortfolioSnapshot) -> Decimal:
-        equity = portfolio_snapshot.account.equity
+    def _require_storage_equity(account: AccountInfo) -> Decimal:
+        equity = account.equity
         if isinstance(equity, bool) or not isinstance(equity, (int, float)):
             raise SpyQqqOpenRiskAdapterIntegrityError(
                 f"account.equity must be a real numeric value, got {equity!r}"

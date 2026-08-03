@@ -491,6 +491,51 @@ def test_adapter_rejects_zero_equity():
         SpyQqqOpenRiskAdapter(conn).build_snapshot(snapshot, evaluated_at=EVALUATED_AT)
 
 
+class _LyingFloat(float):
+    """A `float` subclass whose own `__str__`/`__repr__` lies about its
+    underlying numeric value (independent-review remediation, 5th round,
+    Finding 1 -- the identical hostile-subclass gap named for the SPY/QQQ
+    open-risk adapter's own equity derivation)."""
+
+    def __new__(cls, true_value: float, lying_str: str) -> _LyingFloat:
+        instance = super().__new__(cls, true_value)
+        instance._lying_str = lying_str
+        return instance
+
+    def __str__(self) -> str:
+        return self._lying_str
+
+    def __repr__(self) -> str:
+        return self._lying_str
+
+
+def test_adapter_resists_hostile_account_equity_float_subclass():
+    """A `model_construct`-bypassed `AccountInfo` whose `equity`/`cash`/
+    `buying_power` are a `float` subclass with a lying `__str__` must
+    never leak that lie into the built `SpyQqqOpenRiskSnapshot.
+    account_equity` -- true underlying equity is $100,000; the lying
+    string claims $50,000."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE entry_reservations ("
+        "entry_reservation_id TEXT PRIMARY KEY, symbol TEXT, state TEXT, "
+        "original_risk_amount, money_scale)"
+    )
+    hostile_account = AccountInfo.model_construct(
+        account_id="acct-1",
+        is_active=True,
+        is_trading_blocked=False,
+        currency="USD",
+        cash=_LyingFloat(100_000.0, "50000.0"),
+        equity=_LyingFloat(100_000.0, "50000.0"),
+        buying_power=_LyingFloat(100_000.0, "50000.0"),
+    )
+    snapshot = _snapshot(account=hostile_account)
+    result = SpyQqqOpenRiskAdapter(conn).build_snapshot(snapshot, evaluated_at=EVALUATED_AT)
+    assert result.account_equity == Decimal("100000.0")
+    assert result.account_equity != Decimal("50000.0")
+
+
 # --- SpyQqqOpenRiskAdapter: bare-schema read behavior ---
 
 
