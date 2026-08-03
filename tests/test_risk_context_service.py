@@ -18,6 +18,7 @@ from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
 from tradebot.core.identity import (
     build_atr_evidence_identity,
     build_atr_evidence_stable_identity,
+    build_expected_child_spec_id,
     build_trigger_key_for_signal,
 )
 from tradebot.core.models import (
@@ -2691,6 +2692,44 @@ def _seed_protected_spy_qqq_position(
             "VALUES (?, ?, 'strategy_signal', ?)",
             (f"trg-{symbol.lower()}-{suffix}", trigger_key, now),
         )
+        # 10th-round remediation, reviewer addendum
+        # (broker_position_stop_provenance_adapter.py): production always
+        # mints a trigger_signal_envelopes row atomically with the
+        # triggering strategy_signal -- its own decision_time is the real,
+        # deterministic authority the entry order's canonical_identity
+        # (below) is built from. Both tables already exist here (the full
+        # `migrate_phase7b_schema` ran above), unlike the adapter's own
+        # narrower fixture.
+        policy_hash = f"policy-{trigger_key}"
+        conn.execute(
+            "INSERT INTO risk_policy_snapshots "
+            "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+            "first_recorded_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (policy_hash, 1, "{}", 1, now),
+        )
+        conn.execute(
+            "INSERT INTO trigger_signal_envelopes "
+            "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
+            "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
+            "economic_expiry_at, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                trigger_key,
+                1,
+                strategy_id,
+                symbol,
+                "buy",
+                now,
+                "5m",
+                f"bar-{trigger_key}",
+                "{}",
+                f"hash-{trigger_key}",
+                policy_hash,
+                now,
+                now,
+            ),
+        )
         position_episode_id = f"pe-{symbol.lower()}-{suffix}"
         conn.execute(
             "INSERT INTO position_episodes "
@@ -2781,14 +2820,19 @@ def _seed_protected_spy_qqq_position(
 
         stop_client_order_id = f"co-{symbol.lower()}-{suffix}-stop"
         stop_broker_order_id = f"broker-{stop_client_order_id}"
+        # 10th-round remediation, Finding 2: an OTO stop child's real
+        # canonical_identity is always exactly
+        # f"{parent_client_order_id}|stop_child"
+        # (AdmissionStore.t2b_response_ingestion's own literal), never the
+        # ordinary entry strategy_id|symbol|side|decision_time scheme.
         conn.execute(
             "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
             "side, quantity, order_type, time_in_force, status, stop_price, broker_order_id, "
             "created_at) "
-            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'gtc', 'submitted', ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'day', 'submitted', ?, ?, ?)",
             (
                 stop_client_order_id,
-                f"{strategy_id}|{symbol}|sell|{now}",
+                f"{entry_client_order_id}|stop_child",
                 strategy_id,
                 symbol,
                 float(quantity),
@@ -2798,22 +2842,51 @@ def _seed_protected_spy_qqq_position(
             ),
         )
         close_reservation_id = f"cr-{symbol.lower()}-{suffix}"
+        # Moved ahead of close_reservations (10th-round remediation,
+        # Finding 2): close_reservations.originating_contingent_
+        # authorization_id is a real FOREIGN KEY against this row, so
+        # under `PRAGMA foreign_keys = ON` the CPA row must exist first.
+        contingent_authorization_id = f"cpa-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO contingent_protective_authorizations "
+            "(contingent_authorization_id, entry_reservation_id, position_episode_id, "
+            "parent_client_order_id, symbol, strategy_id, quantity_scale, "
+            "authorized_quantity, activated_quantity, released_quantity, converted_quantity, "
+            "state, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONVERTED', ?, ?)",
+            (
+                contingent_authorization_id,
+                entry_reservation_id,
+                position_episode_id,
+                entry_client_order_id,
+                symbol,
+                strategy_id,
+                quantity_scale,
+                scaled(quantity, quantity_scale),
+                scaled(quantity, quantity_scale),
+                scaled(quantity, quantity_scale),
+                now,
+                now,
+            ),
+        )
         conn.execute(
             "INSERT INTO close_reservations "
             "(close_reservation_id, trigger_key, position_episode_id, "
-            "parent_entry_reservation_id, reservation_kind, strategy_id, symbol, "
+            "parent_entry_reservation_id, originating_contingent_authorization_id, "
+            "reservation_kind, strategy_id, symbol, "
             "quantity_scale, price_scale, requested_quantity, granted_quantity, "
             "filled_quantity, remaining_quantity, released_quantity, state, created_at, "
             "expires_at, claimed_client_order_id, claimed_at, expected_client_order_id, "
             "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
             "identity_source_id) "
-            "VALUES (?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, 0, ?, 0, 'CLAIMED', ?, ?, "
+            "VALUES (?, ?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, 0, ?, 0, 'CLAIMED', ?, ?, "
             "?, ?, ?, 'legacy_migration_v1', 1, 'legacy_migration', ?)",
             (
                 close_reservation_id,
                 trigger_key,
                 position_episode_id,
                 entry_reservation_id,
+                contingent_authorization_id,
                 strategy_id,
                 symbol,
                 quantity_scale,
@@ -2850,41 +2923,21 @@ def _seed_protected_spy_qqq_position(
         )
 
         # Independent-review remediation, 8th round, Finding 1: the
-        # resolver requires the full OTO chain -- one
-        # contingent_protective_authorizations row, one materialized
-        # oto_expected_children row naming the entry order as parent, and
-        # one resolved oto_children row naming the exact stop order --
-        # for protection_mode 'oto_stop_attached'.
-        contingent_authorization_id = f"cpa-{symbol.lower()}-{suffix}"
-        conn.execute(
-            "INSERT INTO contingent_protective_authorizations "
-            "(contingent_authorization_id, entry_reservation_id, position_episode_id, "
-            "parent_client_order_id, symbol, strategy_id, quantity_scale, "
-            "authorized_quantity, activated_quantity, released_quantity, converted_quantity, "
-            "state, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONVERTED', ?, ?)",
-            (
-                contingent_authorization_id,
-                entry_reservation_id,
-                position_episode_id,
-                entry_client_order_id,
-                symbol,
-                strategy_id,
-                quantity_scale,
-                scaled(quantity, quantity_scale),
-                scaled(quantity, quantity_scale),
-                scaled(quantity, quantity_scale),
-                now,
-                now,
-            ),
-        )
-        expected_child_spec_id = f"ecs-{symbol.lower()}-{suffix}"
+        # resolver requires the full OTO chain -- the
+        # contingent_protective_authorizations row is seeded above (moved
+        # ahead of close_reservations); one materialized oto_expected_
+        # children row naming the entry order as parent, and one resolved
+        # oto_children row naming the exact stop order, remain here.
+        # 10th-round remediation, Finding 2: the real, deterministic
+        # identity (core.identity.build_expected_child_spec_id) --
+        # never a fabricated id.
+        expected_child_spec_id = build_expected_child_spec_id(entry_client_order_id, "stop_child")
         conn.execute(
             "INSERT INTO oto_expected_children "
             "(expected_child_spec_id, parent_client_order_id, contingent_authorization_id, "
             "symbol, side, max_quantity, quantity_scale, stop_price, price_scale, "
             "order_type, time_in_force, created_at) "
-            "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, 'stop', 'gtc', ?)",
+            "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, 'stop', 'day', ?)",
             (
                 expected_child_spec_id,
                 entry_client_order_id,
@@ -2929,7 +2982,7 @@ def _broker_protective_stop_order(
         side=OrderSide.SELL,
         quantity=float(quantity),
         order_type=OrderType.STOP,
-        time_in_force=TimeInForce.GTC,
+        time_in_force=TimeInForce.DAY,
         status=OrderStatus.SUBMITTED,
         stop_price=float(stop_price),
         broker_order_id=f"broker-{client_order_id}",
