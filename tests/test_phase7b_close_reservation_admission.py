@@ -3648,6 +3648,37 @@ def test_create_pending_entry_partial_close_is_idempotent(tmp_path):
     conn.close()
 
 
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    (
+        ("quantity_scale = quantity_scale + 1", ParentEntryReservationMismatchError),
+        ("requested_quantity = requested_quantity + 1", ReservationPersistenceInvariantError),
+        (
+            "requested_quantity = requested_quantity + 1, "
+            "granted_quantity = granted_quantity + 1, remaining_quantity = remaining_quantity + 1",
+            CloseReservationBasisMismatchError,
+        ),
+    ),
+)
+def test_create_pending_entry_partial_close_replay_rejects_corrupt_economic_basis(
+    tmp_path, mutation, expected_error
+):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    record = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.execute(
+        f"UPDATE close_reservations SET {mutation} WHERE close_reservation_id = ?",
+        (record.close_reservation_id,),
+    )
+    conn.commit()
+
+    with pytest.raises(expected_error):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
 def test_create_pending_entry_partial_close_conflicting_replay_raises_basis_mismatch(tmp_path):
     db_path = _migrated_db(tmp_path)
     parent = _seed_partial_entry(db_path)
@@ -4108,6 +4139,97 @@ def test_admit_pending_entry_partial_close_success(tmp_path):
     conn.close()
 
 
+def test_admit_pending_entry_partial_close_rejects_parent_that_became_filled(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'FILLED', "
+        "filled_quantity = original_quantity, remaining_quantity = 0 "
+        "WHERE entry_reservation_id = ?",
+        (parent["entry_reservation_id"],),
+    )
+    conn.commit()
+    store = Phase7BCloseReservationStore(conn, _partial_broker(parent))
+
+    with pytest.raises(ParentEntryReservationNotEligibleError):
+        store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id,
+            evaluated_at=parent["decision_time"] + timedelta(minutes=1),
+        )
+    assert conn.execute("SELECT 1 FROM orders WHERE side = 'sell'").fetchone() is None
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_rejects_unrelated_episode(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    unrelated_episode_id = "ep-unrelated-pending-close"
+    _create_position_episode(
+        db_path,
+        position_episode_id=unrelated_episode_id,
+        opened_at=datetime(2026, 7, 2, tzinfo=UTC),
+    )
+    conn = open_connection(db_path)
+    corrupt_id = "cr-unrelated-episode"
+    conn.execute(
+        """
+        INSERT INTO close_reservations (
+            close_reservation_id, trigger_key, position_episode_id,
+            parent_entry_reservation_id, originating_contingent_authorization_id,
+            reservation_kind, strategy_id, symbol, quantity_scale, price_scale,
+            requested_quantity, granted_quantity, filled_quantity, remaining_quantity,
+            released_quantity, state, claimed_client_order_id,
+            supersedes_close_reservation_id, created_at, expires_at, released_at,
+            release_reason, claimed_at, safety_authorization_id, consumption_evidence_id,
+            permanently_quarantined_at, permanent_quarantine_target_id,
+            validation_revision, expected_client_order_id, client_order_id_scheme,
+            client_order_id_scheme_version, identity_source_type, identity_source_id
+        )
+        SELECT ?, trigger_key, ?, parent_entry_reservation_id,
+            originating_contingent_authorization_id, reservation_kind, strategy_id, symbol,
+            quantity_scale, price_scale, requested_quantity, granted_quantity,
+            filled_quantity, remaining_quantity, released_quantity, state,
+            claimed_client_order_id, supersedes_close_reservation_id, created_at, expires_at,
+            released_at, release_reason, claimed_at, safety_authorization_id,
+            consumption_evidence_id, permanently_quarantined_at,
+            permanent_quarantine_target_id, validation_revision, expected_client_order_id,
+            client_order_id_scheme, client_order_id_scheme_version, identity_source_type,
+            identity_source_id
+        FROM close_reservations WHERE close_reservation_id = ?
+        """,
+        (corrupt_id, unrelated_episode_id, record.close_reservation_id),
+    )
+    conn.commit()
+    store = Phase7BCloseReservationStore(conn, _partial_broker(parent))
+
+    with pytest.raises(ParentEntryReservationMismatchError):
+        store.admit_pending_entry_partial_close_reservation(
+            corrupt_id,
+            evaluated_at=parent["decision_time"] + timedelta(minutes=1),
+        )
+    assert conn.execute("SELECT 1 FROM orders WHERE side = 'sell'").fetchone() is None
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_rejects_child_quantity_scale_mismatch(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE close_reservations SET quantity_scale = quantity_scale + 1 "
+        "WHERE close_reservation_id = ?",
+        (record.close_reservation_id,),
+    )
+    conn.commit()
+    store = Phase7BCloseReservationStore(conn, _partial_broker(parent))
+
+    with pytest.raises(ParentEntryReservationMismatchError):
+        store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id,
+            evaluated_at=parent["decision_time"] + timedelta(minutes=1),
+        )
+    assert conn.execute("SELECT 1 FROM orders WHERE side = 'sell'").fetchone() is None
+    conn.close()
+
+
 def test_admit_pending_entry_partial_close_replay_is_idempotent(tmp_path):
     db_path, parent, record = _reserved_partial(tmp_path)
     conn = open_connection(db_path)
@@ -4120,6 +4242,30 @@ def test_admit_pending_entry_partial_close_replay_is_idempotent(tmp_path):
         record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=2)
     )
     assert first.claimed_client_order_id == second.claimed_client_order_id
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_claimed_replay_survives_parent_filled(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn, _partial_broker(parent))
+    first = store.admit_pending_entry_partial_close_reservation(
+        record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+    )
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'FILLED', "
+        "filled_quantity = original_quantity, remaining_quantity = 0 "
+        "WHERE entry_reservation_id = ?",
+        (parent["entry_reservation_id"],),
+    )
+    conn.commit()
+
+    replay = store.admit_pending_entry_partial_close_reservation(
+        record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=2)
+    )
+
+    assert replay == first
+    assert conn.execute("SELECT COUNT(*) FROM orders WHERE side = 'sell'").fetchone()[0] == 1
     conn.close()
 
 

@@ -360,10 +360,19 @@ class ParentEntryReservationNotEligibleError(Phase7CCloseReservationError):
     """Raised when the referenced parent entry_reservations row exists but
     is not eligible to back a pending_entry_partial_close: permanently
     quarantined, not yet claimed (no claimed_client_order_id), or — at
-    creation only — not in one of the nonterminal post-claim states
-    (CLAIMED, SUBMITTED, PARTIALLY_FILLED). A FILLED or RELEASED parent is
-    never eligible: a fully filled entry belongs to the ordinary
-    strategy_exit path, and a released entry has nothing to close."""
+    creation and at fresh (RESERVED) admission — not in the one exact
+    eligible live state, PARTIALLY_FILLED. This is a strict allowlist, not
+    a denylist: CLAIMED, SUBMITTED, FILLED, RELEASED, UNCONFIRMED, and
+    CANCELLATION_PENDING are all equally ineligible. A parent that has
+    since reached FILLED (fully filled, no longer genuinely partial) must
+    never back a *new* pending_entry_partial_close claim — that belongs to
+    the ordinary strategy_exit path — and this is re-checked fresh, from a
+    live re-read, every time a RESERVED reservation is admitted, not only
+    once at creation. A RELEASED parent has nothing to close. An
+    already-CLAIMED close reservation's own replay never re-runs this
+    check: its own SELL order already exists, and the parent's later,
+    benign progression (e.g. finishing its own fill) must not retroactively
+    invalidate it."""
 
 
 class ParentEntryReservationMismatchError(Phase7CCloseReservationError):
