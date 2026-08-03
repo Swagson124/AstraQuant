@@ -16,6 +16,8 @@ sentinel `hold_safety_authorizations` row."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import subprocess
 import sys
@@ -55,6 +57,8 @@ def conn(tmp_path) -> sqlite3.Connection:
     assert result == "APPLIED"
     result_v2 = p.migrate_phase7d_schema_v2(c)
     assert result_v2 == "APPLIED"
+    result_v3 = p.migrate_phase7d_schema_v3(c)
+    assert result_v3 == "APPLIED"
     yield c
     c.close()
 
@@ -68,6 +72,20 @@ def conn_v1_only(tmp_path) -> sqlite3.Connection:
     c.commit()
     migrate_phase7b_schema(c)
     assert p.migrate_phase7d_schema(c) == "APPLIED"
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def conn_v2_only(tmp_path) -> sqlite3.Connection:
+    """A database migrated through v1+v2 only -- exercises v3's own
+    prerequisite/upgrade path in isolation."""
+    c = open_connection(tmp_path / "phase7d_v2_only.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    assert p.migrate_phase7d_schema(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v2(c) == "APPLIED"
     yield c
     c.close()
 
@@ -914,6 +932,350 @@ def test_v2_restart_recovery_reads_back_identical_fingerprint(tmp_path):
     fingerprint_after = p.compute_owned_schema_fingerprint_v2(c2)
     assert fingerprint_after == fingerprint_before
     c2.close()
+
+
+# ---------------------------------------------------------------------------
+# v2: preflight causation-evidence integrity scan (genuine v1-corrupt
+# upgrade probes) -- v2 is about to install immutable UPDATE/DELETE
+# triggers on control_epoch_causation_evidence, so a row already corrupt
+# before v2 ever runs must block v2 entirely rather than be frozen that
+# way forever.
+# ---------------------------------------------------------------------------
+
+
+def _seed_causation_row(
+    conn: sqlite3.Connection,
+    *,
+    control_epoch_id: str = "cep-corrupt",
+    control_type: str = "kill_switch",
+    cause_type: str = "kill_switch_file",
+    evidence_json: str,
+    evidence_hash: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES (?, ?, '2026-08-02T00:00:00+00:00', NULL, 'mark')",
+        (control_epoch_id, control_type),
+    )
+    conn.execute(
+        "INSERT INTO control_epoch_causation_evidence "
+        "(control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at) "
+        "VALUES (?, ?, ?, ?, '2026-08-02T00:00:00+00:00')",
+        (control_epoch_id, cause_type, evidence_json, evidence_hash),
+    )
+    conn.commit()
+
+
+def test_v2_rejects_upgrade_when_causation_evidence_hash_mismatches(conn_v1_only):
+    """The genuine v1-corrupt-upgrade probe: a v1-only database with a
+    control_epoch_causation_evidence row whose evidence_hash does not
+    match its own evidence_json (possible under v1, which had no
+    immutability trigger and no preflight scan at all)."""
+    _seed_causation_row(
+        conn_v1_only,
+        evidence_json='{"cause_type":"kill_switch_file","reason":"x"}',
+        evidence_hash="0" * 64,
+    )
+    with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+    # Full rollback: no v2 object exists at all.
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V2 & _trigger_names(conn_v1_only))
+    assert not (p.EXPECTED_INDEXES_V2 & _index_names(conn_v1_only))
+    ledger_row = conn_v1_only.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version = ?", (p.MIGRATION_VERSION_V2,)
+    ).fetchone()
+    assert ledger_row is None
+
+
+def test_v2_rejects_upgrade_when_causation_evidence_has_duplicate_json_key(conn_v1_only):
+    valid_json = '{"cause_type":"kill_switch_file","reason":"x"}'
+    canonical = p._canonical_json_dumps(json.loads(valid_json))  # noqa: SLF001
+    valid_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    dup_key_json = '{"cause_type":"kill_switch_file","reason":"x","reason":"y"}'
+    _seed_causation_row(conn_v1_only, evidence_json=dup_key_json, evidence_hash=valid_hash)
+    with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+
+
+def test_v2_rejects_upgrade_when_causation_cause_type_column_disagrees_with_control_type(
+    conn_v1_only,
+):
+    evidence = {"cause_type": "kill_switch_file", "reason": "x"}
+    canonical = p._canonical_json_dumps(evidence)  # noqa: SLF001
+    evidence_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    # cause_type='daily_loss_breach' paired with a kill_switch epoch --
+    # inconsistent basis.
+    _seed_causation_row(
+        conn_v1_only,
+        control_type="kill_switch",
+        cause_type="daily_loss_breach",
+        evidence_json=canonical,
+        evidence_hash=evidence_hash,
+    )
+    with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+
+
+def test_v2_rejects_upgrade_when_evidence_json_embedded_cause_type_disagrees_with_column(
+    conn_v1_only,
+):
+    evidence = {"cause_type": "daily_loss_breach", "reason": "x"}
+    canonical = p._canonical_json_dumps(evidence)  # noqa: SLF001
+    evidence_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    _seed_causation_row(
+        conn_v1_only,
+        control_type="kill_switch",
+        cause_type="kill_switch_file",
+        evidence_json=canonical,
+        evidence_hash=evidence_hash,
+    )
+    with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+
+
+def test_v2_accepts_upgrade_with_genuinely_consistent_causation_row(conn_v1_only):
+    evidence = {"cause_type": "kill_switch_file", "reason": "x"}
+    canonical = p._canonical_json_dumps(evidence)  # noqa: SLF001
+    evidence_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    _seed_causation_row(
+        conn_v1_only,
+        control_type="kill_switch",
+        cause_type="kill_switch_file",
+        evidence_json=canonical,
+        evidence_hash=evidence_hash,
+    )
+    assert p.migrate_phase7d_schema_v2(conn_v1_only) == "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# v3: prerequisite ordering
+# ---------------------------------------------------------------------------
+
+
+def test_v3_fresh_upgrade_from_v2_only_returns_applied(conn_v2_only):
+    assert p.migrate_phase7d_schema_v3(conn_v2_only) == "APPLIED"
+
+
+def test_v3_repeat_invocation_is_noop(conn):
+    assert p.migrate_phase7d_schema_v3(conn) == "NOOP"
+
+
+def test_v3_raises_without_v2(tmp_path):
+    c = open_connection(tmp_path / "no_v2.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    p.migrate_phase7d_schema(c)
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v3(c)
+    c.close()
+
+
+def test_v3_raises_without_base_schema():
+    c = sqlite3.connect(":memory:")
+    c.row_factory = sqlite3.Row
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v3(c)
+    c.close()
+
+
+def test_v3_raises_if_v2_checksum_drifted(conn_v2_only):
+    conn_v2_only.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'tampered' "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V2,),
+    )
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_checksum_drift_against_existing_ledger_row_fails_closed(conn):
+    conn.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'tampered' "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V3,),
+    )
+    conn.commit()
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v3(conn)
+
+
+def test_v3_does_not_change_v2_recorded_fingerprint(conn_v2_only):
+    v2_fingerprint_before = conn_v2_only.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V2,),
+    ).fetchone()["schema_fingerprint"]
+    p.migrate_phase7d_schema_v3(conn_v2_only)
+    v2_fingerprint_after = conn_v2_only.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V2,),
+    ).fetchone()["schema_fingerprint"]
+    assert v2_fingerprint_before == v2_fingerprint_after
+    assert p.migrate_phase7d_schema_v2(conn_v2_only) == "NOOP"
+
+
+# ---------------------------------------------------------------------------
+# v3: NOOP fingerprint recompute
+# ---------------------------------------------------------------------------
+
+
+def test_v3_all_new_triggers_created(conn):
+    assert p.EXPECTED_ACTIVE_TRIGGERS_V3 <= _trigger_names(conn)
+
+
+def test_v3_noop_recomputes_and_compares_live_fingerprint(conn):
+    assert p.migrate_phase7d_schema_v3(conn) == "NOOP"
+
+
+def test_v3_dropped_owned_trigger_is_detected_on_noop_recheck(conn):
+    conn.execute("DROP TRIGGER trg_control_epochs_immutable_identity")
+    conn.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v3(conn)
+
+
+# ---------------------------------------------------------------------------
+# v3: control_epochs identity/basis immutability
+# ---------------------------------------------------------------------------
+
+
+def _seed_epoch(conn: sqlite3.Connection, *, control_epoch_id: str = "cep-1") -> None:
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "(?, 'kill_switch', '2026-08-02T12:00:00+00:00', NULL, 'mark')",
+        (control_epoch_id,),
+    )
+    conn.commit()
+
+
+def test_v3_rejects_update_of_control_epoch_id(conn):
+    _seed_epoch(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET control_epoch_id = 'cep-tampered' "
+            "WHERE control_epoch_id = 'cep-1'"
+        )
+
+
+def test_v3_rejects_update_of_control_type(conn):
+    _seed_epoch(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET control_type = 'daily_loss_breach' "
+            "WHERE control_epoch_id = 'cep-1'"
+        )
+
+
+def test_v3_rejects_update_of_activated_at(conn):
+    _seed_epoch(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET activated_at = '2026-08-02T13:00:00+00:00' "
+            "WHERE control_epoch_id = 'cep-1'"
+        )
+
+
+def test_v3_rejects_update_of_activated_by(conn):
+    _seed_epoch(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET activated_by = 'someone-else' "
+            "WHERE control_epoch_id = 'cep-1'"
+        )
+
+
+def test_v3_rejects_setting_activated_by_from_null(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('cep-null-by', 'kill_switch', '2026-08-02T12:00:00+00:00', NULL, NULL)"
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET activated_by = 'mark' WHERE control_epoch_id = "
+            "'cep-null-by'"
+        )
+
+
+def test_v3_still_permits_update_of_deactivated_at(conn):
+    _seed_epoch(conn)
+    conn.execute(
+        "UPDATE control_epochs SET deactivated_at = '2026-08-03T00:00:00+00:00' "
+        "WHERE control_epoch_id = 'cep-1'"
+    )
+    row = conn.execute(
+        "SELECT deactivated_at FROM control_epochs WHERE control_epoch_id = 'cep-1'"
+    ).fetchone()
+    assert row["deactivated_at"] == "2026-08-03T00:00:00+00:00"
+
+
+def test_v3_permits_a_true_no_op_update(conn):
+    """An UPDATE that changes nothing at all (every column identical to
+    its current value) must not spuriously trip the WHEN clause."""
+    _seed_epoch(conn)
+    conn.execute(
+        "UPDATE control_epochs SET control_type = 'kill_switch' WHERE control_epoch_id = 'cep-1'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# v3: injected-failure rollback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fail_at", ["trigger", "ledger_row"])
+def test_v3_injected_failure_rolls_back_completely(conn_v2_only, fail_at):
+    pre_triggers = _trigger_names(conn_v2_only)
+
+    with pytest.raises(p.InjectedPhase7DMigrationFailure):
+        p.migrate_phase7d_schema_v3(conn_v2_only, fail_at=fail_at)
+
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V3 & _trigger_names(conn_v2_only))
+    assert _trigger_names(conn_v2_only) == pre_triggers
+
+    ledger_row = conn_v2_only.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version = ?", (p.MIGRATION_VERSION_V3,)
+    ).fetchone()
+    assert ledger_row is None
+
+    assert p.migrate_phase7d_schema_v3(conn_v2_only) == "APPLIED"
+
+
+def test_v3_restart_recovery_reads_back_identical_fingerprint(tmp_path):
+    db_path = tmp_path / "v3_restart.sqlite3"
+    c1 = open_connection(db_path)
+    init_schema(c1)
+    c1.commit()
+    migrate_phase7b_schema(c1)
+    p.migrate_phase7d_schema(c1)
+    p.migrate_phase7d_schema_v2(c1)
+    p.migrate_phase7d_schema_v3(c1)
+    fingerprint_before = p.compute_owned_schema_fingerprint_v3(c1)
+    c1.close()
+
+    c2 = open_connection(db_path)
+    assert p.migrate_phase7d_schema_v3(c2) == "NOOP"
+    fingerprint_after = p.compute_owned_schema_fingerprint_v3(c2)
+    assert fingerprint_after == fingerprint_before
+    c2.close()
+
+
+def test_v3_migration_timestamp_is_injectable_and_exact(conn_v2_only):
+    injected = datetime(2026, 8, 2, 12, 0, 0, 654321, tzinfo=UTC)
+    p.migrate_phase7d_schema_v3(conn_v2_only, now=injected)
+    row = conn_v2_only.execute(
+        "SELECT applied_at FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V3,),
+    ).fetchone()
+    expected_us = (
+        (injected - datetime(1970, 1, 1, tzinfo=UTC)).days * 86_400_000_000
+        + (injected - datetime(1970, 1, 1, tzinfo=UTC)).seconds * 1_000_000
+        + injected.microsecond
+    )
+    assert row["applied_at"] == expected_us
 
 
 # ---------------------------------------------------------------------------

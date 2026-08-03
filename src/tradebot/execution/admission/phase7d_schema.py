@@ -63,6 +63,7 @@ forward unchanged under the widened CHECK, never re-derive or discard one.
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from datetime import UTC, datetime
 
@@ -549,6 +550,105 @@ class Phase7DSchemaV2MixedScaleError(Exception):
     remediation first."""
 
 
+class Phase7DSchemaV2CausationIntegrityError(Exception):
+    """Raised by `migrate_phase7d_schema_v2`'s preflight integrity scan
+    (`_scan_causation_evidence_integrity`) when an existing
+    `control_epoch_causation_evidence` row does not parse as duplicate-
+    key-free canonical JSON, its recomputed canonical hash disagrees with
+    its own persisted `evidence_hash`, its embedded `cause_type` disagrees
+    with the column, or its `cause_type` disagrees with its linked
+    `control_epochs.control_type`. v2 installs immutable UPDATE/DELETE
+    triggers on this table -- once applied, a row already corrupted
+    before v2 ran would be frozen that way forever. This scan runs before
+    any DDL/write, so a corrupt row blocks v2 from running at all rather
+    than silently freezing it."""
+
+
+_CAUSE_TYPE_TO_CONTROL_TYPE: dict[str, str] = {
+    "daily_loss_breach": "daily_loss_breach",
+    "drawdown_breach": "drawdown_breach",
+    "kill_switch_file": "kill_switch",
+}
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """`object_pairs_hook` for `json.loads` -- rejects a duplicate JSON
+    object key fail-closed rather than silently keeping only the last
+    value (Python `json`'s own default)."""
+    seen: set[str] = set()
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        seen.add(key)
+        result[key] = value
+    return result
+
+
+def _canonical_json_dumps(obj: object) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _scan_causation_evidence_integrity(conn: sqlite3.Connection) -> None:
+    """Preflight integrity scan over every existing
+    `control_epoch_causation_evidence` row, run before any v2 DDL/write:
+    each row's `evidence_json` must parse as duplicate-key-free JSON;
+    re-serializing the parsed value canonically and hashing it must
+    exactly match the row's own persisted `evidence_hash` (never trust
+    the stored hash column at face value); the parsed value's own
+    embedded `cause_type` (if present) must agree with the column; and
+    the row's `cause_type` must be consistent with its linked
+    `control_epochs.control_type`. Raises
+    `Phase7DSchemaV2CausationIntegrityError` fail-closed on the first
+    disagreement found. No-op if the table does not exist yet."""
+    if not _table_exists(conn, "control_epoch_causation_evidence"):
+        return
+    rows = conn.execute(
+        "SELECT control_epoch_id, cause_type, evidence_json, evidence_hash "
+        "FROM control_epoch_causation_evidence"
+    ).fetchall()
+    for row in rows:
+        control_epoch_id = row["control_epoch_id"]
+        try:
+            parsed = json.loads(row["evidence_json"], object_pairs_hook=_reject_duplicate_keys)
+        except ValueError as exc:
+            raise Phase7DSchemaV2CausationIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json is "
+                f"not valid duplicate-key-free JSON: {exc}"
+            ) from exc
+        canonical = _canonical_json_dumps(parsed)
+        recomputed_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if recomputed_hash != row["evidence_hash"]:
+            raise Phase7DSchemaV2CausationIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r}: recomputed "
+                f"canonical evidence hash {recomputed_hash!r} disagrees with the persisted "
+                f"evidence_hash {row['evidence_hash']!r}"
+            )
+        embedded_cause_type = parsed.get("cause_type") if isinstance(parsed, dict) else None
+        if embedded_cause_type is not None and embedded_cause_type != row["cause_type"]:
+            raise Phase7DSchemaV2CausationIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json's "
+                f"own cause_type {embedded_cause_type!r} disagrees with the column value "
+                f"{row['cause_type']!r}"
+            )
+        expected_control_type = _CAUSE_TYPE_TO_CONTROL_TYPE.get(row["cause_type"])
+        epoch_row = conn.execute(
+            "SELECT control_type FROM control_epochs WHERE control_epoch_id = ?",
+            (control_epoch_id,),
+        ).fetchone()
+        if epoch_row is None:
+            raise Phase7DSchemaV2CausationIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r} has no matching "
+                "control_epochs row"
+            )
+        if expected_control_type is None or epoch_row["control_type"] != expected_control_type:
+            raise Phase7DSchemaV2CausationIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r}: cause_type "
+                f"{row['cause_type']!r} is inconsistent with linked control_epochs.control_type "
+                f"{epoch_row['control_type']!r}"
+            )
+
+
 IMMUTABILITY_TRIGGER_DDL_V2: list[str] = [
     """
     CREATE TRIGGER IF NOT EXISTS trg_daily_baseline_events_immutable_update
@@ -764,7 +864,14 @@ def migrate_phase7d_schema_v2(
     schema, if `daily_baseline_events`/`high_water_mark_events` already
     contains rows at more than one `money_scale` (a real possibility
     against an already-migrated v1 database, since v1's store had no
-    canonical-scale enforcement at all).
+    canonical-scale enforcement at all). Also raises
+    `Phase7DSchemaV2CausationIntegrityError` fail-closed, before touching
+    any schema, if any existing `control_epoch_causation_evidence` row's
+    `evidence_json`/`evidence_hash` disagree once recomputed canonically,
+    or its `cause_type` disagrees with its own embedded value or its
+    linked `control_epochs.control_type` -- v2 is about to make this
+    table's rows immutable, so a row already corrupted before v2 ran must
+    never be silently frozen that way forever.
 
     `now` is an injectable clock seam (defaults to a real UTC wall-clock
     read only if omitted).
@@ -827,6 +934,13 @@ def migrate_phase7d_schema_v2(
                 "operator remediation before the canonical-scale invariant can be enforced"
             )
 
+    # Preflight integrity scan, before any DDL/write: v2 is about to
+    # install immutable UPDATE/DELETE triggers on
+    # control_epoch_causation_evidence, which would freeze a row already
+    # corrupted before v2 ran that way forever. A corrupt row blocks v2
+    # from running at all instead.
+    _scan_causation_evidence_integrity(conn)
+
     original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
     original_legacy_alter_table = conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -878,4 +992,149 @@ def migrate_phase7d_schema_v2(
         conn.execute(
             f"PRAGMA legacy_alter_table = {'ON' if original_legacy_alter_table else 'OFF'}"
         )
+    return "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# Phase 7D v3: further additive remediation, sequenced strictly after v2.
+#
+# `phase_7d_v2` is itself now a pushed, potentially-already-applied
+# candidate (`c7a41b4`) -- its own DDL/checksum/`MIGRATION_VERSION_V2` are
+# left completely untouched here. The one new schema object this
+# remediation requires (a `control_epochs` UPDATE guard rejecting any
+# change to its identity/basis columns -- `control_epoch_id`,
+# `control_type`, `activated_at`, `activated_by` -- while still permitting
+# the one legitimate UPDATE this table ever receives, `deactivated_at`) is
+# a third, independent, additive migration: its own checksum, its own
+# schema_fingerprint, its own schema_migrations ledger row, gated on v2
+# having already applied with an unchanged checksum. No table rebuild is
+# needed (a plain `CREATE TRIGGER` needs neither `legacy_alter_table` nor
+# `PRAGMA foreign_keys = OFF`).
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V3 = "phase_7d_v3"
+
+IDENTITY_TRIGGER_DDL_V3: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_control_epochs_immutable_identity
+    BEFORE UPDATE ON control_epochs
+    WHEN NEW.control_epoch_id != OLD.control_epoch_id
+        OR NEW.control_type != OLD.control_type
+        OR NEW.activated_at != OLD.activated_at
+        OR NEW.activated_by IS NOT OLD.activated_by
+    BEGIN
+        SELECT RAISE(ABORT, 'control_epochs: identity/basis columns are immutable -- only deactivated_at may ever be updated');
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V3: str = hashlib.sha256(
+    "\n".join(IDENTITY_TRIGGER_DDL_V3).encode("utf-8")
+).hexdigest()
+
+EXPECTED_ACTIVE_TRIGGERS_V3: set[str] = owned_trigger_names(IDENTITY_TRIGGER_DDL_V3)
+
+
+def compute_owned_schema_fingerprint_v3(conn: sqlite3.Connection) -> str:
+    """The v3 analog of `compute_owned_schema_fingerprint`/`_v2`, scoped
+    only to v3-owned objects -- kept entirely separate so v1/v2's own
+    already-recorded fingerprints are never perturbed by v3's
+    introduction."""
+    owned = sorted(EXPECTED_ACTIVE_TRIGGERS_V3)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase7d_schema_v3(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
+    """Idempotent Phase 7D v3 migration entry point -- must run strictly
+    after `migrate_phase7d_schema_v2` has already `"APPLIED"` on this
+    connection with an unchanged `MIGRATION_CHECKSUM_V2` (raises
+    `Phase7DSchemaPrerequisiteError`/`Phase7DMigrationDriftError`
+    otherwise). Returns `"APPLIED"` the first time it runs, `"NOOP"` on
+    every subsequent call (recomputing and comparing the live v3-owned
+    schema fingerprint every time, exactly like v1/v2).
+
+    `now` is an injectable clock seam (defaults to a real UTC wall-clock
+    read only if omitted).
+
+    `fail_at` is a test-only instrumentation seam (one of `"trigger"`,
+    `"ledger_row"`) proving atomic rollback. Never set by any production
+    caller.
+    """
+    if not _table_exists(conn, "schema_migrations"):
+        raise Phase7DSchemaPrerequisiteError(
+            "schema.init_schema(conn) must run before migrate_phase7d_schema_v3(conn) on this "
+            "connection"
+        )
+    v2_row = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version = ?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    if v2_row is None:
+        raise Phase7DSchemaPrerequisiteError(
+            f"migrate_phase7d_schema_v2(conn) ({MIGRATION_VERSION_V2!r}) must run before "
+            "migrate_phase7d_schema_v3(conn) on this connection"
+        )
+    if v2_row["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+        raise Phase7DMigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
+            f"{v2_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+        )
+
+    existing = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
+        (MIGRATION_VERSION_V3,),
+    ).fetchone()
+    if existing is not None:
+        if existing["migration_checksum"] != MIGRATION_CHECKSUM_V3:
+            raise Phase7DMigrationDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION_V3!r} has checksum "
+                f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V3!r}"
+            )
+        live_fingerprint = compute_owned_schema_fingerprint_v3(conn)
+        if live_fingerprint != existing["schema_fingerprint"]:
+            raise Phase7DSchemaFingerprintDriftError(
+                f"live Phase-7D-v3-owned schema fingerprint {live_fingerprint!r} disagrees "
+                f"with the fingerprint {existing['schema_fingerprint']!r} recorded when "
+                f"{MIGRATION_VERSION_V3!r} was applied -- a trigger v3 owns was dropped or "
+                "altered outside this migration"
+            )
+        return "NOOP"
+
+    now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in IDENTITY_TRIGGER_DDL_V3:
+            conn.execute(stmt)
+        if fail_at == "trigger":
+            raise InjectedPhase7DMigrationFailure("trigger")
+
+        conn.execute(
+            "INSERT INTO schema_migrations "
+            "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+            "application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V3,
+                MIGRATION_CHECKSUM_V3,
+                compute_owned_schema_fingerprint_v3(conn),
+                now_us,
+                MIGRATION_VERSION_V3,
+            ),
+        )
+        if fail_at == "ledger_row":
+            raise InjectedPhase7DMigrationFailure("ledger_row")
+    except Exception:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
     return "APPLIED"

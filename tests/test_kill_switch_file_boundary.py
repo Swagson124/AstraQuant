@@ -26,6 +26,7 @@ from tradebot.execution.admission.phase7d_capital_control_store import (
 from tradebot.execution.admission.phase7d_schema import (
     migrate_phase7d_schema,
     migrate_phase7d_schema_v2,
+    migrate_phase7d_schema_v3,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.kill_switch_file_boundary import (
@@ -45,6 +46,7 @@ def store(tmp_path) -> Phase7DCapitalControlStore:
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
     migrate_phase7d_schema_v2(conn)
+    migrate_phase7d_schema_v3(conn)
     s = Phase7DCapitalControlStore(conn)
     yield s
     conn.close()
@@ -528,7 +530,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     from tradebot.execution.admission.schema import init_schema
     from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
     from tradebot.execution.admission.phase7d_schema import (
-        migrate_phase7d_schema, migrate_phase7d_schema_v2,
+        migrate_phase7d_schema, migrate_phase7d_schema_v2, migrate_phase7d_schema_v3,
     )
     from tradebot.execution.admission.phase7d_capital_control_store import (
         Phase7DCapitalControlStore,
@@ -544,6 +546,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
     migrate_phase7d_schema_v2(conn)
+    migrate_phase7d_schema_v3(conn)
     store = Phase7DCapitalControlStore(conn)
 
     path = pathlib.Path(d) / "KILL_SWITCH"

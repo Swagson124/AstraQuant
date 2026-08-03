@@ -45,6 +45,7 @@ from tradebot.execution.admission.phase7d_capital_control_store import (
 from tradebot.execution.admission.phase7d_schema import (
     migrate_phase7d_schema,
     migrate_phase7d_schema_v2,
+    migrate_phase7d_schema_v3,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.risk.daily_loss_guard import evaluate_daily_loss
@@ -58,6 +59,7 @@ def _prepared_conn(db_path) -> sqlite3.Connection:
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
     migrate_phase7d_schema_v2(conn)
+    migrate_phase7d_schema_v3(conn)
     return conn
 
 
@@ -335,6 +337,90 @@ def test_daily_rollover_never_deactivates_drawdown_or_kill_switch_epochs(store):
         (drawdown_epoch.control_epoch_id,),
     ).fetchone()
     assert row["deactivated_at"] is None
+
+
+def test_daily_rollover_deactivates_all_active_daily_loss_epochs(store):
+    """CRITICAL regression: two independent daily_loss_breach evaluations
+    can each mint their own distinct epoch (different activated_at) while
+    both remain active, since nothing deactivates an older one when a
+    newer one mints. A rollover that only closed the single most recent
+    active epoch (ORDER BY activated_at DESC LIMIT 1) would silently
+    leave the older one active across the session boundary."""
+    epoch_a = _breached_daily_loss(store, activated_at=datetime(2026, 8, 2, 14, 0, tzinfo=UTC))
+    epoch_b = _breached_daily_loss(
+        store,
+        account_equity=Decimal("85000.00"),
+        activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC),
+    )
+    assert epoch_a.control_epoch_id != epoch_b.control_epoch_id
+
+    active_before = store._uow.conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS n FROM control_epochs WHERE control_type = 'daily_loss_breach' "
+        "AND deactivated_at IS NULL"
+    ).fetchone()["n"]
+    assert active_before == 2
+
+    new_day = datetime(2026, 8, 3, 9, 0, tzinfo=UTC)
+    store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=new_day,
+        account_equity=Decimal("97000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap2",
+    )
+
+    active_after = store._uow.conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS n FROM control_epochs WHERE control_type = 'daily_loss_breach' "
+        "AND deactivated_at IS NULL"
+    ).fetchone()["n"]
+    assert active_after == 0
+
+    for epoch in (epoch_a, epoch_b):
+        row = store._uow.conn.execute(  # noqa: SLF001
+            "SELECT deactivated_at FROM control_epochs WHERE control_epoch_id = ?",
+            (epoch.control_epoch_id,),
+        ).fetchone()
+        assert row["deactivated_at"] == new_day.isoformat()
+        # Each deactivation has its own complete audit causation row.
+        action_row = store._uow.conn.execute(  # noqa: SLF001
+            "SELECT operator, justification, action_type FROM operator_actions "
+            "WHERE target_table = 'control_epochs' AND target_id = ?",
+            (epoch.control_epoch_id,),
+        ).fetchone()
+        assert action_row["operator"] == "SYSTEM_SESSION_ROLLOVER"
+        assert action_row["action_type"] == "ACKNOWLEDGE_DAILY_LOSS_RESET"
+
+
+def test_daily_rollover_deactivates_all_but_leaves_drawdown_and_kill_switch_active(store):
+    epoch_a = _breached_daily_loss(store, activated_at=datetime(2026, 8, 2, 14, 0, tzinfo=UTC))
+    epoch_b = _breached_daily_loss(
+        store,
+        account_equity=Decimal("85000.00"),
+        activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC),
+    )
+    drawdown_epoch = _breached_drawdown(store, activated_at=datetime(2026, 8, 2, 16, 0, tzinfo=UTC))
+    kill_epoch = store.activate_kill_switch(
+        activated_at=datetime(2026, 8, 2, 17, 0, tzinfo=UTC), activated_by="mark", reason="halt"
+    )
+
+    store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=datetime(2026, 8, 3, 9, 0, tzinfo=UTC),
+        account_equity=Decimal("97000.00"),
+        money_scale=4,
+        account_snapshot_identity="snap2",
+    )
+
+    for epoch in (epoch_a, epoch_b):
+        row = store._uow.conn.execute(  # noqa: SLF001
+            "SELECT deactivated_at FROM control_epochs WHERE control_epoch_id = ?",
+            (epoch.control_epoch_id,),
+        ).fetchone()
+        assert row["deactivated_at"] is not None
+    assert store.get_active_kill_switch_epoch().control_epoch_id == kill_epoch.control_epoch_id
+    drawdown_row = store._uow.conn.execute(  # noqa: SLF001
+        "SELECT deactivated_at FROM control_epochs WHERE control_epoch_id = ?",
+        (drawdown_epoch.control_epoch_id,),
+    ).fetchone()
+    assert drawdown_row["deactivated_at"] is None
 
 
 def test_daily_rollover_replay_does_not_redeactivate(store):
@@ -722,6 +808,110 @@ def test_mint_daily_loss_breach_epoch_is_idempotent_replay(store):
     a = store.mint_daily_loss_breach_epoch(**kwargs)
     b = store.mint_daily_loss_breach_epoch(**kwargs)
     assert a == b
+
+
+def test_mint_daily_loss_breach_epoch_replay_detects_tampered_evidence_json(conn, store):
+    """CRITICAL regression: a replay must never trust the persisted
+    evidence_hash column at face value -- it recomputes the canonical
+    hash from the persisted evidence_json and compares. Simulates
+    out-of-band tampering (e.g. direct file edit) by dropping the v2
+    immutability trigger for this one write, exactly like
+    test_corrupted_recorded_at_is_detected_on_read's own precedent."""
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    kwargs = dict(
+        activated_at=ACTIVATED_AT,
+        activated_by="system:daily_loss_guard",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
+    )
+    epoch = store.mint_daily_loss_breach_epoch(**kwargs)
+
+    conn.execute("DROP TRIGGER trg_control_epoch_causation_evidence_immutable_update")
+    conn.execute(
+        "UPDATE control_epoch_causation_evidence SET evidence_json = "
+        '\'{"cause_type":"daily_loss_breach","tampered":true}\' '
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn.commit()
+
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.mint_daily_loss_breach_epoch(**kwargs)
+
+
+def test_mint_daily_loss_breach_epoch_replay_detects_duplicate_key_evidence_json(conn, store):
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    kwargs = dict(
+        activated_at=ACTIVATED_AT,
+        activated_by="system:daily_loss_guard",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
+    )
+    epoch = store.mint_daily_loss_breach_epoch(**kwargs)
+
+    conn.execute("DROP TRIGGER trg_control_epoch_causation_evidence_immutable_update")
+    conn.execute(
+        "UPDATE control_epoch_causation_evidence SET evidence_json = "
+        '\'{"cause_type":"daily_loss_breach","cause_type":"drawdown_breach"}\' '
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn.commit()
+
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.mint_daily_loss_breach_epoch(**kwargs)
+
+
+def test_mint_daily_loss_breach_epoch_replay_detects_tampered_activated_at(conn, store):
+    """CRITICAL regression: a replay recomputes the deterministic
+    control_epoch_id from the row's own persisted (control_type,
+    activated_at) basis -- an out-of-band UPDATE of activated_at that
+    bypasses the v3 identity-immutability trigger is detected as
+    corruption on the next replay, not silently trusted."""
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    kwargs = dict(
+        activated_at=ACTIVATED_AT,
+        activated_by="system:daily_loss_guard",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
+    )
+    epoch = store.mint_daily_loss_breach_epoch(**kwargs)
+
+    # Tampered strictly earlier than the original activated_at (never
+    # later), so the unrelated _reject_stale_activation check does not
+    # itself fire first for a different reason -- this test isolates the
+    # recompute-id corruption detector specifically.
+    conn.execute("DROP TRIGGER trg_control_epochs_immutable_identity")
+    conn.execute(
+        "UPDATE control_epochs SET activated_at = '2026-08-02T12:00:00+00:00' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn.commit()
+
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.mint_daily_loss_breach_epoch(**kwargs)
 
 
 def test_mint_daily_loss_breach_epoch_conflicting_activated_by_raises(store):
@@ -1145,10 +1335,13 @@ def test_mint_liquidation_batch_requires_active_epoch(store):
         store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
 
 
-def test_mint_liquidation_batch_replay_still_works_after_epoch_deactivated(store):
-    """An already-minted batch remains readable/replayable as an
-    immutable historical record even after its epoch is later
-    deactivated -- only a genuinely *new* mint is refused."""
+def test_mint_liquidation_batch_replay_rejects_after_epoch_deactivated(store):
+    """CRITICAL regression: mint_liquidation_batch_for_control_epoch must
+    never hand back an existing OPEN, dispatch-looking mandate for a
+    since-deactivated epoch -- the active-epoch check applies identically
+    to a genuinely new mint and to a replay of an already-existing batch.
+    Only get_liquidation_batch_for_control_epoch (a separate, pure
+    historical read) may still return it."""
     epoch = _breached_daily_loss(store)
     original = store.mint_liquidation_batch_for_control_epoch(
         control_epoch_id=epoch.control_epoch_id
@@ -1159,8 +1352,33 @@ def test_mint_liquidation_batch_replay_still_works_after_epoch_deactivated(store
         operator="mark",
         justification="reviewed",
     )
-    replay = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
-    assert replay == original
+    with pytest.raises(ControlEpochNotActiveError):
+        store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+
+    # The historical read remains available and unaffected.
+    historical = store.get_liquidation_batch_for_control_epoch(
+        control_epoch_id=epoch.control_epoch_id
+    )
+    assert historical == original
+
+
+def test_get_liquidation_batch_for_control_epoch_returns_none_before_any_mint(store):
+    epoch = _breached_daily_loss(store)
+    assert (
+        store.get_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+        is None
+    )
+
+
+def test_get_liquidation_batch_for_control_epoch_returns_none_for_unknown_epoch(store):
+    assert store.get_liquidation_batch_for_control_epoch(control_epoch_id="does-not-exist") is None
+
+
+def test_get_liquidation_batch_for_control_epoch_never_mints(conn, store):
+    epoch = _breached_daily_loss(store)
+    store.get_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+    count = conn.execute("SELECT COUNT(*) AS n FROM liquidation_batches").fetchone()["n"]
+    assert count == 0
 
 
 def test_mint_liquidation_batch_clock_is_injectable(conn):
@@ -1305,7 +1523,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     from tradebot.execution.admission.schema import init_schema
     from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
     from tradebot.execution.admission.phase7d_schema import (
-        migrate_phase7d_schema, migrate_phase7d_schema_v2,
+        migrate_phase7d_schema, migrate_phase7d_schema_v2, migrate_phase7d_schema_v3,
     )
     from tradebot.execution.admission.phase7d_capital_control_store import (
         Phase7DCapitalControlStore,
@@ -1347,6 +1565,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     migrate_phase7b_schema(conn)
     migrate_phase7d_schema(conn)
     migrate_phase7d_schema_v2(conn)
+    migrate_phase7d_schema_v3(conn)
     store = Phase7DCapitalControlStore(conn)
 
     acquired_at = datetime(2026, 8, 2, 9, 0, tzinfo=UTC)
@@ -1401,6 +1620,102 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
         sys.exit(5)
     except BreachEvidenceMismatchError:
         pass
+
+    from tradebot.execution.admission.phase7d_capital_control_models import (
+        CapitalControlPersistenceInvariantError, ControlEpochNotActiveError,
+    )
+
+    replay_kwargs = dict(
+        activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC), activated_by="system",
+        result=result, snapshot=snap, risk_config=cfg, daily_baseline=baseline,
+    )
+
+    # Tampered evidence_json (out-of-band, immutability trigger dropped
+    # first) must be detected as corruption on the next replay, not
+    # silently trusted -- normal/-O parity for the recompute-hash check.
+    conn.execute("DROP TRIGGER trg_control_epoch_causation_evidence_immutable_update")
+    conn.execute(
+        "UPDATE control_epoch_causation_evidence SET evidence_json = "
+        "'{\\"cause_type\\":\\"daily_loss_breach\\",\\"tampered\\":true}' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn.commit()
+    try:
+        store.mint_daily_loss_breach_epoch(**replay_kwargs)
+        print("FAIL: tampered evidence_json did not raise under -O", file=sys.stderr)
+        sys.exit(6)
+    except CapitalControlPersistenceInvariantError:
+        pass
+
+    # Two independent daily_loss_breach epochs, both active -- a rollover
+    # must deactivate all of them, not just the most recent.
+    conn2 = open_connection(pathlib.Path(d) / "opt2.sqlite3")
+    init_schema(conn2)
+    conn2.commit()
+    migrate_phase7b_schema(conn2)
+    migrate_phase7d_schema(conn2)
+    migrate_phase7d_schema_v2(conn2)
+    migrate_phase7d_schema_v3(conn2)
+    store2 = Phase7DCapitalControlStore(conn2)
+    baseline2 = store2.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=acquired_at, account_equity=Decimal("99500.00"),
+        money_scale=4, account_snapshot_identity="snap1",
+    )
+    result_a = evaluate_daily_loss(
+        snapshot=snapshot(Decimal("90000.00"), acquired_at), risk_config=cfg,
+        daily_baseline_equity=baseline2.baseline_equity,
+    )
+    store2.mint_daily_loss_breach_epoch(
+        activated_at=datetime(2026, 8, 2, 14, 0, tzinfo=UTC), activated_by="system",
+        result=result_a, snapshot=snapshot(Decimal("90000.00"), acquired_at), risk_config=cfg,
+        daily_baseline=baseline2,
+    )
+    result_b = evaluate_daily_loss(
+        snapshot=snapshot(Decimal("85000.00"), acquired_at), risk_config=cfg,
+        daily_baseline_equity=baseline2.baseline_equity,
+    )
+    store2.mint_daily_loss_breach_epoch(
+        activated_at=datetime(2026, 8, 2, 15, 0, tzinfo=UTC), activated_by="system",
+        result=result_b, snapshot=snapshot(Decimal("85000.00"), acquired_at), risk_config=cfg,
+        daily_baseline=baseline2,
+    )
+    store2.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=datetime(2026, 8, 3, 9, 0, tzinfo=UTC),
+        account_equity=Decimal("97000.00"), money_scale=4, account_snapshot_identity="snap2",
+    )
+    active_count = conn2.execute(
+        "SELECT COUNT(*) AS n FROM control_epochs WHERE control_type = 'daily_loss_breach' "
+        "AND deactivated_at IS NULL"
+    ).fetchone()[0]
+    if active_count != 0:
+        msg = f"FAIL: {active_count} daily_loss_breach epochs still active under -O"
+        print(msg, file=sys.stderr)
+        sys.exit(7)
+    conn2.close()
+
+    # mint_liquidation_batch_for_control_epoch must always require the
+    # target epoch active, including a replay of an already-existing
+    # batch.
+    batch = store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=datetime(2026, 8, 3, 0, 0, tzinfo=UTC),
+        operator="mark", justification="reviewed",
+    )
+    try:
+        store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+        msg = "FAIL: liquidation batch replay after deactivation did not raise under -O"
+        print(msg, file=sys.stderr)
+        sys.exit(8)
+    except ControlEpochNotActiveError:
+        pass
+    historical = store.get_liquidation_batch_for_control_epoch(
+        control_epoch_id=epoch.control_epoch_id
+    )
+    if historical != batch:
+        print("FAIL: historical read disagreed with the original mint under -O", file=sys.stderr)
+        sys.exit(9)
 
     conn.close()
     print("OK")

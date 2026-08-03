@@ -7,8 +7,9 @@ Caller-owned-connection lifecycle, mirroring
 exactly: this store never opens, migrates, or closes a connection itself.
 The caller must already have run, in order, on the supplied connection:
 `schema.init_schema`, `phase7b_schema.migrate_phase7b_schema`,
-`phase7d_schema.migrate_phase7d_schema` (v1), and
-`phase7d_schema.migrate_phase7d_schema_v2` (v2) -- this store assumes
+`phase7d_schema.migrate_phase7d_schema` (v1),
+`phase7d_schema.migrate_phase7d_schema_v2` (v2), and
+`phase7d_schema.migrate_phase7d_schema_v3` (v3) -- this store assumes
 every table/trigger/constraint it depends on already exists in its final
 shape and raises a plain `sqlite3.OperationalError`/`sqlite3.IntegrityError`
 (never silently no-ops) if that assumption is violated.
@@ -58,10 +59,15 @@ contract is not specific to Phase 7B despite the name):
   unless the caller's supplied result matches exactly and is genuinely
   breached -- an arbitrary string or fabricated Decimal can never mint a
   control epoch.
-- `mint_liquidation_batch_for_control_epoch`: for a still-*active*
-  `daily_loss_breach`/`drawdown_breach` control epoch, idempotently mints
-  exactly one `liquidation_batches` row -- the immutable, non-dispatchable
-  liquidation *mandate* itself. Deliberately mints nothing else: no
+- `mint_liquidation_batch_for_control_epoch` / `get_liquidation_batch_for_control_epoch`:
+  for a still-*active* `daily_loss_breach`/`drawdown_breach` control
+  epoch, the mint method idempotently mints exactly one
+  `liquidation_batches` row -- the immutable, non-dispatchable
+  liquidation *mandate* itself -- and always requires the target epoch to
+  still be active, including a replay of an already-existing batch (never
+  hands back an `OPEN`-looking mandate for a no-longer-authorizing
+  epoch). The read method is a separate, pure historical lookup that
+  enforces neither. Deliberately mints nothing else: no
   `triggers`, `trigger_integrity_holds`, or `hold_safety_authorizations`
   row. An earlier version of this store minted a full per-episode
   prerequisite chain reconciled only against this connection's own local
@@ -166,6 +172,33 @@ def _new_id(prefix: str) -> str:
 
 def _dumps(obj: object) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """`object_pairs_hook` for `json.loads` -- Python's `json` module
+    otherwise silently keeps only the *last* value for a duplicate JSON
+    object key. Used when re-parsing a persisted `evidence_json` for
+    self-consistency verification, never when constructing one (this
+    store always constructs its own evidence dict directly)."""
+    seen: set[str] = set()
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        seen.add(key)
+        result[key] = value
+    return result
+
+
+def _recompute_canonical_evidence_hash(evidence_json: str) -> str:
+    """Re-parses `evidence_json` (rejecting a duplicate key fail-closed)
+    and recomputes its canonical-form sha256 hash -- never trusts a
+    persisted `evidence_hash` column at face value. Raises `ValueError`
+    for malformed JSON or a duplicate key; the caller translates this
+    into a typed, fail-closed domain exception."""
+    parsed = json.loads(evidence_json, object_pairs_hook=_reject_duplicate_keys)
+    canonical = _dumps(parsed)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _require_utc(name: str, value: datetime) -> None:
@@ -457,11 +490,19 @@ class Phase7DCapitalControlStore:
             ).fetchone()
             new_record = _row_to_daily_baseline_record(row)
 
-            active_daily_loss = conn.execute(
+            # Every currently active daily_loss_breach epoch is deactivated
+            # here -- not just the single most recent one. Two independent
+            # breach evaluations can each mint their own distinct epoch
+            # (different activated_at) while both remain active, since
+            # nothing deactivates an older one when a newer one mints; a
+            # rollover that only closed ORDER BY activated_at DESC LIMIT 1
+            # would silently leave every older active epoch open across the
+            # session boundary.
+            active_daily_loss_rows = conn.execute(
                 "SELECT * FROM control_epochs WHERE control_type = 'daily_loss_breach' "
-                "AND deactivated_at IS NULL ORDER BY activated_at DESC LIMIT 1"
-            ).fetchone()
-            if active_daily_loss is not None:
+                "AND deactivated_at IS NULL ORDER BY activated_at ASC"
+            ).fetchall()
+            for active_daily_loss in active_daily_loss_rows:
                 self._deactivate_epoch_row(
                     conn,
                     active_daily_loss,
@@ -1113,8 +1154,51 @@ class Phase7DCapitalControlStore:
                     "matching control_epoch_causation_evidence (or vice versa) -- atomic "
                     "co-creation invariant violated"
                 )
+
+            # Recompute the deterministic identity from the row's own
+            # persisted (control_type, activated_at) basis -- a row whose
+            # own control_epoch_id no longer matches what its own content
+            # would derive (e.g. an out-of-band UPDATE of activated_at
+            # that bypassed the schema's immutable-identity trigger) is
+            # corruption, never silently trusted as a valid replay target.
+            existing_activated_at = _parse_utc(
+                "control_epochs.activated_at", existing_epoch["activated_at"]
+            )
+            recomputed_id = build_control_epoch_id(
+                existing_epoch["control_type"], existing_activated_at
+            )
+            if recomputed_id != existing_epoch["control_epoch_id"]:
+                raise CapitalControlPersistenceInvariantError(
+                    f"control_epochs row {existing_epoch['control_epoch_id']!r} does not match "
+                    f"the deterministic id recomputed from its own persisted control_type/"
+                    f"activated_at ({recomputed_id!r}) -- possible identity/basis corruption"
+                )
+
+            # Never trust the persisted evidence_hash column at face
+            # value: re-parse the persisted evidence_json (duplicate-key
+            # rejecting) and recompute its canonical hash, so a row whose
+            # evidence_json was tampered independently of its evidence_hash
+            # column is detected here, not silently accepted as a replay.
+            try:
+                recomputed_evidence_hash = _recompute_canonical_evidence_hash(
+                    existing_causation["evidence_json"]
+                )
+            except ValueError as exc:
+                raise CapitalControlPersistenceInvariantError(
+                    f"control_epoch_causation_evidence row {control_epoch_id!r}: "
+                    f"evidence_json does not parse as duplicate-key-free canonical JSON: {exc}"
+                ) from exc
+            if recomputed_evidence_hash != existing_causation["evidence_hash"]:
+                raise CapitalControlPersistenceInvariantError(
+                    f"control_epoch_causation_evidence row {control_epoch_id!r}: recomputed "
+                    f"canonical evidence hash {recomputed_evidence_hash!r} disagrees with the "
+                    f"persisted evidence_hash {existing_causation['evidence_hash']!r} -- "
+                    "possible tampering"
+                )
+
             if (
                 existing_epoch["control_type"] != control_type
+                or existing_activated_at != activated_at
                 or existing_epoch["activated_by"] != activated_by
                 or existing_causation["cause_type"] != cause_type
                 or existing_causation["evidence_hash"] != evidence_hash
@@ -1314,13 +1398,20 @@ class Phase7DCapitalControlStore:
         against fresh, broker-grounded open-position evidence is the
         still-unbuilt, final trusted orchestrator's job). Raises
         `UnsupportedControlTypeForLiquidationError` for a `kill_switch`
-        epoch, which never by itself mandates liquidation. Raises
-        `ControlEpochNotActiveError` when attempting to mint a *new*
-        batch for an already-deactivated epoch -- positions opened after
-        an operator resets a control epoch can never be liquidated under
-        that old, stale mandate. An already-minted batch for a since-
-        deactivated epoch remains readable/replayable as an immutable
-        historical record; only a genuinely new mint is refused."""
+        epoch, which never by itself mandates liquidation.
+
+        The target epoch's `deactivated_at IS NULL` is checked *before*
+        any existing-batch lookup, and applies identically to a genuinely
+        new mint and to a replay of an already-existing batch alike --
+        this is a strict, documented choice (the objective's offered
+        alternative, atomically transitioning the batch to `COMPLETE` on
+        a deactivated epoch, was not taken): this MINT entry point must
+        never hand back an `OPEN`, dispatch-looking mandate for a control
+        epoch that is no longer authorizing liquidation, even if that
+        exact batch was validly minted earlier while the epoch was still
+        active. Raises `ControlEpochNotActiveError` in that case. Use
+        `get_liquidation_batch_for_control_epoch` for a pure historical
+        read that never enforces this and never mints."""
         control_epoch_id = _require_nonempty_text("control_epoch_id", control_epoch_id)
 
         with self._uow.transaction() as conn:
@@ -1334,6 +1425,15 @@ class Phase7DCapitalControlStore:
             if epoch_row["control_type"] not in _CONTROL_TYPES_REQUIRING_LIQUIDATION:
                 raise UnsupportedControlTypeForLiquidationError(
                     f"control_type {epoch_row['control_type']!r} never mandates liquidation"
+                )
+            if epoch_row["deactivated_at"] is not None:
+                raise ControlEpochNotActiveError(
+                    f"control_epoch_id {control_epoch_id!r} was deactivated at "
+                    f"{epoch_row['deactivated_at']!r} -- mint_liquidation_batch_for_control_epoch "
+                    "always requires the target epoch to be currently active, including a "
+                    "replay of an already-existing batch; use "
+                    "get_liquidation_batch_for_control_epoch for a historical, "
+                    "non-authorizing read"
                 )
 
             liquidation_batch_id = build_liquidation_batch_id(control_epoch_id)
@@ -1349,14 +1449,6 @@ class Phase7DCapitalControlStore:
                     )
                 return _row_to_liquidation_batch_record(existing_batch)
 
-            if epoch_row["deactivated_at"] is not None:
-                raise ControlEpochNotActiveError(
-                    f"control_epoch_id {control_epoch_id!r} was deactivated at "
-                    f"{epoch_row['deactivated_at']!r} -- a deactivated control epoch can never "
-                    "authorize new liquidation-batch work, even if it was active when the "
-                    "underlying breach occurred"
-                )
-
             created_at_iso = self._now_iso()
             conn.execute(
                 "INSERT INTO liquidation_batches "
@@ -1369,6 +1461,25 @@ class Phase7DCapitalControlStore:
                 (liquidation_batch_id,),
             ).fetchone()
             return _row_to_liquidation_batch_record(batch_row)
+
+    def get_liquidation_batch_for_control_epoch(
+        self, *, control_epoch_id: str
+    ) -> LiquidationBatchRecord | None:
+        """Pure historical read: the `liquidation_batches` row minted for
+        `control_epoch_id`, if any -- regardless of whether that epoch is
+        still active. Never mints, never raises for a deactivated epoch,
+        never requires the epoch to exist at all (returns `None` for an
+        unknown `control_epoch_id` exactly like a never-minted one).
+        Distinct from `mint_liquidation_batch_for_control_epoch`, which
+        both mints and enforces the epoch is still active as a precondition
+        of returning anything -- this method enforces neither."""
+        control_epoch_id = _require_nonempty_text("control_epoch_id", control_epoch_id)
+        liquidation_batch_id = build_liquidation_batch_id(control_epoch_id)
+        row = self._uow.conn.execute(
+            "SELECT * FROM liquidation_batches WHERE liquidation_batch_id = ?",
+            (liquidation_batch_id,),
+        ).fetchone()
+        return None if row is None else _row_to_liquidation_batch_record(row)
 
 
 def _canonical_money_scale(conn: sqlite3.Connection, table: str, *, requested: int) -> int:
