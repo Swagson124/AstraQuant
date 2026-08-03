@@ -11,24 +11,38 @@ less open risk than a small, loosely-stopped one at the same notional;
 conflating the two would silently mis-price the real 1.5% budget this
 cap exists to enforce.
 
-Two evidence inputs, both imported from ``core.spy_qqq_open_risk_evidence``
-(never redefined here):
+Three evidence inputs:
 
-- ``existing_positions: tuple[PositionStopRiskEvidence, ...]`` -- every
-  currently-open SPY/QQQ *position*'s own stop-distance-based open risk.
-  Provenance (which broker position, how fresh its stop distance) remains a
-  future execution-adapter's job (the same "caller-supplied evidence"
-  boundary ``risk.atr_stop_sizing``/``risk.position_limits`` already draw);
-  nothing here builds it from a broker or SQLite read.
-- ``snapshot: SpyQqqOpenRiskSnapshot`` -- one account-bound, self-verifying
-  evidence unit built by ``execution.spy_qqq_open_risk_adapter.
-  SpyQqqOpenRiskAdapter`` binding the account's own equity together with
-  the *complete*, same-transaction active SPY/QQQ entry-reservation risk
-  set (``entry_reservations.original_risk_amount``). This closes the gap a
-  bare ``account_equity: Decimal`` plus an arbitrary caller-assembled tuple
-  previously left open: a caller could inflate equity or omit a real active
-  reservation with no way for this evaluator to detect either -- binding
-  both into one self-verifying identity removes that degree of freedom.
+- ``portfolio_snapshot: PortfolioSnapshot`` (``core.portfolio_snapshot``) --
+  the same broker-grounded snapshot every other risk evaluator in this
+  composition consumes. This evaluator reads only ``.positions`` (to know
+  which SPY/QQQ symbols genuinely have an open position) and
+  ``.account_snapshot_identity`` (to cross-check against ``snapshot``
+  below) -- it does not itself prove the snapshot came from a real broker
+  read; that provenance is the composer/runtime boundary's job (see
+  ``core.spy_qqq_open_risk_evidence`` module docstring).
+- ``existing_positions: tuple[PositionStopRiskEvidence, ...]``
+  (``core.spy_qqq_open_risk_evidence``) -- every currently-open SPY/QQQ
+  *position*'s own stop-distance-based open risk. Must contain exactly one
+  entry per real SPY/QQQ symbol present in ``portfolio_snapshot.positions``,
+  and no entry for any other symbol -- a caller can no longer silently omit
+  a real position's evidence (or fabricate evidence for a symbol with no
+  real position) without this evaluator detecting the mismatch and
+  rejecting fail-closed. Each position's own stop-distance
+  accuracy/freshness remains caller-supplied (the same "caller-supplied
+  evidence" boundary ``risk.atr_stop_sizing``/``risk.position_limits``
+  already draw) -- this only closes the *completeness* gap, not the
+  per-position provenance gap.
+- ``snapshot: SpyQqqOpenRiskSnapshot`` (``core.spy_qqq_open_risk_evidence``)
+  -- one self-verifying evidence unit built by
+  ``execution.spy_qqq_open_risk_adapter.SpyQqqOpenRiskAdapter`` binding the
+  account's own equity together with the active SPY/QQQ entry-reservation
+  risk set (``entry_reservations.original_risk_amount``). Its
+  ``account_snapshot_identity`` must agree with ``portfolio_snapshot``'s own
+  -- proving both were built from the same underlying evidence, not
+  independently assembled by the caller. This is a self-consistency proof,
+  not a provenance guarantee (see ``core.spy_qqq_open_risk_evidence``
+  module docstring for exactly what it does and does not prove).
 
 ``candidate: PositionStopRiskEvidence`` is mandatory (never ``None``): an
 entry-admission verdict must always be evaluated against an explicit
@@ -64,6 +78,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from tradebot.core.config import RiskConfig
 from tradebot.core.exposure_ledger import _exact_product, _exact_sum
+from tradebot.core.models import Position
+from tradebot.core.portfolio_snapshot import PortfolioSnapshot
 from tradebot.core.spy_qqq_open_risk_evidence import (
     PositionStopRiskEvidence,
     SpyQqqEntryRiskEvidence,
@@ -302,6 +318,45 @@ def _cap_open_risk_amount(account_equity: Decimal, max_pct: float) -> Decimal:
     return Decimal((sign, digits, exponent - 2))
 
 
+def _reconstruct_canonical_portfolio_snapshot(value: object) -> PortfolioSnapshot:
+    """Strictly re-derive ``portfolio_snapshot`` as a genuine
+    ``PortfolioSnapshot``, reconstructing each nested ``Position`` bottom-up
+    (the only nested evidence this module actually reads) and re-running
+    ``PortfolioSnapshot``'s own identity self-check -- defeating a
+    ``model_construct``/``model_copy(update=...)`` bypass on the snapshot
+    itself or on any position nested inside it."""
+    if type(value) is not PortfolioSnapshot:
+        raise SpyQqqOpenRiskInputError(
+            f"portfolio_snapshot must be a PortfolioSnapshot instance, got {value!r}"
+        )
+    if not _has_exact_declared_field_shape(value, PortfolioSnapshot):
+        raise SpyQqqOpenRiskInputError("portfolio_snapshot does not satisfy canonical field shape")
+    if type(value.positions) is not tuple:
+        raise SpyQqqOpenRiskInputError("portfolio_snapshot.positions must be an exact tuple")
+
+    canonical_positions: list[Position] = []
+    for index, item in enumerate(value.positions):
+        canonical_position = _reconstruct_canonical(item, Position)
+        if canonical_position is None:
+            raise SpyQqqOpenRiskInputError(
+                f"portfolio_snapshot.positions[{index}] must satisfy canonical Position "
+                "semantics"
+            )
+        canonical_positions.append(canonical_position)
+
+    try:
+        field_values = {name: getattr(value, name) for name in PortfolioSnapshot.model_fields}
+    except AttributeError as exc:
+        raise SpyQqqOpenRiskInputError("portfolio_snapshot is missing a declared field") from exc
+    field_values["positions"] = tuple(canonical_positions)
+    try:
+        return PortfolioSnapshot.model_validate(field_values, strict=True)
+    except (TypeError, ValidationError, ValueError) as exc:
+        raise SpyQqqOpenRiskInputError(
+            "portfolio_snapshot must satisfy canonical PortfolioSnapshot semantics"
+        ) from exc
+
+
 def _reconstruct_canonical_snapshot(value: object) -> SpyQqqOpenRiskSnapshot:
     """Strictly re-derive ``snapshot`` as a genuine
     ``SpyQqqOpenRiskSnapshot``, including every nested
@@ -361,6 +416,7 @@ def _reconstruct_canonical_snapshot(value: object) -> SpyQqqOpenRiskSnapshot:
 def evaluate_spy_qqq_open_risk(
     *,
     risk_config: RiskConfig,
+    portfolio_snapshot: PortfolioSnapshot,
     snapshot: SpyQqqOpenRiskSnapshot,
     existing_positions: tuple[PositionStopRiskEvidence, ...],
     candidate: PositionStopRiskEvidence,
@@ -369,27 +425,42 @@ def evaluate_spy_qqq_open_risk(
     open-risk cap findings for one candidate. Never raises for a breach --
     only :class:`SpyQqqOpenRiskInputError` for malformed input.
 
-    ``snapshot`` binds the account's equity together with the complete,
-    same-transaction active SPY/QQQ entry-reservation risk set -- a caller
-    cannot independently inflate equity or omit a real active reservation
-    without changing (and thus invalidating) the snapshot's own recorded
-    identity. ``existing_positions`` must contain one
-    :class:`PositionStopRiskEvidence` per contributing SPY or QQQ
-    *position* -- every entry's ``symbol`` must be exactly ``"SPY"`` or
-    ``"QQQ"``, fail-closed otherwise. ``candidate`` is mandatory (never
-    ``None``) and, when supplied for any other symbol (e.g. a BTC/USD
-    entry), contributes nothing to this cap -- a documented no-op, not an
-    error, since a non-SPY/QQQ candidate genuinely cannot affect this cap.
+    ``snapshot`` and ``portfolio_snapshot`` must agree on
+    ``account_snapshot_identity`` -- proving both were built from the same
+    underlying broker-grounded evidence, not independently assembled by the
+    caller. ``existing_positions`` must contain exactly one
+    :class:`PositionStopRiskEvidence` per real SPY/QQQ symbol present in
+    ``portfolio_snapshot.positions``, and no entry for any other symbol --
+    a caller can no longer silently omit a real SPY/QQQ position's open-risk
+    evidence (or fabricate one for a position that does not exist) without
+    this evaluator detecting the mismatch and rejecting fail-closed. Each
+    position's own stop-distance accuracy/freshness remains caller-supplied
+    (see module docstring); this only closes the *completeness* gap, not the
+    per-position provenance gap. ``candidate`` is mandatory (never ``None``)
+    and, when supplied for any other symbol (e.g. a BTC/USD entry),
+    contributes nothing to this cap -- a documented no-op, not an error,
+    since a non-SPY/QQQ candidate genuinely cannot affect this cap.
     """
     canonical_config = _reconstruct_canonical(risk_config, RiskConfig)
     if canonical_config is None:
         raise SpyQqqOpenRiskInputError("risk_config must satisfy canonical RiskConfig semantics")
+    canonical_portfolio_snapshot = _reconstruct_canonical_portfolio_snapshot(portfolio_snapshot)
     canonical_snapshot = _reconstruct_canonical_snapshot(snapshot)
+
+    if (
+        canonical_snapshot.account_snapshot_identity
+        != canonical_portfolio_snapshot.account_snapshot_identity
+    ):
+        raise SpyQqqOpenRiskInputError(
+            "snapshot.account_snapshot_identity disagrees with "
+            "portfolio_snapshot.account_snapshot_identity"
+        )
 
     if type(existing_positions) is not tuple:
         raise SpyQqqOpenRiskInputError("existing_positions must be supplied as an exact tuple")
 
     canonical_existing: list[PositionStopRiskEvidence] = []
+    seen_existing_symbols: set[str] = set()
     for index, item in enumerate(existing_positions):
         canonical_item = _reconstruct_canonical_evidence(item, f"existing_positions[{index}]")
         if canonical_item.symbol not in _SPY_QQQ_SYMBOLS:
@@ -397,7 +468,26 @@ def evaluate_spy_qqq_open_risk(
                 f"existing_positions[{index}].symbol must be 'SPY' or 'QQQ', "
                 f"got {canonical_item.symbol!r}"
             )
+        if canonical_item.symbol in seen_existing_symbols:
+            raise SpyQqqOpenRiskInputError(
+                "existing_positions must not contain more than one entry for symbol "
+                f"{canonical_item.symbol!r}"
+            )
+        seen_existing_symbols.add(canonical_item.symbol)
         canonical_existing.append(canonical_item)
+
+    portfolio_spy_qqq_symbols = {
+        position.symbol
+        for position in canonical_portfolio_snapshot.positions
+        if position.symbol in _SPY_QQQ_SYMBOLS
+    }
+    if portfolio_spy_qqq_symbols != seen_existing_symbols:
+        raise SpyQqqOpenRiskInputError(
+            "existing_positions must contain exactly one PositionStopRiskEvidence for every "
+            "real SPY/QQQ position in portfolio_snapshot, and no other symbol -- portfolio "
+            f"SPY/QQQ symbols {sorted(portfolio_spy_qqq_symbols)!r} != existing_positions "
+            f"symbols {sorted(seen_existing_symbols)!r}"
+        )
 
     canonical_candidate = _reconstruct_canonical_evidence(candidate, "candidate")
     if canonical_candidate.symbol in _SPY_QQQ_SYMBOLS:
@@ -438,6 +528,7 @@ def evaluate_spy_qqq_open_risk(
 def require_spy_qqq_open_risk(
     *,
     risk_config: RiskConfig,
+    portfolio_snapshot: PortfolioSnapshot,
     snapshot: SpyQqqOpenRiskSnapshot,
     existing_positions: tuple[PositionStopRiskEvidence, ...],
     candidate: PositionStopRiskEvidence,
@@ -446,6 +537,7 @@ def require_spy_qqq_open_risk(
     :class:`SpyQqqOpenRiskViolationError` fail-closed."""
     result = evaluate_spy_qqq_open_risk(
         risk_config=risk_config,
+        portfolio_snapshot=portfolio_snapshot,
         snapshot=snapshot,
         existing_positions=existing_positions,
         candidate=candidate,

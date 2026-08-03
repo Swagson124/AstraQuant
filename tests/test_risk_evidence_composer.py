@@ -56,6 +56,10 @@ from tradebot.execution.signal_envelope_adapter import (
     SignalEnvelopeAdapter,
     SignalEnvelopeAdapterIntegrityError,
 )
+from tradebot.execution.spy_qqq_open_risk_adapter import (
+    SpyQqqOpenRiskAdapter,
+    SpyQqqOpenRiskAdapterIntegrityError,
+)
 
 TIMEFRAME = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
 BAR_START = datetime(2026, 7, 20, 14, 15, tzinfo=UTC)
@@ -261,6 +265,9 @@ def test_compose_for_trigger_matches_direct_real_adapter_calls(tmp_path):
         expected_exposure_ledger_snapshot = ExposureLedgerAdapter(conn).build_snapshot(
             expected_portfolio_snapshot, evaluated_at=evaluated_at
         )
+        expected_spy_qqq_open_risk_snapshot = SpyQqqOpenRiskAdapter(conn).build_snapshot(
+            expected_portfolio_snapshot, evaluated_at=evaluated_at
+        )
 
         assert bundle.trigger_key == trigger_key
         assert bundle.evaluated_at == evaluated_at
@@ -268,6 +275,7 @@ def test_compose_for_trigger_matches_direct_real_adapter_calls(tmp_path):
         assert bundle.envelope_evidence == expected_envelope_evidence
         assert bundle.portfolio_snapshot == expected_portfolio_snapshot
         assert bundle.exposure_ledger_snapshot == expected_exposure_ledger_snapshot
+        assert bundle.spy_qqq_open_risk_snapshot == expected_spy_qqq_open_risk_snapshot
     finally:
         conn.rollback()
         conn.close()
@@ -524,6 +532,32 @@ def test_compose_for_trigger_propagates_exposure_ledger_adapter_integrity_error_
         conn.close()
 
 
+def test_compose_for_trigger_propagates_spy_qqq_open_risk_adapter_integrity_error_unmodified(
+    tmp_path,
+):
+    db_path, trigger_key, _ = _seeded_fixture(tmp_path)
+    corrupt_conn = open_connection(db_path)
+    try:
+        corrupt_conn.execute(
+            "UPDATE entry_reservations SET original_risk_amount = 450.5 "
+            "WHERE entry_reservation_id = 'er-spy-1'"
+        )
+        corrupt_conn.commit()
+    finally:
+        corrupt_conn.close()
+
+    conn = open_connection(db_path)
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(SpyQqqOpenRiskAdapterIntegrityError):
+            RiskEvidenceComposer(conn).compose_for_trigger(
+                trigger_key, broker_evidence=_broker_evidence(), evaluated_at=_evaluated_at()
+            )
+    finally:
+        conn.rollback()
+        conn.close()
+
+
 def test_compose_for_trigger_propagates_pydantic_validation_error_from_bundle_unmodified(
     tmp_path, monkeypatch
 ):
@@ -572,6 +606,61 @@ def test_compose_for_trigger_propagates_pydantic_validation_error_from_bundle_un
 
     monkeypatch.setattr(
         risk_evidence_composer_module, "ExposureLedgerAdapter", _MismatchedExposureLedgerAdapter
+    )
+    try:
+        with pytest.raises(ValidationError):
+            RiskEvidenceComposer(conn).compose_for_trigger(
+                trigger_key, broker_evidence=_broker_evidence(), evaluated_at=_evaluated_at()
+            )
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_compose_for_trigger_propagates_spy_qqq_open_risk_identity_mismatch_unmodified(
+    tmp_path, monkeypatch
+):
+    """Failure injection: force SpyQqqOpenRiskAdapter to return a
+    structurally valid SpyQqqOpenRiskSnapshot whose account_snapshot_identity
+    disagrees with the real portfolio snapshot's — CoherentRiskEvidenceBundle's
+    own coherence check must then raise pydantic.ValidationError, and the
+    composer must let it propagate unmodified. Phase 7 policy-fast
+    remediation regression (Findings 1/2)."""
+    import tradebot.execution.risk_evidence_composer as risk_evidence_composer_module
+
+    db_path, trigger_key, _ = _seeded_fixture(tmp_path, with_claimed_order=False)
+    conn = open_connection(db_path)
+    conn.execute("BEGIN")
+
+    real_adapter = SpyQqqOpenRiskAdapter(conn)
+
+    class _MismatchedSpyQqqOpenRiskAdapter:
+        def __init__(self, wrapped_conn):
+            self._real = real_adapter
+
+        def build_snapshot(self, portfolio_snapshot, *, evaluated_at):
+            honest = self._real.build_snapshot(portfolio_snapshot, evaluated_at=evaluated_at)
+            from tradebot.core.spy_qqq_open_risk_evidence import (
+                compute_spy_qqq_open_risk_snapshot_identity,
+            )
+
+            tampered_identity = "f" * 64
+            new_identity = compute_spy_qqq_open_risk_snapshot_identity(
+                schema_version=honest.schema_version,
+                account_snapshot_identity=tampered_identity,
+                account_equity=honest.account_equity,
+                active_entry_risk=honest.active_entry_risk,
+                computed_at=honest.computed_at,
+            )
+            return honest.model_copy(
+                update={
+                    "account_snapshot_identity": tampered_identity,
+                    "snapshot_identity": new_identity,
+                }
+            )
+
+    monkeypatch.setattr(
+        risk_evidence_composer_module, "SpyQqqOpenRiskAdapter", _MismatchedSpyQqqOpenRiskAdapter
     )
     try:
         with pytest.raises(ValidationError):

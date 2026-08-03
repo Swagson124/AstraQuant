@@ -248,9 +248,21 @@ def test_entry_risk_accepts_every_active_state():
 
 
 @pytest.mark.parametrize(
-    "value", [Decimal("-0.01"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")]
+    "value",
+    [
+        Decimal("0"),
+        Decimal("0.00"),
+        Decimal("-0.00"),
+        Decimal("-0.01"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ],
 )
-def test_entry_risk_rejects_nonfinite_or_negative_amount(value):
+def test_entry_risk_rejects_nonfinite_non_positive_or_zero_amount(value):
+    """An active entry reservation always carries a real, nonzero
+    protective-stop-based open risk -- zero (including negative zero) is
+    just as invalid as a negative or non-finite amount."""
     with pytest.raises(ValidationError):
         _entry_risk(original_risk_amount=value)
 

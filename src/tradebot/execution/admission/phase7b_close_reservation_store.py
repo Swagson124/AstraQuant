@@ -85,7 +85,6 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from tradebot.brokers.base import BrokerInterface
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
 from tradebot.core.models import OrderSide, OrderType, SignalAction
 from tradebot.core.portfolio_snapshot import (
@@ -145,6 +144,7 @@ from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.broker_evidence_adapter import (
     DEFAULT_MAX_SNAPSHOT_RETRIES,
     BrokerEvidenceAdapter,
+    BrokerEvidenceSource,
 )
 from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.journal import list_orders_using_connection
@@ -619,7 +619,7 @@ class Phase7BCloseReservationStore:
     def __init__(
         self,
         conn: sqlite3.Connection,
-        broker: BrokerInterface,
+        broker: BrokerEvidenceSource,
         *,
         max_broker_retries: int = DEFAULT_MAX_SNAPSHOT_RETRIES,
     ) -> None:

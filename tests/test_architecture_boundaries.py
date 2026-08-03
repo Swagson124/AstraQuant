@@ -395,7 +395,8 @@ def test_broker_evidence_adapter_has_no_sqlite_import_surface():
     assert set(imported_modules) == {
         "__future__",
         "datetime",
-        "tradebot.brokers.base",
+        "typing",
+        "tradebot.core.models",
         "tradebot.core.portfolio_snapshot",
     }, f"execution/broker_evidence_adapter.py has an unexpected import surface: {imported_modules}"
     forbidden_roots = {"sqlite3", "tradebot.core.sqlite_util", "tradebot.execution.journal"}
@@ -444,6 +445,7 @@ def test_coherent_risk_evidence_bundle_has_no_io_surface():
         "tradebot.core.exposure_ledger",
         "tradebot.core.models",
         "tradebot.core.portfolio_snapshot",
+        "tradebot.core.spy_qqq_open_risk_evidence",
         "tradebot.core.timeframe",
         "tradebot.execution.risk_policy_adapter",
         "tradebot.execution.signal_envelope_adapter",
@@ -497,6 +499,7 @@ def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
         "tradebot.execution.journal",
         "tradebot.execution.risk_policy_adapter",
         "tradebot.execution.signal_envelope_adapter",
+        "tradebot.execution.spy_qqq_open_risk_adapter",
     }, f"execution/risk_evidence_composer.py has an unexpected import surface: {imported_modules}"
     forbidden_roots = {"tradebot.brokers", "tradebot.core.sqlite_util"}
     offenders = [
@@ -663,6 +666,8 @@ def test_spy_qqq_open_risk_guard_import_surface_is_pure():
             "pydantic",
             "tradebot.core.config",
             "tradebot.core.exposure_ledger",
+            "tradebot.core.models",
+            "tradebot.core.portfolio_snapshot",
             "tradebot.core.spy_qqq_open_risk_evidence",
             "tradebot.risk.position_limits",
         },
@@ -680,6 +685,8 @@ def test_risk_on_correlation_guard_import_surface_is_pure():
             "tradebot.core.config",
             "tradebot.core.exposure_ledger",
             "tradebot.core.models",
+            "tradebot.core.portfolio_snapshot",
+            "tradebot.risk.position_limits",
         },
     )
 

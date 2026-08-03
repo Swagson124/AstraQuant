@@ -186,6 +186,39 @@ def test_schema_version_one_rejects_non_default_risk_on_symbols():
         )
 
 
+def test_schema_version_one_implicit_risk_on_symbols_is_frozen_not_the_live_model_default():
+    """Schema version 1's "predates risk_on_symbols" contract must be pinned
+    to the exact historical literal ``("BTC/USD",)`` forever -- never to
+    whatever ``RiskConfig.model_fields["risk_on_symbols"].default`` happens
+    to be at import time. Mutating the live field default (as a later,
+    unrelated config change might) must not silently change what schema
+    version 1 accepts or rejects."""
+    base = load_risk_config(DEFAULT_CONFIG_DIR)
+    assert base.risk_on_symbols == ("BTC/USD",)
+
+    field_info = RiskConfig.model_fields["risk_on_symbols"]
+    original_default = field_info.default
+    field_info.default = ("BTC/USD", "GLD")
+    try:
+        # The live model default changed, but schema version 1 must still
+        # accept the frozen historical ("BTC/USD",) value -- the check is
+        # not keyed off the (now different) live default at all.
+        evidence = build_canonical_policy(
+            base, evaluator_version=1, schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1
+        )
+        assert evidence.policy_hash == _HISTORICAL_V1_POLICY_HASH
+
+        # A value that matches the newly mutated *live* default, but not
+        # the frozen historical literal, must still be rejected.
+        changed = base.model_copy(update={"risk_on_symbols": ("BTC/USD", "GLD")})
+        with pytest.raises(InvalidRiskPolicyError, match="risk_on_symbols"):
+            build_canonical_policy(
+                changed, evaluator_version=1, schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1
+            )
+    finally:
+        field_info.default = original_default
+
+
 def test_schema_versions_one_and_two_of_the_same_policy_disagree():
     base = load_risk_config(DEFAULT_CONFIG_DIR)
     v1 = build_canonical_policy(base, 1, schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1)

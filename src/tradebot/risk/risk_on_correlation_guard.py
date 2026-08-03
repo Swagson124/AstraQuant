@@ -11,15 +11,17 @@ Phase 9 hypothesis, never assumed here.
 This evaluator composes directly with existing evidence authorities rather
 than inventing new ones:
 
-- ``core.models.Position`` -- the broker-reported position DTO ("a flat
-  position is the absence of a Position, not a zero-quantity one",
-  ``quantity`` negative for a short) -- supplies SPY/QQQ's current broker-
-  confirmed long/short/flat stance. A pending, nonterminal SELL/exit order
-  never changes ``Position.quantity`` until it actually fills (that is what
-  "broker-confirmed" means here), so a pending exit can never, by
-  construction, reduce this rule's stance before it is genuinely filled.
-- ``core.exposure_ledger.EntryExposureObligation`` -- the same active
-  entry-reservation evidence ``risk.exposure_ledger``/
+- ``core.portfolio_snapshot.PortfolioSnapshot`` -- the same broker-grounded
+  snapshot every other risk evaluator in this composition consumes. Only
+  ``.positions`` is read here ("a flat position is the absence of a
+  Position, not a zero-quantity one", ``quantity`` negative for a short) to
+  supply SPY/QQQ's current broker-confirmed long/short/flat stance. A
+  pending, nonterminal SELL/exit order never changes ``Position.quantity``
+  until it actually fills (that is what "broker-confirmed" means here), so
+  a pending exit can never, by construction, reduce this rule's stance
+  before it is genuinely filled.
+- ``core.exposure_ledger.ExposureLedgerSnapshot`` -- the same complete,
+  same-transaction active-entry-obligation evidence ``risk.exposure_ledger``/
   ``execution.exposure_ledger_adapter`` already produce (one obligation per
   still-active ``entry_reservations`` row, each already reconciled 1:1
   against its own backing nonterminal BUY order by
@@ -32,7 +34,16 @@ than inventing new ones:
   admits is a long entry (``core.models.SignalAction.ENTER_SHORT``/
   ``EXIT_SHORT`` are unused by any strategy today, see ``core.models``),
   so an active obligation for SPY or QQQ is unambiguous long-stance
-  evidence with no separate "side" field to consult.
+  evidence with no separate "side" field to consult. ``portfolio_snapshot``
+  and ``exposure_ledger_snapshot`` must agree on
+  ``account_snapshot_identity`` -- proving both were built from the same
+  underlying evidence in the same composition, not independently
+  assembled (and potentially desynchronized, e.g. a real active
+  reservation quietly omitted) by the caller. This is a self-consistency
+  proof, not a provenance guarantee -- the configured runtime/composer
+  boundary (``execution.risk_evidence_composer.RiskEvidenceComposer``)
+  owns provenance, exactly like ``risk.spy_qqq_open_risk_guard`` and
+  ``core.spy_qqq_open_risk_evidence`` document for their own evidence.
 - ``core.models.SignalAction`` -- the same enter/exit-long/short
   vocabulary a Strategy already emits -- supplies the candidate's own
   action, so a short entry, a long/short exit, or a candidate for a
@@ -56,8 +67,12 @@ from typing import TypeVar
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from tradebot.core.config import RiskConfig
-from tradebot.core.exposure_ledger import EntryExposureObligation
+from tradebot.core.exposure_ledger import EntryExposureObligation, ExposureLedgerSnapshot
 from tradebot.core.models import Position, SignalAction
+from tradebot.core.portfolio_snapshot import PortfolioSnapshot
+from tradebot.risk.position_limits import (
+    _reconstruct_canonical_snapshot as _reconstruct_canonical_exposure_ledger_snapshot,
+)
 
 _CanonicalModelT = TypeVar("_CanonicalModelT", bound=BaseModel)
 
@@ -76,12 +91,18 @@ _ACTIVE_ENTRY_OBLIGATION_STATES = frozenset(
 """Deliberately duplicated from ``risk.exposure_ledger.
 ACTIVE_ENTRY_OBLIGATION_STATES`` rather than imported, keeping this
 module's import surface to ``tradebot.core.config``/
-``tradebot.core.exposure_ledger``/``tradebot.core.models`` plus stdlib/
-pydantic only -- the same narrowly-scoped-copy pattern
+``tradebot.core.exposure_ledger``/``tradebot.core.models``/
+``tradebot.core.portfolio_snapshot``/``tradebot.risk.position_limits`` plus
+stdlib/pydantic only -- the same narrowly-scoped-copy pattern
 ``risk.spy_qqq_open_risk_guard`` already uses for its own
-defense-in-depth constants. FILLED and RELEASED are terminal: FILLED
-means a real Position now exists and is counted there instead, RELEASED
-means the reservation is cancelled and commits nothing."""
+defense-in-depth constants. ``ExposureLedgerSnapshot`` itself does not
+restrict ``entry_obligations`` to active states alone (only
+``risk.exposure_ledger``'s own builder does, at construction time) -- a
+hand-assembled snapshot could still carry a terminal-state obligation, so
+this module still filters by state itself rather than trusting the
+snapshot's mere presence in ``entry_obligations``. FILLED and RELEASED are
+terminal: FILLED means a real Position now exists and is counted there
+instead, RELEASED means the reservation is cancelled and commits nothing."""
 
 
 class RiskOnCorrelationInputError(ValueError):
@@ -176,64 +197,91 @@ def _require_canonical_signal_action(value: object) -> SignalAction:
     return value
 
 
-def _require_canonical_positions(value: object) -> tuple[Position, ...]:
-    if type(value) is not tuple:
-        raise RiskOnCorrelationInputError("current_positions must be supplied as an exact tuple")
-    canonical: list[Position] = []
-    seen_symbols: set[str] = set()
-    for index, item in enumerate(value):
-        canonical_item = _reconstruct_canonical(item, Position)
-        if canonical_item is None:
-            raise RiskOnCorrelationInputError(
-                f"current_positions[{index}] must satisfy canonical Position semantics"
-            )
-        if canonical_item.symbol in seen_symbols:
-            raise RiskOnCorrelationInputError(
-                f"current_positions must not contain more than one Position for symbol "
-                f"{canonical_item.symbol!r}"
-            )
-        seen_symbols.add(canonical_item.symbol)
-        canonical.append(canonical_item)
-    return tuple(canonical)
-
-
-def _require_canonical_active_entry_obligations(
-    value: object,
-) -> tuple[EntryExposureObligation, ...]:
-    if type(value) is not tuple:
+def _reconstruct_canonical_portfolio_snapshot(value: object) -> PortfolioSnapshot:
+    """Strictly re-derive ``portfolio_snapshot`` as a genuine
+    ``PortfolioSnapshot``, reconstructing each nested ``Position``
+    bottom-up (the only nested evidence this module actually reads) and
+    re-running ``PortfolioSnapshot``'s own identity self-check -- defeating
+    a ``model_construct``/``model_copy(update=...)`` bypass on the
+    snapshot itself or on any position nested inside it. Also rejects a
+    duplicate position symbol, which ``PortfolioSnapshot`` itself does not
+    guard against."""
+    if type(value) is not PortfolioSnapshot:
         raise RiskOnCorrelationInputError(
-            "active_entry_obligations must be supplied as an exact tuple"
+            f"portfolio_snapshot must be a PortfolioSnapshot instance, got {value!r}"
         )
-    canonical: list[EntryExposureObligation] = []
-    seen_reservation_ids: set[str] = set()
+    if not _has_exact_declared_field_shape(value, PortfolioSnapshot):
+        raise RiskOnCorrelationInputError(
+            "portfolio_snapshot does not satisfy canonical field shape"
+        )
+    if type(value.positions) is not tuple:
+        raise RiskOnCorrelationInputError("portfolio_snapshot.positions must be an exact tuple")
+
+    canonical_positions: list[Position] = []
+    seen_symbols: set[str] = set()
+    for index, item in enumerate(value.positions):
+        canonical_position = _reconstruct_canonical(item, Position)
+        if canonical_position is None:
+            raise RiskOnCorrelationInputError(
+                f"portfolio_snapshot.positions[{index}] must satisfy canonical Position "
+                "semantics"
+            )
+        if canonical_position.symbol in seen_symbols:
+            raise RiskOnCorrelationInputError(
+                "portfolio_snapshot.positions must not contain more than one Position for "
+                f"symbol {canonical_position.symbol!r}"
+            )
+        seen_symbols.add(canonical_position.symbol)
+        canonical_positions.append(canonical_position)
+
+    try:
+        field_values = {name: getattr(value, name) for name in PortfolioSnapshot.model_fields}
+    except AttributeError as exc:
+        raise RiskOnCorrelationInputError("portfolio_snapshot is missing a declared field") from exc
+    field_values["positions"] = tuple(canonical_positions)
+    try:
+        return PortfolioSnapshot.model_validate(field_values, strict=True)
+    except (TypeError, ValidationError, ValueError) as exc:
+        raise RiskOnCorrelationInputError(
+            "portfolio_snapshot must satisfy canonical PortfolioSnapshot semantics"
+        ) from exc
+
+
+def _reconstruct_canonical_exposure_ledger(value: object) -> ExposureLedgerSnapshot:
+    """Reuses ``risk.position_limits``'s own bottom-up
+    ``ExposureLedgerSnapshot`` reconstruction (including every nested
+    ``SymbolExposure``/``EntryExposureObligation``) rather than
+    duplicating that defense a second time, then adds two checks this
+    module's own contract still requires that ``ExposureLedgerSnapshot``
+    itself does not enforce: every obligation's state must be an active
+    (never terminal) entry-reservation state -- the real production
+    ``risk.exposure_ledger`` builder already only ever produces active-state
+    obligations, so this only rejects a hand-assembled snapshot that
+    smuggled in a terminal one -- and no two obligations may share a
+    ``claimed_client_order_id`` (``ExposureLedgerSnapshot`` only guarantees
+    unique/sorted ``entry_reservation_id`` values, not unique claims)."""
+    canonical = _reconstruct_canonical_exposure_ledger_snapshot(value)
+    if canonical is None:
+        raise RiskOnCorrelationInputError(
+            "exposure_ledger_snapshot must satisfy canonical ExposureLedgerSnapshot semantics"
+        )
     seen_claimed_client_order_ids: set[str] = set()
-    for index, item in enumerate(value):
-        canonical_item = _reconstruct_canonical(item, EntryExposureObligation)
-        if canonical_item is None:
+    for obligation in canonical.entry_obligations:
+        if obligation.state not in _ACTIVE_ENTRY_OBLIGATION_STATES:
             raise RiskOnCorrelationInputError(
-                f"active_entry_obligations[{index}] must satisfy canonical "
-                "EntryExposureObligation semantics"
+                f"exposure_ledger_snapshot.entry_obligations state {obligation.state!r} for "
+                f"entry_reservation_id {obligation.entry_reservation_id!r} is not an active "
+                "entry obligation state"
             )
-        if canonical_item.state not in _ACTIVE_ENTRY_OBLIGATION_STATES:
+        if obligation.claimed_client_order_id is None:
+            continue
+        if obligation.claimed_client_order_id in seen_claimed_client_order_ids:
             raise RiskOnCorrelationInputError(
-                f"active_entry_obligations[{index}].state {canonical_item.state!r} is not an "
-                "active entry obligation state"
+                "exposure_ledger_snapshot.entry_obligations must not contain more than one "
+                f"obligation claimed by client_order_id {obligation.claimed_client_order_id!r}"
             )
-        if canonical_item.entry_reservation_id in seen_reservation_ids:
-            raise RiskOnCorrelationInputError(
-                "active_entry_obligations must not contain more than one obligation for "
-                f"entry_reservation_id {canonical_item.entry_reservation_id!r}"
-            )
-        seen_reservation_ids.add(canonical_item.entry_reservation_id)
-        if canonical_item.claimed_client_order_id is not None:
-            if canonical_item.claimed_client_order_id in seen_claimed_client_order_ids:
-                raise RiskOnCorrelationInputError(
-                    "active_entry_obligations must not contain more than one obligation "
-                    f"claimed by client_order_id {canonical_item.claimed_client_order_id!r}"
-                )
-            seen_claimed_client_order_ids.add(canonical_item.claimed_client_order_id)
-        canonical.append(canonical_item)
-    return tuple(canonical)
+        seen_claimed_client_order_ids.add(obligation.claimed_client_order_id)
+    return canonical
 
 
 def _is_long_or_committed_long(
@@ -245,7 +293,9 @@ def _is_long_or_committed_long(
     Position, or has at least one active entry-reservation obligation still
     pending (every currently-admitted entry in this codebase is a long
     entry) -- the "committed" long stance this rule must evaluate, not just
-    the already-filled one."""
+    the already-filled one. Every obligation reaching here is already
+    guaranteed to be in an active state (see
+    ``_reconstruct_canonical_exposure_ledger``)."""
     if any(position.symbol == symbol and position.quantity > 0 for position in current_positions):
         return True
     return any(obligation.symbol == symbol for obligation in active_entry_obligations)
@@ -254,8 +304,8 @@ def _is_long_or_committed_long(
 def evaluate_risk_on_correlation(
     *,
     risk_config: RiskConfig,
-    current_positions: tuple[Position, ...],
-    active_entry_obligations: tuple[EntryExposureObligation, ...],
+    portfolio_snapshot: PortfolioSnapshot,
+    exposure_ledger_snapshot: ExposureLedgerSnapshot,
     candidate_symbol: str,
     candidate_action: SignalAction,
 ) -> RiskOnCorrelationResult:
@@ -270,30 +320,38 @@ def evaluate_risk_on_correlation(
     pending fill -- is blocked. ``ENTER_SHORT``, ``EXIT_LONG``,
     ``EXIT_SHORT``, a candidate symbol outside ``risk_on_symbols``, or
     either of SPY/QQQ not currently committed long are all documented
-    no-ops. ``active_entry_obligations`` must be exactly the caller's
-    already-active (never terminal) entry-reservation evidence -- the same
-    ``core.exposure_ledger.EntryExposureObligation`` shape
-    ``risk.exposure_ledger``/``execution.exposure_ledger_adapter`` already
-    produce -- reused here rather than a bespoke tuple, so this evaluator
-    never has to invent its own vocabulary for "pending long" evidence.
-    This function only validates and folds in whatever obligations it is
-    given; it has no way to prove the supplied tuple is the *complete*
-    active set for the account -- that completeness guarantee can only
-    come from the caller sourcing it from the trusted one-read
-    ``execution.exposure_ledger_adapter.ExposureLedgerAdapter`` (or an
-    equivalent single authoritative snapshot) for the same account, not
-    from anything this pure evaluator can verify on its own. Entries for
-    symbols outside SPY/QQQ are accepted but ignored (a documented no-op),
-    never rejected, so a caller may pass its full active-obligation
+    no-ops.
+
+    ``portfolio_snapshot`` and ``exposure_ledger_snapshot`` must agree on
+    ``account_snapshot_identity`` -- proving both were built from the same
+    underlying evidence, not independently assembled (and potentially
+    desynchronized) by the caller; see module docstring for exactly what
+    this cross-check does and does not prove. Entries in
+    ``exposure_ledger_snapshot.entry_obligations`` for symbols outside
+    SPY/QQQ, or in a terminal state, are accepted but ignored (a documented
+    no-op), never rejected, so a caller may pass its full active-obligation
     evidence unfiltered.
     """
     canonical_config = _reconstruct_canonical(risk_config, RiskConfig)
     if canonical_config is None:
         raise RiskOnCorrelationInputError("risk_config must satisfy canonical RiskConfig semantics")
-    canonical_positions = _require_canonical_positions(current_positions)
-    canonical_obligations = _require_canonical_active_entry_obligations(active_entry_obligations)
+    canonical_portfolio_snapshot = _reconstruct_canonical_portfolio_snapshot(portfolio_snapshot)
+    canonical_exposure_ledger_snapshot = _reconstruct_canonical_exposure_ledger(
+        exposure_ledger_snapshot
+    )
+    if (
+        canonical_exposure_ledger_snapshot.account_snapshot_identity
+        != canonical_portfolio_snapshot.account_snapshot_identity
+    ):
+        raise RiskOnCorrelationInputError(
+            "exposure_ledger_snapshot.account_snapshot_identity disagrees with "
+            "portfolio_snapshot.account_snapshot_identity"
+        )
     canonical_symbol = _require_canonical_symbol("candidate_symbol", candidate_symbol)
     canonical_action = _require_canonical_signal_action(candidate_action)
+
+    canonical_positions = canonical_portfolio_snapshot.positions
+    canonical_obligations = canonical_exposure_ledger_snapshot.entry_obligations
 
     spy_is_long = _is_long_or_committed_long(canonical_positions, canonical_obligations, "SPY")
     qqq_is_long = _is_long_or_committed_long(canonical_positions, canonical_obligations, "QQQ")
@@ -327,8 +385,8 @@ def evaluate_risk_on_correlation(
 def require_risk_on_correlation(
     *,
     risk_config: RiskConfig,
-    current_positions: tuple[Position, ...],
-    active_entry_obligations: tuple[EntryExposureObligation, ...],
+    portfolio_snapshot: PortfolioSnapshot,
+    exposure_ledger_snapshot: ExposureLedgerSnapshot,
     candidate_symbol: str,
     candidate_action: SignalAction,
 ) -> RiskOnCorrelationResult:
@@ -336,8 +394,8 @@ def require_risk_on_correlation(
     :class:`RiskOnCorrelationViolationError` fail-closed."""
     result = evaluate_risk_on_correlation(
         risk_config=risk_config,
-        current_positions=current_positions,
-        active_entry_obligations=active_entry_obligations,
+        portfolio_snapshot=portfolio_snapshot,
+        exposure_ledger_snapshot=exposure_ledger_snapshot,
         candidate_symbol=candidate_symbol,
         candidate_action=candidate_action,
     )

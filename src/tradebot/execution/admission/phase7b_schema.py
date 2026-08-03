@@ -682,6 +682,20 @@ def verify_complete_manifest(conn: sqlite3.Connection) -> None:
             "migration ledger checksum does not match source (phase_7b_v2)"
         )
 
+    ledger_v3 = conn.execute(
+        "SELECT migration_version, migration_checksum FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V3,),
+    ).fetchone()
+    if ledger_v3 is None:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger row missing after migration (phase_7b_v3)"
+        )
+    if ledger_v3["migration_checksum"] != MIGRATION_CHECKSUM_V3:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger checksum does not match source (phase_7b_v3)"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Legacy-row migration (upgrade path)
@@ -1167,24 +1181,150 @@ def _migrate_v2(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+# ---------------------------------------------------------------------------
+# phase_7b_v3 (Phase 7 policy-fast remediation, additive) — enforces that
+# every entry_reservations.original_risk_amount is strictly positive.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V3 = "phase_7b_v3"
+
+V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME = "trg_entry_reservation_positive_risk_amount"
+
+V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_DDL: str = (
+    "\n    CREATE TRIGGER "
+    + V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME
+    + "\n    BEFORE INSERT ON entry_reservations\n"
+    "    WHEN NOT (NEW.original_risk_amount > 0)\n"
+    "    BEGIN SELECT RAISE(ABORT, 'entry_reservations.original_risk_amount must be strictly "
+    "positive'); END\n    "
+)
+"""A pure additive `BEFORE INSERT` trigger, not a rebuilt `CHECK` constraint:
+`entry_reservations` is referenced by FK from `close_reservations`,
+`position_episodes`, `contingent_protective_authorizations`, and others, and
+has roughly a dozen triggers created directly `ON` it (see
+`trg_entry_reservation_validation_revision_guard`'s own field list) — a
+create-copy-drop-rename rebuild of this specific table, unlike `phase_7b_v2`'s
+much smaller `hold_safety_authorizations` rebuild, would multiply that
+reference-patching hazard many times over for no additional safety benefit.
+`original_risk_amount` is already immutable after insert (`trg_entry_
+reservation_validation_revision_guard` requires it to stay `IS OLD.
+original_risk_amount` across every update), so a single `BEFORE INSERT`
+trigger fully covers every new and future row — there is no legitimate
+`UPDATE` path this trigger would ever need to guard."""
+
+MIGRATION_CHECKSUM_V3: str = hashlib.sha256(
+    V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_DDL.encode("utf-8")
+).hexdigest()
+
+EXPECTED_ACTIVE_TRIGGERS.add(V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME)
+
+
+class EntryReservationNonPositiveRiskAmountMigrationError(Exception):
+    """Raised when `phase_7b_v3`'s preflight finds an existing
+    `entry_reservations` row whose `original_risk_amount` is non-positive or
+    not a genuine SQLite INTEGER storage-class value. Fails the entire
+    `phase_7b_v3` migration closed (full rollback, no partial application,
+    no silent coercion or quarantine-and-continue) rather than installing a
+    new-row invariant that legacy data already violates."""
+
+
+def _preflight_legacy_entry_reservation_risk_amounts(conn: sqlite3.Connection) -> None:
+    """Scans every already-persisted `entry_reservations` row for a
+    non-positive or non-canonical `original_risk_amount` *before*
+    `phase_7b_v3`'s new-row trigger is installed. A fresh install has no
+    rows here at all, so this is a no-op for a fresh database."""
+    rows = conn.execute(
+        "SELECT entry_reservation_id, original_risk_amount FROM entry_reservations "
+        "WHERE typeof(original_risk_amount) != 'integer' OR original_risk_amount <= 0"
+    ).fetchall()
+    if rows:
+        offenders = ", ".join(repr(row["entry_reservation_id"]) for row in rows)
+        raise EntryReservationNonPositiveRiskAmountMigrationError(
+            "phase_7b_v3 cannot proceed: existing entry_reservations rows have a non-positive "
+            f"or non-canonical original_risk_amount: {offenders}"
+        )
+
+
+def _migrate_v3(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
+    """Applies exactly the additive `phase_7b_v3` migration: preflights
+    every already-persisted `entry_reservations` row's `original_risk_amount`
+    fail-closed (see `_preflight_legacy_entry_reservation_risk_amounts`),
+    then installs one new `BEFORE INSERT` trigger enforcing strict positivity
+    for every future row. Requires `phase_7b_v2` to have already been
+    applied. Returns 'APPLIED' or 'NOOP_ALREADY_APPLIED'; raises
+    `MigrationDriftError` on an existing ledger-row checksum disagreement,
+    exactly like `_migrate_v1`/`_migrate_v2`. Raises on injected (`fail_at`,
+    test-only) or real failure; the transaction is always rolled back."""
+    if (
+        not _table_exists(conn, "schema_migrations")
+        or conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?", (MIGRATION_VERSION_V2,)
+        ).fetchone()
+        is None
+    ):
+        raise Phase7BSchemaVerificationError(
+            f"{MIGRATION_VERSION_V3} cannot run before {MIGRATION_VERSION_V2} has been applied"
+        )
+    existing = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (MIGRATION_VERSION_V3,),
+    ).fetchone()
+    if existing is not None:
+        if existing["migration_checksum"] == MIGRATION_CHECKSUM_V3:
+            return "NOOP_ALREADY_APPLIED"
+        raise MigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V3} has checksum "
+            f"{existing['migration_checksum']} but source checksum is {MIGRATION_CHECKSUM_V3}"
+        )
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _preflight_legacy_entry_reservation_risk_amounts(conn)
+        if fail_at == "v3_after_preflight":
+            raise InjectedMigrationFailure("v3_after_preflight")
+
+        conn.execute(V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_DDL)
+        if fail_at == "v3_after_trigger_created":
+            raise InjectedMigrationFailure("v3_after_trigger_created")
+
+        fingerprint = compute_owned_schema_fingerprint(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (MIGRATION_VERSION_V3, MIGRATION_CHECKSUM_V3, fingerprint, now_epoch_us(), "v5.28"),
+        )
+        if fail_at == "v3_after_ledger_write":
+            raise InjectedMigrationFailure("v3_after_ledger_write")
+
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
     """Applies the complete Phase 7B migration against a connection that
     already has the Phase 7A schema (`schema.init_schema()`): `phase_7b_v1`
     (`_migrate_v1`, unchanged in structure and byte-identical to the
     byte-attested preflight manifest), immediately followed by the additive
     `phase_7b_v2` (`_migrate_v2`, module docstring's "Phase 7C remediation,
-    2026-08-02 (IMPORTANT 3 fix)" paragraph) — each in its own transaction,
-    each independently drift-checked against its own checksum. A fresh
-    install and a `phase_7b_v1`-then-`phase_7b_v2` upgrade both end at this
-    same function call, converging on byte-identical final schema.
+    2026-08-02 (IMPORTANT 3 fix)" paragraph), immediately followed by the
+    additive `phase_7b_v3` (`_migrate_v3`, "phase_7b_v3" section above) —
+    each in its own transaction, each independently drift-checked against its
+    own checksum. A fresh install and a genuine `phase_7b_v1`-then-`v2`-
+    then-`v3` upgrade both end at this same function call, converging on
+    byte-identical final schema.
 
-    Returns 'APPLIED' if either migration actually applied in this call, or
-    'NOOP_ALREADY_APPLIED' if both were already applied. Raises
-    `MigrationDriftError` if either existing ledger row's checksum disagrees
-    with this module's current DDL. `fail_at` accepts either migration's own
-    phase names (`_migrate_v1`'s nine, or `_migrate_v2`'s five, all
-    disjoint) as a test-only injection seam; `phase_7b_v2` is never
-    attempted if `phase_7b_v1` raises.
+    Returns 'APPLIED' if any migration actually applied in this call, or
+    'NOOP_ALREADY_APPLIED' if all three were already applied. Raises
+    `MigrationDriftError` if any existing ledger row's checksum disagrees
+    with this module's current DDL. `fail_at` accepts any migration's own
+    phase names (`_migrate_v1`'s nine, `_migrate_v2`'s five, or `_migrate_v3`'s
+    three, all disjoint) as a test-only injection seam; `phase_7b_v2` is
+    never attempted if `phase_7b_v1` raises, and `phase_7b_v3` is never
+    attempted if `phase_7b_v1` or `phase_7b_v2` raises.
 
     Deliberately NOT called from `schema.init_schema()` in this slice —
     callers that need the Phase 7B tables to exist must call this
@@ -1192,6 +1332,7 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
     """
     v1_result = _migrate_v1(conn, fail_at=fail_at)
     v2_result = _migrate_v2(conn, fail_at=fail_at)
-    if v1_result == "APPLIED" or v2_result == "APPLIED":
+    v3_result = _migrate_v3(conn, fail_at=fail_at)
+    if "APPLIED" in (v1_result, v2_result, v3_result):
         return "APPLIED"
     return "NOOP_ALREADY_APPLIED"

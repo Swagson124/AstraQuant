@@ -24,7 +24,14 @@ import pytest
 from pydantic import ValidationError
 
 from tradebot.core.config import RiskConfig
-from tradebot.core.models import Position
+from tradebot.core.models import AccountInfo, Position
+from tradebot.core.portfolio_snapshot import (
+    BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+    AccountExclusivityEvidence,
+    LocalPositionQuantity,
+    PortfolioSnapshot,
+    compute_account_snapshot_identity,
+)
 from tradebot.core.spy_qqq_open_risk_evidence import (
     SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
     PositionStopRiskEvidence,
@@ -43,8 +50,124 @@ from tradebot.risk.spy_qqq_open_risk_guard import (
 )
 
 EVALUATED_AT = datetime(2026, 8, 2, 12, 0, tzinfo=UTC)
+STARTED_AT = datetime(2026, 8, 2, 11, 59, tzinfo=UTC)
+COMPLETED_AT = STARTED_AT + (EVALUATED_AT - STARTED_AT)
 
 # --- shared fixtures ---
+
+
+def _account(**overrides: object) -> AccountInfo:
+    values: dict[str, object] = {
+        "account_id": "acct-1",
+        "is_active": True,
+        "is_trading_blocked": False,
+        "currency": "USD",
+        "cash": 100_000.0,
+        "equity": 100_000.0,
+        "buying_power": 100_000.0,
+    }
+    values.update(overrides)
+    return AccountInfo(**values)
+
+
+def _portfolio_snapshot(*, positions: tuple[Position, ...] = ()) -> PortfolioSnapshot:
+    account = _account()
+    identity = compute_account_snapshot_identity(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+        assembly_started_at=STARTED_AT,
+        assembly_completed_at=COMPLETED_AT,
+        is_coherent=True,
+        retry_count=1,
+        account=account,
+        positions=positions,
+        broker_open_orders=(),
+    )
+    local_positions = tuple(
+        LocalPositionQuantity(symbol=position.symbol, quantity=position.quantity)
+        for position in sorted(positions, key=lambda position: position.symbol)
+    )
+    return PortfolioSnapshot(
+        schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
+        assembly_started_at=STARTED_AT,
+        assembly_completed_at=COMPLETED_AT,
+        is_coherent=True,
+        retry_count=1,
+        account=account,
+        positions=positions,
+        broker_open_orders=(),
+        nonterminal_orders=(),
+        integrity_flags=(),
+        account_exclusivity=AccountExclusivityEvidence(
+            broker_open_client_order_ids=(),
+            journal_known_broker_open_client_order_ids=(),
+            local_positions=local_positions,
+        ),
+        account_snapshot_identity=identity,
+    )
+
+
+_DEFAULT_PORTFOLIO_SNAPSHOT = _portfolio_snapshot()
+_DEFAULT_ACCOUNT_SNAPSHOT_IDENTITY = _DEFAULT_PORTFOLIO_SNAPSHOT.account_snapshot_identity
+
+
+def _portfolio_snapshot_for_symbols(*symbols: str) -> PortfolioSnapshot:
+    """A `PortfolioSnapshot` with exactly one placeholder real Position per
+    given SPY/QQQ symbol -- for tests that need `existing_positions` to
+    match a real position under the new completeness cross-check."""
+    positions = tuple(
+        Position(symbol=symbol, quantity=1.0, avg_entry_price=1.0, current_price=1.0)
+        for symbol in sorted(symbols)
+    )
+    return _portfolio_snapshot(positions=positions)
+
+
+_PORTFOLIO_SNAPSHOT_SPY = _portfolio_snapshot_for_symbols("SPY")
+_PORTFOLIO_SNAPSHOT_QQQ = _portfolio_snapshot_for_symbols("QQQ")
+_PORTFOLIO_SNAPSHOT_SPY_QQQ = _portfolio_snapshot_for_symbols("SPY", "QQQ")
+
+
+def _snapshot_for(
+    portfolio_snapshot: PortfolioSnapshot, **overrides: object
+) -> SpyQqqOpenRiskSnapshot:
+    """A `SpyQqqOpenRiskSnapshot` whose `account_snapshot_identity` matches
+    `portfolio_snapshot`'s own -- the pairing the new identity cross-check
+    requires."""
+    overrides["account_snapshot_identity"] = portfolio_snapshot.account_snapshot_identity
+    return _snapshot(**overrides)
+
+
+def _evaluate(
+    *,
+    risk_config: RiskConfig,
+    snapshot: SpyQqqOpenRiskSnapshot,
+    existing_positions: tuple[PositionStopRiskEvidence, ...],
+    candidate: PositionStopRiskEvidence,
+    portfolio_snapshot: PortfolioSnapshot = _DEFAULT_PORTFOLIO_SNAPSHOT,
+) -> SpyQqqOpenRiskResult:
+    return evaluate_spy_qqq_open_risk(
+        risk_config=risk_config,
+        portfolio_snapshot=portfolio_snapshot,
+        snapshot=snapshot,
+        existing_positions=existing_positions,
+        candidate=candidate,
+    )
+
+
+def _require(
+    *,
+    risk_config: RiskConfig,
+    snapshot: SpyQqqOpenRiskSnapshot,
+    existing_positions: tuple[PositionStopRiskEvidence, ...],
+    candidate: PositionStopRiskEvidence,
+    portfolio_snapshot: PortfolioSnapshot = _DEFAULT_PORTFOLIO_SNAPSHOT,
+) -> SpyQqqOpenRiskResult:
+    return require_spy_qqq_open_risk(
+        risk_config=risk_config,
+        portfolio_snapshot=portfolio_snapshot,
+        snapshot=snapshot,
+        existing_positions=existing_positions,
+        candidate=candidate,
+    )
 
 
 def _risk_config(**overrides: object) -> RiskConfig:
@@ -94,7 +217,7 @@ def _entry_risk(**overrides: object) -> SpyQqqEntryRiskEvidence:
         "entry_reservation_id": "er-1",
         "symbol": "SPY",
         "state": "RESERVED",
-        "original_risk_amount": Decimal("0.00"),
+        "original_risk_amount": Decimal("450.00"),
         "money_scale": 2,
     }
     values.update(overrides)
@@ -105,7 +228,7 @@ def _snapshot(
     *,
     account_equity: Decimal = Decimal("100000.00"),
     active_entry_risk: tuple[SpyQqqEntryRiskEvidence, ...] = (),
-    account_snapshot_identity: str = "a" * 64,
+    account_snapshot_identity: str = _DEFAULT_ACCOUNT_SNAPSHOT_IDENTITY,
     computed_at: datetime = EVALUATED_AT,
 ) -> SpyQqqOpenRiskSnapshot:
     identity = compute_spy_qqq_open_risk_snapshot_identity(
@@ -129,7 +252,7 @@ def _snapshot(
 
 
 def test_no_existing_no_active_entries_noop_candidate_is_admissible():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(),
         snapshot=_snapshot(),
         existing_positions=(),
@@ -140,9 +263,10 @@ def test_no_existing_no_active_entries_noop_candidate_is_admissible():
 
 
 def test_under_cap_with_existing_position_and_candidate_is_admissible():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -163,9 +287,10 @@ def test_under_cap_with_existing_position_and_candidate_is_admissible():
 
 
 def test_exact_equality_at_cap_is_admissible():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -189,9 +314,10 @@ def test_non_spy_qqq_candidate_is_a_documented_no_op():
     """A BTC/USD candidate cannot affect the SPY/QQQ combined open-risk
     cap -- its contribution is zero, and only the existing SPY/QQQ risk is
     evaluated."""
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -211,7 +337,7 @@ def test_non_spy_qqq_candidate_is_a_documented_no_op():
 
 
 def test_active_entry_risk_from_snapshot_is_included_even_with_noop_candidate():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.5),
         snapshot=_snapshot(
             active_entry_risk=(
@@ -233,9 +359,10 @@ def test_active_entry_risk_from_snapshot_is_included_even_with_noop_candidate():
 
 
 def test_breach_from_existing_positions_alone():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY_QQQ,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY_QQQ),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -263,7 +390,7 @@ def test_breach_from_existing_positions_alone():
 
 
 def test_breach_from_active_entry_risk_alone():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
         snapshot=_snapshot(
             active_entry_risk=(
@@ -282,9 +409,10 @@ def test_breach_from_active_entry_risk_alone():
 
 
 def test_breach_from_candidate_pushing_over_cap():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -308,9 +436,10 @@ def test_breach_from_candidate_pushing_over_cap():
 
 
 def test_zero_cap_with_any_existing_position_risk_breaches():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.0),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(_evidence(symbol="SPY"),),
         candidate=_noop_candidate(),
     )
@@ -325,9 +454,10 @@ def test_negative_zero_cap_with_any_existing_position_risk_breaches():
     hostile-negative-sign-bit defense (Phase 7 policy-fast remediation,
     reusing risk.position_limits._canonical_unsigned_percent, the exact
     fix Phase 7D's daily-loss/drawdown guards already applied)."""
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=-0.0),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(_evidence(symbol="SPY"),),
         candidate=_noop_candidate(),
     )
@@ -336,7 +466,7 @@ def test_negative_zero_cap_with_any_existing_position_risk_breaches():
 
 
 def test_negative_zero_cap_is_admissible_with_no_open_risk_at_all():
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=-0.0),
         snapshot=_snapshot(),
         existing_positions=(),
@@ -366,7 +496,7 @@ def test_approved_atr_sized_candidate_with_wide_derived_scale_is_admitted():
         stop_distance=stop_distance,
         open_risk_amount=open_risk_amount,
     )
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
         snapshot=_snapshot(),
         existing_positions=(),
@@ -374,7 +504,7 @@ def test_approved_atr_sized_candidate_with_wide_derived_scale_is_admitted():
     )
     assert result.findings == ()
     assert (
-        require_spy_qqq_open_risk(
+        _require(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
             snapshot=_snapshot(),
             existing_positions=(),
@@ -409,7 +539,7 @@ def test_composes_with_every_supported_atr_sizing_scale(atr, atr_multiple, refer
         stop_distance=stop.stop_distance,
         open_risk_amount=open_risk_amount,
     )
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=100.0),
         snapshot=_snapshot(account_equity=Decimal("100000.00")),
         existing_positions=(),
@@ -439,7 +569,7 @@ def test_hostile_exponent_or_digit_dos_is_still_rejected_despite_wider_scale_bou
     _forbid_exact_arithmetic(monkeypatch)
     bad_evidence = _evidence(symbol="QQQ").model_copy(update={field_name: hostile})
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(),
@@ -488,15 +618,17 @@ def test_short_position_normalized_via_abs_contributes_identically_to_an_equal_m
         stop_distance=stop_distance,
         open_risk_amount=Decimal("500.00"),
     )
-    short_result = evaluate_spy_qqq_open_risk(
+    short_result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(short_evidence,),
         candidate=_noop_candidate(),
     )
-    long_result = evaluate_spy_qqq_open_risk(
+    long_result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        snapshot=_snapshot(),
+        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
         existing_positions=(long_evidence,),
         candidate=_noop_candidate(),
     )
@@ -508,7 +640,7 @@ def test_exited_position_is_absence_of_evidence_not_zero_entry():
     """A fully closed position contributes nothing -- proven by simply
     omitting it from existing_positions, matching core.models.Position's
     own 'flat is absence' convention."""
-    result = evaluate_spy_qqq_open_risk(
+    result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
         snapshot=_snapshot(),
         existing_positions=(),
@@ -522,7 +654,7 @@ def test_exited_position_is_absence_of_evidence_not_zero_entry():
 
 def test_non_risk_config_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config={"spy_qqq_combined_open_risk_max_pct": 1.5},
             snapshot=_snapshot(),
             existing_positions=(),
@@ -532,7 +664,7 @@ def test_non_risk_config_is_rejected():
 
 def test_candidate_is_mandatory_none_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(),
@@ -542,7 +674,7 @@ def test_candidate_is_mandatory_none_is_rejected():
 
 def test_candidate_must_be_evidence_instance():
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(),
@@ -552,7 +684,7 @@ def test_candidate_must_be_evidence_instance():
 
 def test_snapshot_must_be_a_snapshot_instance():
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot={"account_equity": Decimal("100000.00")},
             existing_positions=(),
@@ -562,7 +694,7 @@ def test_snapshot_must_be_a_snapshot_instance():
 
 def test_existing_positions_must_be_a_tuple():
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=[_evidence()],
@@ -572,7 +704,7 @@ def test_existing_positions_must_be_a_tuple():
 
 def test_existing_positions_with_non_spy_qqq_symbol_is_rejected():
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(_evidence(symbol="BTC/USD"),),
@@ -582,10 +714,168 @@ def test_existing_positions_with_non_spy_qqq_symbol_is_rejected():
 
 def test_existing_positions_element_must_be_evidence_instance():
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=("not-evidence",),
+            candidate=_noop_candidate(),
+        )
+
+
+# --- completeness/identity cross-check (Independent review remediation) ---
+#
+# A caller must not be able to fabricate inflated equity, omit reservations,
+# or omit a real SPY/QQQ position's open-risk evidence and have this
+# evaluator silently accept it. These tests exercise the exact exploit the
+# independent review demonstrated: fabricated equity/empty reservations plus
+# an omitted real QQQ position.
+
+
+def test_portfolio_snapshot_must_be_a_portfolio_snapshot_instance():
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            portfolio_snapshot={"positions": ()},
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_snapshot_identity_disagreement_with_portfolio_snapshot_is_rejected():
+    """The exploit the independent review demonstrated: a caller supplies a
+    `snapshot` bound to arbitrary (e.g. fabricated/inflated) equity and
+    reservation evidence that was never built from the same underlying
+    account read as `portfolio_snapshot` -- rejected fail-closed rather than
+    silently evaluated against mismatched evidence."""
+    with pytest.raises(SpyQqqOpenRiskInputError, match="account_snapshot_identity"):
+        evaluate_spy_qqq_open_risk(
+            risk_config=_risk_config(),
+            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+            snapshot=_snapshot(account_equity=Decimal("999999999.00")),
+            existing_positions=(_evidence(symbol="SPY"),),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_omitting_a_real_portfolio_position_is_rejected():
+    """The exact exploit the independent review demonstrated: a real QQQ
+    position exists in `portfolio_snapshot`, but `existing_positions` omits
+    it entirely -- must be rejected fail-closed, not silently evaluated as
+    if QQQ carried zero open risk."""
+    portfolio = _PORTFOLIO_SNAPSHOT_SPY_QQQ
+    with pytest.raises(SpyQqqOpenRiskInputError, match="existing_positions"):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=portfolio,
+            snapshot=_snapshot_for(portfolio),
+            existing_positions=(_evidence(symbol="SPY"),),  # QQQ omitted
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_with_symbol_absent_from_portfolio_is_rejected():
+    """A caller cannot fabricate open-risk evidence for a symbol that has no
+    real position in `portfolio_snapshot`."""
+    with pytest.raises(SpyQqqOpenRiskInputError, match="existing_positions"):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=_DEFAULT_PORTFOLIO_SNAPSHOT,  # no positions at all
+            snapshot=_snapshot(),
+            existing_positions=(_evidence(symbol="SPY"),),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_duplicate_symbol_is_rejected():
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+            existing_positions=(
+                _evidence(
+                    symbol="SPY",
+                    quantity=Decimal("10"),
+                    stop_distance=Decimal("1.00"),
+                    open_risk_amount=Decimal("10.00"),
+                ),
+                _evidence(
+                    symbol="SPY",
+                    quantity=Decimal("20"),
+                    stop_distance=Decimal("1.00"),
+                    open_risk_amount=Decimal("20.00"),
+                ),
+            ),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_matching_existing_positions_for_every_real_portfolio_position_is_admissible():
+    """The positive case: `existing_positions` exactly covers every real
+    SPY/QQQ position in `portfolio_snapshot`, and both `snapshot` and
+    `portfolio_snapshot` agree on identity -- admitted normally."""
+    portfolio = _PORTFOLIO_SNAPSHOT_SPY_QQQ
+    result = _evaluate(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=100.0),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
+        existing_positions=(
+            _evidence(symbol="SPY"),
+            _evidence(
+                symbol="QQQ",
+                quantity=Decimal("50"),
+                stop_distance=Decimal("10.00"),
+                open_risk_amount=Decimal("500.00"),
+            ),
+        ),
+        candidate=_noop_candidate(),
+    )
+    assert result.findings == ()
+
+
+def test_unsafe_portfolio_snapshot_model_copy_extra_field_bypass_is_rejected():
+    bad_portfolio = _DEFAULT_PORTFOLIO_SNAPSHOT.model_copy(update={"unexpected_field": "smuggled"})
+    assert "unexpected_field" in vars(bad_portfolio)
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=bad_portfolio,
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_unsafe_portfolio_snapshot_nested_position_model_construct_bypass_is_rejected():
+    """A bypassed nested Position smuggled into an otherwise real
+    portfolio_snapshot must be caught by bottom-up reconstruction, not
+    silently trusted."""
+    honest = _PORTFOLIO_SNAPSHOT_SPY
+    bad_position = Position.model_construct(
+        symbol="SPY", quantity=0.0, avg_entry_price=100.0, current_price=100.0
+    )
+    bad_portfolio = honest.model_copy(update={"positions": (bad_position,)})
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=bad_portfolio,
+            snapshot=_snapshot_for(honest),
+            existing_positions=(_evidence(symbol="SPY"),),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_unsafe_portfolio_snapshot_model_construct_bypass_is_rejected():
+    bad_portfolio = PortfolioSnapshot.model_construct(
+        **(_DEFAULT_PORTFOLIO_SNAPSHOT.__dict__ | {"account_snapshot_identity": "0" * 64})
+    )
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=bad_portfolio,
+            snapshot=_snapshot(),
+            existing_positions=(),
             candidate=_noop_candidate(),
         )
 
@@ -597,7 +887,7 @@ def test_unsafe_risk_config_bypass_is_rejected():
     base = _risk_config()
     bad_config = RiskConfig.model_construct(**(base.model_dump() | {"kill_switch_enabled": False}))
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=bad_config,
             snapshot=_snapshot(),
             existing_positions=(),
@@ -610,7 +900,7 @@ def test_unsafe_risk_config_model_copy_extra_field_bypass_is_rejected():
     bad_config = base.model_copy(update={"unexpected_field": "smuggled"})
     assert "unexpected_field" in vars(bad_config)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=bad_config,
             snapshot=_snapshot(),
             existing_positions=(),
@@ -626,7 +916,7 @@ def test_unsafe_existing_evidence_model_construct_bypass_is_rejected():
         open_risk_amount=Decimal("1.00"),  # mismatched product
     )
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(bad_evidence,),
@@ -638,7 +928,7 @@ def test_unsafe_existing_evidence_model_copy_extra_field_bypass_is_rejected():
     bad_evidence = _evidence().model_copy(update={"unexpected_field": "smuggled"})
     assert "unexpected_field" in vars(bad_evidence)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(bad_evidence,),
@@ -654,7 +944,7 @@ def test_unsafe_candidate_evidence_bypass_is_rejected():
         open_risk_amount=Decimal("999999.00"),
     )
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(),
@@ -668,7 +958,7 @@ def test_unsafe_snapshot_model_construct_bypass_is_rejected():
         **(good.__dict__ | {"account_equity": Decimal("999999999.00")})
     )
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=bad_snapshot,
             existing_positions=(),
@@ -680,7 +970,7 @@ def test_unsafe_snapshot_model_copy_extra_field_bypass_is_rejected():
     bad_snapshot = _snapshot().model_copy(update={"unexpected_field": "smuggled"})
     assert "unexpected_field" in vars(bad_snapshot)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=bad_snapshot,
             existing_positions=(),
@@ -705,7 +995,7 @@ def test_unsafe_snapshot_nested_entry_risk_model_construct_bypass_is_rejected():
         **(good.__dict__ | {"active_entry_risk": (bad_entry,)})
     )
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=bad_snapshot,
             existing_positions=(),
@@ -720,7 +1010,7 @@ def test_snapshot_with_duplicate_active_entry_risk_ids_smuggled_via_bypass_is_re
         **(good.__dict__ | {"active_entry_risk": (good_entry, good_entry)})
     )
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=bad_snapshot,
             existing_positions=(),
@@ -745,7 +1035,7 @@ def _forbid_exact_arithmetic(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_hostile_exponent_account_equity_is_rejected_before_exact_arithmetic(monkeypatch, hostile):
     _forbid_exact_arithmetic(monkeypatch)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(account_equity=hostile),
             existing_positions=(),
@@ -761,7 +1051,7 @@ def test_hostile_exponent_existing_evidence_field_is_rejected_before_exact_arith
     bad_evidence = _evidence().model_copy(update={field_name: hostile})
     _forbid_exact_arithmetic(monkeypatch)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(bad_evidence,),
@@ -777,7 +1067,7 @@ def test_hostile_exponent_candidate_evidence_field_is_rejected_before_exact_arit
     bad_evidence = _evidence(symbol="QQQ").model_copy(update={field_name: hostile})
     _forbid_exact_arithmetic(monkeypatch)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(),
@@ -798,7 +1088,7 @@ def test_decimal_subclass_existing_evidence_field_is_rejected(monkeypatch, hosti
     bad_evidence = _evidence().model_copy(update={"quantity": hostile_subclass})
     _forbid_exact_arithmetic(monkeypatch)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(),
             existing_positions=(bad_evidence,),
@@ -811,7 +1101,7 @@ def test_decimal_subclass_account_equity_is_rejected(monkeypatch):
     assert type(hostile_subclass) is not Decimal
     _forbid_exact_arithmetic(monkeypatch)
     with pytest.raises(SpyQqqOpenRiskInputError):
-        evaluate_spy_qqq_open_risk(
+        _evaluate(
             risk_config=_risk_config(),
             snapshot=_snapshot(account_equity=hostile_subclass),
             existing_positions=(),
@@ -828,9 +1118,10 @@ def test_evaluate_is_exact_under_low_precision_trapping_context():
         ctx.traps[decimal.Inexact] = True
         ctx.traps[decimal.Rounded] = True
         ctx.traps[decimal.InvalidOperation] = True
-        result = evaluate_spy_qqq_open_risk(
+        result = _evaluate(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-            snapshot=_snapshot(),
+            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
             existing_positions=(
                 _evidence(
                     symbol="SPY",
@@ -858,9 +1149,10 @@ def test_evaluate_is_exact_under_low_precision_trapping_context():
 )
 def test_evaluate_is_identical_across_all_ambient_rounding_modes_at_low_precision(rounding):
     def _run() -> SpyQqqOpenRiskResult:
-        return evaluate_spy_qqq_open_risk(
+        return _evaluate(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-            snapshot=_snapshot(),
+            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
             existing_positions=(
                 _evidence(
                     symbol="SPY",
@@ -893,9 +1185,10 @@ def test_evaluate_is_correct_with_every_decimal_trap_enabled():
             decimal.Underflow,
         ):
             ctx.traps[trap] = True
-        result = evaluate_spy_qqq_open_risk(
+        result = _evaluate(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-            snapshot=_snapshot(),
+            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
             existing_positions=(
                 _evidence(
                     symbol="SPY",
@@ -939,7 +1232,7 @@ def test_result_is_frozen_and_rejects_unknown_fields():
 
 
 def test_require_returns_admissible_result():
-    result = require_spy_qqq_open_risk(
+    result = _require(
         risk_config=_risk_config(),
         snapshot=_snapshot(),
         existing_positions=(),
@@ -950,9 +1243,10 @@ def test_require_returns_admissible_result():
 
 def test_require_raises_violation_error_with_result_attached():
     with pytest.raises(SpyQqqOpenRiskViolationError) as excinfo:
-        require_spy_qqq_open_risk(
+        _require(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.0),
-            snapshot=_snapshot(),
+            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
+            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
             existing_positions=(_evidence(symbol="SPY"),),
             candidate=_noop_candidate(),
         )

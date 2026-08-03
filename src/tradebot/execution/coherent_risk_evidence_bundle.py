@@ -1,12 +1,12 @@
 """CoherentRiskEvidenceBundle: pure cross-adapter coherence DTO (Phase 7B
-Slice 14, Task 4).
+Slice 14, Task 4; Phase 7 policy-fast remediation, Task 5).
 
-Proves only that four already-supplied evidence pieces — a
+Proves only that five already-supplied evidence pieces — a
 `PortfolioSnapshot`, a `PersistedRiskPolicyEvidence`, a
-`PersistedSignalEnvelopeEvidence`, and an `ExposureLedgerSnapshot` —
-structurally agree with each other (same `trigger_key`, same
-`policy_hash`, same `account_snapshot_identity`) and are free of a
-nested-field construction bypass. It does **not**, and cannot, prove any
+`PersistedSignalEnvelopeEvidence`, an `ExposureLedgerSnapshot`, and a
+`SpyQqqOpenRiskSnapshot` — structurally agree with each other (same
+`trigger_key`, same `policy_hash`, same `account_snapshot_identity`) and are
+free of a nested-field construction bypass. It does **not**, and cannot, prove any
 of them came from a real broker or a real persisted trigger, or that they
 were acquired in the correct staged order — that invocation-order concern
 belongs to `execution.broker_evidence_adapter.BrokerEvidenceAdapter` and
@@ -17,7 +17,7 @@ plan's "What this slice cannot structurally prove"). The name
 `CoherentRiskEvidenceBundle` (not `Trusted...`) is chosen specifically to
 avoid overclaiming provenance this DTO's constructor cannot verify.
 
-Placed in `execution/`, not `core/`, because two of its four nested types
+Placed in `execution/`, not `core/`, because two of its nested types
 (`PersistedRiskPolicyEvidence`, `PersistedSignalEnvelopeEvidence`) are
 themselves defined in `execution/`, and `core/` must not depend on
 `execution/` (see `core/portfolio_snapshot.py`'s own docstring). This
@@ -53,6 +53,7 @@ from tradebot.core.portfolio_snapshot import (
     LocalPositionQuantity,
     PortfolioSnapshot,
 )
+from tradebot.core.spy_qqq_open_risk_evidence import SpyQqqEntryRiskEvidence, SpyQqqOpenRiskSnapshot
 from tradebot.core.timeframe import Timeframe
 from tradebot.execution.risk_policy_adapter import PersistedRiskPolicyEvidence
 from tradebot.execution.signal_envelope_adapter import PersistedSignalEnvelopeEvidence
@@ -176,6 +177,24 @@ def _reconstruct_envelope_evidence(value: object) -> PersistedSignalEnvelopeEvid
     return PersistedSignalEnvelopeEvidence.model_validate(field_values, strict=True)
 
 
+def _reconstruct_spy_qqq_entry_risk(value: object) -> SpyQqqEntryRiskEvidence:
+    return _reconstruct_exact(value, SpyQqqEntryRiskEvidence)
+
+
+def _reconstruct_spy_qqq_open_risk_snapshot(value: object) -> SpyQqqOpenRiskSnapshot:
+    if type(value) is not SpyQqqOpenRiskSnapshot:
+        raise ValueError(f"expected an exact SpyQqqOpenRiskSnapshot instance, got {value!r}")
+    if set(value.__dict__) != set(SpyQqqOpenRiskSnapshot.model_fields):
+        raise ValueError(
+            "SpyQqqOpenRiskSnapshot evidence does not contain the exact declared fields"
+        )
+    field_values = {name: getattr(value, name) for name in SpyQqqOpenRiskSnapshot.model_fields}
+    field_values["active_entry_risk"] = tuple(
+        _reconstruct_spy_qqq_entry_risk(item) for item in field_values["active_entry_risk"]
+    )
+    return SpyQqqOpenRiskSnapshot.model_validate(field_values, strict=True)
+
+
 def _reconstruct_exposure_ledger_snapshot(value: object) -> ExposureLedgerSnapshot:
     if type(value) is not ExposureLedgerSnapshot:
         raise ValueError(f"expected an exact ExposureLedgerSnapshot instance, got {value!r}")
@@ -194,7 +213,7 @@ def _reconstruct_exposure_ledger_snapshot(value: object) -> ExposureLedgerSnapsh
 
 
 class CoherentRiskEvidenceBundle(BaseModel):
-    """Immutable, self-verifying coherence proof over four independently
+    """Immutable, self-verifying coherence proof over five independently
     acquired evidence pieces for one `trigger_key`. See module docstring
     for exactly what this does and does not prove."""
 
@@ -206,6 +225,7 @@ class CoherentRiskEvidenceBundle(BaseModel):
     policy_evidence: PersistedRiskPolicyEvidence
     envelope_evidence: PersistedSignalEnvelopeEvidence
     exposure_ledger_snapshot: ExposureLedgerSnapshot
+    spy_qqq_open_risk_snapshot: SpyQqqOpenRiskSnapshot
 
     @model_validator(mode="after")
     def _validate(self) -> CoherentRiskEvidenceBundle:
@@ -219,11 +239,15 @@ class CoherentRiskEvidenceBundle(BaseModel):
         canonical_exposure_ledger_snapshot = _reconstruct_exposure_ledger_snapshot(
             self.exposure_ledger_snapshot
         )
+        canonical_spy_qqq_open_risk_snapshot = _reconstruct_spy_qqq_open_risk_snapshot(
+            self.spy_qqq_open_risk_snapshot
+        )
 
         object.__setattr__(self, "portfolio_snapshot", canonical_portfolio_snapshot)
         object.__setattr__(self, "policy_evidence", canonical_policy_evidence)
         object.__setattr__(self, "envelope_evidence", canonical_envelope_evidence)
         object.__setattr__(self, "exposure_ledger_snapshot", canonical_exposure_ledger_snapshot)
+        object.__setattr__(self, "spy_qqq_open_risk_snapshot", canonical_spy_qqq_open_risk_snapshot)
 
         if canonical_policy_evidence.trigger_key != self.trigger_key:
             raise ValueError(
@@ -251,6 +275,19 @@ class CoherentRiskEvidenceBundle(BaseModel):
         if canonical_exposure_ledger_snapshot.computed_at != self.evaluated_at:
             raise ValueError(
                 "CoherentRiskEvidenceBundle.exposure_ledger_snapshot.computed_at disagrees "
+                "with evaluated_at"
+            )
+        if (
+            canonical_spy_qqq_open_risk_snapshot.account_snapshot_identity
+            != canonical_portfolio_snapshot.account_snapshot_identity
+        ):
+            raise ValueError(
+                "CoherentRiskEvidenceBundle.spy_qqq_open_risk_snapshot.account_snapshot_identity "
+                "disagrees with portfolio_snapshot.account_snapshot_identity"
+            )
+        if canonical_spy_qqq_open_risk_snapshot.computed_at != self.evaluated_at:
+            raise ValueError(
+                "CoherentRiskEvidenceBundle.spy_qqq_open_risk_snapshot.computed_at disagrees "
                 "with evaluated_at"
             )
         return self

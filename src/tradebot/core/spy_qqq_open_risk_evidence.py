@@ -32,14 +32,24 @@ Two distinct evidence shapes:
   ``original_notional`` directly rather than decomposing it.
 
 :class:`SpyQqqOpenRiskSnapshot` binds one account's ``account_equity``
-together with the *complete*, same-transaction active SPY/QQQ
-entry-reservation set into one immutable, self-verifying identity --
-closing the gap a bare ``account_equity: Decimal`` plus an arbitrary
-caller-assembled ``tuple`` previously left open: a caller could inflate
-equity or omit a real active reservation with no way for the evaluator to
-detect either. Construction recomputes and compares
-``snapshot_identity``, so ordinary construction can never produce a
-snapshot whose stored identity disagrees with its own content.
+together with the active SPY/QQQ entry-reservation set supplied to it into
+one immutable, self-verifying identity. Construction recomputes and
+compares ``snapshot_identity``, so ordinary construction can never produce
+a snapshot whose stored identity disagrees with its own content -- but that
+is a *self-consistency* proof only, not a provenance or completeness
+guarantee: nothing at this DTO layer can prove the supplied equity/
+reservation set actually came from a real broker read, or that it is the
+*complete* active set for the account, only that whatever content it does
+carry has not been tampered with after the fact. Provenance and
+completeness are the configured runtime/composer boundary's job --
+``execution.risk_evidence_composer.RiskEvidenceComposer`` is the one
+production caller that builds this snapshot (via
+``execution.spy_qqq_open_risk_adapter.SpyQqqOpenRiskAdapter``) from a
+caller-owned connection's already-active, retained transaction, binding it
+into ``execution.coherent_risk_evidence_bundle.CoherentRiskEvidenceBundle``
+alongside the same transaction's ``PortfolioSnapshot``/
+``ExposureLedgerSnapshot`` reads, so a hand-assembled snapshot built outside
+that one retained transaction is never the trusted production path.
 """
 
 from __future__ import annotations
@@ -172,6 +182,12 @@ class SpyQqqEntryRiskEvidence(BaseModel):
             self.original_risk_amount,
             self.money_scale,
         )
+        if self.original_risk_amount <= 0:
+            raise ValueError(
+                "SpyQqqEntryRiskEvidence.original_risk_amount must be strictly positive -- an "
+                "active entry reservation always carries a real, nonzero protective-stop-based "
+                f"open risk, got {self.original_risk_amount!r}"
+            )
         return self
 
 

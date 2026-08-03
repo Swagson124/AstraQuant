@@ -1,13 +1,21 @@
 """RiskEvidenceComposer: caller-owned-connection, same-transaction
-coherent risk-evidence composition (Phase 7B Slice 14, Task 5).
+coherent risk-evidence composition (Phase 7B Slice 14, Task 5; Phase 7
+policy-fast remediation, Task 5: adds `SpyQqqOpenRiskAdapter`).
 
 The first component that actually calls `RiskPolicyAdapter`,
-`SignalEnvelopeAdapter`, and `ExposureLedgerAdapter` together for one
-`trigger_key`, on one caller-owned connection, inside one caller-owned,
-already-active read transaction, given an already-acquired, adapter-
-produced `BrokerOnlyEvidence` — never accepting a caller-supplied
-`PortfolioSnapshot`/`ExposureLedgerSnapshot` in place of constructing them
-itself, and never owning the connection's lifecycle.
+`SignalEnvelopeAdapter`, `ExposureLedgerAdapter`, and `SpyQqqOpenRiskAdapter`
+together for one `trigger_key`, on one caller-owned connection, inside one
+caller-owned, already-active read transaction, given an already-acquired,
+adapter-produced `BrokerOnlyEvidence` — never accepting a caller-supplied
+`PortfolioSnapshot`/`ExposureLedgerSnapshot`/`SpyQqqOpenRiskSnapshot` in
+place of constructing them itself, and never owning the connection's
+lifecycle. `SpyQqqOpenRiskAdapter` has no `conn.in_transaction` guarantee of
+its own (same as every other adapter here) — this composer's own single
+`in_transaction` check, performed once before any of them is called, is
+what binds its read into the same retained transaction as everything else;
+constructing it directly, outside this composition, is not the trusted
+production path (see `execution.spy_qqq_open_risk_adapter` module
+docstring).
 
 `RiskEvidenceComposer` never calls `tradebot.core.sqlite_util.open_connection`,
 `conn.execute("BEGIN"...)`, `conn.commit()`, or `conn.rollback()`, and
@@ -25,9 +33,9 @@ any read, mirroring (in reverse) `Phase7BUnitOfWork.transaction()`'s own
 (whichever of that function's own execute/body/close cases produced it) is
 chained as `RiskEvidenceComposerJournalReadError`. Every other exception —
 `RiskPolicyAdapterIntegrityError`, `SignalEnvelopeAdapterIntegrityError`,
-`ExposureLedgerAdapterIntegrityError`, `pydantic.ValidationError` from
-`CoherentRiskEvidenceBundle` construction — propagates unmodified, exactly
-as each adapter/DTO already raises it.
+`ExposureLedgerAdapterIntegrityError`, `SpyQqqOpenRiskAdapterIntegrityError`,
+`pydantic.ValidationError` from `CoherentRiskEvidenceBundle` construction —
+propagates unmodified, exactly as each adapter/DTO already raises it.
 
 See the Slice 14 plan's "What this slice cannot structurally prove":
 neither this class nor `BrokerEvidenceAdapter` can prove a caller actually
@@ -47,6 +55,7 @@ from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
 from tradebot.execution.journal import list_orders_using_connection
 from tradebot.execution.risk_policy_adapter import RiskPolicyAdapter
 from tradebot.execution.signal_envelope_adapter import SignalEnvelopeAdapter
+from tradebot.execution.spy_qqq_open_risk_adapter import SpyQqqOpenRiskAdapter
 
 
 class RiskEvidenceComposerError(RuntimeError):
@@ -121,6 +130,9 @@ class RiskEvidenceComposer:
         exposure_ledger_snapshot = ExposureLedgerAdapter(self._conn).build_snapshot(
             portfolio_snapshot, evaluated_at=evaluated_at
         )
+        spy_qqq_open_risk_snapshot = SpyQqqOpenRiskAdapter(self._conn).build_snapshot(
+            portfolio_snapshot, evaluated_at=evaluated_at
+        )
 
         return CoherentRiskEvidenceBundle(
             trigger_key=trigger_key,
@@ -129,4 +141,5 @@ class RiskEvidenceComposer:
             policy_evidence=policy_evidence,
             envelope_evidence=envelope_evidence,
             exposure_ledger_snapshot=exposure_ledger_snapshot,
+            spy_qqq_open_risk_snapshot=spy_qqq_open_risk_snapshot,
         )

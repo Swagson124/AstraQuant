@@ -20,8 +20,9 @@ are unchanged.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Protocol
 
-from tradebot.brokers.base import BrokerInterface
+from tradebot.core.models import AccountInfo, Order, Position
 from tradebot.core.portfolio_snapshot import (
     BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,
     BrokerOnlyEvidence,
@@ -31,6 +32,16 @@ from tradebot.core.portfolio_snapshot import (
 DEFAULT_MAX_SNAPSHOT_RETRIES = 3
 
 
+class BrokerEvidenceSource(Protocol):
+    """Minimal read-only broker port required for coherent evidence acquisition."""
+
+    def get_account(self) -> AccountInfo: ...
+
+    def get_positions(self) -> list[Position]: ...
+
+    def list_open_orders(self) -> list[Order]: ...
+
+
 class BrokerEvidenceAdapter:
     """Acquires broker-only evidence through a bounded double-read/retry
     coherence algorithm against a configured `BrokerInterface` dependency.
@@ -38,7 +49,7 @@ class BrokerEvidenceAdapter:
 
     def __init__(
         self,
-        broker: BrokerInterface,
+        broker: BrokerEvidenceSource,
         max_retries: int = DEFAULT_MAX_SNAPSHOT_RETRIES,
     ) -> None:
         self._broker = broker

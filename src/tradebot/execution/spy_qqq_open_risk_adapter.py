@@ -5,11 +5,20 @@ Builds one immutable ``core.spy_qqq_open_risk_evidence.
 SpyQqqOpenRiskSnapshot`` from a caller-owned connection: one broker-
 grounded ``PortfolioSnapshot`` (already-authoritative account identity and
 equity) plus exactly one read over ``entry_reservations`` for the complete,
-currently-active SPY/QQQ reservation set -- so a caller of
-``risk.spy_qqq_open_risk_guard`` can never independently inflate
-``account_equity`` or omit a real active reservation; both are bound
-together into one self-verifying identity the pure evaluator can trust
-without re-deriving it.
+currently-active SPY/QQQ reservation set, bound together into one
+self-verifying identity.
+
+This adapter has no own transaction guarantee -- it does not check
+``conn.in_transaction`` itself, exactly like ``RiskPolicyAdapter``/
+``SignalEnvelopeAdapter``/``ExposureLedgerAdapter`` don't either. The one
+production caller that guarantees this read happens inside the same
+already-active, retained transaction as every other risk-evidence read for
+a trigger is ``execution.risk_evidence_composer.RiskEvidenceComposer``,
+which checks ``conn.in_transaction`` exactly once for the whole composition
+before calling this adapter (and every other one) and binds the result
+into ``execution.coherent_risk_evidence_bundle.CoherentRiskEvidenceBundle``.
+Constructing this adapter directly, outside that composition, is not the
+trusted production path -- do not add a second, standalone call site for it.
 
 Mirrors ``execution.exposure_ledger_adapter.ExposureLedgerAdapter``'s own
 one-read contract and defenses exactly (storage-class validation, cursor

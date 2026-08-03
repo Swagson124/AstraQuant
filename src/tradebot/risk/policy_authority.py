@@ -79,7 +79,15 @@ _SCHEMA_VERSION_RISK_CONFIG_FIELDS: dict[int, tuple[str, ...]] = {
 
 SUPPORTED_POLICY_CONTENT_SCHEMA_VERSIONS = frozenset(_SCHEMA_VERSION_RISK_CONFIG_FIELDS)
 
-_RISK_ON_SYMBOLS_DEFAULT: tuple[str, ...] = RiskConfig.model_fields["risk_on_symbols"].default
+_POLICY_CONTENT_SCHEMA_VERSION_V1_IMPLICIT_RISK_ON_SYMBOLS: tuple[str, ...] = ("BTC/USD",)
+"""The exact, frozen historical ``risk_on_symbols`` value schema version 1's
+"predates ``risk_on_symbols``" contract assumes -- a literal, never derived
+from ``RiskConfig.model_fields["risk_on_symbols"].default`` (the live,
+mutable field default). Reading the live default here would silently change
+what schema version 1 accepts if that default is ever changed for a later
+config revision, even though schema version 1's own byte content never
+includes ``risk_on_symbols`` at all and must mean exactly one fixed thing
+forever. Never edit this literal."""
 
 SUPPORTED_RISK_EVALUATOR_VERSION = 1
 
@@ -168,11 +176,13 @@ def _canonical_components(
         raise InvalidRiskPolicyError("policy violates canonical RiskConfig semantics") from exc
     if (
         schema_version == POLICY_CONTENT_SCHEMA_VERSION_V1
-        and canonical_policy.risk_on_symbols != _RISK_ON_SYMBOLS_DEFAULT
+        and canonical_policy.risk_on_symbols
+        != _POLICY_CONTENT_SCHEMA_VERSION_V1_IMPLICIT_RISK_ON_SYMBOLS
     ):
         raise InvalidRiskPolicyError(
             "policy content schema version 1 predates risk_on_symbols and can only represent "
-            f"its own default value {_RISK_ON_SYMBOLS_DEFAULT!r}, "
+            f"its own frozen historical value "
+            f"{_POLICY_CONTENT_SCHEMA_VERSION_V1_IMPLICIT_RISK_ON_SYMBOLS!r}, "
             f"got {canonical_policy.risk_on_symbols!r}"
         )
     payload_field_names = _SCHEMA_VERSION_RISK_CONFIG_FIELDS[schema_version]
