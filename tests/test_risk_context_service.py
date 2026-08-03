@@ -2763,6 +2763,22 @@ def _seed_protected_spy_qqq_position(
             (f"broker-{entry_client_order_id}", entry_client_order_id),
         )
 
+        # Independent-review remediation, 9th round, Finding 2: the entry
+        # order's own strategy_id/order_type/limit_price/canonical_identity
+        # must agree with the episode/reservation evidence -- backfilled
+        # here (rather than widening `_seed_local_filled_position`'s own
+        # shared default contract) exactly like `broker_order_id` above.
+        conn.execute(
+            "UPDATE orders SET strategy_id = ?, order_type = 'limit', limit_price = ?, "
+            "canonical_identity = ? WHERE client_order_id = ?",
+            (
+                strategy_id,
+                float(entry_price),
+                f"{strategy_id}|{symbol}|buy|{now}",
+                entry_client_order_id,
+            ),
+        )
+
         stop_client_order_id = f"co-{symbol.lower()}-{suffix}-stop"
         stop_broker_order_id = f"broker-{stop_client_order_id}"
         conn.execute(
@@ -2772,7 +2788,7 @@ def _seed_protected_spy_qqq_position(
             "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'gtc', 'submitted', ?, ?, ?)",
             (
                 stop_client_order_id,
-                f"identity-{stop_client_order_id}",
+                f"{strategy_id}|{symbol}|sell|{now}",
                 strategy_id,
                 symbol,
                 float(quantity),

@@ -1,6 +1,7 @@
 """Read-only SQLite resolver for a broker-held SPY/QQQ position's own
 protective-stop-distance provenance (independent-review remediation, 6th
-round Finding 3; rewritten for 7th round Findings 1/2/4).
+round Finding 3; rewritten for 7th round Findings 1/2/4, 8th round Finding
+1, and 9th round Findings 1/2/3).
 
 PROJECT.md §20's honest carry-forward left every real broker-held SPY/QQQ
 position fail-closed with ``MissingStopDistanceProvenanceError`` -- safe,
@@ -8,6 +9,14 @@ but incomplete: an ordinary reconciled holding blocked every new entry,
 and the SPY+QQQ combined open-risk cap could never be evaluated at all
 once either symbol had a real position. This module supplies the missing,
 narrow, durable authority.
+
+Long-only fail-closed quantity (9th round Finding 1): PROJECT.md's current
+strategies are explicitly long-only. A broker-reported non-positive
+(zero, or negative/short) ``Position.quantity`` fails closed immediately,
+before any schema evidence is even read -- never resolved via absolute
+value, which would wrongly treat a SELL stop as protecting a short (a
+SELL *increases* a short position; it does not protect one). No
+speculative short-position path is ever built.
 
 Broker-groundedness (7th round Finding 1): a local ``protective_stops``
 ACTIVE row is never, by itself, sufficient provenance -- it is journal
@@ -28,6 +37,40 @@ the above and the same stop price. A position protected only by a
 order) protective stop has no broker order to verify against and is
 refused rather than guessed -- this resolver supports only the
 broker-order-backed protection paths this schema can actually prove.
+
+Complete local/OTO identity binding (9th round Finding 2): the entry
+order's own ``strategy_id``/``order_type``/``quantity``/
+``filled_quantity``/``limit_price``/``canonical_identity``, the close
+order's own ``strategy_id``/``order_type``/``canonical_identity``, and
+the full ``oto_expected_children``/``contingent_protective_
+authorizations`` economic/identity chain are all bound to the already-
+proven episode/reservation identity and to each other -- never left
+entirely unchecked or checked only by loose set membership. Every entry
+order is journaled as a `limit` BUY order (both
+``phase7b_entry_reservation_store._resolve_execution_terms``'s equity
+mapping and ``AdmissionStore.t2a_presubmit_admission``'s OTO path agree:
+`order_type="limit"` for SPY/QQQ), and its `quantity`/`limit_price`
+always equal ``entry_reservations.original_quantity``/``max_limit_price``
+exactly (``phase7b_entry_reservation_store._admit_reserved`` sets both
+directly from the reservation). ``orders.canonical_identity`` is proven
+via a prefix cross-check against the same ``strategy_id``/``symbol``/
+``side`` already established for that row (the exact ``decision_time``
+segment is not independently reconstructible from this schema and is not
+asserted on).
+
+Partial protective-fill lifecycle (9th round Finding 3): a genuinely
+partial protective-stop fill (entry fully filled, protective stop
+partially filled/resting, current broker position reduced accordingly)
+is a legitimate, reconcilable state -- the covering invariant is ``entry
+filled_quantity - close (exit) filled_quantity == covered_quantity``,
+computed with exact context-independent arithmetic
+(``core.exposure_ledger._exact_difference``, which itself rejects an
+impossible negative result), never the narrower ``entry filled_quantity
+== covered_quantity`` the prior round enforced. ``close remaining_
+quantity == covered_quantity`` remains separately required. A close
+reservation's own ``granted_quantity`` can never exceed the entry's own
+``filled_quantity`` -- a close reservation is never authorized to sell
+more than was actually bought.
 
 Broker entry-price authority (7th round Finding 2): the open-risk stop
 distance is always derived from the broker-reported ``Position.avg_entry_
@@ -112,6 +155,26 @@ longer reliably protective."""
 
 _PROTECTIVE_ORDER_TYPES = frozenset({OrderType.STOP, OrderType.STOP_LIMIT})
 
+_ENTRY_ORDER_TYPE = "limit"
+"""The one order_type value a SPY/QQQ entry BUY order is ever journaled
+with, in both production entry paths this resolver's local chain can
+originate from: ``phase7b_entry_reservation_store._resolve_execution_
+terms``'s equity market-type mapping (`("limit", "day")`), and
+``AdmissionStore.t2a_presubmit_admission``'s OTO-attached path (`order_
+type="limit"`, hardcoded). Independent-review remediation, 9th round,
+Finding 2 -- previously entirely unchecked."""
+
+_OTO_EXPECTED_CHILD_ORDER_TYPE = "stop"
+"""The one order_type value ``execution.oto_submitter.OtoSubmitter.
+submit`` ever builds an ``ExpectedChildSpec`` with (`order_type="stop"`,
+hardcoded) -- the schema's own CHECK additionally allows `stop_limit`,
+but no production writer ever uses it. Independent-review remediation,
+9th round, Finding 2."""
+
+_CANONICAL_IDENTITY_DELIMITER = "|"
+"""Mirrors ``execution.idempotency.build_canonical_identity``'s own join
+format (`strategy_id|symbol|side|decision_time`)."""
+
 
 class BrokerPositionStopProvenanceError(RuntimeError):
     """Base class for fail-closed broker-position stop-provenance
@@ -172,6 +235,30 @@ def _require_storage_int(row: sqlite3.Row, column: str) -> int:
     return value
 
 
+def _require_canonical_identity_prefix(
+    row: sqlite3.Row, column: str, *, strategy_id: str, symbol: str, side: str, label: str
+) -> None:
+    """Independent-review remediation, 9th round, Finding 2: the local
+    ``orders.canonical_identity`` column must at least name the same
+    ``strategy_id``/``symbol``/``side`` this resolver has already
+    independently proven for the same row -- a raw column-only tamper of
+    ``strategy_id``/``symbol``/``side`` that leaves ``canonical_identity``
+    untouched (or vice versa) is caught here. ``decision_time`` (the
+    fourth, final segment) is not independently reconstructible from this
+    schema alone and is intentionally not checked."""
+    value = row[column]
+    if type(value) is not str or not value:
+        raise BrokerPositionStopProvenanceIntegrityError(
+            f"{label} canonical_identity must be a non-empty SQLite TEXT value, got {value!r}"
+        )
+    parts = value.split(_CANONICAL_IDENTITY_DELIMITER)
+    if len(parts) != 4 or parts[0] != strategy_id or parts[1] != symbol or parts[2] != side:
+        raise BrokerPositionStopProvenanceUnresolvedError(
+            f"{label} canonical_identity {value!r} disagrees with its own proven "
+            f"strategy_id/symbol/side ({strategy_id!r}, {symbol!r}, {side!r})"
+        )
+
+
 class BrokerPositionStopProvenanceAdapter:
     """Resolves one broker-reported SPY/QQQ ``Position``'s stop-distance
     provenance from one caller-owned SQLite connection plus the same
@@ -194,6 +281,21 @@ class BrokerPositionStopProvenanceAdapter:
         if canonical_position is None:
             raise BrokerPositionStopProvenanceIntegrityError(
                 "broker position does not satisfy canonical Position semantics"
+            )
+
+        # Independent-review remediation, 9th round, Finding 1: this
+        # resolver supports only long positions (PROJECT.md: current
+        # strategies are explicitly long-only). A broker-reported
+        # non-positive quantity must fail closed -- never resolved via
+        # absolute value, which would wrongly treat a SELL stop as
+        # protecting a short (a SELL increases a short, it does not
+        # protect it). No speculative short-position path is ever built.
+        if canonical_position.quantity <= 0:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"{canonical_position.symbol!r}'s broker-reported Position.quantity "
+                f"{canonical_position.quantity} is not strictly positive -- this resolver "
+                "supports only long positions; a non-positive quantity is never treated as a "
+                "protected long"
             )
 
         row = self._fetch_row(canonical_position.symbol)
@@ -268,6 +370,101 @@ class BrokerPositionStopProvenanceAdapter:
                 "an existing broker position"
             )
 
+        # Independent-review remediation, 9th round, Finding 2: the entry
+        # order's own strategy_id/order_type must agree with the already-
+        # proven episode identity and the one order_type SPY/QQQ entries
+        # are ever journaled with -- previously entirely unchecked.
+        if row["entry_order_strategy_id"] != row["episode_strategy_id"]:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"entry order {row['entry_claimed_client_order_id']!r} strategy_id "
+                f"{row['entry_order_strategy_id']!r} disagrees with its own position_episodes "
+                f"row's strategy_id {row['episode_strategy_id']!r}"
+            )
+        if row["entry_order_order_type"] != _ENTRY_ORDER_TYPE:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"entry order {row['entry_claimed_client_order_id']!r} order_type "
+                f"{row['entry_order_order_type']!r} disagrees with the one order_type SPY/QQQ "
+                f"entry orders are ever journaled with, {_ENTRY_ORDER_TYPE!r}"
+            )
+
+        # Independent-review remediation, 9th round, Finding 2: the entry
+        # order's own quantity/filled_quantity/limit_price/
+        # canonical_identity must agree exactly with the entry
+        # reservation's own original_quantity/filled_quantity/
+        # max_limit_price (production always journals the order directly
+        # from these reservation fields) and with the already-proven
+        # strategy_id/symbol/side.
+        entry_reservation_quantity_scale = _require_storage_int(
+            row, "entry_reservation_quantity_scale"
+        )
+        entry_reservation_original_quantity_scaled = _require_storage_int(
+            row, "entry_reservation_original_quantity"
+        )
+        entry_filled_quantity_scaled = _require_storage_int(
+            row, "entry_reservation_filled_quantity"
+        )
+        try:
+            entry_reservation_original_quantity = from_scaled_int(
+                entry_reservation_original_quantity_scaled, entry_reservation_quantity_scale
+            )
+            entry_filled_quantity = from_scaled_int(
+                entry_filled_quantity_scaled, entry_reservation_quantity_scale
+            )
+        except ValueError as exc:
+            raise BrokerPositionStopProvenanceIntegrityError(
+                f"{canonical_position.symbol!r}'s parent entry_reservations row original_"
+                "quantity/filled_quantity is not a valid canonical scaled integer"
+            ) from exc
+
+        entry_order_quantity = Decimal(str(row["entry_order_quantity"]))
+        if entry_order_quantity != entry_reservation_original_quantity:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"entry order {row['entry_claimed_client_order_id']!r} quantity "
+                f"{entry_order_quantity} disagrees with its parent entry_reservations row's "
+                f"own original_quantity {entry_reservation_original_quantity}"
+            )
+        entry_order_filled_quantity = Decimal(str(row["entry_order_filled_quantity"]))
+        if entry_order_filled_quantity != entry_filled_quantity:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"entry order {row['entry_claimed_client_order_id']!r} filled_quantity "
+                f"{entry_order_filled_quantity} disagrees with its parent entry_reservations "
+                f"row's own filled_quantity {entry_filled_quantity}"
+            )
+
+        entry_reservation_price_scale = _require_storage_int(row, "entry_reservation_price_scale")
+        entry_reservation_max_limit_price_scaled = _require_storage_int(
+            row, "entry_reservation_max_limit_price"
+        )
+        try:
+            entry_reservation_max_limit_price = from_scaled_int(
+                entry_reservation_max_limit_price_scaled, entry_reservation_price_scale
+            )
+        except ValueError as exc:
+            raise BrokerPositionStopProvenanceIntegrityError(
+                f"{canonical_position.symbol!r}'s parent entry_reservations row max_limit_price "
+                "is not a valid canonical scaled integer"
+            ) from exc
+        if row["entry_order_limit_price"] is None:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"entry order {row['entry_claimed_client_order_id']!r} has no limit_price"
+            )
+        entry_order_limit_price = Decimal(str(row["entry_order_limit_price"]))
+        if entry_order_limit_price != entry_reservation_max_limit_price:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"entry order {row['entry_claimed_client_order_id']!r} limit_price "
+                f"{entry_order_limit_price} disagrees with its parent entry_reservations row's "
+                f"own max_limit_price {entry_reservation_max_limit_price}"
+            )
+
+        _require_canonical_identity_prefix(
+            row,
+            "entry_order_canonical_identity",
+            strategy_id=row["entry_order_strategy_id"],
+            symbol=canonical_position.symbol,
+            side=_BUY_ORDER_SIDE,
+            label=f"entry order {row['entry_claimed_client_order_id']!r}",
+        )
+
         if row["protection_mode"] not in _BROKER_GROUNDED_PROTECTION_MODES:
             raise BrokerPositionStopProvenanceUnresolvedError(
                 f"{canonical_position.symbol!r}'s active protective_stops row has "
@@ -329,12 +526,17 @@ class BrokerPositionStopProvenanceAdapter:
                 "claimed_client_order_id -- no broker order identity to verify against"
             )
 
-        # Independent-review remediation, 8th round, Finding 1: the exact
-        # OTO chain -- oto_expected_children/oto_children -- is required
-        # for protection_mode 'oto_stop_attached'; a protective_stops row
-        # claiming this mode with no materialized OTO expectation/
-        # resolution is never proof of anything, only journal intent.
-        if row["protection_mode"] == "oto_stop_attached":
+        is_oto_stop_attached = row["protection_mode"] == "oto_stop_attached"
+
+        # Independent-review remediation, 8th round, Finding 1 (identity),
+        # extended by 9th round, Finding 2 (the full contingent-
+        # authorization chain): the exact OTO chain -- contingent_
+        # protective_authorizations/oto_expected_children/oto_children --
+        # is required for protection_mode 'oto_stop_attached'; a
+        # protective_stops row claiming this mode with no materialized OTO
+        # expectation/authorization/resolution is never proof of anything,
+        # only journal intent.
+        if is_oto_stop_attached:
             if row["oto_expected_child_spec_id"] is None:
                 raise BrokerPositionStopProvenanceUnresolvedError(
                     f"{canonical_position.symbol!r}'s protection_mode is 'oto_stop_attached' "
@@ -346,6 +548,54 @@ class BrokerPositionStopProvenanceAdapter:
                     f"oto_expected_children row for {row['entry_claimed_client_order_id']!r} "
                     f"has symbol {row['oto_expected_child_symbol']!r}, disagreeing with the "
                     f"broker-reported symbol {canonical_position.symbol!r}"
+                )
+            if row["oto_expected_contingent_authorization_id"] is None or (
+                row["cpa_entry_reservation_id"] is None
+            ):
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row names no "
+                    "resolvable contingent_protective_authorizations row"
+                )
+            if row["cpa_entry_reservation_id"] != row["parent_entry_reservation_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s contingent_protective_authorizations row "
+                    f"entry_reservation_id {row['cpa_entry_reservation_id']!r} disagrees with "
+                    f"the protective stop's own parent_entry_reservation_id "
+                    f"{row['parent_entry_reservation_id']!r}"
+                )
+            if row["cpa_symbol"] != canonical_position.symbol:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s contingent_protective_authorizations row "
+                    f"symbol {row['cpa_symbol']!r} disagrees with the broker-reported symbol "
+                    f"{canonical_position.symbol!r}"
+                )
+            if row["cpa_strategy_id"] != row["episode_strategy_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s contingent_protective_authorizations row "
+                    f"strategy_id {row['cpa_strategy_id']!r} disagrees with its own "
+                    f"position_episodes row's strategy_id {row['episode_strategy_id']!r}"
+                )
+            if row["cpa_parent_client_order_id"] != row["entry_claimed_client_order_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s contingent_protective_authorizations row "
+                    f"parent_client_order_id {row['cpa_parent_client_order_id']!r} disagrees "
+                    f"with the entry_reservations row's own claimed_client_order_id "
+                    f"{row['entry_claimed_client_order_id']!r}"
+                )
+            if (
+                row["cpa_position_episode_id"] is not None
+                and row["cpa_position_episode_id"] != row["position_episode_id"]
+            ):
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s contingent_protective_authorizations row "
+                    f"position_episode_id {row['cpa_position_episode_id']!r} disagrees with the "
+                    f"protective stop's own {row['position_episode_id']!r}"
+                )
+            if row["cpa_state"] != "CONVERTED":
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s contingent_protective_authorizations row "
+                    f"is in state {row['cpa_state']!r}, not 'CONVERTED' -- a resolved, "
+                    "broker-live OTO child requires its authorization to have already converted"
                 )
             if row["oto_child_client_order_id"] is None:
                 raise BrokerPositionStopProvenanceUnresolvedError(
@@ -388,42 +638,73 @@ class BrokerPositionStopProvenanceAdapter:
                 "valid canonical scaled integers"
             ) from exc
 
-        broker_quantity = Decimal(str(canonical_position.quantity)).copy_abs()
+        # Independent-review remediation, 9th round, Finding 2: the
+        # oto_expected_children row's own max_quantity/stop_price/
+        # order_type/time_in_force -- the OTO chain's *economic* terms,
+        # as opposed to the identity checks above -- must agree with the
+        # entry order's own quantity, the protective stop's own price, the
+        # one order_type production ever submits, and the resolved close
+        # order's own time_in_force.
+        if is_oto_stop_attached:
+            oto_expected_quantity_scale = _require_storage_int(row, "oto_expected_quantity_scale")
+            oto_expected_max_quantity_scaled = _require_storage_int(
+                row, "oto_expected_max_quantity"
+            )
+            try:
+                oto_expected_max_quantity = from_scaled_int(
+                    oto_expected_max_quantity_scaled, oto_expected_quantity_scale
+                )
+            except ValueError as exc:
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row max_quantity is "
+                    "not a valid canonical scaled integer"
+                ) from exc
+            if oto_expected_max_quantity != entry_order_quantity:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row max_quantity "
+                    f"{oto_expected_max_quantity} disagrees with the entry order's own quantity "
+                    f"{entry_order_quantity}"
+                )
+
+            oto_expected_price_scale = _require_storage_int(row, "oto_expected_price_scale")
+            oto_expected_stop_price_scaled = _require_storage_int(row, "oto_expected_stop_price")
+            try:
+                oto_expected_stop_price = from_scaled_int(
+                    oto_expected_stop_price_scaled, oto_expected_price_scale
+                )
+            except ValueError as exc:
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row stop_price is "
+                    "not a valid canonical scaled integer"
+                ) from exc
+            if oto_expected_stop_price != stop_price:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row stop_price "
+                    f"{oto_expected_stop_price} disagrees with the locally recorded protective "
+                    f"stop price {stop_price}"
+                )
+
+            if row["oto_expected_order_type"] != _OTO_EXPECTED_CHILD_ORDER_TYPE:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row order_type "
+                    f"{row['oto_expected_order_type']!r} disagrees with the one order_type "
+                    f"production ever submits an OTO stop child with, "
+                    f"{_OTO_EXPECTED_CHILD_ORDER_TYPE!r}"
+                )
+            if row["oto_expected_time_in_force"] != row["close_order_time_in_force"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row time_in_force "
+                    f"{row['oto_expected_time_in_force']!r} disagrees with the resolved close "
+                    f"order's own time_in_force {row['close_order_time_in_force']!r}"
+                )
+
+        broker_quantity = Decimal(str(canonical_position.quantity))
         if covered_quantity != broker_quantity:
             raise BrokerPositionStopProvenanceUnresolvedError(
                 f"{canonical_position.symbol!r}'s active protective stop covers "
                 f"{covered_quantity} shares, disagreeing with the broker-reported "
                 f"{broker_quantity} -- quantity-incomplete or broker/local divergence, never "
                 "treated as fully protected"
-            )
-
-        # Independent-review remediation, 8th round, Finding 1: the parent
-        # entry reservation's own filled_quantity must exactly explain the
-        # currently covered/broker-reported quantity -- a reservation
-        # whose recorded fill was quietly shrunk (while the broker
-        # position and its protective stop stayed unchanged) can never be
-        # genuine provenance for the position actually held.
-        entry_filled_quantity_scaled = _require_storage_int(
-            row, "entry_reservation_filled_quantity"
-        )
-        entry_reservation_quantity_scale = _require_storage_int(
-            row, "entry_reservation_quantity_scale"
-        )
-        try:
-            entry_filled_quantity = from_scaled_int(
-                entry_filled_quantity_scaled, entry_reservation_quantity_scale
-            )
-        except ValueError as exc:
-            raise BrokerPositionStopProvenanceIntegrityError(
-                f"{canonical_position.symbol!r}'s parent entry_reservations row filled_quantity "
-                "is not a valid canonical scaled integer"
-            ) from exc
-        if entry_filled_quantity != covered_quantity:
-            raise BrokerPositionStopProvenanceUnresolvedError(
-                f"{canonical_position.symbol!r}'s parent entry_reservations row filled_quantity "
-                f"{entry_filled_quantity} disagrees with its protective stop's covered_quantity "
-                f"{covered_quantity} -- the shares actually filled must exactly explain what is "
-                "currently protected, or fail closed"
             )
 
         # Independent-review remediation, 8th round, Finding 1: the close
@@ -453,6 +734,67 @@ class BrokerPositionStopProvenanceAdapter:
                 f"{close_remaining_quantity} disagrees with its protective stop's "
                 f"covered_quantity {covered_quantity} -- filled, released, or otherwise no-"
                 "longer-open coverage can never protect a still-open broker position"
+            )
+
+        close_granted_quantity_scaled = _require_storage_int(
+            row, "close_reservation_granted_quantity"
+        )
+        close_filled_quantity_scaled = _require_storage_int(
+            row, "close_reservation_filled_quantity"
+        )
+        try:
+            close_granted_quantity = from_scaled_int(
+                close_granted_quantity_scaled, close_reservation_quantity_scale
+            )
+            close_filled_quantity = from_scaled_int(
+                close_filled_quantity_scaled, close_reservation_quantity_scale
+            )
+        except ValueError as exc:
+            raise BrokerPositionStopProvenanceIntegrityError(
+                f"{canonical_position.symbol!r}'s close_reservations row granted_quantity/"
+                "filled_quantity is not a valid canonical scaled integer"
+            ) from exc
+
+        # Independent-review remediation, 9th round, Finding 3: replaces
+        # the prior (8th round, Finding 1) `entry filled_quantity ==
+        # covered_quantity` invariant, which falsely blocked a legitimate
+        # partial protective-fill lifecycle (entry fully filled, the
+        # protective exit itself only partially filled). The shares
+        # actually filled at entry, minus the shares already sold at the
+        # stop, must exactly explain what is currently covered/broker-
+        # reported open -- computed with exact, context-independent
+        # arithmetic; `_exact_difference` itself rejects an impossible
+        # negative result (more sold at the stop than was ever filled at
+        # entry).
+        try:
+            net_open_quantity = _exact_difference(entry_filled_quantity, close_filled_quantity)
+        except ValueError as exc:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"{canonical_position.symbol!r}'s close_reservations row filled_quantity "
+                f"{close_filled_quantity} exceeds its parent entry_reservations row's own "
+                f"filled_quantity {entry_filled_quantity} -- impossible total, more shares sold "
+                "at the stop than were ever filled at entry"
+            ) from exc
+        if net_open_quantity != covered_quantity:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"{canonical_position.symbol!r}'s parent entry_reservations row filled_quantity "
+                f"{entry_filled_quantity} minus close filled_quantity {close_filled_quantity} = "
+                f"{net_open_quantity}, disagreeing with covered_quantity {covered_quantity} -- "
+                "the shares actually filled at entry, less what has already been sold at the "
+                "stop, must exactly explain what is currently protected, or fail closed"
+            )
+
+        # Independent-review remediation, 9th round, Finding 3: a close
+        # reservation can never be granted authority to sell more shares
+        # than were actually filled at entry, even when its own filled/
+        # remaining/released shape otherwise stays internally consistent
+        # (e.g. via a released remainder).
+        if close_granted_quantity > entry_filled_quantity:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"{canonical_position.symbol!r}'s close_reservations row granted_quantity "
+                f"{close_granted_quantity} exceeds entry filled_quantity {entry_filled_quantity} "
+                "-- a close reservation can never be granted more than what was actually filled "
+                "at entry"
             )
 
         matched_order = self._resolve_broker_order(
@@ -497,10 +839,32 @@ class BrokerPositionStopProvenanceAdapter:
                 f"local orders row {row['claimed_client_order_id']!r} has side "
                 f"{row['close_order_side']!r}, not {_SELL_ORDER_SIDE!r}"
             )
+        # Independent-review remediation, 9th round, Finding 2: the local
+        # close order's own strategy_id must agree with the already-
+        # proven episode identity -- previously entirely unchecked.
+        if row["close_order_strategy_id"] != row["episode_strategy_id"]:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"local orders row {row['claimed_client_order_id']!r} strategy_id "
+                f"{row['close_order_strategy_id']!r} disagrees with its own position_episodes "
+                f"row's strategy_id {row['episode_strategy_id']!r}"
+            )
         if row["close_order_order_type"] not in _PROTECTIVE_ORDER_TYPE_TEXT:
             raise BrokerPositionStopProvenanceUnresolvedError(
                 f"local orders row {row['claimed_client_order_id']!r} has order_type "
                 f"{row['close_order_order_type']!r}, not stop/stop_limit"
+            )
+        # Independent-review remediation, 9th round, Finding 2: the local
+        # close order's own order_type must exactly match the matched
+        # canonical broker order's own order_type -- membership in
+        # {stop, stop_limit} alone (checked above) is not enough; a local
+        # order_type substituted for a *different* still-protective-
+        # looking type than what the broker actually confirmed must fail
+        # closed.
+        if row["close_order_order_type"] != matched_order.order_type.value:
+            raise BrokerPositionStopProvenanceUnresolvedError(
+                f"local orders row {row['claimed_client_order_id']!r} order_type "
+                f"{row['close_order_order_type']!r} disagrees with the matched broker order's "
+                f"own order_type {matched_order.order_type.value!r}"
             )
         if row["close_order_status"] != matched_order.status.value:
             raise BrokerPositionStopProvenanceUnresolvedError(
@@ -534,41 +898,26 @@ class BrokerPositionStopProvenanceAdapter:
                 f"stop price {stop_price}"
             )
 
+        _require_canonical_identity_prefix(
+            row,
+            "close_order_canonical_identity",
+            strategy_id=row["close_order_strategy_id"],
+            symbol=canonical_position.symbol,
+            side=_SELL_ORDER_SIDE,
+            label=f"local orders row {row['claimed_client_order_id']!r}",
+        )
+
         # Independent-review remediation, 8th round, Finding 1: the close
         # reservation's own granted/filled quantities must exactly agree
         # with the matched broker order's own total/filled quantity -- a
         # partial fill the local ledger never records loses this
         # agreement and fails closed, rather than being silently trusted.
-        close_granted_quantity_scaled = _require_storage_int(
-            row, "close_reservation_granted_quantity"
-        )
-        try:
-            close_granted_quantity = from_scaled_int(
-                close_granted_quantity_scaled, close_reservation_quantity_scale
-            )
-        except ValueError as exc:
-            raise BrokerPositionStopProvenanceIntegrityError(
-                f"{canonical_position.symbol!r}'s close_reservations row granted_quantity is "
-                "not a valid canonical scaled integer"
-            ) from exc
         if close_granted_quantity != Decimal(str(matched_order.quantity)):
             raise BrokerPositionStopProvenanceUnresolvedError(
                 f"{canonical_position.symbol!r}'s close_reservations row granted_quantity "
                 f"{close_granted_quantity} disagrees with the matched broker order's own "
                 f"quantity {matched_order.quantity}"
             )
-        close_filled_quantity_scaled = _require_storage_int(
-            row, "close_reservation_filled_quantity"
-        )
-        try:
-            close_filled_quantity = from_scaled_int(
-                close_filled_quantity_scaled, close_reservation_quantity_scale
-            )
-        except ValueError as exc:
-            raise BrokerPositionStopProvenanceIntegrityError(
-                f"{canonical_position.symbol!r}'s close_reservations row filled_quantity is not "
-                "a valid canonical scaled integer"
-            ) from exc
         if close_filled_quantity != Decimal(str(matched_order.filled_quantity)):
             raise BrokerPositionStopProvenanceUnresolvedError(
                 f"{canonical_position.symbol!r}'s close_reservations row filled_quantity "
@@ -729,10 +1078,19 @@ class BrokerPositionStopProvenanceAdapter:
                 "er.state AS reservation_state, "
                 "er.strategy_id AS reservation_strategy_id, "
                 "er.claimed_client_order_id AS entry_claimed_client_order_id, "
+                "er.original_quantity AS entry_reservation_original_quantity, "
                 "er.filled_quantity AS entry_reservation_filled_quantity, "
                 "er.quantity_scale AS entry_reservation_quantity_scale, "
+                "er.max_limit_price AS entry_reservation_max_limit_price, "
+                "er.price_scale AS entry_reservation_price_scale, "
                 "eo.symbol AS entry_order_symbol, "
                 "eo.side AS entry_order_side, "
+                "eo.strategy_id AS entry_order_strategy_id, "
+                "eo.order_type AS entry_order_order_type, "
+                "eo.quantity AS entry_order_quantity, "
+                "eo.filled_quantity AS entry_order_filled_quantity, "
+                "eo.limit_price AS entry_order_limit_price, "
+                "eo.canonical_identity AS entry_order_canonical_identity, "
                 "eo.status AS entry_order_status, "
                 "eo.broker_order_id AS entry_order_broker_order_id, "
                 "cr.symbol AS close_reservation_symbol, "
@@ -748,7 +1106,10 @@ class BrokerPositionStopProvenanceAdapter:
                 "cr.remaining_quantity AS close_reservation_remaining_quantity, "
                 "co.symbol AS close_order_symbol, "
                 "co.side AS close_order_side, "
+                "co.strategy_id AS close_order_strategy_id, "
                 "co.order_type AS close_order_order_type, "
+                "co.time_in_force AS close_order_time_in_force, "
+                "co.canonical_identity AS close_order_canonical_identity, "
                 "co.status AS close_order_status, "
                 "co.broker_order_id AS close_order_broker_order_id, "
                 "co.quantity AS close_order_quantity, "
@@ -756,6 +1117,19 @@ class BrokerPositionStopProvenanceAdapter:
                 "co.stop_price AS close_order_stop_price, "
                 "oec.expected_child_spec_id AS oto_expected_child_spec_id, "
                 "oec.symbol AS oto_expected_child_symbol, "
+                "oec.contingent_authorization_id AS oto_expected_contingent_authorization_id, "
+                "oec.max_quantity AS oto_expected_max_quantity, "
+                "oec.quantity_scale AS oto_expected_quantity_scale, "
+                "oec.stop_price AS oto_expected_stop_price, "
+                "oec.price_scale AS oto_expected_price_scale, "
+                "oec.order_type AS oto_expected_order_type, "
+                "oec.time_in_force AS oto_expected_time_in_force, "
+                "cpa.entry_reservation_id AS cpa_entry_reservation_id, "
+                "cpa.position_episode_id AS cpa_position_episode_id, "
+                "cpa.parent_client_order_id AS cpa_parent_client_order_id, "
+                "cpa.symbol AS cpa_symbol, "
+                "cpa.strategy_id AS cpa_strategy_id, "
+                "cpa.state AS cpa_state, "
                 "oc.child_client_order_id AS oto_child_client_order_id "
                 "FROM position_episodes pe "
                 "LEFT JOIN protective_stops ps "
@@ -771,6 +1145,8 @@ class BrokerPositionStopProvenanceAdapter:
                 "ON co.client_order_id = cr.claimed_client_order_id "
                 "LEFT JOIN oto_expected_children oec "
                 "ON oec.parent_client_order_id = er.claimed_client_order_id "
+                "LEFT JOIN contingent_protective_authorizations cpa "
+                "ON cpa.contingent_authorization_id = oec.contingent_authorization_id "
                 "LEFT JOIN oto_children oc "
                 "ON oc.expected_child_spec_id = oec.expected_child_spec_id "
                 "WHERE pe.symbol = ? AND pe.state = ? "
