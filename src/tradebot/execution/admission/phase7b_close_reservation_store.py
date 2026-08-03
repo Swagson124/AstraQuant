@@ -1571,7 +1571,13 @@ class Phase7BCloseReservationStore:
                     f"disagreeing with the requested close reservation's own "
                     f"({strategy_id!r}, {symbol!r})"
                 )
-            if (
+            if price_scale != parent_row["price_scale"]:
+                raise ParentEntryReservationMismatchError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} has price_scale "
+                    f"{parent_row['price_scale']!r}, disagreeing with the requested close "
+                    f"reservation's own {price_scale!r}"
+                )
+            if (existing is None or existing["state"] != "CLAIMED") and (
                 parent_row["permanently_quarantined_at"] is not None
                 or parent_row["state"] not in _ELIGIBLE_PENDING_PARENT_STATES
                 or parent_row["claimed_client_order_id"] is None
@@ -1602,11 +1608,21 @@ class Phase7BCloseReservationStore:
                     f"position_episode {position_episode_id!r} is in state "
                     f"{episode_row['state']!r}, not OPEN"
                 )
-            if episode_row["strategy_id"] != strategy_id or episode_row["symbol"] != symbol:
-                raise PositionEpisodeMismatchError(
-                    f"position_episode {position_episode_id!r} has strategy_id/symbol "
-                    f"({episode_row['strategy_id']!r}, {episode_row['symbol']!r}) disagreeing "
-                    f"with the requested close reservation's own ({strategy_id!r}, {symbol!r})"
+            episode_mismatches = {
+                field: (episode_row[field], expected)
+                for field, expected in (
+                    ("opening_entry_reservation_id", parent_entry_reservation_id),
+                    ("strategy_id", parent_row["strategy_id"]),
+                    ("symbol", parent_row["symbol"]),
+                    ("quantity_scale", parent_row["quantity_scale"]),
+                )
+                if episode_row[field] != expected
+            }
+            if episode_mismatches:
+                raise ParentEntryReservationMismatchError(
+                    f"position_episode {position_episode_id!r} does not reciprocally bind "
+                    f"parent entry_reservation {parent_entry_reservation_id!r}: "
+                    f"{episode_mismatches!r}"
                 )
 
             parent_envelope_row = conn.execute(
