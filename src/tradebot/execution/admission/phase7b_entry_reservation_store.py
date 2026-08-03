@@ -238,98 +238,99 @@ class Phase7BEntryReservationStore:
 
     def admit_entry_reservation(self, entry_reservation_id: str) -> EntryReservationRecord:
         with self._uow.transaction() as conn:
-            reservation_row = conn.execute(
-                "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
-                (entry_reservation_id,),
-            ).fetchone()
-            if reservation_row is None:
-                raise EntryReservationNotFoundError(
-                    f"no entry_reservations row for {entry_reservation_id!r}"
-                )
+            return self._admit_entry_reservation_using_connection(conn, entry_reservation_id)
 
-            state = reservation_row["state"]
-            if state not in _ADMITTABLE_STATES:
-                raise InvalidReservationStateError(
-                    f"entry_reservation {entry_reservation_id!r} is in state {state!r}, "
-                    "not RESERVED or CLAIMED"
-                )
-            if reservation_row["permanently_quarantined_at"] is not None:
-                raise InvalidReservationStateError(
-                    f"entry_reservation {entry_reservation_id!r} is permanently quarantined"
-                )
-            if state == "RESERVED" and reservation_row["expected_client_order_id"] is not None:
-                raise ReservationPersistenceInvariantError(
-                    f"entry_reservation {entry_reservation_id!r} is RESERVED but already has "
-                    "an expected_client_order_id — a shape this operation's atomic design "
-                    "cannot itself produce"
-                )
-
-            # Fail-closed market boundary (PROJECT.md §16 remediation):
-            # resolved from the committed config/settings.yaml and enforced
-            # before any mutation and before branching between first
-            # admission and a CLAIMED replay, so a crypto reservation can
-            # neither enter nor replay through this equity-only operation.
-            order_type, time_in_force = _resolve_execution_terms(reservation_row["symbol"])
-
-            auth_row = conn.execute(
-                "SELECT * FROM contingent_protective_authorizations "
-                "WHERE entry_reservation_id = ?",
-                (entry_reservation_id,),
-            ).fetchone()
-            if auth_row is None:
-                raise ContingentAuthorizationNotFoundError(
-                    f"no contingent_protective_authorizations row for entry_reservation_id "
-                    f"{entry_reservation_id!r} — T1 always creates exactly one atomically "
-                    "with the entry reservation"
-                )
-            _validate_authorization_basis(reservation_row, auth_row)
-
-            envelope_row = conn.execute(
-                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
-                (reservation_row["trigger_key"],),
-            ).fetchone()
-            if envelope_row is None:
-                raise EnvelopeNotFoundError(
-                    f"no trigger_signal_envelopes row for trigger_key "
-                    f"{reservation_row['trigger_key']!r}"
-                )
-            if (
-                envelope_row["strategy_id"] != reservation_row["strategy_id"]
-                or envelope_row["symbol"] != reservation_row["symbol"]
-            ):
-                raise EnvelopeMismatchError(
-                    f"trigger_signal_envelopes row for trigger_key "
-                    f"{reservation_row['trigger_key']!r} has strategy_id/symbol "
-                    f"({envelope_row['strategy_id']!r}, {envelope_row['symbol']!r}) disagreeing "
-                    f"with entry_reservation {entry_reservation_id!r}'s own "
-                    f"({reservation_row['strategy_id']!r}, {reservation_row['symbol']!r})"
-                )
-            if envelope_row["action"] != SignalAction.ENTER_LONG.value:
-                raise EntryReservationSignalActionMismatchError(
-                    f"entry_reservation {entry_reservation_id!r} requires an ENTER_LONG "
-                    f"strategy_signal envelope, got action={envelope_row['action']!r}"
-                )
-
-            decision_time = _parse_decision_time(envelope_row["decision_time"])
-            client_order_id = generate_client_order_id(
-                reservation_row["strategy_id"],
-                reservation_row["symbol"],
-                OrderSide.BUY,
-                decision_time,
+    def _admit_entry_reservation_using_connection(
+        self, conn: sqlite3.Connection, entry_reservation_id: str
+    ) -> EntryReservationRecord:
+        """Narrow internal primitive: identical body to
+        `admit_entry_reservation`, but assumes `conn` already has an
+        active, caller-owned transaction rather than opening its own via
+        `Phase7BUnitOfWork.transaction()`. Exists so a trusted orchestrator
+        can compose entry-reservation admission with other admission-table
+        writes inside one retained transaction. The public method above is
+        the only caller-facing API and delegates here unchanged."""
+        reservation_row = conn.execute(
+            "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
+            (entry_reservation_id,),
+        ).fetchone()
+        if reservation_row is None:
+            raise EntryReservationNotFoundError(
+                f"no entry_reservations row for {entry_reservation_id!r}"
             )
 
-            if state == "CLAIMED":
-                return self._verify_replay(
-                    conn,
-                    reservation_row,
-                    auth_row,
-                    client_order_id,
-                    decision_time,
-                    order_type,
-                    time_in_force,
-                )
+        state = reservation_row["state"]
+        if state not in _ADMITTABLE_STATES:
+            raise InvalidReservationStateError(
+                f"entry_reservation {entry_reservation_id!r} is in state {state!r}, "
+                "not RESERVED or CLAIMED"
+            )
+        if reservation_row["permanently_quarantined_at"] is not None:
+            raise InvalidReservationStateError(
+                f"entry_reservation {entry_reservation_id!r} is permanently quarantined"
+            )
+        if state == "RESERVED" and reservation_row["expected_client_order_id"] is not None:
+            raise ReservationPersistenceInvariantError(
+                f"entry_reservation {entry_reservation_id!r} is RESERVED but already has "
+                "an expected_client_order_id — a shape this operation's atomic design "
+                "cannot itself produce"
+            )
 
-            return self._admit_reserved(
+        # Fail-closed market boundary (PROJECT.md §16 remediation):
+        # resolved from the committed config/settings.yaml and enforced
+        # before any mutation and before branching between first
+        # admission and a CLAIMED replay, so a crypto reservation can
+        # neither enter nor replay through this equity-only operation.
+        order_type, time_in_force = _resolve_execution_terms(reservation_row["symbol"])
+
+        auth_row = conn.execute(
+            "SELECT * FROM contingent_protective_authorizations " "WHERE entry_reservation_id = ?",
+            (entry_reservation_id,),
+        ).fetchone()
+        if auth_row is None:
+            raise ContingentAuthorizationNotFoundError(
+                f"no contingent_protective_authorizations row for entry_reservation_id "
+                f"{entry_reservation_id!r} — T1 always creates exactly one atomically "
+                "with the entry reservation"
+            )
+        _validate_authorization_basis(reservation_row, auth_row)
+
+        envelope_row = conn.execute(
+            "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (reservation_row["trigger_key"],),
+        ).fetchone()
+        if envelope_row is None:
+            raise EnvelopeNotFoundError(
+                f"no trigger_signal_envelopes row for trigger_key "
+                f"{reservation_row['trigger_key']!r}"
+            )
+        if (
+            envelope_row["strategy_id"] != reservation_row["strategy_id"]
+            or envelope_row["symbol"] != reservation_row["symbol"]
+        ):
+            raise EnvelopeMismatchError(
+                f"trigger_signal_envelopes row for trigger_key "
+                f"{reservation_row['trigger_key']!r} has strategy_id/symbol "
+                f"({envelope_row['strategy_id']!r}, {envelope_row['symbol']!r}) disagreeing "
+                f"with entry_reservation {entry_reservation_id!r}'s own "
+                f"({reservation_row['strategy_id']!r}, {reservation_row['symbol']!r})"
+            )
+        if envelope_row["action"] != SignalAction.ENTER_LONG.value:
+            raise EntryReservationSignalActionMismatchError(
+                f"entry_reservation {entry_reservation_id!r} requires an ENTER_LONG "
+                f"strategy_signal envelope, got action={envelope_row['action']!r}"
+            )
+
+        decision_time = _parse_decision_time(envelope_row["decision_time"])
+        client_order_id = generate_client_order_id(
+            reservation_row["strategy_id"],
+            reservation_row["symbol"],
+            OrderSide.BUY,
+            decision_time,
+        )
+
+        if state == "CLAIMED":
+            return self._verify_replay(
                 conn,
                 reservation_row,
                 auth_row,
@@ -338,6 +339,16 @@ class Phase7BEntryReservationStore:
                 order_type,
                 time_in_force,
             )
+
+        return self._admit_reserved(
+            conn,
+            reservation_row,
+            auth_row,
+            client_order_id,
+            decision_time,
+            order_type,
+            time_in_force,
+        )
 
     def _verify_replay(
         self,

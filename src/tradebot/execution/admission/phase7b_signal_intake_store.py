@@ -480,66 +480,90 @@ class Phase7BSignalIntakeStore:
         policy_snapshot: RiskPolicySnapshotInput,
         economic_expiry_at: datetime,
     ) -> SignalIntakeRecord:
+        with self._uow.transaction() as conn:
+            return self._record_strategy_signal_using_connection(
+                conn,
+                signal=signal,
+                source_bar=source_bar,
+                policy_snapshot=policy_snapshot,
+                economic_expiry_at=economic_expiry_at,
+            )
+
+    @staticmethod
+    def _record_strategy_signal_using_connection(
+        conn: sqlite3.Connection,
+        *,
+        signal: Signal,
+        source_bar: Bar,
+        policy_snapshot: RiskPolicySnapshotInput,
+        economic_expiry_at: datetime,
+    ) -> SignalIntakeRecord:
+        """Narrow internal primitive: identical body to
+        `record_strategy_signal`, but assumes `conn` already has an active,
+        caller-owned transaction rather than opening its own via
+        `Phase7BUnitOfWork.transaction()`. Exists so a trusted orchestrator
+        can compose signal intake with other admission-table writes inside
+        one retained transaction. The public method above is the only
+        caller-facing API and delegates here unchanged."""
         identity = _validate_and_derive_identity(
             signal, source_bar, policy_snapshot, economic_expiry_at
         )
-        with self._uow.transaction() as conn:
-            trigger_row = conn.execute(
-                "SELECT * FROM triggers WHERE trigger_key = ?", (identity.trigger_key,)
-            ).fetchone()
-            envelope_row = conn.execute(
-                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
-                (identity.trigger_key,),
-            ).fetchone()
+        trigger_row = conn.execute(
+            "SELECT * FROM triggers WHERE trigger_key = ?", (identity.trigger_key,)
+        ).fetchone()
+        envelope_row = conn.execute(
+            "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (identity.trigger_key,),
+        ).fetchone()
 
-            if trigger_row is None and envelope_row is None:
-                canonical_policy_json, policy_hash = _derive_policy_content(
-                    policy_snapshot, schema_version=LATEST_POLICY_CONTENT_SCHEMA_VERSION
-                )
-                content = _CanonicalContent(
-                    **vars(identity),
-                    canonical_policy_json=canonical_policy_json,
-                    policy_hash=policy_hash,
-                )
-                return _create(
-                    conn,
-                    signal=signal,
-                    policy_snapshot=policy_snapshot,
-                    economic_expiry_at=economic_expiry_at,
-                    content=content,
-                )
-            if trigger_row is not None and envelope_row is not None:
-                snapshot_row = conn.execute(
-                    "SELECT * FROM risk_policy_snapshots WHERE policy_hash = ?",
-                    (envelope_row["policy_hash"],),
-                ).fetchone()
-                if snapshot_row is None:
-                    raise SignalIntakePersistenceInvariantError(
-                        f"trigger_signal_envelopes row for trigger_key {identity.trigger_key!r} "
-                        f"references policy_hash {envelope_row['policy_hash']!r} with no "
-                        "corresponding risk_policy_snapshots row"
-                    )
-                canonical_policy_json, policy_hash = _derive_policy_content(
-                    policy_snapshot, schema_version=snapshot_row["schema_version"]
-                )
-                content = _CanonicalContent(
-                    **vars(identity),
-                    canonical_policy_json=canonical_policy_json,
-                    policy_hash=policy_hash,
-                )
-                return _verify_replay(
-                    signal=signal,
-                    policy_snapshot=policy_snapshot,
-                    economic_expiry_at=economic_expiry_at,
-                    content=content,
-                    trigger_row=trigger_row,
-                    envelope_row=envelope_row,
-                    snapshot_row=snapshot_row,
-                )
-            raise SignalIntakePersistenceInvariantError(
-                f"trigger_key {identity.trigger_key!r} has a triggers row "
-                f"({trigger_row is not None}) and trigger_signal_envelopes row "
-                f"({envelope_row is not None}) in disagreement — PHASE_7B_ARCHITECTURE.md:117 "
-                "requires atomic co-creation, and neither state is adoptable/backfillable after "
-                "the fact"
+        if trigger_row is None and envelope_row is None:
+            canonical_policy_json, policy_hash = _derive_policy_content(
+                policy_snapshot, schema_version=LATEST_POLICY_CONTENT_SCHEMA_VERSION
             )
+            content = _CanonicalContent(
+                **vars(identity),
+                canonical_policy_json=canonical_policy_json,
+                policy_hash=policy_hash,
+            )
+            return _create(
+                conn,
+                signal=signal,
+                policy_snapshot=policy_snapshot,
+                economic_expiry_at=economic_expiry_at,
+                content=content,
+            )
+        if trigger_row is not None and envelope_row is not None:
+            snapshot_row = conn.execute(
+                "SELECT * FROM risk_policy_snapshots WHERE policy_hash = ?",
+                (envelope_row["policy_hash"],),
+            ).fetchone()
+            if snapshot_row is None:
+                raise SignalIntakePersistenceInvariantError(
+                    f"trigger_signal_envelopes row for trigger_key {identity.trigger_key!r} "
+                    f"references policy_hash {envelope_row['policy_hash']!r} with no "
+                    "corresponding risk_policy_snapshots row"
+                )
+            canonical_policy_json, policy_hash = _derive_policy_content(
+                policy_snapshot, schema_version=snapshot_row["schema_version"]
+            )
+            content = _CanonicalContent(
+                **vars(identity),
+                canonical_policy_json=canonical_policy_json,
+                policy_hash=policy_hash,
+            )
+            return _verify_replay(
+                signal=signal,
+                policy_snapshot=policy_snapshot,
+                economic_expiry_at=economic_expiry_at,
+                content=content,
+                trigger_row=trigger_row,
+                envelope_row=envelope_row,
+                snapshot_row=snapshot_row,
+            )
+        raise SignalIntakePersistenceInvariantError(
+            f"trigger_key {identity.trigger_key!r} has a triggers row "
+            f"({trigger_row is not None}) and trigger_signal_envelopes row "
+            f"({envelope_row is not None}) in disagreement — PHASE_7B_ARCHITECTURE.md:117 "
+            "requires atomic co-creation, and neither state is adoptable/backfillable after "
+            "the fact"
+        )

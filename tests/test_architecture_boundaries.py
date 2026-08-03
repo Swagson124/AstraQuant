@@ -921,3 +921,182 @@ def test_phase7d_schema_never_imports_brokers():
     imported_modules, _ = _module_import_surface_and_calls(path, set())
     offenders = [m for m in imported_modules if m and m.startswith("tradebot.brokers")]
     assert offenders == [], f"execution/admission/phase7d_schema.py imports brokers: {offenders}"
+
+
+# --- RiskContextService: the final trusted admission/runtime composition
+# (Phase 7 final runtime). It is the one sanctioned production path from a
+# strategy Signal to an admitted/rejected entry -- these tests prove that
+# structurally, not just by current-code inspection: no other execution/
+# module duplicates its broker-evidence-plus-risk-evidence composition,
+# broker evidence is always acquired before any SQLite connection opens,
+# exactly one retained transaction spans the whole admission unit (never a
+# nested store-owned unit-of-work), and it never mutates broker state or
+# reaches into any not-yet-built Phase 8 event-loop/backtest/paper/live
+# module.
+
+RISK_CONTEXT_SERVICE_PATH = SRC_ROOT / "execution" / "admission" / "risk_context_service.py"
+
+
+def _imported_module_roots(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            modules.add(node.module)
+    return modules
+
+
+def test_only_risk_context_service_composes_broker_evidence_with_risk_evidence():
+    """Sole production path: no other file under execution/ imports both
+    `broker_evidence_adapter` (broker-only evidence acquisition) and
+    `risk_evidence_composer` (the retained-transaction risk-evidence
+    composition) -- if one did, it would be a second, uncontrolled
+    admission orchestrator this codebase never intended."""
+    execution_root = SRC_ROOT / "execution"
+    offenders = []
+    for path in sorted(execution_root.rglob("*.py")):
+        modules = _imported_module_roots(path)
+        if (
+            "tradebot.execution.broker_evidence_adapter" in modules
+            and "tradebot.execution.risk_evidence_composer" in modules
+        ):
+            offenders.append(str(path.relative_to(SRC_ROOT.parent)))
+
+    assert offenders == [str(RISK_CONTEXT_SERVICE_PATH.relative_to(SRC_ROOT.parent))], (
+        "only execution/admission/risk_context_service.py may compose broker_evidence_adapter "
+        f"with risk_evidence_composer; found: {offenders}"
+    )
+
+
+def _find_method(path: Path, class_name: str, method_name: str) -> ast.FunctionDef:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == method_name:
+                    return item
+    raise AssertionError(f"{class_name}.{method_name} not found in {path}")
+
+
+def test_risk_context_service_acquires_broker_evidence_before_opening_any_connection():
+    """`BrokerEvidenceAdapter(...).acquire()` must run strictly before
+    `open_connection(...)` in source order within the one sanctioned entry
+    point -- a structural proof of the module docstring's own contract,
+    not just a comment someone could silently invalidate."""
+    method = _find_method(
+        RISK_CONTEXT_SERVICE_PATH, "RiskContextService", "evaluate_and_admit_entry"
+    )
+
+    acquire_lines = []
+    open_connection_lines = []
+    for node in ast.walk(method):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "acquire":
+                acquire_lines.append(node.lineno)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "open_connection":
+                open_connection_lines.append(node.lineno)
+
+    assert len(acquire_lines) == 1, f"expected exactly one .acquire() call, found {acquire_lines}"
+    assert (
+        len(open_connection_lines) == 1
+    ), f"expected exactly one open_connection() call, found {open_connection_lines}"
+    assert acquire_lines[0] < open_connection_lines[0], (
+        "BrokerEvidenceAdapter.acquire() must run before open_connection() -- found acquire() at "
+        f"line {acquire_lines[0]}, open_connection() at line {open_connection_lines[0]}"
+    )
+
+
+def test_risk_context_service_retains_exactly_one_transaction_per_admission_call():
+    """One retained BEGIN IMMEDIATE, one commit, one rollback spans the
+    complete admission unit -- never a second, nested transaction boundary
+    inside the one sanctioned entry point."""
+    method = _find_method(
+        RISK_CONTEXT_SERVICE_PATH, "RiskContextService", "evaluate_and_admit_entry"
+    )
+
+    begin_calls = []
+    commit_calls = []
+    rollback_calls = []
+    for node in ast.walk(method):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "execute" and node.args and isinstance(node.args[0], ast.Constant):
+                if isinstance(node.args[0].value, str) and node.args[0].value.startswith("BEGIN"):
+                    begin_calls.append(node.lineno)
+            elif node.func.attr == "commit":
+                commit_calls.append(node.lineno)
+            elif node.func.attr == "rollback":
+                rollback_calls.append(node.lineno)
+
+    assert len(begin_calls) == 1, f"expected exactly one BEGIN, found at lines {begin_calls}"
+    assert len(commit_calls) == 1, f"expected exactly one commit(), found at lines {commit_calls}"
+    assert (
+        len(rollback_calls) == 1
+    ), f"expected exactly one rollback(), found at lines {rollback_calls}"
+
+
+# Every composed Phase 7A/7B/7C/7D store's own public, transaction-opening
+# method (each internally opens its own Phase7BUnitOfWork/connection-owned
+# transaction) -- RiskContextService may only call the narrow
+# `*_using_connection` primitives added alongside it, never these, or it
+# would silently open a nested transaction inside its own already-retained
+# one.
+_FORBIDDEN_NESTED_TRANSACTION_METHOD_NAMES = {
+    "claim_attempt",
+    "record_acquisition_evidence",
+    "commit_attempt",
+    "fail_attempt",
+    "abandon_attempt",
+    "record_strategy_signal",
+    "admit_entry_reservation",
+    "initialize_or_roll_daily_baseline",
+    "advance_high_water_mark",
+    "apply_account_activity_adjustment",
+    "mint_daily_loss_breach_epoch",
+    "mint_drawdown_breach_epoch",
+    "activate_kill_switch",
+    "deactivate_control_epoch",
+    "deactivate_active_kill_switch",
+    "mint_liquidation_batch_for_control_epoch",
+    "t1_decision_and_initial_reservation",
+    "t2a_presubmit_admission",
+    "t2b_response_ingestion",
+    "transition_contingent_authorization",
+    "t5_record_cancellation_intent",
+    "t7_cancellation_outcome_resolution",
+    "apply_account_activity_page",
+}
+
+
+def test_risk_context_service_never_opens_a_nested_store_owned_transaction():
+    tree = ast.parse(RISK_CONTEXT_SERVICE_PATH.read_text(encoding="utf-8"))
+    offenders = [
+        (node.func.attr, node.lineno)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _FORBIDDEN_NESTED_TRANSACTION_METHOD_NAMES
+    ]
+    assert offenders == [], (
+        "execution/admission/risk_context_service.py calls a composed store's own "
+        f"transaction-opening public method (would nest a second transaction): {offenders}"
+    )
+
+
+def test_risk_context_service_never_mutates_broker_state_or_touches_phase8():
+    text = RISK_CONTEXT_SERVICE_PATH.read_text(encoding="utf-8")
+    forbidden_substrings = [
+        ".submit_order(",
+        ".cancel_order(",
+        "backtest",
+        "event_loop",
+        "paper_broker",
+        "live_broker",
+    ]
+    offenders = [s for s in forbidden_substrings if s in text]
+    assert offenders == [], (
+        "execution/admission/risk_context_service.py must never submit/cancel broker orders or "
+        f"reference Phase 8/backtest/paper/live wiring; found: {offenders}"
+    )

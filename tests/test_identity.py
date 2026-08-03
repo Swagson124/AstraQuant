@@ -7,11 +7,13 @@ from datetime import UTC, datetime
 import pytest
 
 from tradebot.core.identity import (
+    build_admission_verdict_id,
     build_bar_identity,
     build_control_epoch_id,
     build_control_liquidation_hold_id,
     build_daily_baseline_activity_event_id,
     build_daily_baseline_rollover_event_id,
+    build_entry_reservation_id,
     build_expected_child_spec_id,
     build_expected_client_order_id_for_safety_authorization,
     build_high_water_mark_activity_event_id,
@@ -291,3 +293,28 @@ def test_signal_and_protective_stop_breach_key_spaces_never_collide():
         "spy_mean_reversion", "SPY", DECISION_TIME.isoformat()
     )
     assert signal_key != breach_key
+
+
+def test_entry_reservation_id_is_deterministic_and_keyed_by_trigger():
+    a = build_entry_reservation_id("trg-1")
+    b = build_entry_reservation_id("trg-1")
+    assert a == b
+    assert a != build_entry_reservation_id("trg-2")
+    assert a.startswith("er-")
+
+
+def test_entry_reservation_id_rejects_empty_trigger_key():
+    with pytest.raises(ValueError):
+        build_entry_reservation_id("")
+
+
+def test_admission_verdict_id_is_deterministic_and_keyed_by_trigger():
+    a = build_admission_verdict_id("trg-1")
+    b = build_admission_verdict_id("trg-1")
+    assert a == b
+    assert a != build_admission_verdict_id("trg-2")
+    assert a.startswith("vrd-")
+
+
+def test_admission_verdict_id_never_collides_with_entry_reservation_id():
+    assert build_admission_verdict_id("trg-1") != build_entry_reservation_id("trg-1")

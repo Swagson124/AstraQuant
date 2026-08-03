@@ -924,8 +924,39 @@ class Phase7DCapitalControlStore:
         activate before the evidence that justifies it existed) and must
         not be older than any previously known `daily_loss_breach` epoch
         (rejects a stale/out-of-order mint)."""
+        evidence_json = self._prepare_daily_loss_breach_evidence(
+            activated_at=activated_at,
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=daily_baseline,
+        )
+        with self._uow.transaction() as conn:
+            return self._mint_daily_loss_breach_epoch_using_connection(
+                conn,
+                activated_at=activated_at,
+                activated_by=activated_by,
+                daily_baseline=daily_baseline,
+                evidence_json=evidence_json,
+            )
+
+    @staticmethod
+    def _prepare_daily_loss_breach_evidence(
+        *,
+        activated_at: datetime,
+        result: DailyLossResult,
+        snapshot: ExposureLedgerSnapshot,
+        risk_config: RiskConfig,
+        daily_baseline: DailyBaselineRecord,
+    ) -> str:
+        """Narrow internal primitive: the pure (no I/O) validation and
+        evidence-building prefix of `mint_daily_loss_breach_epoch`, before
+        any transaction opens. Extracted so a trusted orchestrator with an
+        already-active transaction can independently recompute and
+        validate breach evidence, then pass the resulting `evidence_json`
+        straight to `_mint_daily_loss_breach_epoch_using_connection`,
+        without this store ever opening a nested transaction."""
         _require_utc("activated_at", activated_at)
-        activated_by = _require_nonempty_text("activated_by", activated_by)
         if type(result) is not DailyLossResult:
             raise CapitalControlInputError("result must be an exact DailyLossResult instance")
         if type(daily_baseline) is not DailyBaselineRecord:
@@ -955,7 +986,7 @@ class Phase7DCapitalControlStore:
                 "cannot mint a daily_loss_breach control epoch from a non-breached DailyLossResult"
             )
 
-        evidence_json = _dumps(
+        return _dumps(
             {
                 "schema_version": 2,
                 "cause_type": "daily_loss_breach",
@@ -973,26 +1004,73 @@ class Phase7DCapitalControlStore:
             }
         )
 
-        with self._uow.transaction() as conn:
-            self._verify_anchor_row_matches(
-                conn,
-                table="daily_baseline_events",
-                equity_column="baseline_equity",
-                event_id=daily_baseline.event_id,
-                record_equity=daily_baseline.baseline_equity,
-                record_scale=daily_baseline.money_scale,
-            )
-            self._reject_stale_activation(
-                conn, control_type="daily_loss_breach", activated_at=activated_at
-            )
-            return self._mint_control_epoch(
-                conn,
-                control_type="daily_loss_breach",
-                activated_at=activated_at,
-                activated_by=activated_by,
-                cause_type="daily_loss_breach",
-                evidence_json=evidence_json,
-            )
+    def mint_daily_loss_breach_epoch_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        activated_at: datetime,
+        activated_by: str,
+        result: DailyLossResult,
+        snapshot: ExposureLedgerSnapshot,
+        risk_config: RiskConfig,
+        daily_baseline: DailyBaselineRecord,
+    ) -> ControlEpochRecord:
+        """Narrow internal primitive: the complete `mint_daily_loss_breach_epoch`
+        behavior (validation, independent recomputation, and the mint
+        itself), but assuming `conn` already has an active, caller-owned
+        transaction. Exists so a trusted orchestrator can compose a breach
+        mint with other admission-table writes inside one retained
+        transaction."""
+        activated_by = _require_nonempty_text("activated_by", activated_by)
+        evidence_json = self._prepare_daily_loss_breach_evidence(
+            activated_at=activated_at,
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            daily_baseline=daily_baseline,
+        )
+        return self._mint_daily_loss_breach_epoch_using_connection(
+            conn,
+            activated_at=activated_at,
+            activated_by=activated_by,
+            daily_baseline=daily_baseline,
+            evidence_json=evidence_json,
+        )
+
+    def _mint_daily_loss_breach_epoch_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        activated_at: datetime,
+        activated_by: str,
+        daily_baseline: DailyBaselineRecord,
+        evidence_json: str,
+    ) -> ControlEpochRecord:
+        """Narrow internal primitive: the transactional tail of
+        `mint_daily_loss_breach_epoch` (validation/recomputation already
+        ran above, before any transaction), assuming `conn` already has an
+        active, caller-owned transaction. Exists so a trusted orchestrator
+        can compose a breach mint with other admission-table writes inside
+        one retained transaction."""
+        self._verify_anchor_row_matches(
+            conn,
+            table="daily_baseline_events",
+            equity_column="baseline_equity",
+            event_id=daily_baseline.event_id,
+            record_equity=daily_baseline.baseline_equity,
+            record_scale=daily_baseline.money_scale,
+        )
+        self._reject_stale_activation(
+            conn, control_type="daily_loss_breach", activated_at=activated_at
+        )
+        return self._mint_control_epoch(
+            conn,
+            control_type="daily_loss_breach",
+            activated_at=activated_at,
+            activated_by=activated_by,
+            cause_type="daily_loss_breach",
+            evidence_json=evidence_json,
+        )
 
     def mint_drawdown_breach_epoch(
         self,
@@ -1008,8 +1086,70 @@ class Phase7DCapitalControlStore:
         `mint_daily_loss_breach_epoch`, for one
         `risk.drawdown_guard.evaluate_drawdown` breach -- see that
         method's docstring for the full self-verification contract."""
-        _require_utc("activated_at", activated_at)
         activated_by = _require_nonempty_text("activated_by", activated_by)
+        evidence_json = self._prepare_drawdown_breach_evidence(
+            activated_at=activated_at,
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            high_water_mark=high_water_mark,
+        )
+        with self._uow.transaction() as conn:
+            return self._mint_drawdown_breach_epoch_using_connection(
+                conn,
+                activated_at=activated_at,
+                activated_by=activated_by,
+                high_water_mark=high_water_mark,
+                evidence_json=evidence_json,
+            )
+
+    def _mint_drawdown_breach_epoch_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        activated_at: datetime,
+        activated_by: str,
+        high_water_mark: HighWaterMarkRecord,
+        evidence_json: str,
+    ) -> ControlEpochRecord:
+        """Narrow internal primitive: the transactional tail of
+        `mint_drawdown_breach_epoch` — see
+        `_mint_daily_loss_breach_epoch_using_connection`'s docstring for
+        why this exists."""
+        self._verify_anchor_row_matches(
+            conn,
+            table="high_water_mark_events",
+            equity_column="high_water_mark_equity",
+            event_id=high_water_mark.event_id,
+            record_equity=high_water_mark.high_water_mark_equity,
+            record_scale=high_water_mark.money_scale,
+        )
+        self._reject_stale_activation(
+            conn, control_type="drawdown_breach", activated_at=activated_at
+        )
+        return self._mint_control_epoch(
+            conn,
+            control_type="drawdown_breach",
+            activated_at=activated_at,
+            activated_by=activated_by,
+            cause_type="drawdown_breach",
+            evidence_json=evidence_json,
+        )
+
+    @staticmethod
+    def _prepare_drawdown_breach_evidence(
+        *,
+        activated_at: datetime,
+        result: DrawdownResult,
+        snapshot: ExposureLedgerSnapshot,
+        risk_config: RiskConfig,
+        high_water_mark: HighWaterMarkRecord,
+    ) -> str:
+        """Narrow internal primitive: the pure (no I/O) validation and
+        evidence-building prefix of `mint_drawdown_breach_epoch` -- see
+        `_prepare_daily_loss_breach_evidence`'s docstring for why this
+        exists."""
+        _require_utc("activated_at", activated_at)
         if type(result) is not DrawdownResult:
             raise CapitalControlInputError("result must be an exact DrawdownResult instance")
         if type(high_water_mark) is not HighWaterMarkRecord:
@@ -1039,7 +1179,7 @@ class Phase7DCapitalControlStore:
                 "cannot mint a drawdown_breach control epoch from a non-breached DrawdownResult"
             )
 
-        evidence_json = _dumps(
+        return _dumps(
             {
                 "schema_version": 2,
                 "cause_type": "drawdown_breach",
@@ -1057,26 +1197,36 @@ class Phase7DCapitalControlStore:
             }
         )
 
-        with self._uow.transaction() as conn:
-            self._verify_anchor_row_matches(
-                conn,
-                table="high_water_mark_events",
-                equity_column="high_water_mark_equity",
-                event_id=high_water_mark.event_id,
-                record_equity=high_water_mark.high_water_mark_equity,
-                record_scale=high_water_mark.money_scale,
-            )
-            self._reject_stale_activation(
-                conn, control_type="drawdown_breach", activated_at=activated_at
-            )
-            return self._mint_control_epoch(
-                conn,
-                control_type="drawdown_breach",
-                activated_at=activated_at,
-                activated_by=activated_by,
-                cause_type="drawdown_breach",
-                evidence_json=evidence_json,
-            )
+    def mint_drawdown_breach_epoch_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        activated_at: datetime,
+        activated_by: str,
+        result: DrawdownResult,
+        snapshot: ExposureLedgerSnapshot,
+        risk_config: RiskConfig,
+        high_water_mark: HighWaterMarkRecord,
+    ) -> ControlEpochRecord:
+        """Narrow internal primitive: the complete `mint_drawdown_breach_epoch`
+        behavior, but assuming `conn` already has an active, caller-owned
+        transaction -- see `mint_daily_loss_breach_epoch_using_connection`'s
+        docstring for why this exists."""
+        activated_by = _require_nonempty_text("activated_by", activated_by)
+        evidence_json = self._prepare_drawdown_breach_evidence(
+            activated_at=activated_at,
+            result=result,
+            snapshot=snapshot,
+            risk_config=risk_config,
+            high_water_mark=high_water_mark,
+        )
+        return self._mint_drawdown_breach_epoch_using_connection(
+            conn,
+            activated_at=activated_at,
+            activated_by=activated_by,
+            high_water_mark=high_water_mark,
+            evidence_json=evidence_json,
+        )
 
     def activate_kill_switch(
         self,
@@ -1458,52 +1608,64 @@ class Phase7DCapitalControlStore:
         control_epoch_id = _require_nonempty_text("control_epoch_id", control_epoch_id)
 
         with self._uow.transaction() as conn:
-            epoch_row = conn.execute(
-                "SELECT * FROM control_epochs WHERE control_epoch_id = ?", (control_epoch_id,)
-            ).fetchone()
-            if epoch_row is None:
-                raise ControlEpochNotFoundError(
-                    f"no control_epochs row for control_epoch_id {control_epoch_id!r}"
-                )
-            if epoch_row["control_type"] not in _CONTROL_TYPES_REQUIRING_LIQUIDATION:
-                raise UnsupportedControlTypeForLiquidationError(
-                    f"control_type {epoch_row['control_type']!r} never mandates liquidation"
-                )
-            if epoch_row["deactivated_at"] is not None:
-                raise ControlEpochNotActiveError(
-                    f"control_epoch_id {control_epoch_id!r} was deactivated at "
-                    f"{epoch_row['deactivated_at']!r} -- mint_liquidation_batch_for_control_epoch "
-                    "always requires the target epoch to be currently active, including a "
-                    "replay of an already-existing batch; use "
-                    "get_liquidation_batch_for_control_epoch for a historical, "
-                    "non-authorizing read"
-                )
-
-            liquidation_batch_id = build_liquidation_batch_id(control_epoch_id)
-            existing_batch = conn.execute(
-                "SELECT * FROM liquidation_batches WHERE liquidation_batch_id = ?",
-                (liquidation_batch_id,),
-            ).fetchone()
-            if existing_batch is not None:
-                if existing_batch["control_epoch_id"] != control_epoch_id:
-                    raise CapitalControlPersistenceInvariantError(
-                        f"liquidation_batch_id {liquidation_batch_id!r} already exists under a "
-                        "different control_epoch_id"
-                    )
-                return _row_to_liquidation_batch_record(existing_batch)
-
-            created_at_iso = self._now_iso()
-            conn.execute(
-                "INSERT INTO liquidation_batches "
-                "(liquidation_batch_id, control_epoch_id, created_at, state) "
-                "VALUES (?, ?, ?, 'OPEN')",
-                (liquidation_batch_id, control_epoch_id, created_at_iso),
+            return self._mint_liquidation_batch_for_control_epoch_using_connection(
+                conn, control_epoch_id=control_epoch_id
             )
-            batch_row = conn.execute(
-                "SELECT * FROM liquidation_batches WHERE liquidation_batch_id = ?",
-                (liquidation_batch_id,),
-            ).fetchone()
-            return _row_to_liquidation_batch_record(batch_row)
+
+    def _mint_liquidation_batch_for_control_epoch_using_connection(
+        self, conn: sqlite3.Connection, *, control_epoch_id: str
+    ) -> LiquidationBatchRecord:
+        """Narrow internal primitive: identical body to
+        `mint_liquidation_batch_for_control_epoch`, but assumes `conn`
+        already has an active, caller-owned transaction. Exists so a
+        trusted orchestrator can compose a liquidation-batch mint with
+        other admission-table writes inside one retained transaction."""
+        epoch_row = conn.execute(
+            "SELECT * FROM control_epochs WHERE control_epoch_id = ?", (control_epoch_id,)
+        ).fetchone()
+        if epoch_row is None:
+            raise ControlEpochNotFoundError(
+                f"no control_epochs row for control_epoch_id {control_epoch_id!r}"
+            )
+        if epoch_row["control_type"] not in _CONTROL_TYPES_REQUIRING_LIQUIDATION:
+            raise UnsupportedControlTypeForLiquidationError(
+                f"control_type {epoch_row['control_type']!r} never mandates liquidation"
+            )
+        if epoch_row["deactivated_at"] is not None:
+            raise ControlEpochNotActiveError(
+                f"control_epoch_id {control_epoch_id!r} was deactivated at "
+                f"{epoch_row['deactivated_at']!r} -- mint_liquidation_batch_for_control_epoch "
+                "always requires the target epoch to be currently active, including a "
+                "replay of an already-existing batch; use "
+                "get_liquidation_batch_for_control_epoch for a historical, "
+                "non-authorizing read"
+            )
+
+        liquidation_batch_id = build_liquidation_batch_id(control_epoch_id)
+        existing_batch = conn.execute(
+            "SELECT * FROM liquidation_batches WHERE liquidation_batch_id = ?",
+            (liquidation_batch_id,),
+        ).fetchone()
+        if existing_batch is not None:
+            if existing_batch["control_epoch_id"] != control_epoch_id:
+                raise CapitalControlPersistenceInvariantError(
+                    f"liquidation_batch_id {liquidation_batch_id!r} already exists under a "
+                    "different control_epoch_id"
+                )
+            return _row_to_liquidation_batch_record(existing_batch)
+
+        created_at_iso = self._now_iso()
+        conn.execute(
+            "INSERT INTO liquidation_batches "
+            "(liquidation_batch_id, control_epoch_id, created_at, state) "
+            "VALUES (?, ?, ?, 'OPEN')",
+            (liquidation_batch_id, control_epoch_id, created_at_iso),
+        )
+        batch_row = conn.execute(
+            "SELECT * FROM liquidation_batches WHERE liquidation_batch_id = ?",
+            (liquidation_batch_id,),
+        ).fetchone()
+        return _row_to_liquidation_batch_record(batch_row)
 
     def get_liquidation_batch_for_control_epoch(
         self, *, control_epoch_id: str

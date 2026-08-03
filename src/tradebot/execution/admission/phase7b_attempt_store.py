@@ -238,12 +238,32 @@ class Phase7BAttemptStore:
         self, *, trigger_key: str, ownership_token: str, lease_duration_us: int
     ) -> AttemptRecord:
         with self._uow.transaction() as conn:
-            return self._attempts.claim(
+            return self._claim_attempt_using_connection(
                 conn,
                 trigger_key=trigger_key,
                 ownership_token=ownership_token,
                 lease_duration_us=lease_duration_us,
             )
+
+    def _claim_attempt_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        trigger_key: str,
+        ownership_token: str,
+        lease_duration_us: int,
+    ) -> AttemptRecord:
+        """Narrow internal primitive: identical to `claim_attempt`, but
+        assumes `conn` already has an active, caller-owned transaction
+        rather than opening its own via `Phase7BUnitOfWork.transaction()`.
+        Exists so a trusted orchestrator can compose the T0 claim with
+        other admission-table writes inside one retained transaction."""
+        return self._attempts.claim(
+            conn,
+            trigger_key=trigger_key,
+            ownership_token=ownership_token,
+            lease_duration_us=lease_duration_us,
+        )
 
     def record_acquisition_evidence(
         self, *, attempt_id: str, evidence: AcquisitionEvidenceInput
@@ -255,39 +275,49 @@ class Phase7BAttemptStore:
         external_evidence_hash is a safe no-op; a replay that disagrees is
         never silently overwritten."""
         with self._uow.transaction() as conn:
-            attempt = self._require_attempt(conn, attempt_id)
-
-            if attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE:
-                existing = self._evidence.get(conn, attempt_id)
-                if (
-                    existing is not None
-                    and existing.acquisition_result == evidence.acquisition_result
-                    and existing.external_evidence_hash == evidence.external_evidence_hash
-                ):
-                    return attempt
-                existing_result = existing.acquisition_result if existing else None
-                existing_hash = existing.external_evidence_hash if existing else None
-                raise EvidenceConflictError(
-                    f"attempt {attempt_id!r} already has evidence recorded "
-                    f"(acquisition_result={existing_result!r}, external_evidence_hash="
-                    f"{existing_hash!r}) conflicting with replayed "
-                    f"(acquisition_result={evidence.acquisition_result!r}, "
-                    f"external_evidence_hash={evidence.external_evidence_hash!r})"
-                )
-
-            if attempt.state != AttemptState.CLAIMED:
-                raise InvalidAttemptTransitionError(
-                    f"cannot record acquisition evidence for attempt {attempt_id!r} in state "
-                    f"{attempt.state.value!r} — evidence may only be recorded from CLAIMED"
-                )
-
-            self._evidence.insert(conn, attempt_id, evidence)
-            conn.execute(
-                "UPDATE risk_evaluation_attempts SET state = 'EXTERNAL_EVIDENCE_COMPLETE', "
-                "acquisition_result = ?, counts_toward_evidence_limit = 1 WHERE attempt_id = ?",
-                (evidence.acquisition_result.value, attempt_id),
+            return self._record_acquisition_evidence_using_connection(
+                conn, attempt_id=attempt_id, evidence=evidence
             )
-            return self._require_attempt(conn, attempt_id)
+
+    def _record_acquisition_evidence_using_connection(
+        self, conn: sqlite3.Connection, *, attempt_id: str, evidence: AcquisitionEvidenceInput
+    ) -> AttemptRecord:
+        """Narrow internal primitive mirroring `record_acquisition_evidence`
+        — see `_claim_attempt_using_connection`'s docstring for why this
+        exists."""
+        attempt = self._require_attempt(conn, attempt_id)
+
+        if attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE:
+            existing = self._evidence.get(conn, attempt_id)
+            if (
+                existing is not None
+                and existing.acquisition_result == evidence.acquisition_result
+                and existing.external_evidence_hash == evidence.external_evidence_hash
+            ):
+                return attempt
+            existing_result = existing.acquisition_result if existing else None
+            existing_hash = existing.external_evidence_hash if existing else None
+            raise EvidenceConflictError(
+                f"attempt {attempt_id!r} already has evidence recorded "
+                f"(acquisition_result={existing_result!r}, external_evidence_hash="
+                f"{existing_hash!r}) conflicting with replayed "
+                f"(acquisition_result={evidence.acquisition_result!r}, "
+                f"external_evidence_hash={evidence.external_evidence_hash!r})"
+            )
+
+        if attempt.state != AttemptState.CLAIMED:
+            raise InvalidAttemptTransitionError(
+                f"cannot record acquisition evidence for attempt {attempt_id!r} in state "
+                f"{attempt.state.value!r} — evidence may only be recorded from CLAIMED"
+            )
+
+        self._evidence.insert(conn, attempt_id, evidence)
+        conn.execute(
+            "UPDATE risk_evaluation_attempts SET state = 'EXTERNAL_EVIDENCE_COMPLETE', "
+            "acquisition_result = ?, counts_toward_evidence_limit = 1 WHERE attempt_id = ?",
+            (evidence.acquisition_result.value, attempt_id),
+        )
+        return self._require_attempt(conn, attempt_id)
 
     def _finalize(
         self,
@@ -350,20 +380,38 @@ class Phase7BAttemptStore:
         """Requires EXTERNAL_EVIDENCE_COMPLETE with acquisition_result=SUCCESS
         (the table's own CHECK constraint requires the same for COMMITTED)."""
         with self._uow.transaction() as conn:
-            attempt = self._require_attempt(conn, attempt_id)
-            precondition_ok = (
-                attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE
-                and attempt.acquisition_result == AcquisitionResult.SUCCESS
-            )
-            return self._finalize(
+            return self._commit_attempt_using_connection(
                 conn,
-                attempt,
-                target_state=AttemptState.COMMITTED,
-                precondition_ok=precondition_ok,
+                attempt_id=attempt_id,
                 outcome=outcome,
-                failure_reason=None,
                 finalization_detail_json=finalization_detail_json,
             )
+
+    def _commit_attempt_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        attempt_id: str,
+        outcome: AttemptOutcome,
+        finalization_detail_json: str | None = None,
+    ) -> AttemptRecord:
+        """Narrow internal primitive mirroring `commit_attempt` — see
+        `_claim_attempt_using_connection`'s docstring for why this exists
+        (T3 finalization for a trusted orchestrator's retained transaction)."""
+        attempt = self._require_attempt(conn, attempt_id)
+        precondition_ok = (
+            attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE
+            and attempt.acquisition_result == AcquisitionResult.SUCCESS
+        )
+        return self._finalize(
+            conn,
+            attempt,
+            target_state=AttemptState.COMMITTED,
+            precondition_ok=precondition_ok,
+            outcome=outcome,
+            failure_reason=None,
+            finalization_detail_json=finalization_detail_json,
+        )
 
     def fail_attempt(
         self,
@@ -377,17 +425,37 @@ class Phase7BAttemptStore:
         unsuccessful acquisition still reaches EXTERNAL_EVIDENCE_COMPLETE
         before being finalized as FAILED (architecture doc, T0-T3 lifecycle)."""
         with self._uow.transaction() as conn:
-            attempt = self._require_attempt(conn, attempt_id)
-            precondition_ok = attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE
-            return self._finalize(
+            return self._fail_attempt_using_connection(
                 conn,
-                attempt,
-                target_state=AttemptState.FAILED,
-                precondition_ok=precondition_ok,
-                outcome=outcome,
+                attempt_id=attempt_id,
                 failure_reason=failure_reason,
+                outcome=outcome,
                 finalization_detail_json=finalization_detail_json,
             )
+
+    def _fail_attempt_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        attempt_id: str,
+        failure_reason: str,
+        outcome: AttemptOutcome | None = None,
+        finalization_detail_json: str | None = None,
+    ) -> AttemptRecord:
+        """Narrow internal primitive mirroring `fail_attempt` — see
+        `_claim_attempt_using_connection`'s docstring for why this exists
+        (T3 finalization for a trusted orchestrator's retained transaction)."""
+        attempt = self._require_attempt(conn, attempt_id)
+        precondition_ok = attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE
+        return self._finalize(
+            conn,
+            attempt,
+            target_state=AttemptState.FAILED,
+            precondition_ok=precondition_ok,
+            outcome=outcome,
+            failure_reason=failure_reason,
+            finalization_detail_json=finalization_detail_json,
+        )
 
     def abandon_attempt(
         self,

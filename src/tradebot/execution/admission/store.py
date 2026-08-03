@@ -332,100 +332,128 @@ class AdmissionStore:
         write of whatever decision it is given.
         """
         with self._unit_of_work() as conn:
-            self._guard_strategy_signal_envelope_prerequisite(
-                conn, trigger_key, trigger_type, entry_reservation
+            return self._t1_decision_and_initial_reservation_using_connection(
+                conn,
+                trigger_key=trigger_key,
+                trigger_type=trigger_type,
+                decision_state=decision_state,
+                decision_json=decision_json,
+                entry_reservation=entry_reservation,
             )
 
-            existing = conn.execute(
-                "SELECT state FROM risk_decisions WHERE trigger_key = ?", (trigger_key,)
-            ).fetchone()
-            if existing is not None:
-                return existing["state"]
+    @staticmethod
+    def _t1_decision_and_initial_reservation_using_connection(
+        conn: sqlite3.Connection,
+        *,
+        trigger_key: str,
+        trigger_type: str,
+        decision_state: str,
+        decision_json: str | None = None,
+        entry_reservation: dict | None = None,
+    ) -> str:
+        """Narrow internal primitive: identical body to
+        `t1_decision_and_initial_reservation`, but assumes `conn` already
+        has an active, caller-owned transaction rather than opening its
+        own via `_unit_of_work()`. Exists so a trusted orchestrator (e.g.
+        a future `RiskContextService`) can compose this write with other
+        admission-table writes inside one retained transaction, without
+        `AdmissionStore` ever nesting a second `BEGIN`. The public method
+        above is the only caller-facing API and delegates here unchanged;
+        behavior is identical either way."""
+        AdmissionStore._guard_strategy_signal_envelope_prerequisite(
+            conn, trigger_key, trigger_type, entry_reservation
+        )
 
-            now = _now_iso()
-            conn.execute(
-                "INSERT OR IGNORE INTO triggers "
-                "(trigger_id, trigger_key, trigger_type, created_at) VALUES (?, ?, ?, ?)",
-                (f"trg-id-{trigger_key}", trigger_key, trigger_type, now),
-            )
-            evaluation_id = f"eval-{uuid4().hex}"
-            conn.execute(
-                "INSERT INTO risk_decision_evaluation_log "
-                "(evaluation_id, trigger_key, outcome, detail_json, evaluated_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (evaluation_id, trigger_key, decision_state, decision_json or "{}", now),
-            )
+        existing = conn.execute(
+            "SELECT state FROM risk_decisions WHERE trigger_key = ?", (trigger_key,)
+        ).fetchone()
+        if existing is not None:
+            return existing["state"]
 
-            reservation_id = None
-            reservation_kind = None
-            if entry_reservation is not None:
-                reservation_id = entry_reservation["entry_reservation_id"]
-                reservation_kind = "entry"
-                conn.execute(
-                    """
-                    INSERT INTO entry_reservations (
-                        entry_reservation_id, trigger_key, position_episode_id, strategy_id,
-                        symbol, quantity_scale, price_scale, money_scale, original_quantity,
-                        remaining_quantity, max_limit_price, original_notional,
-                        original_risk_amount, state, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
-                    """,
-                    (
-                        reservation_id,
-                        trigger_key,
-                        entry_reservation.get("position_episode_id"),
-                        entry_reservation["strategy_id"],
-                        entry_reservation["symbol"],
-                        entry_reservation["quantity_scale"],
-                        entry_reservation["price_scale"],
-                        entry_reservation["money_scale"],
-                        entry_reservation["original_quantity"],
-                        entry_reservation["original_quantity"],
-                        entry_reservation["max_limit_price"],
-                        entry_reservation["original_notional"],
-                        entry_reservation["original_risk_amount"],
-                        now,
-                        entry_reservation["expires_at"],
-                    ),
-                )
-                # Contingent protective authorization is created atomically with
-                # the entry reservation (architecture review item 4).
-                conn.execute(
-                    """
-                    INSERT INTO contingent_protective_authorizations (
-                        contingent_authorization_id, entry_reservation_id, position_episode_id,
-                        symbol, strategy_id, quantity_scale, authorized_quantity, state,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_ENTRY', ?, ?)
-                    """,
-                    (
-                        f"cpa-{reservation_id}",
-                        reservation_id,
-                        entry_reservation.get("position_episode_id"),
-                        entry_reservation["symbol"],
-                        entry_reservation["strategy_id"],
-                        entry_reservation["quantity_scale"],
-                        entry_reservation["original_quantity"],
-                        now,
-                        now,
-                    ),
-                )
+        now = _now_iso()
+        conn.execute(
+            "INSERT OR IGNORE INTO triggers "
+            "(trigger_id, trigger_key, trigger_type, created_at) VALUES (?, ?, ?, ?)",
+            (f"trg-id-{trigger_key}", trigger_key, trigger_type, now),
+        )
+        evaluation_id = f"eval-{uuid4().hex}"
+        conn.execute(
+            "INSERT INTO risk_decision_evaluation_log "
+            "(evaluation_id, trigger_key, outcome, detail_json, evaluated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (evaluation_id, trigger_key, decision_state, decision_json or "{}", now),
+        )
 
+        reservation_id = None
+        reservation_kind = None
+        if entry_reservation is not None:
+            reservation_id = entry_reservation["entry_reservation_id"]
+            reservation_kind = "entry"
             conn.execute(
-                "INSERT INTO risk_decisions "
-                "(trigger_key, state, latest_evaluation_id, decision_json, reservation_id, "
-                "reservation_kind, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO entry_reservations (
+                    entry_reservation_id, trigger_key, position_episode_id, strategy_id,
+                    symbol, quantity_scale, price_scale, money_scale, original_quantity,
+                    remaining_quantity, max_limit_price, original_notional,
+                    original_risk_amount, state, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+                """,
                 (
-                    trigger_key,
-                    decision_state,
-                    evaluation_id,
-                    decision_json,
                     reservation_id,
-                    reservation_kind,
+                    trigger_key,
+                    entry_reservation.get("position_episode_id"),
+                    entry_reservation["strategy_id"],
+                    entry_reservation["symbol"],
+                    entry_reservation["quantity_scale"],
+                    entry_reservation["price_scale"],
+                    entry_reservation["money_scale"],
+                    entry_reservation["original_quantity"],
+                    entry_reservation["original_quantity"],
+                    entry_reservation["max_limit_price"],
+                    entry_reservation["original_notional"],
+                    entry_reservation["original_risk_amount"],
+                    now,
+                    entry_reservation["expires_at"],
+                ),
+            )
+            # Contingent protective authorization is created atomically with
+            # the entry reservation (architecture review item 4).
+            conn.execute(
+                """
+                INSERT INTO contingent_protective_authorizations (
+                    contingent_authorization_id, entry_reservation_id, position_episode_id,
+                    symbol, strategy_id, quantity_scale, authorized_quantity, state,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_ENTRY', ?, ?)
+                """,
+                (
+                    f"cpa-{reservation_id}",
+                    reservation_id,
+                    entry_reservation.get("position_episode_id"),
+                    entry_reservation["symbol"],
+                    entry_reservation["strategy_id"],
+                    entry_reservation["quantity_scale"],
+                    entry_reservation["original_quantity"],
+                    now,
                     now,
                 ),
             )
-            return decision_state
+
+        conn.execute(
+            "INSERT INTO risk_decisions "
+            "(trigger_key, state, latest_evaluation_id, decision_json, reservation_id, "
+            "reservation_kind, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                trigger_key,
+                decision_state,
+                evaluation_id,
+                decision_json,
+                reservation_id,
+                reservation_kind,
+                now,
+            ),
+        )
+        return decision_state
 
     # --- T2a: oto_presubmit_admission ---
 

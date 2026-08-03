@@ -210,6 +210,33 @@ def build_high_water_mark_activity_event_id(activity_id: str) -> str:
     return f"hwe-{digest[:_HASH_HEX_LENGTH]}"
 
 
+def build_entry_reservation_id(trigger_key: str) -> str:
+    """Deterministic identity for the one `entry_reservations` row a
+    trusted admission decision mints for a `trigger_key` -- keyed by
+    `trigger_key` alone, matching `entry_reservations`' own one-decision-
+    per-trigger convention (Phase 7A's `risk_decisions.trigger_key`
+    primary key already enforces single-shot-per-trigger; this makes the
+    reservation's own identity just as reproducible before that row is
+    ever read back, so a caller retrying the same trusted admission unit
+    always derives the same reservation id rather than a fresh random
+    one)."""
+    _require_no_delimiter("trigger_key", trigger_key)
+    canonical = _DELIMITER.join(["entry_reservation", trigger_key])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"er-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_admission_verdict_id(trigger_key: str) -> str:
+    """Deterministic identity for the one append-only `admission_verdicts`
+    row a trusted admission decision mints for a `trigger_key` -- keyed by
+    `trigger_key` alone, matching that table's own `UNIQUE(trigger_key)`
+    constraint."""
+    _require_no_delimiter("trigger_key", trigger_key)
+    canonical = _DELIMITER.join(["admission_verdict", trigger_key])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"vrd-{digest[:_HASH_HEX_LENGTH]}"
+
+
 def build_bar_identity(bar: Bar) -> str:
     """The `bar_identity_v1` content-identity scheme for one closed `Bar` —
     the exact bar a signal was decided against. Byte-for-byte identical to
