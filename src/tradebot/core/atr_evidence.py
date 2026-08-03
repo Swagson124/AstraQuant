@@ -19,6 +19,18 @@ not, and cannot, prove the acquiring authority itself is trustworthy --
 exactly like `MarketContextBarEvidence`'s own bar-provenance caveat --
 that trust is `risk.atr_evidence_authority`'s binding/freshness checks
 plus `RiskContextService`'s bootstrap-time wiring.
+
+**Two distinct identities (independent-review remediation, 3rd round,
+Finding 3).** `evidence_identity` is the full, `acquired_at`-inclusive
+content identity -- a truthful, tamper-evident audit record of exactly
+when this specific acquisition happened. `stable_identity` binds the
+same economic/provenance content (symbol/timeframe/decision_time/bar/
+period/value/scale/source identity/version) but deliberately excludes
+`acquired_at`, so a legitimate reacquisition of unchanged evidence (which
+always has a new, real `acquired_at`) can be recognized as economically
+identical rather than a conflicting retry. `risk_context_service`'s
+replay conflict-detection compares `stable_identity`; `evidence_identity`
+remains what is persisted for freshness/audit provenance.
 """
 
 from __future__ import annotations
@@ -28,7 +40,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from tradebot.core.identity import build_atr_evidence_identity
+from tradebot.core.identity import build_atr_evidence_identity, build_atr_evidence_stable_identity
 from tradebot.core.timeframe import Timeframe
 
 ATR_EVIDENCE_SCHEMA_VERSION = 1
@@ -66,6 +78,7 @@ class AtrEvidence(BaseModel):
     source_version: str
     acquired_at: datetime
     evidence_identity: str
+    stable_identity: str
 
     @model_validator(mode="after")
     def _validate(self) -> AtrEvidence:
@@ -124,5 +137,21 @@ class AtrEvidence(BaseModel):
             raise ValueError(
                 "AtrEvidence.evidence_identity does not match its recomputed content identity: "
                 f"{self.evidence_identity!r} != {expected_identity!r}"
+            )
+        expected_stable_identity = build_atr_evidence_stable_identity(
+            symbol=self.symbol,
+            timeframe=self.timeframe,
+            decision_time=self.decision_time,
+            bar_identity=self.bar_identity,
+            atr_period=self.atr_period,
+            atr_value=self.atr_value,
+            atr_scale=self.atr_scale,
+            source_identity=self.source_identity,
+            source_version=self.source_version,
+        )
+        if self.stable_identity != expected_stable_identity:
+            raise ValueError(
+                "AtrEvidence.stable_identity does not match its recomputed content identity: "
+                f"{self.stable_identity!r} != {expected_stable_identity!r}"
             )
         return self

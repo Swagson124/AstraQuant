@@ -287,6 +287,60 @@ def build_atr_evidence_identity(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def build_atr_evidence_stable_identity(
+    *,
+    symbol: str,
+    timeframe: Timeframe,
+    decision_time: datetime,
+    bar_identity: str,
+    atr_period: int,
+    atr_value: Decimal,
+    atr_scale: int,
+    source_identity: str,
+    source_version: str,
+) -> str:
+    """The `atr_evidence_stable_v1` content-identity scheme (independent-
+    review remediation, 3rd round, Finding 3): the same economic/
+    provenance binding `build_atr_evidence_identity` hashes, deliberately
+    *excluding* the volatile `acquired_at` acquisition timestamp.
+
+    `build_atr_evidence_identity`'s own full identity is correct for what
+    it was built for -- a truthful, tamper-evident audit record of exactly
+    when one specific acquisition happened -- but it is the wrong
+    comparison target for deciding whether a *replayed* admission's freshly
+    re-acquired ATR evidence is economically the same request: a legitimate
+    reacquisition of unchanged evidence (same symbol/timeframe/decision_
+    time/bar/period/value/scale/source identity/version) always has a new,
+    real `acquired_at`, which would otherwise make the full identity
+    disagree on every single replay and falsely flag it as a conflicting
+    retry. This stable identity is the one `risk_context_service`'s replay
+    conflict-detection compares against; the full `evidence_identity`
+    remains the one persisted for freshness/audit provenance."""
+    for name, value in (
+        ("symbol", symbol),
+        ("bar_identity", bar_identity),
+        ("source_identity", source_identity),
+        ("source_version", source_version),
+    ):
+        _require_no_delimiter(name, value)
+    _require_utc("decision_time", decision_time)
+    canonical = _DELIMITER.join(
+        [
+            "atr_evidence_stable_v1",
+            symbol,
+            _bar_timeframe_text(timeframe),
+            decision_time.isoformat(),
+            bar_identity,
+            repr(atr_period),
+            repr(atr_value),
+            repr(atr_scale),
+            source_identity,
+            source_version,
+        ]
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def build_bar_identity(bar: Bar) -> str:
     """The `bar_identity_v1` content-identity scheme for one closed `Bar` —
     the exact bar a signal was decided against. Byte-for-byte identical to

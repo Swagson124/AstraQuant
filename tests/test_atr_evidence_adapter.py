@@ -8,7 +8,11 @@ from decimal import Decimal
 import pytest
 
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
-from tradebot.core.identity import build_atr_evidence_identity, build_bar_identity
+from tradebot.core.identity import (
+    build_atr_evidence_identity,
+    build_atr_evidence_stable_identity,
+    build_bar_identity,
+)
 from tradebot.core.models import Bar
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.atr_evidence_adapter import (
@@ -53,6 +57,12 @@ def _evidence(**overrides: object) -> AtrEvidence:
     fields.update(overrides)
     identity_fields = {k: v for k, v in fields.items() if k != "schema_version"}
     fields["evidence_identity"] = build_atr_evidence_identity(**identity_fields)
+    stable_fields = {
+        k: v
+        for k, v in fields.items()
+        if k not in ("schema_version", "acquired_at", "evidence_identity")
+    }
+    fields["stable_identity"] = build_atr_evidence_stable_identity(**stable_fields)
     return AtrEvidence(**fields)
 
 

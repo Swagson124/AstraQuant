@@ -1106,9 +1106,26 @@ def test_risk_context_service_acquires_broker_evidence_before_opening_any_connec
 
 
 def test_risk_context_service_retains_exactly_one_transaction_per_admission_call():
-    """One retained BEGIN IMMEDIATE, one commit, one rollback spans the
-    complete admission unit -- never a second, nested transaction boundary
-    inside the one sanctioned entry point."""
+    """Exactly one retained `BEGIN IMMEDIATE`, one `commit()`, one
+    `rollback()`, directly inside `evaluate_and_admit_entry` itself, spans
+    the complete admission unit -- T0 (the attempt claim, or a terminal-
+    attempt replay short-circuit) through T3 (attempt finalization) --
+    never a second, nested transaction boundary inside the one sanctioned
+    entry point.
+
+    Independent-review remediation (3rd round), Finding 1: this is
+    deliberately scoped to `evaluate_and_admit_entry`'s own AST subtree
+    only, which does *not* include the separate, already-committed,
+    pre-T0 high-water-mark checkpoint transaction -- that transaction's
+    own BEGIN/commit/rollback live entirely inside `_synchronize_high_
+    water_mark_checkpoint`, a distinct method with its own single-
+    transaction proof below
+    (`test_high_water_mark_checkpoint_is_its_own_single_self_contained_
+    transaction`). The two transactions are structurally separate, run
+    strictly in sequence on the same connection, and are never nested --
+    proven together by this test plus
+    `test_risk_context_service_synchronizes_high_water_mark_before_the_
+    admission_transaction` below."""
     method = _find_method(
         RISK_CONTEXT_SERVICE_PATH, "RiskContextService", "evaluate_and_admit_entry"
     )
@@ -1131,6 +1148,81 @@ def test_risk_context_service_retains_exactly_one_transaction_per_admission_call
     assert (
         len(rollback_calls) == 1
     ), f"expected exactly one rollback(), found at lines {rollback_calls}"
+
+
+def test_high_water_mark_checkpoint_is_its_own_single_self_contained_transaction():
+    """Independent-review remediation (3rd round), Finding 1: the pre-T0
+    durable high-water-mark checkpoint (`_synchronize_high_water_mark_
+    checkpoint`) is its own narrowly scoped transaction -- exactly one
+    `BEGIN IMMEDIATE`, one `commit()`, one `rollback()` -- entirely
+    separate from, and always already closed before, the retained
+    admission transaction (T0 through T3) proven above."""
+    method = _find_method(
+        RISK_CONTEXT_SERVICE_PATH,
+        "RiskContextService",
+        "_synchronize_high_water_mark_checkpoint",
+    )
+
+    begin_calls = []
+    commit_calls = []
+    rollback_calls = []
+    for node in ast.walk(method):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "execute" and node.args and isinstance(node.args[0], ast.Constant):
+                if isinstance(node.args[0].value, str) and node.args[0].value.startswith("BEGIN"):
+                    begin_calls.append(node.lineno)
+            elif node.func.attr == "commit":
+                commit_calls.append(node.lineno)
+            elif node.func.attr == "rollback":
+                rollback_calls.append(node.lineno)
+
+    assert len(begin_calls) == 1, f"expected exactly one BEGIN, found at lines {begin_calls}"
+    assert len(commit_calls) == 1, f"expected exactly one commit(), found at lines {commit_calls}"
+    assert (
+        len(rollback_calls) == 1
+    ), f"expected exactly one rollback(), found at lines {rollback_calls}"
+
+
+def test_risk_context_service_synchronizes_high_water_mark_before_the_admission_transaction():
+    """Independent-review remediation (3rd round), Finding 1: `_synchronize_
+    high_water_mark_checkpoint(...)` must be called strictly before the
+    retained admission transaction's own `BEGIN IMMEDIATE`, in source
+    order within `evaluate_and_admit_entry` -- a structural proof that no
+    window exists where T0 (the attempt claim) could ever be written
+    before the durable capital-anchor sync has already committed."""
+    method = _find_method(
+        RISK_CONTEXT_SERVICE_PATH, "RiskContextService", "evaluate_and_admit_entry"
+    )
+
+    checkpoint_call_lines = []
+    begin_lines = []
+    for node in ast.walk(method):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if node.func.attr == "_synchronize_high_water_mark_checkpoint":
+            checkpoint_call_lines.append(node.lineno)
+        elif (
+            node.func.attr == "execute"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith("BEGIN")
+        ):
+            begin_lines.append(node.lineno)
+
+    assert len(checkpoint_call_lines) == 1, (
+        "expected exactly one _synchronize_high_water_mark_checkpoint() call, found "
+        f"{checkpoint_call_lines}"
+    )
+    assert len(begin_lines) == 1, (
+        "expected exactly one BEGIN directly inside evaluate_and_admit_entry (the retained "
+        f"admission transaction's own), found {begin_lines}"
+    )
+    assert checkpoint_call_lines[0] < begin_lines[0], (
+        "_synchronize_high_water_mark_checkpoint() must run strictly before the retained "
+        f"admission transaction's own BEGIN IMMEDIATE -- found checkpoint call at line "
+        f"{checkpoint_call_lines[0]}, BEGIN at line {begin_lines[0]}"
+    )
 
 
 # Every composed Phase 7A/7B/7C/7D store's own public, transaction-opening

@@ -7,17 +7,26 @@ new capital-decision logic:
 
 - `execution.broker_evidence_adapter.BrokerEvidenceAdapter.acquire()` runs
   first, strictly before any SQLite connection is opened or used.
-- One caller-owned SQLite connection and one retained `BEGIN IMMEDIATE`
-  transaction spans the complete admission unit: the T0 attempt claim (or
-  a terminal-attempt replay short-circuit), `Phase7BSignalIntakeStore`'s
-  signal/envelope/policy-snapshot write, `RiskEvidenceComposer`'s adapter
-  reads, every mandatory guard, the canonical verdict write, the admitted
+- On the same caller-owned SQLite connection, two transactions run
+  strictly in sequence, never nested or interleaved. First, a narrowly
+  scoped, already-committed high-water-mark checkpoint transaction
+  (`_synchronize_high_water_mark_checkpoint`) durably advances the
+  drawdown anchor from `broker_evidence` alone -- before any T0/admission
+  work begins, so a real new equity high is never lost to a later
+  admission step's rollback (independent-review remediation, 3rd round,
+  Finding 1). Second, one retained `BEGIN IMMEDIATE` transaction spans the
+  complete admission unit: the T0 attempt claim (or a terminal-attempt
+  replay short-circuit), `Phase7BSignalIntakeStore`'s signal/envelope/
+  policy-snapshot write, `RiskEvidenceComposer`'s adapter reads, every
+  mandatory guard (reading, never re-advancing, the already-durable
+  high-water mark), the canonical verdict write, the admitted
   entry-reservation/contingent-authorization writes (or a daily-loss/
   drawdown breach's control-epoch/liquidation-batch mint), T3 attempt
-  finalization, and one commit/rollback. No nested transaction/unit-of-work
-  is ever opened -- every existing store's own transaction-per-call public
-  API is bypassed in favor of the narrow `*_using_connection` primitives
-  added alongside this module specifically for this composition.
+  finalization, and one commit/rollback -- T0 through T3. No nested
+  transaction/unit-of-work is ever opened inside either transaction --
+  every existing store's own transaction-per-call public API is bypassed
+  in favor of the narrow `*_using_connection` primitives added alongside
+  this module specifically for this composition.
 - No caller-fabricated capital evidence crosses this boundary: `RiskConfig`
   is always loaded from committed YAML via `core.config.load_risk_config`
   (never caller-supplied); portfolio/ledger/policy/envelope evidence is
@@ -72,6 +81,18 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    model_validator,
+)
 
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config, load_strategy_configs
 from tradebot.core.identity import (
@@ -86,6 +107,7 @@ from tradebot.core.market_context import (
 )
 from tradebot.core.models import Bar, Signal, SignalAction
 from tradebot.core.scaled_decimal import (
+    MAX_SUPPORTED_SCALE,
     ceil_money,
     floor_buy_limit_price,
     floor_quantity,
@@ -108,6 +130,7 @@ from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCa
 from tradebot.execution.admission.phase7e_admission_verdict_schema import (
     migrate_phase7e_schema,
     migrate_phase7e_schema_v2,
+    migrate_phase7e_schema_v3,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
@@ -209,6 +232,22 @@ class AdmissionVerdictConflictError(RiskContextServiceError):
     silently adopted as though it were the same request."""
 
 
+class AdmissionVerdictRowIntegrityError(RiskContextServiceError):
+    """Raised when a persisted `admission_verdicts` row (or its companion
+    ATR-evidence rows) does not honestly satisfy its own exact SQLite
+    storage-class/domain contract -- e.g. a `REAL` or `TEXT` value in a
+    column that must be an `INTEGER`, a negative scaled quantity/notional/
+    money amount, a non-canonical timestamp spelling, or a stored `outcome`
+    outside its enumerated set. SQLite's own column affinity and `CHECK`
+    constraints do not guarantee this once the append-only immutability
+    trigger is even briefly bypassed and a hostile or corrupted row is
+    written directly (independent-review remediation, 3rd round,
+    Finding 2) -- this is verified again, independently, in Python, before
+    any such value is ever trusted for replay comparison or reused in a
+    fresh admission decision. Raised fail-closed; never silently coerces
+    or truncates a value into a type it does not honestly already have."""
+
+
 @dataclass(frozen=True)
 class GuardFinding:
     guard: str
@@ -245,6 +284,8 @@ class AdmissionVerdict:
     control_epoch_id: str | None
     liquidation_batch_id: str | None
     atr_evidence_identity: str | None
+    atr_evidence_acquired_at: datetime | None
+    atr_stable_evidence_identity: str | None
     canonical_json: str
     verdict_hash: str
     evaluated_at: datetime
@@ -304,6 +345,8 @@ def _build_canonical_verdict_content(
     control_epoch_id: str | None,
     liquidation_batch_id: str | None,
     atr_evidence_identity: str | None,
+    atr_evidence_acquired_at: datetime | None,
+    atr_stable_evidence_identity: str | None,
     evaluated_at: datetime,
 ) -> tuple[str, str]:
     """Returns (canonical_json, verdict_hash). Pure, no I/O."""
@@ -332,6 +375,10 @@ def _build_canonical_verdict_content(
         "control_epoch_id": control_epoch_id,
         "liquidation_batch_id": liquidation_batch_id,
         "atr_evidence_identity": atr_evidence_identity,
+        "atr_evidence_acquired_at": (
+            atr_evidence_acquired_at.isoformat() if atr_evidence_acquired_at is not None else None
+        ),
+        "atr_stable_evidence_identity": atr_stable_evidence_identity,
         "evaluated_at": evaluated_at.isoformat(),
     }
     canonical_json = _canonical_json(payload)
@@ -339,42 +386,265 @@ def _build_canonical_verdict_content(
     return canonical_json, verdict_hash
 
 
-def _row_to_verdict(row: sqlite3.Row) -> AdmissionVerdict:
+_HEX64_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_canonical_utc_iso(value: str) -> bool:
+    """True only for the exact `.isoformat()` spelling of a real,
+    timezone-aware UTC `datetime` -- never a `Z` suffix, never a
+    different zero-offset spelling, never a naive value. Mirrors the
+    canonical-timestamp contract `phase7d_capital_control_store.py`'s own
+    `_parse_utc` already enforces for its own persisted columns."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        return False
+    return value == parsed.isoformat()
+
+
+def _is_hex64(value: str) -> bool:
+    return len(value) == 64 and all(c in _HEX64_CHARS for c in value)
+
+
+class _CanonicalGuardFinding(BaseModel):
+    """Bottom-up authoritative reconstruction of one `guard_findings_json`
+    array element -- `extra=\"forbid\"` rejects any key beyond the exact
+    three this codebase ever writes, `passed: StrictBool` rejects a `0`/
+    `1` integer masquerading as a boolean (independent-review remediation,
+    3rd round, Finding 2)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    guard: StrictStr = Field(min_length=1)
+    passed: StrictBool
+    detail: StrictStr
+
+
+class _CanonicalVerdictPayload(BaseModel):
+    """Mirrors `_build_canonical_verdict_content`'s exact payload shape --
+    the one bottom-up authoritative reconstruction target every value a
+    persisted `admission_verdicts` row (and its ATR-evidence companion
+    rows) claims must satisfy, independent of whatever the row's own raw
+    SQLite storage classes happen to be or whatever `canonical_json`
+    claims about itself. `strict=True` rejects a `float` (e.g. a forged
+    `REAL` SQLite value, or a JSON number with a decimal point) wherever
+    an `int` is required -- never silently coerced -- and
+    `extra=\"forbid\"` rejects any key this schema does not name.
+    Reused for two independent purposes: (1) validating the exact values
+    read from a persisted row's own raw columns (`_row_to_verdict`), and
+    (2) independently validating the reparsed `canonical_json` blob's own
+    content (`_verify_and_return_replayed_verdict`) -- both must
+    independently satisfy this same domain contract (independent-review
+    remediation, 3rd round, Finding 2)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    trigger_key: StrictStr = Field(min_length=1)
+    policy_hash: StrictStr = Field(min_length=1)
+    policy_schema_version: StrictInt = Field(ge=0)
+    evaluator_version: StrictInt = Field(ge=0)
+    account_snapshot_identity: StrictStr = Field(min_length=1)
+    exposure_ledger_snapshot_identity: StrictStr = Field(min_length=1)
+    market_context_bar_identity: StrictStr = Field(min_length=1)
+    candidate_symbol: StrictStr = Field(min_length=1)
+    candidate_quantity_scaled: StrictInt = Field(ge=0)
+    candidate_notional_scaled: StrictInt = Field(ge=0)
+    candidate_risk_amount_scaled: StrictInt = Field(ge=0)
+    quantity_scale: StrictInt = Field(ge=0, le=MAX_SUPPORTED_SCALE)
+    price_scale: StrictInt = Field(ge=0, le=MAX_SUPPORTED_SCALE)
+    money_scale: StrictInt = Field(ge=0, le=MAX_SUPPORTED_SCALE)
+    guard_findings: list[_CanonicalGuardFinding]
+    outcome: Literal["ADMITTED", "REJECTED"]
+    rejection_reason: StrictStr | None
+    entry_reservation_id: StrictStr | None
+    contingent_authorization_id: StrictStr | None
+    control_epoch_id: StrictStr | None
+    liquidation_batch_id: StrictStr | None
+    atr_evidence_identity: StrictStr | None
+    atr_evidence_acquired_at: StrictStr | None
+    atr_stable_evidence_identity: StrictStr | None
+    evaluated_at: StrictStr
+
+    @model_validator(mode="after")
+    def _validate_domain(self) -> _CanonicalVerdictPayload:
+        if self.outcome == "ADMITTED":
+            if (
+                self.entry_reservation_id is None
+                or self.contingent_authorization_id is None
+                or self.rejection_reason is not None
+            ):
+                raise ValueError(
+                    "ADMITTED outcome requires entry_reservation_id and "
+                    "contingent_authorization_id to be present and rejection_reason to be absent"
+                )
+        elif (
+            self.entry_reservation_id is not None
+            or self.contingent_authorization_id is not None
+            or self.rejection_reason is None
+        ):
+            raise ValueError(
+                "REJECTED outcome requires entry_reservation_id and "
+                "contingent_authorization_id to be absent and rejection_reason to be present"
+            )
+
+        atr_fields = (
+            self.atr_evidence_identity,
+            self.atr_evidence_acquired_at,
+            self.atr_stable_evidence_identity,
+        )
+        if any(f is not None for f in atr_fields) and any(f is None for f in atr_fields):
+            raise ValueError(
+                "atr_evidence_identity/atr_evidence_acquired_at/atr_stable_evidence_identity "
+                "must be either all present or all absent together"
+            )
+
+        if not _is_canonical_utc_iso(self.evaluated_at):
+            raise ValueError(f"evaluated_at {self.evaluated_at!r} is not canonical UTC ISO-8601")
+        if self.atr_evidence_acquired_at is not None and not _is_canonical_utc_iso(
+            self.atr_evidence_acquired_at
+        ):
+            raise ValueError(
+                f"atr_evidence_acquired_at {self.atr_evidence_acquired_at!r} is not canonical "
+                "UTC ISO-8601"
+            )
+        for name, value in (
+            ("atr_evidence_identity", self.atr_evidence_identity),
+            ("atr_stable_evidence_identity", self.atr_stable_evidence_identity),
+        ):
+            if value is not None and not _is_hex64(value):
+                raise ValueError(f"{name} {value!r} is not a 64-character lowercase hex digest")
+        return self
+
+
+def _require_row_text(row: sqlite3.Row, column: str) -> str:
+    """Reject anything not an exact SQLite TEXT storage-class value for a
+    row-only metadata column (never part of the hashed canonical
+    content) -- a REAL/INTEGER/NULL/BLOB reading must never be silently
+    stringified or trusted."""
+    value = row[column]
+    if type(value) is not str or not value:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts.{column} must be a non-empty persisted SQLite TEXT value, "
+            f"got {value!r} ({type(value).__name__})"
+        )
+    return value
+
+
+def _require_row_hex64(row: sqlite3.Row, column: str) -> str:
+    value = _require_row_text(row, column)
+    if not _is_hex64(value):
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts.{column} must be a 64-character lowercase hex digest, "
+            f"got {value!r}"
+        )
+    return value
+
+
+def _row_to_canonical_payload_dict(row: sqlite3.Row) -> dict[str, object]:
+    """Builds the exact `_CanonicalVerdictPayload`-shaped dict from a
+    persisted row's own raw columns -- every value here is whatever the
+    SQLite driver actually handed back for that column's real storage
+    class, never coerced or assumed. `guard_findings_json` is parsed with
+    the same duplicate-key-rejecting hook `canonical_json` re-parsing
+    already uses."""
     findings_payload = json.loads(
         row["guard_findings_json"], object_pairs_hook=_reject_duplicate_keys
     )
+    return {
+        "trigger_key": row["trigger_key"],
+        "policy_hash": row["policy_hash"],
+        "policy_schema_version": row["policy_schema_version"],
+        "evaluator_version": row["evaluator_version"],
+        "account_snapshot_identity": row["account_snapshot_identity"],
+        "exposure_ledger_snapshot_identity": row["exposure_ledger_snapshot_identity"],
+        "market_context_bar_identity": row["market_context_bar_identity"],
+        "candidate_symbol": row["candidate_symbol"],
+        "candidate_quantity_scaled": row["candidate_quantity_scaled"],
+        "candidate_notional_scaled": row["candidate_notional_scaled"],
+        "candidate_risk_amount_scaled": row["candidate_risk_amount_scaled"],
+        "quantity_scale": row["quantity_scale"],
+        "price_scale": row["price_scale"],
+        "money_scale": row["money_scale"],
+        "guard_findings": findings_payload,
+        "outcome": row["outcome"],
+        "rejection_reason": row["rejection_reason"],
+        "entry_reservation_id": row["entry_reservation_id"],
+        "contingent_authorization_id": row["contingent_authorization_id"],
+        "control_epoch_id": row["control_epoch_id"],
+        "liquidation_batch_id": row["liquidation_batch_id"],
+        "atr_evidence_identity": (row["atr_evidence_identity"] or None),
+        "atr_evidence_acquired_at": (row["atr_evidence_acquired_at"] or None),
+        "atr_stable_evidence_identity": (row["atr_stable_evidence_identity"] or None),
+        "evaluated_at": row["evaluated_at"],
+    }
+
+
+def _row_to_verdict(row: sqlite3.Row) -> AdmissionVerdict:
+    """Bottom-up authoritative reconstruction (independent-review
+    remediation, 3rd round, Finding 2): every value this function ever
+    hands to `AdmissionVerdict` -- whether a row-only metadata column or
+    part of the hashed canonical content -- is independently verified
+    against its exact SQLite storage-class/domain contract via
+    `_CanonicalVerdictPayload`, before it is trusted for replay comparison
+    or reused in a fresh admission decision. A forged row that is only
+    internally self-consistent (e.g. a `REAL` 1.5 `candidate_quantity_
+    scaled` with `canonical_json`/`verdict_hash` recomputed to match it)
+    is rejected here, before any hash/identity recomputation ever runs."""
+    verdict_id = _require_row_text(row, "verdict_id")
+    attempt_id = _require_row_text(row, "attempt_id")
+    canonical_json_text = _require_row_text(row, "canonical_json")
+    verdict_hash = _require_row_hex64(row, "verdict_hash")
+
+    try:
+        payload = _CanonicalVerdictPayload.model_validate(
+            _row_to_canonical_payload_dict(row), strict=True
+        )
+    except ValidationError as exc:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts row for trigger_key {row['trigger_key']!r} failed exact "
+            f"storage-class/domain reconstruction: {exc}"
+        ) from exc
+
     findings = tuple(
-        GuardFinding(guard=item["guard"], passed=item["passed"], detail=item["detail"])
-        for item in findings_payload
+        GuardFinding(guard=item.guard, passed=item.passed, detail=item.detail)
+        for item in payload.guard_findings
     )
     return AdmissionVerdict(
-        verdict_id=row["verdict_id"],
-        trigger_key=row["trigger_key"],
-        attempt_id=row["attempt_id"],
-        policy_hash=row["policy_hash"],
-        policy_schema_version=row["policy_schema_version"],
-        evaluator_version=row["evaluator_version"],
-        account_snapshot_identity=row["account_snapshot_identity"],
-        exposure_ledger_snapshot_identity=row["exposure_ledger_snapshot_identity"],
-        market_context_bar_identity=row["market_context_bar_identity"],
-        candidate_symbol=row["candidate_symbol"],
-        candidate_quantity_scaled=row["candidate_quantity_scaled"],
-        candidate_notional_scaled=row["candidate_notional_scaled"],
-        candidate_risk_amount_scaled=row["candidate_risk_amount_scaled"],
-        quantity_scale=row["quantity_scale"],
-        price_scale=row["price_scale"],
-        money_scale=row["money_scale"],
+        verdict_id=verdict_id,
+        trigger_key=payload.trigger_key,
+        attempt_id=attempt_id,
+        policy_hash=payload.policy_hash,
+        policy_schema_version=payload.policy_schema_version,
+        evaluator_version=payload.evaluator_version,
+        account_snapshot_identity=payload.account_snapshot_identity,
+        exposure_ledger_snapshot_identity=payload.exposure_ledger_snapshot_identity,
+        market_context_bar_identity=payload.market_context_bar_identity,
+        candidate_symbol=payload.candidate_symbol,
+        candidate_quantity_scaled=payload.candidate_quantity_scaled,
+        candidate_notional_scaled=payload.candidate_notional_scaled,
+        candidate_risk_amount_scaled=payload.candidate_risk_amount_scaled,
+        quantity_scale=payload.quantity_scale,
+        price_scale=payload.price_scale,
+        money_scale=payload.money_scale,
         guard_findings=findings,
-        outcome=row["outcome"],
-        rejection_reason=row["rejection_reason"],
-        entry_reservation_id=row["entry_reservation_id"],
-        contingent_authorization_id=row["contingent_authorization_id"],
-        control_epoch_id=row["control_epoch_id"],
-        liquidation_batch_id=row["liquidation_batch_id"],
-        atr_evidence_identity=(row["atr_evidence_identity"] or None),
-        canonical_json=row["canonical_json"],
-        verdict_hash=row["verdict_hash"],
-        evaluated_at=datetime.fromisoformat(row["evaluated_at"]),
+        outcome=payload.outcome,
+        rejection_reason=payload.rejection_reason,
+        entry_reservation_id=payload.entry_reservation_id,
+        contingent_authorization_id=payload.contingent_authorization_id,
+        control_epoch_id=payload.control_epoch_id,
+        liquidation_batch_id=payload.liquidation_batch_id,
+        atr_evidence_identity=payload.atr_evidence_identity,
+        atr_evidence_acquired_at=(
+            datetime.fromisoformat(payload.atr_evidence_acquired_at)
+            if payload.atr_evidence_acquired_at is not None
+            else None
+        ),
+        atr_stable_evidence_identity=payload.atr_stable_evidence_identity,
+        canonical_json=canonical_json_text,
+        verdict_hash=verdict_hash,
+        evaluated_at=datetime.fromisoformat(payload.evaluated_at),
     )
 
 
@@ -447,6 +717,23 @@ def _persist_verdict_using_connection(conn: sqlite3.Connection, verdict: Admissi
             "INSERT INTO admission_verdict_atr_evidence (verdict_id, atr_evidence_identity) "
             "VALUES (?, ?)",
             (verdict.verdict_id, verdict.atr_evidence_identity),
+        )
+    # atr_stable_evidence_identity/atr_evidence_acquired_at live in the
+    # phase7e-v3 companion table (admission_verdict_atr_stable_identity),
+    # for the same "never ALTER an already-fingerprinted table" reason
+    # documented above for v2 (independent-review remediation, 3rd round,
+    # Finding 3). None means no ATR evidence was ever acquired -- the same
+    # condition atr_evidence_identity's own None already encodes.
+    if verdict.atr_stable_evidence_identity is not None:
+        conn.execute(
+            "INSERT INTO admission_verdict_atr_stable_identity "
+            "(verdict_id, atr_evidence_acquired_at, atr_stable_evidence_identity) "
+            "VALUES (?, ?, ?)",
+            (
+                verdict.verdict_id,
+                verdict.atr_evidence_acquired_at.isoformat(),
+                verdict.atr_stable_evidence_identity,
+            ),
         )
 
 
@@ -565,6 +852,7 @@ class RiskContextService:
         phase7d_schema.migrate_phase7d_schema_v6(conn)
         migrate_phase7e_schema(conn)
         migrate_phase7e_schema_v2(conn)
+        migrate_phase7e_schema_v3(conn)
 
     def _resolve_strategy_parameters(self, strategy_id: str):
         for strategy_config in load_strategy_configs(self._config_dir):
@@ -678,6 +966,25 @@ class RiskContextService:
         conn = open_connection(self._db_path)
         try:
             self._ensure_schema(conn)
+
+            # Independent-review remediation (3rd round), Finding 1
+            # (CRITICAL): a real new broker-grounded equity high must be
+            # durably recorded even if every downstream admission step
+            # (composer/ATR acquisition/guard evaluation/persistence)
+            # later fails or crashes -- it must never live only inside the
+            # single retained admission transaction below, whose rollback
+            # domain can erase it. This is therefore its own narrowly
+            # scoped, already-committed checkpoint transaction, using only
+            # `broker_evidence` (already acquired above, strictly before
+            # any SQLite connection was opened or used) -- never the
+            # later-composed `RiskEvidenceComposer` bundle, which requires
+            # T0/admission work this checkpoint must precede. There is no
+            # window where T0 (the attempt claim inside the retained
+            # admission transaction below) is written before this commits.
+            self._synchronize_high_water_mark_checkpoint(
+                conn, broker_evidence=broker_evidence, evaluated_at=evaluated_at
+            )
+
             conn.execute("BEGIN IMMEDIATE")
             try:
                 verdict = self._evaluate_and_admit_entry_in_transaction(
@@ -702,6 +1009,48 @@ class RiskContextService:
             return verdict
         finally:
             conn.close()
+
+    def _synchronize_high_water_mark_checkpoint(
+        self, conn: sqlite3.Connection, *, broker_evidence, evaluated_at: datetime
+    ) -> None:
+        """The pre-T0 durable high-water-mark anchor sync (independent-
+        review remediation, 3rd round, Finding 1). A single, narrowly
+        scoped, self-contained `BEGIN IMMEDIATE` .. `commit`/`rollback`
+        transaction, entirely separate from -- and always committed
+        strictly before -- the one retained admission transaction
+        (T0 through T3) in `_evaluate_and_admit_entry_in_transaction`.
+        Uses only `broker_evidence.account.equity`/`account_snapshot_
+        identity` (identical to what `core.exposure_ledger.build_
+        exposure_ledger` itself later derives from the same evidence --
+        `Decimal(str(...))`, never a separate reading), so no composer/ATR
+        work is required first. Still fails closed with
+        `RiskContextServiceInputError` if the high-water mark was never
+        initialized by the separate startup responsibility this module's
+        docstring already documents (honest carry-forward 1) -- this
+        checkpoint only ever advances an existing anchor, never silently
+        initializes one."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            capital_control_store = Phase7DCapitalControlStore(conn, clock=self._clock)
+            existing_high_water_mark = capital_control_store.get_current_high_water_mark()
+            if existing_high_water_mark is None:
+                raise RiskContextServiceInputError(
+                    "drawdown high-water mark is not initialized -- "
+                    "Phase7DCapitalControlStore.advance_high_water_mark must run first "
+                    "(see module docstring, honest carry-forward 1)"
+                )
+            capital_control_store.advance_high_water_mark_using_connection(
+                conn,
+                snapshot_acquired_at=evaluated_at,
+                account_equity=Decimal(str(broker_evidence.account.equity)),
+                money_scale=existing_high_water_mark.money_scale,
+                account_snapshot_identity=broker_evidence.account_snapshot_identity,
+            )
+        except Exception:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
 
     def _evaluate_and_admit_entry_in_transaction(
         self,
@@ -750,9 +1099,13 @@ class RiskContextService:
         # replay it).
         atr_period = resolve_atr_period(strategy_parameters)
         existing_row = conn.execute(
-            "SELECT av.*, ave.atr_evidence_identity AS atr_evidence_identity "
+            "SELECT av.*, ave.atr_evidence_identity AS atr_evidence_identity, "
+            "asi.atr_evidence_acquired_at AS atr_evidence_acquired_at, "
+            "asi.atr_stable_evidence_identity AS atr_stable_evidence_identity "
             "FROM admission_verdicts av "
             "LEFT JOIN admission_verdict_atr_evidence ave ON ave.verdict_id = av.verdict_id "
+            "LEFT JOIN admission_verdict_atr_stable_identity asi "
+            "ON asi.verdict_id = av.verdict_id "
             "WHERE av.trigger_key = ?",
             (trigger_key,),
         ).fetchone()
@@ -808,6 +1161,8 @@ class RiskContextService:
                 candidate=None,
                 candidate_symbol=signal.symbol,
                 atr_evidence_identity=None,
+                atr_evidence_acquired_at=None,
+                atr_stable_evidence_identity=None,
                 findings=tuple(findings),
                 rejection_reason=reason,
                 control_epoch_id=control_epoch_id,
@@ -874,27 +1229,23 @@ class RiskContextService:
             )
         findings.append(GuardFinding("daily_loss_guard", True, "ok"))
 
-        existing_high_water_mark = capital_control_store.get_current_high_water_mark()
-        if existing_high_water_mark is None:
-            raise RiskContextServiceInputError(
-                "drawdown high-water mark is not initialized -- "
-                "Phase7DCapitalControlStore.advance_high_water_mark must run first "
-                "(see module docstring, honest carry-forward 1)"
+        # Independent-review remediation (3rd round), Finding 1: the
+        # durable high-water-mark anchor was already synchronized/advanced
+        # from this same broker_evidence, in its own already-committed
+        # checkpoint transaction, strictly before this retained admission
+        # transaction (and its T0 attempt claim) ever began -- see
+        # `_synchronize_high_water_mark_checkpoint`. This is therefore a
+        # plain read of the now-durable anchor, never a second advance:
+        # advancing again here, inside this transaction's own rollback
+        # domain, would silently reintroduce the exact durability gap that
+        # checkpoint exists to close.
+        high_water_mark = capital_control_store.get_current_high_water_mark()
+        if high_water_mark is None:
+            raise RiskContextServicePersistenceInvariantError(
+                "drawdown high-water mark was durably advanced by the pre-T0 checkpoint "
+                "transaction but cannot be read back inside this retained admission "
+                "transaction -- this should never happen under correct semantics"
             )
-        # Independent-review remediation, Finding 1 (CRITICAL): the durable
-        # HWM must be advanced/replayed from the current broker-grounded
-        # account equity, inside this same retained transaction, before
-        # drawdown is ever evaluated against it -- otherwise a real new
-        # equity high that is never durably recorded leaves the anchor
-        # stale, and a later drop is measured against the wrong (lower)
-        # peak, silently under-reporting the true drawdown.
-        high_water_mark = capital_control_store.advance_high_water_mark_using_connection(
-            conn,
-            snapshot_acquired_at=evaluated_at,
-            account_equity=bundle.exposure_ledger_snapshot.account_equity,
-            money_scale=existing_high_water_mark.money_scale,
-            account_snapshot_identity=bundle.exposure_ledger_snapshot.account_snapshot_identity,
-        )
         drawdown_result = evaluate_drawdown(
             snapshot=bundle.exposure_ledger_snapshot,
             risk_config=risk_config,
@@ -986,6 +1337,8 @@ class RiskContextService:
                 candidate,
                 signal.symbol,
                 atr_evidence.evidence_identity,
+                atr_evidence.acquired_at,
+                atr_evidence.stable_identity,
                 findings,
                 "position_limits",
                 str(exc),
@@ -1021,6 +1374,8 @@ class RiskContextService:
                 candidate,
                 signal.symbol,
                 atr_evidence.evidence_identity,
+                atr_evidence.acquired_at,
+                atr_evidence.stable_identity,
                 findings,
                 "spy_qqq_open_risk",
                 str(exc),
@@ -1048,6 +1403,8 @@ class RiskContextService:
                 candidate,
                 signal.symbol,
                 atr_evidence.evidence_identity,
+                atr_evidence.acquired_at,
+                atr_evidence.stable_identity,
                 findings,
                 "risk_on_correlation",
                 "; ".join(finding.detail for finding in correlation_result.findings),
@@ -1123,6 +1480,8 @@ class RiskContextService:
             control_epoch_id=None,
             liquidation_batch_id=None,
             atr_evidence_identity=atr_evidence.evidence_identity,
+            atr_evidence_acquired_at=atr_evidence.acquired_at,
+            atr_stable_evidence_identity=atr_evidence.stable_identity,
             evaluated_at=evaluated_at,
         )
         verdict = AdmissionVerdict(
@@ -1150,6 +1509,8 @@ class RiskContextService:
             control_epoch_id=None,
             liquidation_batch_id=None,
             atr_evidence_identity=atr_evidence.evidence_identity,
+            atr_evidence_acquired_at=atr_evidence.acquired_at,
+            atr_stable_evidence_identity=atr_evidence.stable_identity,
             canonical_json=canonical_json,
             verdict_hash=verdict_hash,
             evaluated_at=evaluated_at,
@@ -1237,6 +1598,8 @@ class RiskContextService:
             control_epoch_id=verdict.control_epoch_id,
             liquidation_batch_id=verdict.liquidation_batch_id,
             atr_evidence_identity=verdict.atr_evidence_identity,
+            atr_evidence_acquired_at=verdict.atr_evidence_acquired_at,
+            atr_stable_evidence_identity=verdict.atr_stable_evidence_identity,
             evaluated_at=verdict.evaluated_at,
         )
         if recomputed_canonical_json != verdict.canonical_json:
@@ -1260,6 +1623,23 @@ class RiskContextService:
                 "byte-identical to its own canonical serialization -- possible whitespace or "
                 "key-order tampering"
             )
+        # Independent-review remediation, 3rd round, Finding 2: byte-
+        # identity alone only proves canonical_json agrees with itself; it
+        # never proves canonical_json's own recursive primitive shapes are
+        # domain-honest (no float where an int is required, no extra
+        # keys, a real enum value, canonical UTC spelling, ...). Re-run
+        # the exact same bottom-up domain reconstruction `_row_to_verdict`
+        # already applied to the row's raw columns, this time directly
+        # against the reparsed JSON structure itself -- defense in depth,
+        # independent of whether the row's own columns happen to already
+        # be domain-honest.
+        try:
+            _CanonicalVerdictPayload.model_validate(reparsed_canonical, strict=True)
+        except ValidationError as exc:
+            raise AdmissionVerdictConflictError(
+                f"trigger_key {trigger_key!r}: admission_verdicts.canonical_json's own reparsed "
+                f"content failed exact storage-class/domain reconstruction: {exc}"
+            ) from exc
         if recomputed_verdict_hash != verdict.verdict_hash:
             raise AdmissionVerdictConflictError(
                 f"trigger_key {trigger_key!r}: admission_verdicts.verdict_hash "
@@ -1313,9 +1693,22 @@ class RiskContextService:
         # used to be provable with; a changed authoritative answer is the
         # replacement proof. Only checked when the original decision ever
         # reached ATR acquisition at all (a verdict rejected by an earlier
-        # guard has no companion row -- verdict.atr_evidence_identity is
-        # None -- and never needs one to replay honestly).
-        if verdict.atr_evidence_identity is not None:
+        # guard has no companion row -- verdict.atr_stable_evidence_identity
+        # is None -- and never needs one to replay honestly).
+        #
+        # Independent-review remediation (3rd round), Finding 3: this
+        # compares the *stable* identity (`core.identity.
+        # build_atr_evidence_stable_identity`'s output -- symbol/
+        # timeframe/decision_time/bar/period/value/scale/source identity/
+        # version, deliberately excluding `acquired_at`), never the full,
+        # `acquired_at`-inclusive `evidence_identity`. A real reacquisition
+        # of economically unchanged evidence always has a new, real
+        # `acquired_at` -- comparing the full identity here would falsely
+        # flag every such legitimate reacquisition as a conflicting retry.
+        # Only a genuine change to the economics/source/bar/period changes
+        # the stable identity, which is the only thing that should ever
+        # conflict a replay.
+        if verdict.atr_stable_evidence_identity is not None:
             raw_atr_evidence = AtrEvidenceAdapter(self._atr_provider).acquire(
                 symbol=signal.symbol,
                 timeframe=signal.timeframe,
@@ -1332,12 +1725,13 @@ class RiskContextService:
                 atr_period=atr_period,
                 evaluated_at=evaluated_at,
             )
-            if fresh_atr_evidence.evidence_identity != verdict.atr_evidence_identity:
+            if fresh_atr_evidence.stable_identity != verdict.atr_stable_evidence_identity:
                 raise AdmissionVerdictConflictError(
                     f"trigger_key {trigger_key!r}: the ATR/market evidence authority's freshly "
-                    f"acquired evidence_identity {fresh_atr_evidence.evidence_identity!r} "
-                    f"disagrees with the persisted verdict's own {verdict.atr_evidence_identity!r} "
-                    "-- a conflicting retry proven by changed authoritative ATR provider evidence"
+                    f"acquired stable_identity {fresh_atr_evidence.stable_identity!r} disagrees "
+                    f"with the persisted verdict's own {verdict.atr_stable_evidence_identity!r} "
+                    "-- a conflicting retry proven by changed economics/source ATR provider "
+                    "evidence (acquired_at alone is never a conflict)"
                 )
 
         return verdict
@@ -1354,6 +1748,8 @@ class RiskContextService:
         candidate,
         candidate_symbol,
         atr_evidence_identity,
+        atr_evidence_acquired_at,
+        atr_stable_evidence_identity,
         findings,
         guard,
         reason,
@@ -1371,6 +1767,8 @@ class RiskContextService:
             candidate=candidate,
             candidate_symbol=candidate_symbol,
             atr_evidence_identity=atr_evidence_identity,
+            atr_evidence_acquired_at=atr_evidence_acquired_at,
+            atr_stable_evidence_identity=atr_stable_evidence_identity,
             findings=findings,
             rejection_reason=reason,
             control_epoch_id=None,
@@ -1391,6 +1789,8 @@ class RiskContextService:
         candidate: AtrSizedCandidate | None,
         candidate_symbol: str,
         atr_evidence_identity: str | None,
+        atr_evidence_acquired_at: datetime | None,
+        atr_stable_evidence_identity: str | None,
         findings: tuple[GuardFinding, ...],
         rejection_reason: str,
         control_epoch_id: str | None,
@@ -1427,6 +1827,8 @@ class RiskContextService:
             control_epoch_id=control_epoch_id,
             liquidation_batch_id=liquidation_batch_id,
             atr_evidence_identity=atr_evidence_identity,
+            atr_evidence_acquired_at=atr_evidence_acquired_at,
+            atr_stable_evidence_identity=atr_stable_evidence_identity,
             evaluated_at=evaluated_at,
         )
         verdict = AdmissionVerdict(
@@ -1454,6 +1856,8 @@ class RiskContextService:
             control_epoch_id=control_epoch_id,
             liquidation_batch_id=liquidation_batch_id,
             atr_evidence_identity=atr_evidence_identity,
+            atr_evidence_acquired_at=atr_evidence_acquired_at,
+            atr_stable_evidence_identity=atr_stable_evidence_identity,
             canonical_json=canonical_json,
             verdict_hash=verdict_hash,
             evaluated_at=evaluated_at,

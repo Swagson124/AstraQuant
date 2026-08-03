@@ -10,6 +10,7 @@ import pytest
 from tradebot.core.identity import (
     build_admission_verdict_id,
     build_atr_evidence_identity,
+    build_atr_evidence_stable_identity,
     build_bar_identity,
     build_control_epoch_id,
     build_control_liquidation_hold_id,
@@ -380,3 +381,75 @@ def test_build_atr_evidence_identity_rejects_naive_decision_time():
 def test_build_atr_evidence_identity_rejects_naive_acquired_at():
     with pytest.raises(ValueError):
         build_atr_evidence_identity(**_atr_identity_kwargs(acquired_at=datetime(2026, 7, 19)))
+
+
+# --- build_atr_evidence_stable_identity (independent-review remediation,
+# 3rd round, Finding 3) ---
+
+
+def _atr_stable_identity_kwargs(**overrides: object) -> dict[str, object]:
+    fields = _atr_identity_kwargs(**overrides)
+    fields.pop("acquired_at", None)
+    return fields
+
+
+def test_build_atr_evidence_stable_identity_is_deterministic():
+    kwargs = _atr_stable_identity_kwargs()
+    assert build_atr_evidence_stable_identity(**kwargs) == build_atr_evidence_stable_identity(
+        **kwargs
+    )
+
+
+def test_build_atr_evidence_stable_identity_is_a_bare_64_hex_digest():
+    identity = build_atr_evidence_stable_identity(**_atr_stable_identity_kwargs())
+    assert len(identity) == 64
+    assert all(c in "0123456789abcdef" for c in identity)
+
+
+def test_build_atr_evidence_stable_identity_never_collides_with_full_identity():
+    full_kwargs = _atr_identity_kwargs()
+    stable_kwargs = _atr_stable_identity_kwargs()
+    assert build_atr_evidence_identity(**full_kwargs) != build_atr_evidence_stable_identity(
+        **stable_kwargs
+    )
+
+
+def test_build_atr_evidence_stable_identity_is_insensitive_to_acquired_at():
+    """The entire point of this identity scheme: a real reacquisition of
+    economically identical evidence has a new, real `acquired_at` -- the
+    stable identity must not change because of it."""
+    full_at_t1 = build_atr_evidence_identity(**_atr_identity_kwargs(acquired_at=DECISION_TIME))
+    full_at_t2 = build_atr_evidence_identity(
+        **_atr_identity_kwargs(acquired_at=DECISION_TIME.replace(hour=14))
+    )
+    assert full_at_t1 != full_at_t2  # sanity: the full identity *does* change
+
+    stable_kwargs = _atr_stable_identity_kwargs()
+    assert build_atr_evidence_stable_identity(
+        **stable_kwargs
+    ) == build_atr_evidence_stable_identity(**stable_kwargs)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"symbol": "SPY"},
+        {"decision_time": DECISION_TIME.replace(hour=14)},
+        {"bar_identity": build_bar_identity(_make_bar(symbol="SPY"))},
+        {"atr_period": 20},
+        {"atr_value": Decimal("3.01")},
+        {"atr_scale": 4},
+        {"source_identity": "other-authority"},
+        {"source_version": "v2"},
+    ],
+)
+def test_build_atr_evidence_stable_identity_sensitive_to_every_economic_field(override):
+    base = build_atr_evidence_stable_identity(**_atr_stable_identity_kwargs())
+    assert base != build_atr_evidence_stable_identity(**_atr_stable_identity_kwargs(**override))
+
+
+def test_build_atr_evidence_stable_identity_rejects_naive_decision_time():
+    with pytest.raises(ValueError):
+        build_atr_evidence_stable_identity(
+            **_atr_stable_identity_kwargs(decision_time=datetime(2026, 7, 19))
+        )

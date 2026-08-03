@@ -4,6 +4,9 @@ fake broker -- no network, no paper/live action."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +15,11 @@ import pytest
 
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
-from tradebot.core.identity import build_atr_evidence_identity, build_trigger_key_for_signal
+from tradebot.core.identity import (
+    build_atr_evidence_identity,
+    build_atr_evidence_stable_identity,
+    build_trigger_key_for_signal,
+)
 from tradebot.core.models import (
     AccountInfo,
     Bar,
@@ -27,9 +34,11 @@ from tradebot.core.models import (
 )
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+from tradebot.execution.admission import risk_context_service as rcs
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.risk_context_service import (
     AdmissionVerdictConflictError,
+    AdmissionVerdictRowIntegrityError,
     EconomicSignalExpiredError,
     EntryReservationWindowExpiredError,
     MissingStopDistanceProvenanceError,
@@ -106,15 +115,23 @@ class _FakeAtrProvider:
     (Decimal("3.0")), bound honestly to whatever symbol/timeframe/
     decision_time/bar_identity/atr_period it is actually asked for."""
 
-    def __init__(self, atr_value: Decimal = Decimal("3.00"), atr_scale: int = 2) -> None:
+    def __init__(
+        self,
+        atr_value: Decimal = Decimal("3.00"),
+        atr_scale: int = 2,
+        acquired_at: datetime | None = None,
+    ) -> None:
         self._atr_value = atr_value
         self._atr_scale = atr_scale
-        # Captured at construction time (always strictly before any later
-        # evaluated_at the test itself captures) so real wall-clock drift
-        # between this fake authority's acquisition and the freshness check
-        # inside risk.atr_evidence_authority can never race past
-        # evaluated_at or exceed MAX_ATR_EVIDENCE_AGE.
-        self._acquired_at = datetime.now(UTC)
+        # Captured at construction time by default (always strictly before
+        # any later evaluated_at the test itself captures) so real
+        # wall-clock drift between this fake authority's acquisition and
+        # the freshness check inside risk.atr_evidence_authority can never
+        # race past evaluated_at or exceed MAX_ATR_EVIDENCE_AGE. A test may
+        # instead supply an explicit, deterministically distinct
+        # `acquired_at` to prove a real reacquisition timestamp change
+        # without relying on wall-clock timing between two constructions.
+        self._acquired_at = acquired_at if acquired_at is not None else datetime.now(UTC)
 
     def get_atr_evidence(self, *, symbol, timeframe, decision_time, bar_identity, atr_period):
         acquired_at = self._acquired_at
@@ -130,6 +147,17 @@ class _FakeAtrProvider:
             source_version="v1",
             acquired_at=acquired_at,
         )
+        stable_identity = build_atr_evidence_stable_identity(
+            symbol=symbol,
+            timeframe=timeframe,
+            decision_time=decision_time,
+            bar_identity=bar_identity,
+            atr_period=atr_period,
+            atr_value=self._atr_value,
+            atr_scale=self._atr_scale,
+            source_identity="fake-atr-authority",
+            source_version="v1",
+        )
         return AtrEvidence(
             schema_version=ATR_EVIDENCE_SCHEMA_VERSION,
             symbol=symbol,
@@ -143,6 +171,7 @@ class _FakeAtrProvider:
             source_version="v1",
             acquired_at=acquired_at,
             evidence_identity=identity,
+            stable_identity=stable_identity,
         )
 
 
@@ -181,6 +210,8 @@ def _initialize_anchors(
     *,
     daily_baseline_equity: Decimal = Decimal("100000"),
     high_water_mark_equity: Decimal = Decimal("100000"),
+    skip_daily_baseline: bool = False,
+    skip_high_water_mark: bool = False,
 ) -> None:
     conn = open_connection(db_path)
     try:
@@ -209,18 +240,20 @@ def _initialize_anchors(
         migrate_phase7d_schema_v6(conn)
         migrate_phase7e_schema(conn)
         store = Phase7DCapitalControlStore(conn)
-        store.initialize_or_roll_daily_baseline(
-            snapshot_acquired_at=BAR_END - timedelta(hours=1),
-            account_equity=daily_baseline_equity,
-            money_scale=2,
-            account_snapshot_identity="seed",
-        )
-        store.advance_high_water_mark(
-            snapshot_acquired_at=BAR_END - timedelta(hours=1),
-            account_equity=high_water_mark_equity,
-            money_scale=2,
-            account_snapshot_identity="seed",
-        )
+        if not skip_daily_baseline:
+            store.initialize_or_roll_daily_baseline(
+                snapshot_acquired_at=BAR_END - timedelta(hours=1),
+                account_equity=daily_baseline_equity,
+                money_scale=2,
+                account_snapshot_identity="seed",
+            )
+        if not skip_high_water_mark:
+            store.advance_high_water_mark(
+                snapshot_acquired_at=BAR_END - timedelta(hours=1),
+                account_equity=high_water_mark_equity,
+                money_scale=2,
+                account_snapshot_identity="seed",
+            )
     finally:
         conn.close()
 
@@ -354,8 +387,29 @@ class TestEvaluateAndAdmitEntry:
                 ownership_token="owner-1",
             )
 
-    def test_rejects_when_daily_baseline_not_initialized(self, tmp_path):
+    def test_rejects_when_high_water_mark_not_initialized(self, tmp_path):
+        """The pre-T0 high-water-mark checkpoint (independent-review
+        remediation, 3rd round, Finding 1) now runs strictly before any
+        T0/admission work, including the daily-baseline read -- so when
+        neither anchor is ever initialized, the HWM checkpoint's own
+        fail-closed check is what surfaces first."""
         db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(RiskContextServiceInputError, match="high-water mark"):
+            service.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+
+    def test_rejects_when_daily_baseline_not_initialized_but_hwm_is(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path, skip_daily_baseline=True)
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
         )
@@ -528,6 +582,135 @@ class TestEvaluateAndAdmitEntry:
                 ownership_token="owner-2",
             )
 
+    def test_replay_succeeds_when_only_atr_acquired_at_changed(self, tmp_path):
+        """Finding 3 (independent review, 3rd round, IMPORTANT): a real
+        reacquisition of economically identical ATR evidence -- same
+        symbol/timeframe/decision_time/bar/period/value/scale/source
+        identity/version, only `acquired_at` genuinely different -- must
+        replay successfully, never be treated as a conflicting retry.
+        Two independently bootstrapped services, each with its own
+        `_FakeAtrProvider(atr_value=Decimal("3.00"))` instance, naturally
+        capture a different real `acquired_at` at construction time (the
+        exact scenario a live authority reacquiring evidence produces on
+        every replay) while sharing identical economics/source."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        signal = _signal()
+        now = datetime.now(UTC)
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(atr_value=Decimal("3.00"), acquired_at=now),
+        )
+        first = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=now,
+            ownership_token="owner-1",
+        )
+        assert first.outcome == "ADMITTED"
+
+        RiskContextService._reset_for_testing()
+        later = now + timedelta(seconds=5)
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(atr_value=Decimal("3.00"), acquired_at=later),
+        )
+        second = service_2.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=later,
+            ownership_token="owner-2",
+        )
+        assert second.verdict_id == first.verdict_id
+        assert second.verdict_hash == first.verdict_hash
+        assert second.outcome == "ADMITTED"
+
+    def test_replay_rejects_when_atr_evidence_source_identity_changed(self, tmp_path):
+        """A changed *source* (not just a changed value) is also a real
+        economics/provenance change the stable identity must catch."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        signal = _signal()
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(atr_value=Decimal("3.00")),
+        )
+        first = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert first.outcome == "ADMITTED"
+
+        RiskContextService._reset_for_testing()
+
+        class _DifferentSourceAtrProvider(_FakeAtrProvider):
+            def get_atr_evidence(self, **kwargs):
+                evidence = super().get_atr_evidence(**kwargs)
+                identity = build_atr_evidence_identity(
+                    symbol=evidence.symbol,
+                    timeframe=evidence.timeframe,
+                    decision_time=evidence.decision_time,
+                    bar_identity=evidence.bar_identity,
+                    atr_period=evidence.atr_period,
+                    atr_value=evidence.atr_value,
+                    atr_scale=evidence.atr_scale,
+                    source_identity="other-atr-authority",
+                    source_version=evidence.source_version,
+                    acquired_at=evidence.acquired_at,
+                )
+                stable_identity = build_atr_evidence_stable_identity(
+                    symbol=evidence.symbol,
+                    timeframe=evidence.timeframe,
+                    decision_time=evidence.decision_time,
+                    bar_identity=evidence.bar_identity,
+                    atr_period=evidence.atr_period,
+                    atr_value=evidence.atr_value,
+                    atr_scale=evidence.atr_scale,
+                    source_identity="other-atr-authority",
+                    source_version=evidence.source_version,
+                )
+                return AtrEvidence(
+                    schema_version=evidence.schema_version,
+                    symbol=evidence.symbol,
+                    timeframe=evidence.timeframe,
+                    decision_time=evidence.decision_time,
+                    bar_identity=evidence.bar_identity,
+                    atr_period=evidence.atr_period,
+                    atr_value=evidence.atr_value,
+                    atr_scale=evidence.atr_scale,
+                    source_identity="other-atr-authority",
+                    source_version=evidence.source_version,
+                    acquired_at=evidence.acquired_at,
+                    evidence_identity=identity,
+                    stable_identity=stable_identity,
+                )
+
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_DifferentSourceAtrProvider(atr_value=Decimal("3.00")),
+        )
+        with pytest.raises(AdmissionVerdictConflictError):
+            service_2.evaluate_and_admit_entry(
+                signal=signal,
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-2",
+            )
+
     def _admit_then_corrupt_column(self, tmp_path, *, column: str, corrupt_sql_value: str):
         db_path = tmp_path / "j.sqlite3"
         _initialize_anchors(db_path)
@@ -581,8 +764,18 @@ class TestEvaluateAndAdmitEntry:
             service_2.evaluate_and_admit_entry(**kwargs)
 
     def test_replay_rejects_forged_verdict_hash(self, tmp_path):
+        # A fixed first character (never a value that could coincidentally
+        # match the real one) guarantees this always actually changes the
+        # hash, unlike flipping to a hard-coded '0' -- which is a no-op,
+        # and silently leaves this test green, roughly 1 in 16 times a
+        # real sha256 digest already starts with '0'.
         self._admit_then_corrupt_column(
-            tmp_path, column="verdict_hash", corrupt_sql_value="'0' || substr(verdict_hash, 2)"
+            tmp_path,
+            column="verdict_hash",
+            corrupt_sql_value=(
+                "(CASE WHEN substr(verdict_hash, 1, 1) = 'f' THEN 'e' ELSE 'f' END) "
+                "|| substr(verdict_hash, 2)"
+            ),
         )
 
     def test_replay_rejects_corrupted_verdict_id(self, tmp_path):
@@ -599,6 +792,251 @@ class TestEvaluateAndAdmitEntry:
         self._admit_then_corrupt_column(
             tmp_path, column="candidate_notional_scaled", corrupt_sql_value="999999999"
         )
+
+    def _admit_then_forge_consistent_row(
+        self,
+        tmp_path,
+        *,
+        column_overrides: dict[str, object],
+        payload_overrides: dict[str, object] | None = None,
+    ):
+        """Independent-review remediation, 3rd round, Finding 2: unlike
+        `_admit_then_corrupt_column` (which deliberately makes
+        canonical_json/verdict_hash *disagree* with a tampered column to
+        prove the existing self-consistency checks catch that), this
+        helper forges a row that is internally *consistent* -- the
+        tampered column(s), plus a freshly recomputed canonical_json and
+        verdict_hash that fully agree with the tampered content -- to
+        prove that self-consistency alone is not enough. Only a real
+        exact-type/domain reconstruction (this session's fix) can catch
+        this; the existing byte-for-byte recompute/compare checks are
+        satisfied by construction and must not be relied on here."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        first = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert first.outcome == "ADMITTED"
+
+        from tradebot.execution.admission.phase7e_admission_verdict_schema import TRIGGER_DDL
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT canonical_json FROM admission_verdicts WHERE verdict_id = ?",
+                (first.verdict_id,),
+            ).fetchone()
+            payload = json.loads(row["canonical_json"])
+            payload.update(payload_overrides or {})
+            forged_canonical_json = rcs._canonical_json(payload)  # noqa: SLF001
+            forged_verdict_hash = hashlib.sha256(forged_canonical_json.encode("utf-8")).hexdigest()
+
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP TRIGGER trg_admission_verdicts_immutable_update")
+            set_clause = ", ".join(f"{col} = ?" for col in column_overrides)
+            conn.execute(
+                f"UPDATE admission_verdicts SET {set_clause}, canonical_json = ?, "
+                "verdict_hash = ? WHERE verdict_id = ?",
+                (
+                    *column_overrides.values(),
+                    forged_canonical_json,
+                    forged_verdict_hash,
+                    first.verdict_id,
+                ),
+            )
+            for stmt in TRIGGER_DDL:
+                conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        service_2.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-2",
+        )
+
+    def test_replay_rejects_forged_real_candidate_quantity_scaled(self, tmp_path):
+        """The exact reproduction the independent review named: a forged
+        `REAL` `1.5` in `candidate_quantity_scaled` (an `INTEGER NOT NULL`
+        column with no `CHECK` restricting its storage class), with
+        canonical_json/verdict_hash recomputed to consistently embed the
+        same forged value -- SQLite's own schema does not reject this,
+        and the pre-existing self-consistency checks alone would not
+        either. Must raise before any hash/identity comparison ever runs,
+        and must never leak a float into `AdmissionVerdict`."""
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            self._admit_then_forge_consistent_row(
+                tmp_path,
+                column_overrides={"candidate_quantity_scaled": 1.5},
+                payload_overrides={"candidate_quantity_scaled": 1.5},
+            )
+
+    def test_replay_rejects_forged_real_quantity_scale(self, tmp_path):
+        """A hostile fractional `REAL` scale (`2.5`) -- scales are
+        integers by contract; SQLite's INTEGER affinity only converts a
+        REAL to INTEGER when it is losslessly representable, so a
+        fractional value genuinely persists as REAL storage class."""
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            self._admit_then_forge_consistent_row(
+                tmp_path,
+                column_overrides={"quantity_scale": 2.5},
+                payload_overrides={"quantity_scale": 2.5},
+            )
+
+    def test_replay_rejects_negative_candidate_notional_scaled(self, tmp_path):
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            self._admit_then_forge_consistent_row(
+                tmp_path,
+                column_overrides={"candidate_notional_scaled": -1},
+                payload_overrides={"candidate_notional_scaled": -1},
+            )
+
+    def test_replay_rejects_bool_like_integer_passed_in_guard_findings(self, tmp_path):
+        """`guard_findings_json`'s own `passed` field must be an exact
+        JSON boolean -- a hostile `1`/`0` integer substitute (which SQLite/
+        JSON's own `json_valid` CHECK does not distinguish from a real
+        boolean) must never be silently accepted as truthy/falsy."""
+        forged_findings = [
+            {"guard": "broker_snapshot_authority", "passed": 1, "detail": "ok"},
+        ]
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            self._admit_then_forge_consistent_row(
+                tmp_path,
+                column_overrides={"guard_findings_json": json.dumps(forged_findings)},
+                payload_overrides={"guard_findings": forged_findings},
+            )
+
+    def test_replay_rejects_extra_key_in_guard_finding(self, tmp_path):
+        forged_findings = [
+            {
+                "guard": "broker_snapshot_authority",
+                "passed": True,
+                "detail": "ok",
+                "extra_hostile_key": "x",
+            },
+        ]
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            self._admit_then_forge_consistent_row(
+                tmp_path,
+                column_overrides={"guard_findings_json": json.dumps(forged_findings)},
+                payload_overrides={"guard_findings": forged_findings},
+            )
+
+    def test_replay_rejects_malformed_evaluated_at_timestamp(self, tmp_path):
+        """A `Z`-suffixed (or otherwise non-canonical) spelling is never
+        the exact `.isoformat()` text this service ever writes -- a value
+        that only parses as *equivalent* under a different spelling can
+        only have originated out-of-band."""
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            self._admit_then_forge_consistent_row(
+                tmp_path,
+                column_overrides={"evaluated_at": "2026-01-01T00:00:00Z"},
+                payload_overrides={"evaluated_at": "2026-01-01T00:00:00Z"},
+            )
+
+    def test_replay_rejects_invalid_outcome_enum_value(self, tmp_path):
+        """`outcome` is protected by the table's own `CHECK` constraint,
+        but this proves the Python-layer domain reconstruction fails
+        closed on its own too -- e.g. if that `CHECK` were ever also
+        bypassed alongside the immutability trigger."""
+        with pytest.raises((AdmissionVerdictRowIntegrityError, sqlite3.IntegrityError)):
+            self._admit_then_forge_consistent_row(
+                tmp_path,
+                column_overrides={"outcome": "PENDING"},
+                payload_overrides={"outcome": "PENDING"},
+            )
+
+    def test_replay_rejects_non_hex_nested_atr_stable_evidence_identity(self, tmp_path):
+        """Nested ATR evidence domain (independent-review remediation, 3rd
+        round, Finding 2): `admission_verdict_atr_stable_identity.atr_
+        stable_evidence_identity`'s own `CHECK` only constrains `length(...)
+        = 64`, never the hex charset -- a 64-character non-hex value (e.g.
+        64 `'z'` characters) satisfies that `CHECK` but is not honestly a
+        hex digest. canonical_json's own `atr_stable_evidence_identity`
+        is recomputed to consistently embed the same forged value."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        first = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert first.outcome == "ADMITTED"
+        assert first.atr_stable_evidence_identity is not None
+
+        from tradebot.execution.admission.phase7e_admission_verdict_schema import (
+            TRIGGER_DDL,
+            TRIGGER_DDL_V3,
+        )
+
+        forged_stable_identity = "z" * 64
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT canonical_json FROM admission_verdicts WHERE verdict_id = ?",
+                (first.verdict_id,),
+            ).fetchone()
+            payload = json.loads(row["canonical_json"])
+            payload["atr_stable_evidence_identity"] = forged_stable_identity
+            forged_canonical_json = rcs._canonical_json(payload)  # noqa: SLF001
+            forged_verdict_hash = hashlib.sha256(forged_canonical_json.encode("utf-8")).hexdigest()
+
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP TRIGGER trg_admission_verdict_atr_stable_identity_immutable_update")
+            conn.execute("DROP TRIGGER trg_admission_verdicts_immutable_update")
+            conn.execute(
+                "UPDATE admission_verdict_atr_stable_identity "
+                "SET atr_stable_evidence_identity = ? WHERE verdict_id = ?",
+                (forged_stable_identity, first.verdict_id),
+            )
+            conn.execute(
+                "UPDATE admission_verdicts SET canonical_json = ?, verdict_hash = ? "
+                "WHERE verdict_id = ?",
+                (forged_canonical_json, forged_verdict_hash, first.verdict_id),
+            )
+            for stmt in TRIGGER_DDL:
+                conn.execute(stmt)
+            for stmt in TRIGGER_DDL_V3:
+                conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            service_2.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-2",
+            )
 
     def test_rejects_when_existing_spy_position_lacks_stop_distance_provenance(self, tmp_path):
         db_path = tmp_path / "j.sqlite3"
@@ -722,6 +1160,107 @@ def _row_count(db_path: Path, table: str, trigger_key: str) -> int:
         ).fetchone()[0]
     finally:
         conn.close()
+
+
+class _RaisingAtrProvider:
+    """A configured ATR authority that always raises -- simulates any
+    later admission-path failure/crash (ATR acquisition, in this case)
+    happening strictly after the pre-T0 high-water-mark checkpoint has
+    already committed (independent-review remediation, 3rd round,
+    Finding 1, CRITICAL)."""
+
+    def get_atr_evidence(self, *, symbol, timeframe, decision_time, bar_identity, atr_period):
+        raise RuntimeError("simulated ATR authority failure, after HWM checkpoint committed")
+
+
+class TestHighWaterMarkCheckpointSurvivesALaterAdmissionFailure:
+    """Finding 1 (independent review, 3rd round, CRITICAL): the durable
+    high-water-mark anchor sync must be its own already-committed
+    transaction, entirely outside the retained admission transaction's
+    rollback domain -- a real new equity high observed this call must
+    survive even when a later step in this exact same call (here: ATR
+    evidence acquisition) fails or crashes and rolls the whole admission
+    transaction back."""
+
+    def test_hwm_survives_a_later_admission_failure_then_a_later_call_measures_true_drawdown(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(
+            db_path,
+            daily_baseline_equity=Decimal("95000"),
+            high_water_mark_equity=Decimal("100000"),
+        )
+
+        high_broker = _FakeBroker()
+        high_broker._reading = (
+            _account(equity=150_000.0, cash=150_000.0, buying_power=150_000.0),
+            [],
+            [],
+        )
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=high_broker, atr_provider=_RaisingAtrProvider()
+        )
+        with pytest.raises(RuntimeError, match="simulated ATR authority failure"):
+            service.evaluate_and_admit_entry(
+                signal=_signal(decision_time=BAR_END),
+                source_bar=_bar(end=BAR_END, start=BAR_START),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+
+        # The whole retained admission transaction rolled back -- no
+        # trigger, attempt, or verdict row was ever persisted for this
+        # trigger_key -- but the high-water mark, committed in its own
+        # already-closed checkpoint transaction strictly before T0, is
+        # unaffected by that rollback.
+        trigger_key = build_trigger_key_for_signal(
+            "gld_trend_following", "GLD", SignalAction.ENTER_LONG.value, BAR_END
+        )
+        assert _row_count(db_path, "triggers", trigger_key) == 0
+        assert _row_count(db_path, "risk_evaluation_attempts", trigger_key) == 0
+        assert _row_count(db_path, "admission_verdicts", trigger_key) == 0
+
+        conn = open_connection(db_path)
+        try:
+            advanced = Phase7DCapitalControlStore(conn).get_current_high_water_mark()
+        finally:
+            conn.close()
+        assert advanced is not None
+        assert advanced.high_water_mark_equity == Decimal("150000")
+
+        # A later, independent call at the true, lower equity must measure
+        # drawdown against the real $150,000 peak the failed call already
+        # durably observed -- never against the stale $100,000 anchor.
+        RiskContextService._reset_for_testing()
+        low_broker = _FakeBroker()
+        low_broker._reading = (
+            _account(equity=95_000.0, cash=95_000.0, buying_power=95_000.0),
+            [],
+            [],
+        )
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=low_broker, atr_provider=_FakeAtrProvider()
+        )
+        second_decision_time = BAR_END + timedelta(hours=4)
+        second_verdict = service_2.evaluate_and_admit_entry(
+            signal=_signal(decision_time=second_decision_time),
+            source_bar=_bar(
+                start=second_decision_time - timedelta(hours=4), end=second_decision_time
+            ),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-2",
+        )
+        assert second_verdict.outcome == "REJECTED"
+        assert second_verdict.rejection_reason is not None
+        assert "150000.00" in second_verdict.rejection_reason
+        assert "100000" not in second_verdict.rejection_reason
+        assert second_verdict.control_epoch_id is not None
+        assert second_verdict.liquidation_batch_id is not None
 
 
 class TestExpiredSignalOrReservationNeverAdmits:

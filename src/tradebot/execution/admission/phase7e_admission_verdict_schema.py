@@ -398,10 +398,30 @@ def migrate_phase7e_schema_v2(
     checksum disagrees with this module's current `MIGRATION_CHECKSUM`
     (a changed v1 must never be silently built on top of). Returns
     `"APPLIED"` the first time it runs, `"NOOP"` on every subsequent call
-    -- and on every NOOP call, recomputes the live fingerprint of v2's own
-    owned table/triggers and compares it against the one recorded at APPLY
-    time, raising `Phase7ESchemaFingerprintDriftError` if either was
-    altered or dropped out from under this migration since.
+    -- and on every call (both the first APPLY and every later NOOP),
+    recomputes the live fingerprint of v2's own owned table/triggers and
+    compares it against the one recorded at APPLY time, raising
+    `Phase7ESchemaFingerprintDriftError` if either was altered or dropped
+    out from under this migration since.
+
+    Independent-review remediation (3rd round), Finding 4: this migration
+    must never trust that some other caller already re-verified v1's own
+    live schema on this connection in this same call sequence -- it
+    independently recomputes v1's own live, Phase-7E-owned schema
+    fingerprint (`compute_owned_schema_fingerprint`, v1's own function,
+    left completely untouched) and compares it against the fingerprint
+    v1 itself recorded at its own APPLY time, *before* checking v2's own
+    ledger row or applying any v2 DDL -- a dropped/altered v1 trigger,
+    table, or index is rejected fail-closed even if `migrate_phase7e_
+    schema` (v1) itself was never re-invoked on this connection to
+    self-detect it. The entire read-prerequisite/decide/write sequence
+    (both v1's fingerprint check and v2's own APPLIED/NOOP decision) now
+    runs inside one `BEGIN IMMEDIATE` transaction acquired *before* any of
+    those reads, closing the race where a concurrent connection could
+    alter v1's live schema in the gap between this migration's checks and
+    its own DDL/ledger write. v1's own DDL/checksum/fingerprint bytes
+    (`MIGRATION_CHECKSUM`, `NEW_TABLE_DDL`, `TRIGGER_DDL`,
+    `compute_owned_schema_fingerprint`) are never mutated here.
 
     `now`/`fail_at` are the same injectable clock/instrumentation seams
     `migrate_phase7e_schema` already documents (`fail_at="new_tables"`/
@@ -410,78 +430,90 @@ def migrate_phase7e_schema_v2(
     if now is not None:
         _require_utc("now", now)
 
-    v1_row = conn.execute(
-        "SELECT migration_checksum FROM schema_migrations WHERE migration_version = ?",
-        (MIGRATION_VERSION,),
-    ).fetchone()
-    if v1_row is None:
-        raise Phase7ESchemaPrerequisiteError(
-            f"migrate_phase7e_schema(conn) ({MIGRATION_VERSION!r}) must run before "
-            "migrate_phase7e_schema_v2(conn) on this connection"
-        )
-    if v1_row["migration_checksum"] != MIGRATION_CHECKSUM:
-        raise Phase7EMigrationDriftError(
-            f"schema_migrations row for {MIGRATION_VERSION!r} has checksum "
-            f"{v1_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM!r}"
-        )
-
-    existing = conn.execute(
-        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
-        "WHERE migration_version = ?",
-        (MIGRATION_VERSION_V2,),
-    ).fetchone()
-    if existing is not None:
-        if existing["migration_checksum"] != MIGRATION_CHECKSUM_V2:
-            raise Phase7EMigrationDriftError(
-                f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
-                f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
-            )
-        live_fingerprint = compute_owned_schema_fingerprint_v2(conn)
-        if live_fingerprint != existing["schema_fingerprint"]:
-            raise Phase7ESchemaFingerprintDriftError(
-                f"live Phase-7E-v2-owned schema fingerprint {live_fingerprint!r} disagrees "
-                f"with the fingerprint {existing['schema_fingerprint']!r} recorded when "
-                f"{MIGRATION_VERSION_V2!r} was applied -- a table/trigger this migration owns "
-                "was dropped or altered outside this migration"
-            )
-        return "NOOP"
-
     original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for stmt in NEW_TABLE_DDL_V2:
-                conn.execute(stmt)
-            if fail_at == "new_tables":
-                raise InjectedPhase7EMigrationFailure("new_tables")
-
-            for stmt in TRIGGER_DDL_V2:
-                conn.execute(stmt)
-            if fail_at == "triggers":
-                raise InjectedPhase7EMigrationFailure("triggers")
-
-            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
-            if violations:
-                raise RuntimeError(
-                    f"phase7e v2 migration produced foreign-key violations: {violations}"
+            v1_row = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version = ?",
+                (MIGRATION_VERSION,),
+            ).fetchone()
+            if v1_row is None:
+                raise Phase7ESchemaPrerequisiteError(
+                    f"migrate_phase7e_schema(conn) ({MIGRATION_VERSION!r}) must run before "
+                    "migrate_phase7e_schema_v2(conn) on this connection"
+                )
+            if v1_row["migration_checksum"] != MIGRATION_CHECKSUM:
+                raise Phase7EMigrationDriftError(
+                    f"schema_migrations row for {MIGRATION_VERSION!r} has checksum "
+                    f"{v1_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM!r}"
+                )
+            live_v1_fingerprint = compute_owned_schema_fingerprint(conn)
+            if live_v1_fingerprint != v1_row["schema_fingerprint"]:
+                raise Phase7ESchemaFingerprintDriftError(
+                    f"live Phase-7E-owned (v1, {MIGRATION_VERSION!r}) schema fingerprint "
+                    f"{live_v1_fingerprint!r} disagrees with the fingerprint "
+                    f"{v1_row['schema_fingerprint']!r} recorded when {MIGRATION_VERSION!r} was "
+                    "applied -- a v1-owned table/index/trigger was dropped or altered; "
+                    f"{MIGRATION_VERSION_V2!r} must never build on top of a drifted "
+                    f"{MIGRATION_VERSION!r}"
                 )
 
-            now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
-            conn.execute(
-                "INSERT INTO schema_migrations "
-                "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
-                "application_version) VALUES (?, ?, ?, ?, ?)",
-                (
-                    MIGRATION_VERSION_V2,
-                    MIGRATION_CHECKSUM_V2,
-                    compute_owned_schema_fingerprint_v2(conn),
-                    now_us,
-                    MIGRATION_VERSION_V2,
-                ),
-            )
-            if fail_at == "ledger_row":
-                raise InjectedPhase7EMigrationFailure("ledger_row")
+            existing = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version = ?",
+                (MIGRATION_VERSION_V2,),
+            ).fetchone()
+            if existing is not None:
+                if existing["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+                    raise Phase7EMigrationDriftError(
+                        f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
+                        f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+                    )
+                live_fingerprint = compute_owned_schema_fingerprint_v2(conn)
+                if live_fingerprint != existing["schema_fingerprint"]:
+                    raise Phase7ESchemaFingerprintDriftError(
+                        f"live Phase-7E-v2-owned schema fingerprint {live_fingerprint!r} "
+                        f"disagrees with the fingerprint {existing['schema_fingerprint']!r} "
+                        f"recorded when {MIGRATION_VERSION_V2!r} was applied -- a table/trigger "
+                        "this migration owns was dropped or altered outside this migration"
+                    )
+                result = "NOOP"
+            else:
+                for stmt in NEW_TABLE_DDL_V2:
+                    conn.execute(stmt)
+                if fail_at == "new_tables":
+                    raise InjectedPhase7EMigrationFailure("new_tables")
+
+                for stmt in TRIGGER_DDL_V2:
+                    conn.execute(stmt)
+                if fail_at == "triggers":
+                    raise InjectedPhase7EMigrationFailure("triggers")
+
+                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(
+                        f"phase7e v2 migration produced foreign-key violations: {violations}"
+                    )
+
+                now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+                conn.execute(
+                    "INSERT INTO schema_migrations "
+                    "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+                    "application_version) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        MIGRATION_VERSION_V2,
+                        MIGRATION_CHECKSUM_V2,
+                        compute_owned_schema_fingerprint_v2(conn),
+                        now_us,
+                        MIGRATION_VERSION_V2,
+                    ),
+                )
+                if fail_at == "ledger_row":
+                    raise InjectedPhase7EMigrationFailure("ledger_row")
+                result = "APPLIED"
         except Exception:
             conn.rollback()
             raise
@@ -489,4 +521,238 @@ def migrate_phase7e_schema_v2(
             conn.commit()
     finally:
         conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
-    return "APPLIED"
+    return result
+
+
+# --- v3: additive admission_verdict_atr_stable_identity companion table
+# (independent-review remediation, 3rd round, Finding 3). Neither v1's nor
+# v2's own DDL/checksum/fingerprint bytes are touched here -- v3 is a new,
+# disjoint table (same reasoning v2's own docstring already gives for why
+# it is not an `ALTER TABLE`: v1 already fingerprints `admission_verdicts`'s
+# own live DDL text, and v2 already fingerprints `admission_verdict_atr_
+# evidence`'s own live DDL text, on every NOOP re-invocation -- altering
+# either would make that migration's own already-pushed, unmodifiable
+# drift check misfire against v3's own legitimate change).
+#
+# `admission_verdict_atr_stable_identity` persists, per verdict that ever
+# reached ATR evidence acquisition, both `atr_evidence_acquired_at` (the
+# real acquisition timestamp, in the clear, for freshness/audit -- never
+# previously persisted anywhere outside the one-way `atr_evidence_identity`
+# hash) and `atr_stable_evidence_identity` (`core.identity.
+# build_atr_evidence_stable_identity`'s output -- the same economic/
+# provenance binding as `admission_verdict_atr_evidence.atr_evidence_
+# identity`, deliberately excluding the volatile `acquired_at`). This is
+# the value `risk_context_service`'s replay conflict-detection compares a
+# freshly re-acquired answer's stable identity against -- comparing the
+# volatile, acquired_at-inclusive identity instead (as an earlier
+# remediation round did) falsely flags every legitimate reacquisition of
+# unchanged evidence as a conflicting retry. ---
+
+MIGRATION_VERSION_V3 = "phase_7e_v3"
+
+NEW_TABLE_DDL_V3: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS admission_verdict_atr_stable_identity (
+        verdict_id TEXT PRIMARY KEY REFERENCES admission_verdicts(verdict_id),
+        atr_evidence_acquired_at TEXT NOT NULL,
+        atr_stable_evidence_identity TEXT NOT NULL
+            CHECK (length(atr_stable_evidence_identity) = 64)
+    )
+    """,
+]
+
+TRIGGER_DDL_V3: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_admission_verdict_atr_stable_identity_immutable_update
+    BEFORE UPDATE ON admission_verdict_atr_stable_identity
+    BEGIN
+        SELECT RAISE(ABORT,
+            'admission_verdict_atr_stable_identity is append-only: UPDATE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_admission_verdict_atr_stable_identity_immutable_delete
+    BEFORE DELETE ON admission_verdict_atr_stable_identity
+    BEGIN
+        SELECT RAISE(ABORT,
+            'admission_verdict_atr_stable_identity is append-only: DELETE is never permitted');
+    END
+    """,
+]
+
+MIGRATION_CHECKSUM_V3: str = hashlib.sha256(
+    "\n".join(NEW_TABLE_DDL_V3 + TRIGGER_DDL_V3).encode("utf-8")
+).hexdigest()
+
+EXPECTED_NEW_TABLES_V3: set[str] = {"admission_verdict_atr_stable_identity"}
+EXPECTED_ACTIVE_TRIGGERS_V3: set[str] = {
+    "trg_admission_verdict_atr_stable_identity_immutable_update",
+    "trg_admission_verdict_atr_stable_identity_immutable_delete",
+}
+
+
+def compute_owned_schema_fingerprint_v3(conn: sqlite3.Connection) -> str:
+    """Hashes only v3's own owned table/triggers -- disjoint from every
+    object v1's/v2's own fingerprint functions hash -- mirroring those
+    functions' enumerated-object convention exactly."""
+    owned = sorted(EXPECTED_NEW_TABLES_V3 | EXPECTED_ACTIVE_TRIGGERS_V3)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase7e_schema_v3(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
+    """Idempotent Phase 7E v3 migration entry point. Requires both
+    `migrate_phase7e_schema` (v1) and `migrate_phase7e_schema_v2` (v2) to
+    have already applied on this connection -- raises
+    `Phase7ESchemaPrerequisiteError` fail-closed otherwise.
+
+    Independent-review remediation (3rd round), Finding 4's lesson applied
+    to a second migration layer: this function never trusts that v1/v2
+    were re-verified by some other caller in this same call sequence -- it
+    independently recomputes both v1's and v2's own live, Phase-7E-owned
+    schema fingerprints and compares them against the fingerprints each
+    recorded at its own APPLY time, *before* checking v3's own ledger row
+    or applying any v3 DDL, exactly mirroring how `migrate_phase7e_
+    schema_v2` now verifies v1. v1's and v2's own DDL/checksum/fingerprint
+    bytes are never mutated here. The entire read-prerequisite/decide/
+    write sequence runs inside one `BEGIN IMMEDIATE` transaction acquired
+    before any of those reads, for the same TOCTOU-closing reason v2's own
+    docstring gives.
+
+    Returns `"APPLIED"` the first time it runs, `"NOOP"` on every
+    subsequent call -- and on every call, also recomputes the live
+    fingerprint of v3's own owned table/triggers and compares it against
+    the one recorded at APPLY time, raising `Phase7ESchemaFingerprintDriftError`
+    if either was altered or dropped out from under this migration since.
+
+    `now`/`fail_at` are the same injectable clock/instrumentation seams
+    v1/v2 already document (`fail_at="new_tables"`/`"triggers"`/
+    `"ledger_row"`)."""
+    if now is not None:
+        _require_utc("now", now)
+
+    original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            v1_row = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version = ?",
+                (MIGRATION_VERSION,),
+            ).fetchone()
+            if v1_row is None:
+                raise Phase7ESchemaPrerequisiteError(
+                    f"migrate_phase7e_schema(conn) ({MIGRATION_VERSION!r}) must run before "
+                    "migrate_phase7e_schema_v3(conn) on this connection"
+                )
+            if v1_row["migration_checksum"] != MIGRATION_CHECKSUM:
+                raise Phase7EMigrationDriftError(
+                    f"schema_migrations row for {MIGRATION_VERSION!r} has checksum "
+                    f"{v1_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM!r}"
+                )
+            live_v1_fingerprint = compute_owned_schema_fingerprint(conn)
+            if live_v1_fingerprint != v1_row["schema_fingerprint"]:
+                raise Phase7ESchemaFingerprintDriftError(
+                    f"live Phase-7E-owned (v1, {MIGRATION_VERSION!r}) schema fingerprint "
+                    f"{live_v1_fingerprint!r} disagrees with the fingerprint "
+                    f"{v1_row['schema_fingerprint']!r} recorded when {MIGRATION_VERSION!r} was "
+                    "applied -- a v1-owned table/index/trigger was dropped or altered; "
+                    f"{MIGRATION_VERSION_V3!r} must never build on top of a drifted "
+                    f"{MIGRATION_VERSION!r}"
+                )
+
+            v2_row = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version = ?",
+                (MIGRATION_VERSION_V2,),
+            ).fetchone()
+            if v2_row is None:
+                raise Phase7ESchemaPrerequisiteError(
+                    f"migrate_phase7e_schema_v2(conn) ({MIGRATION_VERSION_V2!r}) must run "
+                    "before migrate_phase7e_schema_v3(conn) on this connection"
+                )
+            if v2_row["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+                raise Phase7EMigrationDriftError(
+                    f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
+                    f"{v2_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+                )
+            live_v2_fingerprint = compute_owned_schema_fingerprint_v2(conn)
+            if live_v2_fingerprint != v2_row["schema_fingerprint"]:
+                raise Phase7ESchemaFingerprintDriftError(
+                    f"live Phase-7E-v2-owned schema fingerprint {live_v2_fingerprint!r} "
+                    f"disagrees with the fingerprint {v2_row['schema_fingerprint']!r} recorded "
+                    f"when {MIGRATION_VERSION_V2!r} was applied -- a v2-owned table/trigger was "
+                    f"dropped or altered; {MIGRATION_VERSION_V3!r} must never build on top of a "
+                    f"drifted {MIGRATION_VERSION_V2!r}"
+                )
+
+            existing = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version = ?",
+                (MIGRATION_VERSION_V3,),
+            ).fetchone()
+            if existing is not None:
+                if existing["migration_checksum"] != MIGRATION_CHECKSUM_V3:
+                    raise Phase7EMigrationDriftError(
+                        f"schema_migrations row for {MIGRATION_VERSION_V3!r} has checksum "
+                        f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V3!r}"
+                    )
+                live_fingerprint = compute_owned_schema_fingerprint_v3(conn)
+                if live_fingerprint != existing["schema_fingerprint"]:
+                    raise Phase7ESchemaFingerprintDriftError(
+                        f"live Phase-7E-v3-owned schema fingerprint {live_fingerprint!r} "
+                        f"disagrees with the fingerprint {existing['schema_fingerprint']!r} "
+                        f"recorded when {MIGRATION_VERSION_V3!r} was applied -- a table/trigger "
+                        "this migration owns was dropped or altered outside this migration"
+                    )
+                result = "NOOP"
+            else:
+                for stmt in NEW_TABLE_DDL_V3:
+                    conn.execute(stmt)
+                if fail_at == "new_tables":
+                    raise InjectedPhase7EMigrationFailure("new_tables")
+
+                for stmt in TRIGGER_DDL_V3:
+                    conn.execute(stmt)
+                if fail_at == "triggers":
+                    raise InjectedPhase7EMigrationFailure("triggers")
+
+                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(
+                        f"phase7e v3 migration produced foreign-key violations: {violations}"
+                    )
+
+                now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+                conn.execute(
+                    "INSERT INTO schema_migrations "
+                    "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+                    "application_version) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        MIGRATION_VERSION_V3,
+                        MIGRATION_CHECKSUM_V3,
+                        compute_owned_schema_fingerprint_v3(conn),
+                        now_us,
+                        MIGRATION_VERSION_V3,
+                    ),
+                )
+                if fail_at == "ledger_row":
+                    raise InjectedPhase7EMigrationFailure("ledger_row")
+                result = "APPLIED"
+        except Exception:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+    finally:
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
+    return result

@@ -9,7 +9,11 @@ import pytest
 from pydantic import ValidationError
 
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
-from tradebot.core.identity import build_atr_evidence_identity, build_bar_identity
+from tradebot.core.identity import (
+    build_atr_evidence_identity,
+    build_atr_evidence_stable_identity,
+    build_bar_identity,
+)
 from tradebot.core.models import Bar
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 
@@ -50,8 +54,17 @@ def _make_evidence(**overrides: object) -> AtrEvidence:
     }
     fields.update(overrides)
     if "evidence_identity" not in fields:
-        identity_fields = {k: v for k, v in fields.items() if k != "schema_version"}
+        identity_fields = {
+            k: v for k, v in fields.items() if k not in ("schema_version", "stable_identity")
+        }
         fields["evidence_identity"] = build_atr_evidence_identity(**identity_fields)
+    if "stable_identity" not in fields:
+        stable_fields = {
+            k: v
+            for k, v in fields.items()
+            if k not in ("schema_version", "acquired_at", "evidence_identity")
+        }
+        fields["stable_identity"] = build_atr_evidence_stable_identity(**stable_fields)
     return AtrEvidence(**fields)
 
 
@@ -74,6 +87,18 @@ def test_valid_construction_succeeds():
         source_version=evidence.source_version,
         acquired_at=evidence.acquired_at,
     )
+    assert evidence.stable_identity == build_atr_evidence_stable_identity(
+        symbol=evidence.symbol,
+        timeframe=evidence.timeframe,
+        decision_time=evidence.decision_time,
+        bar_identity=evidence.bar_identity,
+        atr_period=evidence.atr_period,
+        atr_value=evidence.atr_value,
+        atr_scale=evidence.atr_scale,
+        source_identity=evidence.source_identity,
+        source_version=evidence.source_version,
+    )
+    assert evidence.stable_identity != evidence.evidence_identity
 
 
 # --- schema_version ---
@@ -127,10 +152,74 @@ def test_field_changed_without_recomputed_identity_rejected(override):
     stale_identity = build_atr_evidence_identity(
         **{k: v for k, v in base_kwargs.items() if k != "schema_version"}
     )
+    stale_stable_identity = build_atr_evidence_stable_identity(
+        **{k: v for k, v in base_kwargs.items() if k not in ("schema_version", "acquired_at")}
+    )
     base_kwargs.update(override)
     base_kwargs["evidence_identity"] = stale_identity
+    base_kwargs["stable_identity"] = stale_stable_identity
     with pytest.raises(ValidationError, match="evidence_identity"):
         AtrEvidence(**base_kwargs)
+
+
+# --- stable_identity self-verification (independent-review remediation,
+# 3rd round, Finding 3): tampering with any economic/provenance field
+# without recomputing stable_identity must be rejected at construction ---
+
+
+def test_tampered_stable_identity_rejected():
+    with pytest.raises(ValidationError, match="stable_identity"):
+        _make_evidence(stable_identity="0" * 64)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"symbol": "SPY"},
+        {"atr_period": 20},
+        {"atr_value": Decimal("3.01")},
+        {"atr_scale": 4},
+        {"source_identity": "other-authority"},
+        {"source_version": "v2"},
+    ],
+)
+def test_stable_identity_field_changed_without_recomputed_identity_rejected(override):
+    base_kwargs = {
+        "schema_version": ATR_EVIDENCE_SCHEMA_VERSION,
+        "symbol": SYMBOL,
+        "timeframe": TIMEFRAME,
+        "decision_time": DECISION_TIME,
+        "bar_identity": _bar_identity(),
+        "atr_period": 14,
+        "atr_value": Decimal("3.00"),
+        "atr_scale": 2,
+        "source_identity": "fake-atr-authority",
+        "source_version": "v1",
+        "acquired_at": DECISION_TIME,
+    }
+    stable_identity = build_atr_evidence_stable_identity(
+        **{k: v for k, v in base_kwargs.items() if k not in ("schema_version", "acquired_at")}
+    )
+    base_kwargs.update(override)
+    # evidence_identity is recomputed correctly (isolating the failure to
+    # stable_identity alone) -- but stable_identity is left stale.
+    base_kwargs["evidence_identity"] = build_atr_evidence_identity(
+        **{k: v for k, v in base_kwargs.items() if k != "schema_version"}
+    )
+    base_kwargs["stable_identity"] = stable_identity
+    with pytest.raises(ValidationError, match="stable_identity"):
+        AtrEvidence(**base_kwargs)
+
+
+def test_stable_identity_is_unaffected_by_acquired_at_change():
+    """The entire point of this identity scheme: a real reacquisition at
+    a different, later `acquired_at` -- with everything else identical --
+    must produce the same `stable_identity` even though `evidence_identity`
+    (correctly) changes."""
+    evidence_t1 = _make_evidence(acquired_at=DECISION_TIME)
+    evidence_t2 = _make_evidence(acquired_at=DECISION_TIME.replace(hour=14))
+    assert evidence_t1.evidence_identity != evidence_t2.evidence_identity
+    assert evidence_t1.stable_identity == evidence_t2.stable_identity
 
 
 # --- atr_value/atr_period/atr_scale domain validation ---
@@ -161,12 +250,20 @@ def test_negative_atr_scale_rejected():
 
 def test_naive_decision_time_rejected():
     with pytest.raises(ValidationError, match="UTC"):
-        _make_evidence(decision_time=datetime(2026, 7, 20, 16, 0), evidence_identity="0" * 64)
+        _make_evidence(
+            decision_time=datetime(2026, 7, 20, 16, 0),
+            evidence_identity="0" * 64,
+            stable_identity="0" * 64,
+        )
 
 
 def test_naive_acquired_at_rejected():
     with pytest.raises(ValidationError, match="UTC"):
-        _make_evidence(acquired_at=datetime(2026, 7, 20, 16, 0), evidence_identity="0" * 64)
+        _make_evidence(
+            acquired_at=datetime(2026, 7, 20, 16, 0),
+            evidence_identity="0" * 64,
+            stable_identity="0" * 64,
+        )
 
 
 # --- frozen immutability + extra=forbid ---
