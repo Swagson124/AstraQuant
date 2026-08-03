@@ -3648,6 +3648,32 @@ def test_create_pending_entry_partial_close_is_idempotent(tmp_path):
     conn.close()
 
 
+def test_create_pending_entry_partial_close_claimed_replay_survives_parent_filled(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, broker)
+    reserved = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    claimed = store.admit_pending_entry_partial_close_reservation(
+        reserved.close_reservation_id,
+        evaluated_at=parent["decision_time"] + timedelta(minutes=1),
+    )
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'FILLED', "
+        "filled_quantity = original_quantity, remaining_quantity = 0 "
+        "WHERE entry_reservation_id = ?",
+        (parent["entry_reservation_id"],),
+    )
+    conn.commit()
+
+    replay = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+
+    assert replay == claimed
+    assert conn.execute("SELECT COUNT(*) FROM orders WHERE side = 'sell'").fetchone()[0] == 1
+    conn.close()
+
+
 @pytest.mark.parametrize(
     ("mutation", "expected_error"),
     (
@@ -3908,6 +3934,42 @@ def test_create_pending_entry_partial_close_episode_not_open_raises(tmp_path):
     broker = _partial_broker(parent)
     with pytest.raises(PositionEpisodeNotOpenError):
         _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_rejects_parent_price_scale_mismatch(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+
+    with pytest.raises(ParentEntryReservationMismatchError):
+        _create_pending_partial_close(
+            conn,
+            _partial_broker(parent),
+            parent,
+            db_path=db_path,
+            price_scale=3,
+        )
+
+    assert conn.execute("SELECT 1 FROM close_reservations").fetchone() is None
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_rejects_episode_quantity_scale_mismatch(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE position_episodes SET quantity_scale = quantity_scale + 1 "
+        "WHERE position_episode_id = ?",
+        (parent["position_episode_id"],),
+    )
+    conn.commit()
+
+    with pytest.raises(ParentEntryReservationMismatchError):
+        _create_pending_partial_close(conn, _partial_broker(parent), parent, db_path=db_path)
+
+    assert conn.execute("SELECT 1 FROM close_reservations").fetchone() is None
     conn.close()
 
 
