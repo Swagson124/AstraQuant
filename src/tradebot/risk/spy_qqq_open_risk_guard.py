@@ -28,11 +28,17 @@ Three evidence inputs:
   and no entry for any other symbol -- a caller can no longer silently omit
   a real position's evidence (or fabricate evidence for a symbol with no
   real position) without this evaluator detecting the mismatch and
-  rejecting fail-closed. Each position's own stop-distance
-  accuracy/freshness remains caller-supplied (the same "caller-supplied
-  evidence" boundary ``risk.atr_stop_sizing``/``risk.position_limits``
-  already draw) -- this only closes the *completeness* gap, not the
-  per-position provenance gap.
+  rejecting fail-closed. Each matching entry's ``quantity`` must also equal
+  ``abs(portfolio_snapshot.positions[symbol].quantity)`` exactly -- symbol
+  presence alone does not prove the evidence covers the *real* position
+  size; a caller could otherwise supply real symbols with a fabricated,
+  understated quantity (understating this cap's true open risk) alongside a
+  correspondingly fabricated ``open_risk_amount``. Each position's own
+  stop-distance accuracy/freshness remains caller-supplied (the same
+  "caller-supplied evidence" boundary ``risk.atr_stop_sizing``/
+  ``risk.position_limits`` already draw) -- this only closes the
+  *completeness*/*quantity* gap, not the per-position stop-distance
+  provenance gap.
 - ``snapshot: SpyQqqOpenRiskSnapshot`` (``core.spy_qqq_open_risk_evidence``)
   -- one self-verifying evidence unit built by
   ``execution.spy_qqq_open_risk_adapter.SpyQqqOpenRiskAdapter`` binding the
@@ -40,9 +46,16 @@ Three evidence inputs:
   risk set (``entry_reservations.original_risk_amount``). Its
   ``account_snapshot_identity`` must agree with ``portfolio_snapshot``'s own
   -- proving both were built from the same underlying evidence, not
-  independently assembled by the caller. This is a self-consistency proof,
-  not a provenance guarantee (see ``core.spy_qqq_open_risk_evidence``
-  module docstring for exactly what it does and does not prove).
+  independently assembled by the caller. Its ``account_equity`` must also
+  equal ``portfolio_snapshot.account.equity`` exactly -- ``SpyQqqOpenRiskSnapshot``'s
+  own construction-time self-check only proves internal consistency (its
+  stored ``snapshot_identity`` hash matches a recomputation from its own
+  fields), never that its ``account_equity`` actually came from the real
+  account; a caller could otherwise pair a real ``account_snapshot_identity``
+  string with an arbitrary, independently-fabricated ``account_equity`` that
+  still satisfies that self-check. This is a self-consistency proof, not a
+  provenance guarantee (see ``core.spy_qqq_open_risk_evidence`` module
+  docstring for exactly what it does and does not prove).
 
 ``candidate: PositionStopRiskEvidence`` is mandatory (never ``None``): an
 entry-admission verdict must always be evaluated against an explicit
@@ -70,7 +83,7 @@ defense-in-depth pattern ``risk.position_limits`` uses.
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from enum import StrEnum
 from typing import TypeVar
 
@@ -357,6 +370,53 @@ def _reconstruct_canonical_portfolio_snapshot(value: object) -> PortfolioSnapsho
         ) from exc
 
 
+def _require_portfolio_account_equity_as_decimal(portfolio_snapshot: PortfolioSnapshot) -> Decimal:
+    """Same storage/type defense ``SpyQqqOpenRiskAdapter._require_storage_
+    equity`` performs, duplicated here (this module has no dependency on
+    ``execution/``): ``AccountInfo.equity`` is declared ``float``, so it
+    must be converted through the exact same ``Decimal(str(...))`` path
+    before it can ever be compared against ``snapshot.account_equity``."""
+    equity = portfolio_snapshot.account.equity
+    if isinstance(equity, bool) or not isinstance(equity, (int, float)):
+        raise SpyQqqOpenRiskInputError(
+            f"portfolio_snapshot.account.equity must be a real numeric value, got {equity!r}"
+        )
+    try:
+        return Decimal(str(equity))
+    except DecimalException as exc:
+        raise SpyQqqOpenRiskInputError(
+            f"portfolio_snapshot.account.equity {equity!r} could not be converted to an exact "
+            "Decimal"
+        ) from exc
+
+
+def _require_position_quantity_magnitude_as_decimal(position: Position) -> Decimal:
+    """Same ``float`` storage/type defense as ``_require_portfolio_account_
+    equity_as_decimal``, applied to ``Position.quantity`` (also declared
+    ``float``) and then made unsigned: ``Position.quantity`` may be negative
+    for a short, but open risk is a magnitude, never a signed value (see
+    ``PositionStopRiskEvidence``'s own docstring)."""
+    quantity = position.quantity
+    if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+        raise SpyQqqOpenRiskInputError(
+            f"portfolio_snapshot position {position.symbol!r}.quantity must be a real numeric "
+            f"value, got {quantity!r}"
+        )
+    try:
+        # `.copy_abs()`, not the `abs()` builtin: `abs()` on a Decimal is a
+        # context-consulting operation (rounds to the ambient context's
+        # precision, which can raise Rounded/Inexact under a hostile
+        # low-precision trapping context even though no real rounding is
+        # semantically needed) -- `.copy_abs()` is documented as "unaffected
+        # by context and is quiet".
+        return Decimal(str(quantity)).copy_abs()
+    except DecimalException as exc:
+        raise SpyQqqOpenRiskInputError(
+            f"portfolio_snapshot position {position.symbol!r}.quantity {quantity!r} could not "
+            "be converted to an exact Decimal"
+        ) from exc
+
+
 def _reconstruct_canonical_snapshot(value: object) -> SpyQqqOpenRiskSnapshot:
     """Strictly re-derive ``snapshot`` as a genuine
     ``SpyQqqOpenRiskSnapshot``, including every nested
@@ -428,15 +488,24 @@ def evaluate_spy_qqq_open_risk(
     ``snapshot`` and ``portfolio_snapshot`` must agree on
     ``account_snapshot_identity`` -- proving both were built from the same
     underlying broker-grounded evidence, not independently assembled by the
-    caller. ``existing_positions`` must contain exactly one
+    caller -- and ``snapshot.account_equity`` must equal
+    ``portfolio_snapshot.account.equity`` exactly, closing the gap the
+    identity check alone leaves open (a fabricated ``account_equity`` paired
+    with a genuine ``account_snapshot_identity`` string). ``existing_positions``
+    must contain exactly one
     :class:`PositionStopRiskEvidence` per real SPY/QQQ symbol present in
     ``portfolio_snapshot.positions``, and no entry for any other symbol --
     a caller can no longer silently omit a real SPY/QQQ position's open-risk
     evidence (or fabricate one for a position that does not exist) without
     this evaluator detecting the mismatch and rejecting fail-closed. Each
-    position's own stop-distance accuracy/freshness remains caller-supplied
-    (see module docstring); this only closes the *completeness* gap, not the
-    per-position provenance gap. ``candidate`` is mandatory (never ``None``)
+    matching entry's ``quantity`` must also equal
+    ``abs(portfolio_snapshot.positions[symbol].quantity)`` exactly -- a
+    caller can no longer understate a real position's quantity (and
+    therefore its true open risk) while still passing the symbol-presence
+    check alone. Each position's own stop-distance accuracy/freshness
+    remains caller-supplied (see module docstring); this only closes the
+    *completeness*/*quantity* gap, not the per-position stop-distance
+    provenance gap. ``candidate`` is mandatory (never ``None``)
     and, when supplied for any other symbol (e.g. a BTC/USD entry),
     contributes nothing to this cap -- a documented no-op, not an error,
     since a non-SPY/QQQ candidate genuinely cannot affect this cap.
@@ -454,6 +523,15 @@ def evaluate_spy_qqq_open_risk(
         raise SpyQqqOpenRiskInputError(
             "snapshot.account_snapshot_identity disagrees with "
             "portfolio_snapshot.account_snapshot_identity"
+        )
+
+    portfolio_account_equity = _require_portfolio_account_equity_as_decimal(
+        canonical_portfolio_snapshot
+    )
+    if canonical_snapshot.account_equity != portfolio_account_equity:
+        raise SpyQqqOpenRiskInputError(
+            "snapshot.account_equity disagrees with portfolio_snapshot.account.equity -- "
+            f"{canonical_snapshot.account_equity!r} != {portfolio_account_equity!r}"
         )
 
     if type(existing_positions) is not tuple:
@@ -476,18 +554,29 @@ def evaluate_spy_qqq_open_risk(
         seen_existing_symbols.add(canonical_item.symbol)
         canonical_existing.append(canonical_item)
 
-    portfolio_spy_qqq_symbols = {
-        position.symbol
+    portfolio_spy_qqq_positions: dict[str, Position] = {
+        position.symbol: position
         for position in canonical_portfolio_snapshot.positions
         if position.symbol in _SPY_QQQ_SYMBOLS
     }
-    if portfolio_spy_qqq_symbols != seen_existing_symbols:
+    if set(portfolio_spy_qqq_positions) != seen_existing_symbols:
         raise SpyQqqOpenRiskInputError(
             "existing_positions must contain exactly one PositionStopRiskEvidence for every "
             "real SPY/QQQ position in portfolio_snapshot, and no other symbol -- portfolio "
-            f"SPY/QQQ symbols {sorted(portfolio_spy_qqq_symbols)!r} != existing_positions "
+            f"SPY/QQQ symbols {sorted(portfolio_spy_qqq_positions)!r} != existing_positions "
             f"symbols {sorted(seen_existing_symbols)!r}"
         )
+
+    for canonical_item in canonical_existing:
+        real_position = portfolio_spy_qqq_positions[canonical_item.symbol]
+        expected_quantity = _require_position_quantity_magnitude_as_decimal(real_position)
+        if canonical_item.quantity != expected_quantity:
+            raise SpyQqqOpenRiskInputError(
+                f"existing_positions[{canonical_item.symbol!r}].quantity disagrees with "
+                "portfolio_snapshot's real Position.quantity magnitude for that symbol -- "
+                f"{canonical_item.quantity!r} != {expected_quantity!r} (abs of real quantity "
+                f"{real_position.quantity!r})"
+            )
 
     canonical_candidate = _reconstruct_canonical_evidence(candidate, "candidate")
     if canonical_candidate.symbol in _SPY_QQQ_SYMBOLS:

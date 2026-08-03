@@ -57,6 +57,29 @@ decision. Every unsafe nested DTO or config bypass
 (``model_construct``/``model_copy(update=...)``) is reconstructed through
 ordinary validated construction before any decision is made, the same
 defense-in-depth pattern ``risk.position_limits`` uses.
+
+**Not the production boundary (independent-review remediation).**
+``evaluate_risk_on_correlation``/``require_risk_on_correlation`` are a pure,
+non-production evidence-only fold: the ``account_snapshot_identity``
+agreement they check between ``portfolio_snapshot`` and
+``exposure_ledger_snapshot`` is a self-consistency proof only, not a
+completeness one -- a caller can construct a matching-identity
+``ExposureLedgerSnapshot`` that silently omits a real pending entry
+obligation (e.g. a real in-flight QQQ reservation), and neither function
+can detect that. Calling either directly is appropriate for unit tests and
+research, never for a real admission decision. The trusted production
+boundary is ``execution.coherent_risk_evidence_bundle.
+CoherentRiskEvidenceBundle.evaluate_risk_on_correlation`` — it evaluates
+against a bundle whose evidence, in production, can only have come from
+``execution.risk_evidence_composer.RiskEvidenceComposer.
+compose_for_trigger()``'s one retained transaction and its one complete
+``ExposureLedgerAdapter`` SQL read, closing the omission gap these two
+free functions leave open. This module does not import that boundary
+itself (nor anything from ``execution/``) — the dependency runs the other
+way, execution/ depending on risk/, never risk/ depending on execution/ —
+so this module's own purity (enforced by
+``tests/test_architecture_boundaries.py::
+test_risk_on_correlation_guard_import_surface_is_pure``) is unaffected.
 """
 
 from __future__ import annotations

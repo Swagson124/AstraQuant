@@ -412,12 +412,16 @@ def test_broker_evidence_adapter_has_no_sqlite_import_surface():
 
 
 # --- execution/coherent_risk_evidence_bundle.py purity (Phase 7B Slice 14,
-# Task 4) ---
+# Task 4; Phase 7 policy-fast final remediation, Finding 4) ---
 #
-# CoherentRiskEvidenceBundle proves internal coherence between four
+# CoherentRiskEvidenceBundle proves internal coherence between five
 # already-supplied evidence pieces with zero I/O: no sqlite3, no broker,
-# no open() call. Enforced as an exact import allowlist, matching
-# test_identity_import_surface_is_pure above.
+# no open() call. Its evaluate_risk_on_correlation() method adds a
+# dependency on risk.risk_on_correlation_guard (still zero I/O, a pure
+# function call) — the sanctioned production boundary for a risk-on
+# correlation verdict; see that module's own docstring. Enforced as an
+# exact import allowlist, matching test_identity_import_surface_is_pure
+# above.
 
 
 def test_coherent_risk_evidence_bundle_has_no_io_surface():
@@ -449,6 +453,7 @@ def test_coherent_risk_evidence_bundle_has_no_io_surface():
         "tradebot.core.timeframe",
         "tradebot.execution.risk_policy_adapter",
         "tradebot.execution.signal_envelope_adapter",
+        "tradebot.risk.risk_on_correlation_guard",
     }, (
         "execution/coherent_risk_evidence_bundle.py has an unexpected import surface: "
         f"{imported_modules}"
@@ -466,6 +471,40 @@ def test_coherent_risk_evidence_bundle_has_no_io_surface():
     assert (
         open_calls == []
     ), f"execution/coherent_risk_evidence_bundle.py calls open() on lines {open_calls}"
+
+
+# --- Finding 4 (independent review, Phase 7 policy-fast final remediation):
+# risk.risk_on_correlation_guard's pure evaluator must never be reachable
+# from execution/ except through CoherentRiskEvidenceBundle.
+# evaluate_risk_on_correlation -- otherwise a second, uncontrolled
+# production call site could reintroduce the same caller-omittable-evidence
+# gap this remediation closes. Enforced codebase-wide, not just documented.
+
+
+def test_only_coherent_risk_evidence_bundle_imports_the_correlation_guard_in_execution():
+    execution_root = SRC_ROOT / "execution"
+    offenders: list[str] = []
+    for path in sorted(execution_root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imported_modules: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                imported_modules.append(node.module)
+        if any(
+            module == "tradebot.risk.risk_on_correlation_guard"
+            or module.startswith("tradebot.risk.risk_on_correlation_guard.")
+            for module in imported_modules
+        ):
+            offenders.append(str(path.relative_to(SRC_ROOT.parent)))
+
+    assert offenders == [
+        str((execution_root / "coherent_risk_evidence_bundle.py").relative_to(SRC_ROOT.parent))
+    ], (
+        "only execution/coherent_risk_evidence_bundle.py may import "
+        f"risk.risk_on_correlation_guard; found it also imported in: {offenders}"
+    )
 
 
 # --- execution/risk_evidence_composer.py purity (Phase 7B Slice 14, Task 5) ---

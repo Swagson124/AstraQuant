@@ -121,6 +121,17 @@ def _portfolio_snapshot_for_symbols(*symbols: str) -> PortfolioSnapshot:
     return _portfolio_snapshot(positions=positions)
 
 
+def _portfolio_snapshot_with_position(symbol: str, quantity: float) -> PortfolioSnapshot:
+    """A `PortfolioSnapshot` with exactly one real Position of a specific,
+    caller-chosen quantity (positive or negative) -- for tests that need to
+    prove the exact-quantity cross-check, not merely symbol presence."""
+    return _portfolio_snapshot(
+        positions=(
+            Position(symbol=symbol, quantity=quantity, avg_entry_price=1.0, current_price=1.0),
+        )
+    )
+
+
 _PORTFOLIO_SNAPSHOT_SPY = _portfolio_snapshot_for_symbols("SPY")
 _PORTFOLIO_SNAPSHOT_QQQ = _portfolio_snapshot_for_symbols("QQQ")
 _PORTFOLIO_SNAPSHOT_SPY_QQQ = _portfolio_snapshot_for_symbols("SPY", "QQQ")
@@ -263,10 +274,11 @@ def test_no_existing_no_active_entries_noop_candidate_is_admissible():
 
 
 def test_under_cap_with_existing_position_and_candidate_is_admissible():
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -287,10 +299,11 @@ def test_under_cap_with_existing_position_and_candidate_is_admissible():
 
 
 def test_exact_equality_at_cap_is_admissible():
+    portfolio = _portfolio_snapshot_with_position("SPY", 200.0)
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -314,10 +327,11 @@ def test_non_spy_qqq_candidate_is_a_documented_no_op():
     """A BTC/USD candidate cannot affect the SPY/QQQ combined open-risk
     cap -- its contribution is zero, and only the existing SPY/QQQ risk is
     evaluated."""
+    portfolio = _portfolio_snapshot_with_position("SPY", 200.0)
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -359,10 +373,16 @@ def test_active_entry_risk_from_snapshot_is_included_even_with_noop_candidate():
 
 
 def test_breach_from_existing_positions_alone():
+    portfolio = _portfolio_snapshot(
+        positions=(
+            Position(symbol="SPY", quantity=120.0, avg_entry_price=1.0, current_price=1.0),
+            Position(symbol="QQQ", quantity=50.0, avg_entry_price=1.0, current_price=1.0),
+        )
+    )
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY_QQQ,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY_QQQ),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -409,10 +429,11 @@ def test_breach_from_active_entry_risk_alone():
 
 
 def test_breach_from_candidate_pushing_over_cap():
+    portfolio = _portfolio_snapshot_with_position("SPY", 180.0)
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(
             _evidence(
                 symbol="SPY",
@@ -436,10 +457,11 @@ def test_breach_from_candidate_pushing_over_cap():
 
 
 def test_zero_cap_with_any_existing_position_risk_breaches():
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.0),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(_evidence(symbol="SPY"),),
         candidate=_noop_candidate(),
     )
@@ -454,10 +476,11 @@ def test_negative_zero_cap_with_any_existing_position_risk_breaches():
     hostile-negative-sign-bit defense (Phase 7 policy-fast remediation,
     reusing risk.position_limits._canonical_unsigned_percent, the exact
     fix Phase 7D's daily-loss/drawdown guards already applied)."""
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=-0.0),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(_evidence(symbol="SPY"),),
         candidate=_noop_candidate(),
     )
@@ -618,17 +641,18 @@ def test_short_position_normalized_via_abs_contributes_identically_to_an_equal_m
         stop_distance=stop_distance,
         open_risk_amount=Decimal("500.00"),
     )
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
     short_result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(short_evidence,),
         candidate=_noop_candidate(),
     )
     long_result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-        portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-        snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
         existing_positions=(long_evidence,),
         candidate=_noop_candidate(),
     )
@@ -758,6 +782,52 @@ def test_snapshot_identity_disagreement_with_portfolio_snapshot_is_rejected():
         )
 
 
+def test_snapshot_equity_disagreement_with_portfolio_snapshot_is_rejected():
+    """Independent review finding: the identity cross-check alone is
+    insufficient -- `SpyQqqOpenRiskSnapshot`'s own construction-time
+    self-check only proves internal consistency (its `snapshot_identity`
+    hash matches a recomputation from its own fields), never that its
+    `account_equity` actually came from the real account. A caller can pair
+    a genuine `account_snapshot_identity` (matching `portfolio_snapshot`)
+    with an independently fabricated, wildly inflated `account_equity` that
+    still satisfies that self-check. Real $100,000 portfolio identity,
+    fabricated snapshot equity $999,999,999: a $2,000 candidate (over 1.5%
+    of the real $100,000, but far under 1.5% of the fabricated figure) must
+    not be admitted -- it must be rejected fail-closed before the cap
+    comparison ever runs."""
+    portfolio = _DEFAULT_PORTFOLIO_SNAPSHOT  # real account.equity == 100_000.0
+    fabricated_snapshot = _snapshot_for(portfolio, account_equity=Decimal("999999999.00"))
+    with pytest.raises(SpyQqqOpenRiskInputError, match="account_equity"):
+        _evaluate(
+            risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
+            portfolio_snapshot=portfolio,
+            snapshot=fabricated_snapshot,
+            existing_positions=(),
+            candidate=_evidence(
+                symbol="SPY",
+                quantity=Decimal("400"),
+                stop_distance=Decimal("5.00"),
+                open_risk_amount=Decimal("2000.00"),
+            ),
+        )
+
+
+def test_snapshot_equity_matching_portfolio_snapshot_exactly_is_accepted():
+    """Regression: a genuine, matching `account_equity` (float 100_000.0 on
+    `portfolio_snapshot.account.equity`, Decimal("100000.00") on `snapshot`)
+    must not be rejected by the new cross-check -- it only rejects a real
+    disagreement, not every independently-typed-but-equal representation."""
+    portfolio = _DEFAULT_PORTFOLIO_SNAPSHOT
+    result = _evaluate(
+        risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio, account_equity=Decimal("100000.00")),
+        existing_positions=(),
+        candidate=_noop_candidate(),
+    )
+    assert result.findings == ()
+
+
 def test_existing_positions_omitting_a_real_portfolio_position_is_rejected():
     """The exact exploit the independent review demonstrated: a real QQQ
     position exists in `portfolio_snapshot`, but `existing_positions` omits
@@ -772,6 +842,96 @@ def test_existing_positions_omitting_a_real_portfolio_position_is_rejected():
             existing_positions=(_evidence(symbol="SPY"),),  # QQQ omitted
             candidate=_noop_candidate(),
         )
+
+
+def test_existing_positions_quantity_understating_real_position_is_rejected():
+    """Independent review finding: symbol-presence alone is insufficient --
+    a real broker SPY position of quantity 100 paired with fabricated
+    evidence claiming quantity 1 (understating true open risk by 100x) must
+    be rejected fail-closed, not silently admitted because 'SPY' is present
+    in both sets."""
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
+    with pytest.raises(SpyQqqOpenRiskInputError, match="quantity"):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=portfolio,
+            snapshot=_snapshot_for(portfolio),
+            existing_positions=(
+                _evidence(
+                    symbol="SPY",
+                    quantity=Decimal("1"),
+                    stop_distance=Decimal("5.00"),
+                    open_risk_amount=Decimal("5.00"),
+                ),
+            ),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_quantity_overstating_real_position_is_rejected():
+    """The symmetric case: fabricated evidence overstating a real
+    position's quantity must also be rejected, not merely an understatement
+    -- the check is exact equality, not a one-sided floor."""
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
+    with pytest.raises(SpyQqqOpenRiskInputError, match="quantity"):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=portfolio,
+            snapshot=_snapshot_for(portfolio),
+            existing_positions=(
+                _evidence(
+                    symbol="SPY",
+                    quantity=Decimal("500"),
+                    stop_distance=Decimal("5.00"),
+                    open_risk_amount=Decimal("2500.00"),
+                ),
+            ),
+            candidate=_noop_candidate(),
+        )
+
+
+def test_existing_positions_quantity_matching_real_position_exactly_is_accepted():
+    """Regression: a real, exactly-matching quantity must not be rejected
+    by the new cross-check."""
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
+    result = _evaluate(
+        risk_config=_risk_config(),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
+        existing_positions=(
+            _evidence(
+                symbol="SPY",
+                quantity=Decimal("100"),
+                stop_distance=Decimal("5.00"),
+                open_risk_amount=Decimal("500.00"),
+            ),
+        ),
+        candidate=_noop_candidate(),
+    )
+    assert result.findings == ()
+
+
+def test_existing_positions_quantity_matches_short_position_magnitude_is_accepted():
+    """`Position.quantity` is negative for a short; the evidence's
+    `quantity` (always strictly positive, a magnitude) must be compared
+    against its absolute value, not rejected merely because the real
+    position is short."""
+    portfolio = _portfolio_snapshot_with_position("SPY", -100.0)
+    result = _evaluate(
+        risk_config=_risk_config(),
+        portfolio_snapshot=portfolio,
+        snapshot=_snapshot_for(portfolio),
+        existing_positions=(
+            _evidence(
+                symbol="SPY",
+                quantity=Decimal("100"),
+                stop_distance=Decimal("5.00"),
+                open_risk_amount=Decimal("500.00"),
+            ),
+        ),
+        candidate=_noop_candidate(),
+    )
+    assert result.findings == ()
 
 
 def test_existing_positions_with_symbol_absent_from_portfolio_is_rejected():
@@ -815,7 +975,12 @@ def test_matching_existing_positions_for_every_real_portfolio_position_is_admiss
     """The positive case: `existing_positions` exactly covers every real
     SPY/QQQ position in `portfolio_snapshot`, and both `snapshot` and
     `portfolio_snapshot` agree on identity -- admitted normally."""
-    portfolio = _PORTFOLIO_SNAPSHOT_SPY_QQQ
+    portfolio = _portfolio_snapshot(
+        positions=(
+            Position(symbol="SPY", quantity=100.0, avg_entry_price=1.0, current_price=1.0),
+            Position(symbol="QQQ", quantity=50.0, avg_entry_price=1.0, current_price=1.0),
+        )
+    )
     result = _evaluate(
         risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=100.0),
         portfolio_snapshot=portfolio,
@@ -1113,6 +1278,7 @@ def test_decimal_subclass_account_equity_is_rejected(monkeypatch):
 
 
 def test_evaluate_is_exact_under_low_precision_trapping_context():
+    portfolio = _portfolio_snapshot_with_position("SPY", 123.456)
     with decimal.localcontext() as ctx:
         ctx.prec = 1
         ctx.traps[decimal.Inexact] = True
@@ -1120,8 +1286,8 @@ def test_evaluate_is_exact_under_low_precision_trapping_context():
         ctx.traps[decimal.InvalidOperation] = True
         result = _evaluate(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+            portfolio_snapshot=portfolio,
+            snapshot=_snapshot_for(portfolio),
             existing_positions=(
                 _evidence(
                     symbol="SPY",
@@ -1148,11 +1314,13 @@ def test_evaluate_is_exact_under_low_precision_trapping_context():
     ],
 )
 def test_evaluate_is_identical_across_all_ambient_rounding_modes_at_low_precision(rounding):
+    portfolio = _portfolio_snapshot_with_position("SPY", 300.0)
+
     def _run() -> SpyQqqOpenRiskResult:
         return _evaluate(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.5),
-            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+            portfolio_snapshot=portfolio,
+            snapshot=_snapshot_for(portfolio),
             existing_positions=(
                 _evidence(
                     symbol="SPY",
@@ -1173,6 +1341,7 @@ def test_evaluate_is_identical_across_all_ambient_rounding_modes_at_low_precisio
 
 
 def test_evaluate_is_correct_with_every_decimal_trap_enabled():
+    portfolio = _portfolio_snapshot_with_position("SPY", 220.0)
     with decimal.localcontext() as ctx:
         for trap in (
             decimal.Clamped,
@@ -1187,8 +1356,8 @@ def test_evaluate_is_correct_with_every_decimal_trap_enabled():
             ctx.traps[trap] = True
         result = _evaluate(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=1.0),
-            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+            portfolio_snapshot=portfolio,
+            snapshot=_snapshot_for(portfolio),
             existing_positions=(
                 _evidence(
                     symbol="SPY",
@@ -1242,11 +1411,12 @@ def test_require_returns_admissible_result():
 
 
 def test_require_raises_violation_error_with_result_attached():
+    portfolio = _portfolio_snapshot_with_position("SPY", 100.0)
     with pytest.raises(SpyQqqOpenRiskViolationError) as excinfo:
         _require(
             risk_config=_risk_config(spy_qqq_combined_open_risk_max_pct=0.0),
-            portfolio_snapshot=_PORTFOLIO_SNAPSHOT_SPY,
-            snapshot=_snapshot_for(_PORTFOLIO_SNAPSHOT_SPY),
+            portfolio_snapshot=portfolio,
+            snapshot=_snapshot_for(portfolio),
             existing_positions=(_evidence(symbol="SPY"),),
             candidate=_noop_candidate(),
         )

@@ -285,7 +285,16 @@ def verify_persisted_policy(
     schema_version: object,
     evaluator_version: object,
 ) -> CanonicalRiskPolicy:
-    """Reconstruct and verify persisted trigger-bound policy evidence."""
+    """Reconstruct and verify persisted trigger-bound policy evidence.
+
+    For a schema-version-1 row, ``risk_on_symbols`` is always reconstructed
+    as the frozen historical literal
+    :data:`_POLICY_CONTENT_SCHEMA_VERSION_V1_IMPLICIT_RISK_ON_SYMBOLS`, never
+    from ``RiskConfig``'s own live field default -- a later, unrelated
+    change to that live default must never change whether an
+    already-persisted v1 row still verifies against its own historically
+    committed hash.
+    """
     if type(canonical_policy_json) is not str:
         raise PolicyVerificationError("canonical policy JSON must be exact text")
     if type(policy_hash) is not str or re.fullmatch(r"[0-9a-f]{64}", policy_hash) is None:
@@ -323,8 +332,27 @@ def verify_persisted_policy(
         or payload["evaluator_version"] != evaluator_version
     ):
         raise PolicyVerificationError("embedded and stored evaluator versions disagree")
+    if type(payload["risk_config"]) is not dict:
+        raise PolicyVerificationError("persisted risk_config must be a JSON object")
+    risk_config_payload = dict(payload["risk_config"])
+    if schema_version == POLICY_CONTENT_SCHEMA_VERSION_V1:
+        # Schema version 1's own payload never carries risk_on_symbols at
+        # all -- RiskConfig.model_validate would otherwise silently fill
+        # the field with whatever RiskConfig.model_fields["risk_on_symbols"]
+        # .default happens to be *right now*, not the frozen historical
+        # value schema version 1 has always meant. A future, unrelated
+        # config change to that live default must never change what an
+        # already-persisted v1 row reconstructs to, or it can no longer
+        # replay to its own historically committed hash.
+        if "risk_on_symbols" in risk_config_payload:
+            raise PolicyVerificationError(
+                "schema version 1 persisted risk_config must not carry risk_on_symbols"
+            )
+        risk_config_payload["risk_on_symbols"] = list(
+            _POLICY_CONTENT_SCHEMA_VERSION_V1_IMPLICIT_RISK_ON_SYMBOLS
+        )
     try:
-        risk_config = RiskConfig.model_validate(payload["risk_config"])
+        risk_config = RiskConfig.model_validate(risk_config_payload)
         evidence = build_canonical_policy(
             risk_config, evaluator_version, schema_version=schema_version
         )

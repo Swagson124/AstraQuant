@@ -7,6 +7,7 @@ against.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import textwrap
@@ -278,6 +279,63 @@ def test_persisted_policy_round_trip_of_historical_schema_version_one_evidence()
 
     assert actual == expected
     assert actual.policy_hash == _HISTORICAL_V1_POLICY_HASH
+
+
+def test_verify_persisted_policy_reconstructs_frozen_v1_literal_despite_changed_live_default():
+    """Independent review finding: verify_persisted_policy must reconstruct
+    historical schema-version-1 evidence using the frozen v1
+    risk_on_symbols literal even if a future live RiskConfig default
+    changes -- not silently fail (or silently verify against the wrong
+    content) because RiskConfig.model_validate would otherwise fill the
+    field absent from a v1 payload with whatever the live default happens
+    to be at verification time."""
+    base = load_risk_config(DEFAULT_CONFIG_DIR)
+    expected = build_canonical_policy(
+        base, evaluator_version=1, schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1
+    )
+    assert expected.policy_hash == _HISTORICAL_V1_POLICY_HASH
+    assert "risk_on_symbols" not in expected.canonical_policy_json
+
+    field_info = RiskConfig.model_fields["risk_on_symbols"]
+    original_default = field_info.default
+    field_info.default = ("BTC/USD", "GLD")
+    try:
+        actual = verify_persisted_policy(
+            expected.canonical_policy_json,
+            expected.policy_hash,
+            schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1,
+            evaluator_version=1,
+        )
+    finally:
+        field_info.default = original_default
+
+    assert actual == expected
+    assert actual.risk_config.risk_on_symbols == ("BTC/USD",)
+    assert actual.policy_hash == _HISTORICAL_V1_POLICY_HASH
+
+
+def test_verify_persisted_policy_rejects_v1_payload_smuggling_risk_on_symbols():
+    """A genuine schema-version-1 payload's risk_config JSON object never
+    contains risk_on_symbols at all (see build_canonical_policy) -- a
+    persisted row that does must be tampered/malformed, not silently
+    accepted with the smuggled value substituted in for the frozen v1
+    literal."""
+    expected = build_canonical_policy(
+        load_risk_config(DEFAULT_CONFIG_DIR),
+        evaluator_version=1,
+        schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1,
+    )
+    payload = json.loads(expected.canonical_policy_json)
+    payload["risk_config"]["risk_on_symbols"] = ["BTC/USD"]
+    tampered_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+    with pytest.raises(PolicyVerificationError, match="risk_on_symbols"):
+        verify_persisted_policy(
+            tampered_json,
+            expected.policy_hash,
+            schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1,
+            evaluator_version=1,
+        )
 
 
 @pytest.mark.parametrize(
