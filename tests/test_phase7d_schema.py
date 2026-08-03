@@ -107,6 +107,22 @@ def conn_v3_only(tmp_path) -> sqlite3.Connection:
     c.close()
 
 
+@pytest.fixture
+def conn_v5_only(tmp_path) -> sqlite3.Connection:
+    """A database migrated through v5, before the additive v6 calendar guard."""
+    c = open_connection(tmp_path / "phase7d_v5_only.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    assert p.migrate_phase7d_schema(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v2(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v3(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v4(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v5(c) == "APPLIED"
+    yield c
+    c.close()
+
+
 # ---------------------------------------------------------------------------
 # v1: prerequisite ordering (unchanged behavior)
 # ---------------------------------------------------------------------------
@@ -2246,4 +2262,85 @@ def test_migration_is_optimization_safe_under_python_dash_o(tmp_path):
         f"(exit code {result.returncode}):\\n"
         f"--- stdout ---\\n{result.stdout}\\n"
         f"--- stderr ---\\n{result.stderr}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# v6: additive real-calendar validation for first deactivation
+# ---------------------------------------------------------------------------
+
+
+def test_v6_requires_v5(conn):
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v6(conn)
+
+
+def test_v6_applies_and_replays_with_live_fingerprint(conn_v5_only):
+    assert p.migrate_phase7d_schema_v6(conn_v5_only) == "APPLIED"
+    assert "trg_control_epochs_deactivation_calendar_valid" in _trigger_names(conn_v5_only)
+    row = conn_v5_only.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V6,),
+    ).fetchone()
+    assert row["migration_checksum"] == p.MIGRATION_CHECKSUM_V6
+    assert row["schema_fingerprint"] == p.compute_owned_schema_fingerprint_v6(conn_v5_only)
+    assert p.migrate_phase7d_schema_v6(conn_v5_only) == "NOOP"
+
+
+def test_v6_rejects_invalid_existing_deactivation_before_install(conn_v5_only):
+    invalid = "9999-99-99T99:99:99+00:00"
+    conn_v5_only.execute(
+        "INSERT INTO control_epochs "
+        "(control_epoch_id, control_type, activated_at, activated_by) VALUES "
+        "('cep-invalid-v6', 'kill_switch', '2026-08-02T12:00:00+00:00', 'mark')"
+    )
+    conn_v5_only.execute(
+        "INSERT INTO operator_actions "
+        "(operator_action_id, action_type, target_table, target_id, justification, "
+        "operator, performed_at) VALUES "
+        "('op-invalid-v6', 'DEACTIVATE_KILL_SWITCH', 'control_epochs', 'cep-invalid-v6', "
+        "'invalid direct write', 'attacker', ?)",
+        (invalid,),
+    )
+    conn_v5_only.execute(
+        "UPDATE control_epochs SET deactivated_at = ? WHERE control_epoch_id = 'cep-invalid-v6'",
+        (invalid,),
+    )
+    conn_v5_only.commit()
+
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v6(conn_v5_only)
+
+    assert "trg_control_epochs_deactivation_calendar_valid" not in _trigger_names(conn_v5_only)
+    assert (
+        conn_v5_only.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version = ?",
+            (p.MIGRATION_VERSION_V6,),
+        ).fetchone()
+        is None
+    )
+
+
+def test_v6_replay_rejects_owned_trigger_drift(conn_v5_only):
+    assert p.migrate_phase7d_schema_v6(conn_v5_only) == "APPLIED"
+    conn_v5_only.execute("DROP TRIGGER trg_control_epochs_deactivation_calendar_valid")
+    conn_v5_only.commit()
+
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v6(conn_v5_only)
+
+
+@pytest.mark.parametrize("fail_at", ("trigger", "ledger_row"))
+def test_v6_failure_rolls_back_trigger_and_ledger(conn_v5_only, fail_at):
+    with pytest.raises(p.InjectedPhase7DMigrationFailure):
+        p.migrate_phase7d_schema_v6(conn_v5_only, fail_at=fail_at)
+
+    assert "trg_control_epochs_deactivation_calendar_valid" not in _trigger_names(conn_v5_only)
+    assert (
+        conn_v5_only.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version = ?",
+            (p.MIGRATION_VERSION_V6,),
+        ).fetchone()
+        is None
     )

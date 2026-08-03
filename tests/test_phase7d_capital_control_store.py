@@ -49,6 +49,7 @@ from tradebot.execution.admission.phase7d_schema import (
     migrate_phase7d_schema_v3,
     migrate_phase7d_schema_v4,
     migrate_phase7d_schema_v5,
+    migrate_phase7d_schema_v6,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.risk.daily_loss_guard import evaluate_daily_loss
@@ -65,6 +66,7 @@ def _prepared_conn(db_path) -> sqlite3.Connection:
     migrate_phase7d_schema_v3(conn)
     migrate_phase7d_schema_v4(conn)
     migrate_phase7d_schema_v5(conn)
+    migrate_phase7d_schema_v6(conn)
     return conn
 
 
@@ -1221,6 +1223,39 @@ def test_deactivate_control_epoch_writes_correct_operator_action_type(conn, stor
     assert row["action_type"] == "ACKNOWLEDGE_DAILY_LOSS_RESET"
 
 
+@pytest.mark.parametrize(
+    "invalid_deactivated_at",
+    (
+        "9999-99-99T99:99:99+00:00",
+        "2026-02-30T13:00:00+00:00",
+        "2026-08-02T24:00:00+00:00",
+        "0000-08-02T13:00:00+00:00",
+    ),
+)
+def test_first_deactivation_rejects_audited_but_invalid_calendar_timestamp(
+    conn, store, invalid_deactivated_at
+):
+    epoch = store.activate_kill_switch(
+        activated_at=ACTIVATED_AT, activated_by="mark", reason="halt"
+    )
+    conn.execute(
+        "INSERT INTO operator_actions "
+        "(operator_action_id, action_type, target_table, target_id, justification, "
+        "operator, performed_at) VALUES "
+        "('op-invalid-deactivation', 'DEACTIVATE_KILL_SWITCH', 'control_epochs', ?, "
+        "'invalid direct write', 'attacker', ?)",
+        (epoch.control_epoch_id, invalid_deactivated_at),
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = ? WHERE control_epoch_id = ?",
+            (invalid_deactivated_at, epoch.control_epoch_id),
+        )
+
+    assert store.get_active_kill_switch_epoch() == epoch
+
+
 def test_deactivate_control_epoch_is_idempotent_replay(store):
     epoch = store.activate_kill_switch(
         activated_at=ACTIVATED_AT, activated_by="mark", reason="halt"
@@ -1606,6 +1641,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     from tradebot.execution.admission.phase7d_schema import (
         migrate_phase7d_schema, migrate_phase7d_schema_v2, migrate_phase7d_schema_v3,
         migrate_phase7d_schema_v4, migrate_phase7d_schema_v5,
+        migrate_phase7d_schema_v6,
     )
     from tradebot.execution.admission.phase7d_capital_control_store import (
         Phase7DCapitalControlStore,
@@ -1650,6 +1686,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     migrate_phase7d_schema_v3(conn)
     migrate_phase7d_schema_v4(conn)
     migrate_phase7d_schema_v5(conn)
+    migrate_phase7d_schema_v6(conn)
     store = Phase7DCapitalControlStore(conn)
 
     acquired_at = datetime(2026, 8, 2, 9, 0, tzinfo=UTC)
@@ -1800,6 +1837,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     migrate_phase7d_schema_v3(conn2)
     migrate_phase7d_schema_v4(conn2)
     migrate_phase7d_schema_v5(conn2)
+    migrate_phase7d_schema_v6(conn2)
     store2 = Phase7DCapitalControlStore(conn2)
     baseline2 = store2.initialize_or_roll_daily_baseline(
         snapshot_acquired_at=acquired_at, account_equity=Decimal("99500.00"),

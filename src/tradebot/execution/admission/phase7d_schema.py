@@ -1825,3 +1825,162 @@ def migrate_phase7d_schema_v5(
     else:
         conn.commit()
     return "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# Phase 7D v6: additive calendar-validity guard, sequenced after v5.
+#
+# V5 intentionally remains byte-for-byte frozen after its pushed checkpoint.
+# Its exact-shape GLOB rejects alternate spellings but cannot prove that the
+# digit-shaped year/month/day/time components form a real Python datetime.
+# V6 adds a second independent BEFORE UPDATE trigger for that missing semantic
+# check. It uses integer component bounds and an explicit Gregorian month-day
+# calculation, avoiding SQLite date normalization (which accepts values such
+# as February 30 by rolling them into March).
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V6 = "phase_7d_v6"
+
+CALENDAR_VALIDITY_TRIGGER_DDL_V6: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_control_epochs_deactivation_calendar_valid
+    BEFORE UPDATE ON control_epochs
+    WHEN OLD.deactivated_at IS NULL AND NEW.deactivated_at IS NOT NULL
+    BEGIN
+        SELECT RAISE(ABORT,
+            'control_epochs: first deactivation must be a real Gregorian UTC datetime')
+        WHERE CAST(substr(NEW.deactivated_at, 1, 4) AS INTEGER) NOT BETWEEN 1 AND 9999
+           OR CAST(substr(NEW.deactivated_at, 6, 2) AS INTEGER) NOT BETWEEN 1 AND 12
+           OR CAST(substr(NEW.deactivated_at, 9, 2) AS INTEGER) < 1
+           OR CAST(substr(NEW.deactivated_at, 9, 2) AS INTEGER) >
+                CASE CAST(substr(NEW.deactivated_at, 6, 2) AS INTEGER)
+                    WHEN 1 THEN 31 WHEN 3 THEN 31 WHEN 5 THEN 31 WHEN 7 THEN 31
+                    WHEN 8 THEN 31 WHEN 10 THEN 31 WHEN 12 THEN 31
+                    WHEN 4 THEN 30 WHEN 6 THEN 30 WHEN 9 THEN 30 WHEN 11 THEN 30
+                    WHEN 2 THEN CASE
+                        WHEN CAST(substr(NEW.deactivated_at, 1, 4) AS INTEGER) % 4 = 0
+                         AND (CAST(substr(NEW.deactivated_at, 1, 4) AS INTEGER) % 100 != 0
+                           OR CAST(substr(NEW.deactivated_at, 1, 4) AS INTEGER) % 400 = 0)
+                        THEN 29 ELSE 28 END
+                    ELSE 0
+                END
+           OR CAST(substr(NEW.deactivated_at, 12, 2) AS INTEGER) NOT BETWEEN 0 AND 23
+           OR CAST(substr(NEW.deactivated_at, 15, 2) AS INTEGER) NOT BETWEEN 0 AND 59
+           OR CAST(substr(NEW.deactivated_at, 18, 2) AS INTEGER) NOT BETWEEN 0 AND 59;
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V6: str = hashlib.sha256(
+    "\n".join(CALENDAR_VALIDITY_TRIGGER_DDL_V6).encode("utf-8")
+).hexdigest()
+
+EXPECTED_ACTIVE_TRIGGERS_V6: set[str] = owned_trigger_names(CALENDAR_VALIDITY_TRIGGER_DDL_V6)
+
+
+def compute_owned_schema_fingerprint_v6(conn: sqlite3.Connection) -> str:
+    """Returns the fingerprint of only the additive v6-owned trigger."""
+    owned = sorted(EXPECTED_ACTIVE_TRIGGERS_V6)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase7d_schema_v6(
+    conn: sqlite3.Connection,
+    *,
+    fail_at: str | None = None,
+    now: datetime | None = None,
+    mid_transaction_probe: Callable[[], None] | None = None,
+) -> str:
+    """Installs the additive calendar-validity trigger after an intact v5.
+
+    The prerequisite ledger/fingerprint checks, existing-row integrity scan,
+    DDL, and ledger write all remain under one retained `BEGIN IMMEDIATE`.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not _table_exists(conn, "schema_migrations"):
+            raise Phase7DSchemaPrerequisiteError(
+                "schema.init_schema(conn) must run before migrate_phase7d_schema_v6(conn) on "
+                "this connection"
+            )
+        v5_row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version = ?",
+            (MIGRATION_VERSION_V5,),
+        ).fetchone()
+        if v5_row is None:
+            raise Phase7DSchemaPrerequisiteError(
+                f"migrate_phase7d_schema_v5(conn) ({MIGRATION_VERSION_V5!r}) must run before "
+                "migrate_phase7d_schema_v6(conn) on this connection"
+            )
+        if v5_row["migration_checksum"] != MIGRATION_CHECKSUM_V5:
+            raise Phase7DMigrationDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION_V5!r} has checksum "
+                f"{v5_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V5!r}"
+            )
+        live_v5_fingerprint = compute_owned_schema_fingerprint_v5(conn)
+        if live_v5_fingerprint != v5_row["schema_fingerprint"]:
+            raise Phase7DSchemaFingerprintDriftError(
+                f"live Phase-7D-v5-owned schema fingerprint {live_v5_fingerprint!r} "
+                f"disagrees with the fingerprint {v5_row['schema_fingerprint']!r} recorded "
+                f"when {MIGRATION_VERSION_V5!r} was applied; refusing to apply v6"
+            )
+
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version = ?",
+            (MIGRATION_VERSION_V6,),
+        ).fetchone()
+        if existing is not None:
+            if existing["migration_checksum"] != MIGRATION_CHECKSUM_V6:
+                raise Phase7DMigrationDriftError(
+                    f"schema_migrations row for {MIGRATION_VERSION_V6!r} has checksum "
+                    f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V6!r}"
+                )
+            live_fingerprint = compute_owned_schema_fingerprint_v6(conn)
+            if live_fingerprint != existing["schema_fingerprint"]:
+                raise Phase7DSchemaFingerprintDriftError(
+                    f"live Phase-7D-v6-owned schema fingerprint {live_fingerprint!r} "
+                    f"disagrees with the fingerprint {existing['schema_fingerprint']!r} "
+                    f"recorded when {MIGRATION_VERSION_V6!r} was applied"
+                )
+            conn.commit()
+            return "NOOP"
+
+        _scan_control_epochs_integrity(conn)
+        if mid_transaction_probe is not None:
+            mid_transaction_probe()
+
+        now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+        for stmt in CALENDAR_VALIDITY_TRIGGER_DDL_V6:
+            conn.execute(stmt)
+        if fail_at == "trigger":
+            raise InjectedPhase7DMigrationFailure("trigger")
+
+        conn.execute(
+            "INSERT INTO schema_migrations "
+            "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+            "application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V6,
+                MIGRATION_CHECKSUM_V6,
+                compute_owned_schema_fingerprint_v6(conn),
+                now_us,
+                MIGRATION_VERSION_V6,
+            ),
+        )
+        if fail_at == "ledger_row":
+            raise InjectedPhase7DMigrationFailure("ledger_row")
+    except Exception:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+    return "APPLIED"

@@ -11,7 +11,8 @@ The caller must already have run, in order, on the supplied connection:
 `phase7d_schema.migrate_phase7d_schema_v2` (v2),
 `phase7d_schema.migrate_phase7d_schema_v3` (v3),
 `phase7d_schema.migrate_phase7d_schema_v4` (v4), and
-`phase7d_schema.migrate_phase7d_schema_v5` (v5) -- this store assumes
+`phase7d_schema.migrate_phase7d_schema_v5` (v5), and
+`phase7d_schema.migrate_phase7d_schema_v6` (v6) -- this store assumes
 every table/trigger/constraint it depends on already exists in its final
 shape and raises a plain `sqlite3.OperationalError`/`sqlite3.IntegrityError`
 (never silently no-ops) if that assumption is violated. `_deactivate_epoch_row`
