@@ -866,6 +866,74 @@ def test_builder_resists_hostile_position_quantity_and_price_float_subclass():
     assert result.gross_position_notional != Decimal("1")
 
 
+# --- Independent-review remediation, 6th round, Finding 1 (IMPORTANT): a
+# failed local canonical reconstruction of the account/positions must
+# raise fail-closed, never silently fall back to the original,
+# unreconstructed object -- even though `require_entry_snapshot_
+# authoritative` already validated that same broker evidence earlier in
+# this same call. ---
+
+
+def test_builder_raises_when_account_reconstruction_fails_instead_of_using_original(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Forces `_reconstruct_canonical_account` to fail (`None`) on a
+    snapshot whose account otherwise passes `require_entry_snapshot_
+    authoritative` cleanly -- proving the builder never falls back to the
+    original account object (whose reported $100,000 equity would
+    otherwise silently flow into `account_equity`) and instead raises
+    `ExposureLedgerViolationError` with the new `ACCOUNT_RECONSTRUCTION_
+    FAILED` finding."""
+    import tradebot.risk.exposure_ledger as exposure_ledger_module
+
+    monkeypatch.setattr(
+        exposure_ledger_module, "_reconstruct_canonical_account", lambda value: None
+    )
+    snapshot = _snapshot()
+    with pytest.raises(ExposureLedgerViolationError) as raised:
+        build_exposure_ledger(snapshot, (), evaluated_at=EVALUATED_AT)
+    assert ExposureLedgerFindingKind.ACCOUNT_RECONSTRUCTION_FAILED in {
+        finding.kind for finding in raised.value.result.findings
+    }
+
+
+def test_builder_raises_when_position_reconstruction_fails_instead_of_using_original(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Same proof for a broker-reported position -- `_reconstruct_
+    canonical_position` returning `None` must never let the original,
+    unreconstructed `Position` flow into `gross_position_notional`."""
+    import tradebot.risk.exposure_ledger as exposure_ledger_module
+
+    monkeypatch.setattr(
+        exposure_ledger_module, "_reconstruct_canonical_position", lambda value: None
+    )
+    snapshot = _snapshot(positions=(_position(),))
+    with pytest.raises(ExposureLedgerViolationError) as raised:
+        build_exposure_ledger(snapshot, (), evaluated_at=EVALUATED_AT)
+    assert ExposureLedgerFindingKind.POSITION_RECONSTRUCTION_FAILED in {
+        finding.kind for finding in raised.value.result.findings
+    }
+    assert raised.value.result.findings[0].identifier == "positions[0]"
+
+
+def test_builder_reports_every_failed_position_reconstruction_by_index(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Two broker-reported positions, both failing local reconstruction,
+    must both be named in the raised result -- not just the first."""
+    import tradebot.risk.exposure_ledger as exposure_ledger_module
+
+    monkeypatch.setattr(
+        exposure_ledger_module, "_reconstruct_canonical_position", lambda value: None
+    )
+    snapshot = _snapshot(positions=(_position(symbol="QQQ"), _position(symbol="SPY")))
+    with pytest.raises(ExposureLedgerViolationError) as raised:
+        build_exposure_ledger(snapshot, (), evaluated_at=EVALUATED_AT)
+    identifiers = {finding.identifier for finding in raised.value.result.findings}
+    assert identifiers == {"positions[0]", "positions[1]"}
+
+
 def test_builder_canonicalizes_equivalent_input_order_to_one_identity():
     snapshot = _snapshot(
         positions=(

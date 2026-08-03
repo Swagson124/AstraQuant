@@ -32,11 +32,13 @@ from tradebot.core.models import (
     SignalAction,
     TimeInForce,
 )
+from tradebot.core.scaled_decimal import RoundingDirection, to_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission import risk_context_service as rcs
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.risk_context_service import (
+    AdmissionVerdict,
     AdmissionVerdictConflictError,
     AdmissionVerdictRowIntegrityError,
     EconomicSignalExpiredError,
@@ -1914,3 +1916,591 @@ class TestExpiredSignalOrReservationNeverAdmits:
         assert _row_count(db_path, "triggers", trigger_key) == 0
         assert _row_count(db_path, "risk_evaluation_attempts", trigger_key) == 0
         assert _row_count(db_path, "admission_verdicts", trigger_key) == 0
+
+
+class TestCapitalControlArtifactsBoundToFailingGuard:
+    """Independent-review remediation, 6th round, Finding 2: a real
+    daily-loss/drawdown REJECTED verdict always mints control_epoch_id +
+    liquidation_batch_id together; every other outcome (ADMITTED, or
+    REJECTED at any other guard) always carries neither. Replay must
+    reject a forged row that disagrees with that pairing -- deletion,
+    partial deletion, substitution for an unrelated real epoch/batch, or
+    an extra artifact grafted onto an unrelated outcome."""
+
+    def _reject_via_daily_loss(self, tmp_path: Path) -> tuple[Path, AdmissionVerdict]:
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path, daily_baseline_equity=Decimal("200000"))
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "REJECTED"
+        assert verdict.rejection_reason is not None
+        assert verdict.control_epoch_id is not None
+        assert verdict.liquidation_batch_id is not None
+        return db_path, verdict
+
+    def _reject_via_drawdown(self, tmp_path: Path) -> tuple[Path, AdmissionVerdict]:
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path, high_water_mark_equity=Decimal("200000"))
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "REJECTED"
+        assert verdict.rejection_reason is not None
+        assert verdict.control_epoch_id is not None
+        assert verdict.liquidation_batch_id is not None
+        return db_path, verdict
+
+    def _forge_and_replay(
+        self,
+        db_path: Path,
+        verdict: AdmissionVerdict,
+        *,
+        column_overrides: dict[str, object],
+        payload_overrides: dict[str, object],
+        expected_exception: type[Exception] | tuple[type[Exception], ...],
+    ) -> None:
+        from tradebot.execution.admission.phase7e_admission_verdict_schema import TRIGGER_DDL
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT canonical_json FROM admission_verdicts WHERE verdict_id = ?",
+                (verdict.verdict_id,),
+            ).fetchone()
+            payload = json.loads(row["canonical_json"])
+            payload.update(payload_overrides)
+            forged_canonical_json = rcs._canonical_json(payload)  # noqa: SLF001
+            forged_verdict_hash = hashlib.sha256(forged_canonical_json.encode("utf-8")).hexdigest()
+
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP TRIGGER trg_admission_verdicts_immutable_update")
+            set_clause = ", ".join(f"{col} = ?" for col in column_overrides)
+            conn.execute(
+                f"UPDATE admission_verdicts SET {set_clause}, canonical_json = ?, "
+                "verdict_hash = ? WHERE verdict_id = ?",
+                (
+                    *column_overrides.values(),
+                    forged_canonical_json,
+                    forged_verdict_hash,
+                    verdict.verdict_id,
+                ),
+            )
+            for stmt in TRIGGER_DDL:
+                conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(expected_exception):
+            service_2.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-2",
+            )
+
+    def test_daily_loss_rejection_replay_rejects_both_artifacts_deleted(self, tmp_path):
+        """The exact independent-review repro: a real daily-loss REJECTED
+        verdict's control_epoch_id/liquidation_batch_id both nulled, JSON/
+        hash recomputed to match, the immutability trigger restored --
+        replay must never silently accept this."""
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+        self._forge_and_replay(
+            db_path,
+            verdict,
+            column_overrides={"control_epoch_id": None, "liquidation_batch_id": None},
+            payload_overrides={"control_epoch_id": None, "liquidation_batch_id": None},
+            expected_exception=AdmissionVerdictRowIntegrityError,
+        )
+
+    def test_drawdown_rejection_replay_rejects_both_artifacts_deleted(self, tmp_path):
+        db_path, verdict = self._reject_via_drawdown(tmp_path)
+        self._forge_and_replay(
+            db_path,
+            verdict,
+            column_overrides={"control_epoch_id": None, "liquidation_batch_id": None},
+            payload_overrides={"control_epoch_id": None, "liquidation_batch_id": None},
+            expected_exception=AdmissionVerdictRowIntegrityError,
+        )
+
+    def test_daily_loss_rejection_replay_rejects_liquidation_batch_id_deleted_alone(self, tmp_path):
+        """Both artifacts are required *together* -- deleting only one
+        while keeping the other (a real control_epoch_id) must still be
+        rejected, never treated as merely a softer, partial omission."""
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+        self._forge_and_replay(
+            db_path,
+            verdict,
+            column_overrides={"liquidation_batch_id": None},
+            payload_overrides={"liquidation_batch_id": None},
+            expected_exception=AdmissionVerdictRowIntegrityError,
+        )
+
+    def test_daily_loss_rejection_replay_rejects_control_epoch_id_deleted_alone(self, tmp_path):
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+        self._forge_and_replay(
+            db_path,
+            verdict,
+            column_overrides={"control_epoch_id": None},
+            payload_overrides={"control_epoch_id": None},
+            expected_exception=AdmissionVerdictRowIntegrityError,
+        )
+
+    def test_admitted_verdict_replay_rejects_a_forged_extra_control_epoch_id(self, tmp_path):
+        """An ADMITTED verdict must never carry a control_epoch_id/
+        liquidation_batch_id, even a genuinely real pair minted for a
+        wholly unrelated control epoch -- an extra artifact grafted onto
+        an outcome that never mints one."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        admitted = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert admitted.outcome == "ADMITTED"
+
+        conn = open_connection(db_path)
+        try:
+            store = Phase7DCapitalControlStore(conn)
+            epoch = store._mint_control_epoch(  # noqa: SLF001
+                conn,
+                control_type="daily_loss_breach",
+                activated_at=datetime.now(UTC) - timedelta(hours=1),
+                activated_by="test",
+                cause_type="daily_loss_breach",
+                evidence_json="{}",
+            )
+            batch = store._mint_liquidation_batch_for_control_epoch_using_connection(  # noqa: SLF001,E501
+                conn, control_epoch_id=epoch.control_epoch_id
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._forge_and_replay(
+            db_path,
+            admitted,
+            column_overrides={
+                "control_epoch_id": epoch.control_epoch_id,
+                "liquidation_batch_id": batch.liquidation_batch_id,
+            },
+            payload_overrides={
+                "control_epoch_id": epoch.control_epoch_id,
+                "liquidation_batch_id": batch.liquidation_batch_id,
+            },
+            expected_exception=AdmissionVerdictRowIntegrityError,
+        )
+
+    def test_daily_loss_rejection_replay_rejects_liquidation_batch_substituted_for_unrelated_epoch(
+        self, tmp_path
+    ):
+        """A liquidation_batch_id that genuinely exists but belongs to a
+        DIFFERENT control_epoch_id than the one this verdict itself
+        persists must be rejected by the cross-record relationship
+        check, not just proven to exist."""
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+
+        conn = open_connection(db_path)
+        try:
+            store = Phase7DCapitalControlStore(conn)
+            unrelated_epoch = store._mint_control_epoch(  # noqa: SLF001
+                conn,
+                control_type="daily_loss_breach",
+                activated_at=datetime.now(UTC) - timedelta(hours=2),
+                activated_by="test",
+                cause_type="daily_loss_breach",
+                evidence_json="{}",
+            )
+            unrelated_batch = (
+                store._mint_liquidation_batch_for_control_epoch_using_connection(  # noqa: SLF001
+                    conn, control_epoch_id=unrelated_epoch.control_epoch_id
+                )
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._forge_and_replay(
+            db_path,
+            verdict,
+            column_overrides={"liquidation_batch_id": unrelated_batch.liquidation_batch_id},
+            payload_overrides={"liquidation_batch_id": unrelated_batch.liquidation_batch_id},
+            expected_exception=AdmissionVerdictConflictError,
+        )
+
+    def test_daily_loss_rejection_replay_rejects_control_epoch_substituted_for_wrong_control_type(
+        self, tmp_path
+    ):
+        """A control_epoch_id that genuinely exists but was minted with
+        control_type='drawdown_breach' (not 'daily_loss_breach', the
+        type this verdict's own failing guard requires) must be
+        rejected -- existence alone is not enough."""
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+
+        conn = open_connection(db_path)
+        try:
+            store = Phase7DCapitalControlStore(conn)
+            wrong_type_epoch = store._mint_control_epoch(  # noqa: SLF001
+                conn,
+                control_type="drawdown_breach",
+                activated_at=datetime.now(UTC) - timedelta(hours=2),
+                activated_by="test",
+                cause_type="drawdown_breach",
+                evidence_json="{}",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._forge_and_replay(
+            db_path,
+            verdict,
+            column_overrides={"control_epoch_id": wrong_type_epoch.control_epoch_id},
+            payload_overrides={"control_epoch_id": wrong_type_epoch.control_epoch_id},
+            expected_exception=AdmissionVerdictConflictError,
+        )
+
+
+def _seed_protected_spy_qqq_position(
+    db_path: Path,
+    *,
+    symbol: str,
+    entry_price: Decimal,
+    quantity: Decimal,
+    stop_price: Decimal,
+    strategy_id: str = "momentum",
+    suffix: str = "1",
+) -> None:
+    """Independent-review remediation, 6th round, Finding 3: seeds a
+    fully-reconciled, already-protected broker-held SPY/QQQ position --
+    an OPEN position_episode with a currently-ACTIVE, fully-covering
+    protective_stops row bound to it -- exactly the durable local state a
+    real prior session's full OTO-stop dispatch/confirmation/
+    reconciliation lifecycle (Phase 7B/7C, not itself under test here)
+    would have left behind. `_seed_local_filled_position` must also be
+    called separately so `risk.account_exclusivity` reconciles the
+    broker-reported quantity.
+
+    Phase 7B's own insert-shape/linkage triggers (entry_reservations,
+    close_reservations, contingent_protective_authorizations) require
+    each row to be minted through that full multi-step lifecycle -- not
+    itself what this round's Finding 3 remediation changed or is
+    responsible for re-proving. This seed instead writes the terminal,
+    already-consistent row shape directly, with phase7b's own triggers
+    temporarily dropped and restored using their own unmodified DDL text
+    (the same established pattern this file already uses for phase7e's
+    admission_verdicts trigger), so this test isolates the new resolver's
+    own read/validation behavior against realistic durable content,
+    without reimplementing Phase 7B/7C's own already-tested write path."""
+    import re
+
+    from tradebot.execution.admission.phase7b_schema import TRIGGER_DDL as PHASE7B_TRIGGER_DDL
+
+    price_scale = 2
+    quantity_scale = 0
+    now = "2026-08-03T00:00:00+00:00"
+
+    def scaled(value: Decimal, scale: int) -> int:
+        return to_scaled_int(value, scale, RoundingDirection.FLOOR)
+
+    phase7b_trigger_names = [
+        match.group(1)
+        for stmt in PHASE7B_TRIGGER_DDL
+        for match in [re.search(r"CREATE TRIGGER (\w+)", stmt)]
+        if match is not None
+    ]
+
+    conn = open_connection(db_path)
+    try:
+        for name in phase7b_trigger_names:
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+        trigger_key = f"trigger-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+            "VALUES (?, ?, 'strategy_signal', ?)",
+            (f"trg-{symbol.lower()}-{suffix}", trigger_key, now),
+        )
+        position_episode_id = f"pe-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO position_episodes "
+            "(position_episode_id, symbol, strategy_id, opened_at, state, "
+            "quantity_scale, actual_avg_entry_price, price_scale) "
+            "VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?)",
+            (
+                position_episode_id,
+                symbol,
+                strategy_id,
+                now,
+                quantity_scale,
+                scaled(entry_price, price_scale),
+                price_scale,
+            ),
+        )
+        # entry_reservations' own table-level CHECK constraint (not just a
+        # trigger, so it cannot be dropped/restored) requires 'FILLED' to
+        # carry a real claimed_client_order_id/claimed_at/
+        # expected_client_order_id triple -- this seed's resolver-facing
+        # invariants (symbol/position_episode_id) are independent of that
+        # order-claim machinery, so the row is left in the simplest
+        # CHECK-satisfying shape, 'RESERVED' with no claim fields set.
+        entry_reservation_id = f"er-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO entry_reservations "
+            "(entry_reservation_id, trigger_key, position_episode_id, strategy_id, symbol, "
+            "quantity_scale, price_scale, money_scale, original_quantity, filled_quantity, "
+            "remaining_quantity, released_quantity, max_limit_price, original_notional, "
+            "original_risk_amount, state, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 'RESERVED', ?, ?)",
+            (
+                entry_reservation_id,
+                trigger_key,
+                position_episode_id,
+                strategy_id,
+                symbol,
+                quantity_scale,
+                price_scale,
+                price_scale,
+                scaled(quantity, quantity_scale),
+                scaled(quantity, quantity_scale),
+                scaled(entry_price, price_scale),
+                scaled(quantity * entry_price, price_scale),
+                scaled(quantity * (entry_price - stop_price), price_scale),
+                now,
+                now,
+            ),
+        )
+        close_reservation_id = f"cr-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO close_reservations "
+            "(close_reservation_id, trigger_key, position_episode_id, "
+            "parent_entry_reservation_id, reservation_kind, strategy_id, symbol, "
+            "quantity_scale, price_scale, requested_quantity, granted_quantity, "
+            "filled_quantity, remaining_quantity, released_quantity, state, created_at, "
+            "expires_at) "
+            "VALUES (?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, 0, ?, 0, 'RESERVED', ?, ?)",
+            (
+                close_reservation_id,
+                trigger_key,
+                position_episode_id,
+                entry_reservation_id,
+                strategy_id,
+                symbol,
+                quantity_scale,
+                price_scale,
+                scaled(quantity, quantity_scale),
+                scaled(quantity, quantity_scale),
+                scaled(quantity, quantity_scale),
+                now,
+                now,
+            ),
+        )
+        # (close_reservations left in 'RESERVED' -- the reservation itself
+        # being active/unfilled is what a still-resting protective stop
+        # order genuinely looks like; only protective_stops' own state
+        # governs whether this resolver treats the position as protected.)
+        protective_stop_id = f"ps-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO protective_stops "
+            "(protective_stop_id, position_episode_id, parent_entry_reservation_id, "
+            "close_reservation_id, protection_mode, state, stop_price, price_scale, "
+            "covered_quantity, quantity_scale, updated_at) "
+            "VALUES (?, ?, ?, ?, 'oto_stop_attached', 'ACTIVE', ?, ?, ?, ?, ?)",
+            (
+                protective_stop_id,
+                position_episode_id,
+                entry_reservation_id,
+                close_reservation_id,
+                scaled(stop_price, price_scale),
+                price_scale,
+                scaled(quantity, quantity_scale),
+                quantity_scale,
+                now,
+            ),
+        )
+        for stmt in PHASE7B_TRIGGER_DDL:
+            if re.search(r"CREATE TRIGGER (\w+)", stmt) is not None:
+                conn.execute(stmt)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestBrokerHeldSpyQqqStopDistanceProvenance:
+    """Independent-review remediation, 6th round, Finding 3: an ordinary,
+    fully-reconciled broker-held SPY/QQQ position must no longer
+    unconditionally block every new entry -- its stop-distance provenance
+    is resolved from durable, broker-grounded, position-episode-bound
+    evidence, letting the SPY+QQQ combined open-risk cap actually be
+    evaluated, subject to fail-closed blocking on any genuinely
+    unresolvable provenance."""
+
+    def test_unrelated_candidate_proceeds_with_valid_spy_provenance(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
+        _seed_protected_spy_qqq_position(
+            db_path,
+            symbol="SPY",
+            entry_price=Decimal("450.00"),
+            quantity=Decimal("10"),
+            stop_price=Decimal("440.00"),
+        )
+        broker = _FakeBroker(
+            positions=[
+                Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0)
+            ]
+        )
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+        assert verdict.candidate_symbol == "GLD"
+
+    def test_aggregate_spy_and_qqq_open_risk_below_cap_passes(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
+        _seed_local_filled_position(db_path, symbol="QQQ", quantity=10.0, price=380.0)
+        _seed_protected_spy_qqq_position(
+            db_path,
+            symbol="SPY",
+            entry_price=Decimal("450.00"),
+            quantity=Decimal("10"),
+            stop_price=Decimal("440.00"),
+            suffix="spy",
+        )
+        _seed_protected_spy_qqq_position(
+            db_path,
+            symbol="QQQ",
+            entry_price=Decimal("380.00"),
+            quantity=Decimal("10"),
+            stop_price=Decimal("370.00"),
+            suffix="qqq",
+        )
+        broker = _FakeBroker(
+            positions=[
+                Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0),
+                Position(symbol="QQQ", quantity=10.0, avg_entry_price=380.0, current_price=381.0),
+            ]
+        )
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        # $100 (SPY) + $100 (QQQ) == $200 open risk, well under the
+        # $1,500 (1.5% of $100,000) combined cap.
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+
+    def test_existing_open_risk_exceeding_cap_rejects(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
+        # A wide stop distance ($449) relative to a modest 10-share
+        # position keeps notional ($4,500) safely under position_limits'
+        # own per-position/gross caps, isolating this test to the SPY/QQQ
+        # open-risk cap specifically: 10 * $449 == $4,490 open risk,
+        # already over the $1,500 combined cap before the (unrelated GLD)
+        # candidate is even considered.
+        _seed_protected_spy_qqq_position(
+            db_path,
+            symbol="SPY",
+            entry_price=Decimal("450.00"),
+            quantity=Decimal("10"),
+            stop_price=Decimal("1.00"),
+        )
+        broker = _FakeBroker(
+            positions=[
+                Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0)
+            ]
+        )
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "REJECTED"
+        assert verdict.guard_findings[-1].guard == "spy_qqq_open_risk"
+
+    def test_replay_with_a_held_spy_position_returns_the_same_verdict(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
+        _seed_protected_spy_qqq_position(
+            db_path,
+            symbol="SPY",
+            entry_price=Decimal("450.00"),
+            quantity=Decimal("10"),
+            stop_price=Decimal("440.00"),
+        )
+        broker = _FakeBroker(
+            positions=[
+                Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0)
+            ]
+        )
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        kwargs = dict(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        first = service.evaluate_and_admit_entry(**kwargs)
+        second = service.evaluate_and_admit_entry(**kwargs)
+        assert first.verdict_hash == second.verdict_hash
+        assert first.outcome == "ADMITTED"

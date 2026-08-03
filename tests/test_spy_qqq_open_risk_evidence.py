@@ -536,6 +536,35 @@ def test_adapter_resists_hostile_account_equity_float_subclass():
     assert result.account_equity != Decimal("50000.0")
 
 
+# --- Independent-review remediation, 6th round, Finding 1 (IMPORTANT): a
+# failed local canonical reconstruction of the account must raise
+# fail-closed, never silently fall back to the original, unreconstructed
+# object -- even though `require_entry_snapshot_authoritative` already
+# validated that same broker evidence earlier in this same call. ---
+
+
+def test_adapter_raises_when_account_reconstruction_fails_instead_of_using_original(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Forces `_reconstruct_canonical_account` to fail (`None`) on a
+    snapshot whose account otherwise passes `require_entry_snapshot_
+    authoritative` cleanly -- proving the adapter never falls back to the
+    original account object and instead raises
+    `SpyQqqOpenRiskAdapterIntegrityError`."""
+    import tradebot.execution.spy_qqq_open_risk_adapter as adapter_module
+
+    monkeypatch.setattr(adapter_module, "_reconstruct_canonical_account", lambda value: None)
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE entry_reservations ("
+        "entry_reservation_id TEXT PRIMARY KEY, symbol TEXT, state TEXT, "
+        "original_risk_amount, money_scale)"
+    )
+    snapshot = _snapshot()
+    with pytest.raises(SpyQqqOpenRiskAdapterIntegrityError):
+        SpyQqqOpenRiskAdapter(conn).build_snapshot(snapshot, evaluated_at=EVALUATED_AT)
+
+
 # --- SpyQqqOpenRiskAdapter: bare-schema read behavior ---
 
 

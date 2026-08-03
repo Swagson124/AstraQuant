@@ -53,10 +53,12 @@ execution adapter (Task 4) must never supply them as obligations."""
 class ExposureLedgerFindingKind(StrEnum):
     """Stable categories emitted by the exposure-ledger builder."""
 
+    ACCOUNT_RECONSTRUCTION_FAILED = "account_reconstruction_failed"
     DUPLICATE_ENTRY_OBLIGATION = "duplicate_entry_obligation"
     MALFORMED_ENTRY_OBLIGATION = "malformed_entry_obligation"
     MALFORMED_ENTRY_OBLIGATIONS_INPUT = "malformed_entry_obligations_input"
     NON_USD_ACCOUNT_CURRENCY = "non_usd_account_currency"
+    POSITION_RECONSTRUCTION_FAILED = "position_reconstruction_failed"
     UNSUPPORTED_OBLIGATION_STATE = "unsupported_obligation_state"
     ZERO_ACCOUNT_EQUITY = "zero_account_equity"
 
@@ -177,26 +179,58 @@ def build_exposure_ledger(
     require_entry_snapshot_authoritative(portfolio_snapshot, evaluated_at=evaluated_at)
     require_entry_safe(portfolio_snapshot)
 
-    findings: list[ExposureLedgerFinding] = []
-
-    # Independent-review remediation, 5th round, Finding 1 (CRITICAL): the
+    # Independent-review remediation, 6th round, Finding 1 (IMPORTANT): the
     # `require_entry_snapshot_authoritative` call above already performs a
-    # bottom-up canonical reconstruction of `portfolio_snapshot.account`
-    # internally (that is how its own identity check stays honest against
-    # a hostile float subclass whose `__str__` lies), but previously
-    # discarded that reconstruction and let every equity/notional
-    # derivation below read the original, still-hostile object via
-    # `Decimal(str(...))`. `canonical_account`/`canonical_positions` are
-    # the one reconstructed representation every computation below reads
-    # from now on -- never `portfolio_snapshot.account`/`.positions`
-    # directly.
+    # bottom-up canonical reconstruction of `portfolio_snapshot.account`/
+    # `.positions` internally (that is how its own identity check stays
+    # honest against a hostile float subclass whose `__str__` lies), but
+    # this module previously performed its own, second, independent
+    # reconstruction and then silently fell back to the original,
+    # unreconstructed object whenever that second reconstruction returned
+    # `None` -- letting every equity/notional derivation below read
+    # whatever the original object currently reports, never proven to
+    # agree with what authority validated. `canonical_account`/
+    # `canonical_positions` are the one reconstructed representation every
+    # computation below reads from now on; a reconstruction failure here
+    # is never papered over with the original object -- it raises
+    # `ExposureLedgerViolationError` fail-closed instead, exactly like
+    # every other finding this builder detects.
     canonical_account = _reconstruct_canonical_account(portfolio_snapshot.account)
+    reconstruction_findings: list[ExposureLedgerFinding] = []
     if canonical_account is None:
-        canonical_account = portfolio_snapshot.account
-    canonical_positions = tuple(
-        _reconstruct_canonical_position(position) or position
-        for position in portfolio_snapshot.positions
-    )
+        reconstruction_findings.append(
+            _finding(
+                ExposureLedgerFindingKind.ACCOUNT_RECONSTRUCTION_FAILED,
+                "account",
+                "broker account does not satisfy canonical AccountInfo semantics",
+            )
+        )
+
+    canonical_positions_list: list[Position] = []
+    for index, position in enumerate(portfolio_snapshot.positions):
+        canonical_position = _reconstruct_canonical_position(position)
+        if canonical_position is None:
+            reconstruction_findings.append(
+                _finding(
+                    ExposureLedgerFindingKind.POSITION_RECONSTRUCTION_FAILED,
+                    f"positions[{index}]",
+                    "broker position does not satisfy canonical Position semantics",
+                )
+            )
+        else:
+            canonical_positions_list.append(canonical_position)
+
+    if reconstruction_findings:
+        reconstruction_findings.sort(
+            key=lambda finding: (finding.kind.value, finding.identifier, finding.detail)
+        )
+        raise ExposureLedgerViolationError(
+            ExposureLedgerBuildResult(findings=tuple(reconstruction_findings))
+        )
+
+    canonical_positions = tuple(canonical_positions_list)
+
+    findings: list[ExposureLedgerFinding] = []
 
     if canonical_account.currency != "USD":
         findings.append(

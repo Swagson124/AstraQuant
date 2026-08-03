@@ -1381,3 +1381,48 @@ def test_reset_for_testing_is_private_and_only_called_from_tests():
         if "_reset_for_testing(" in text and path != RISK_CONTEXT_SERVICE_PATH:
             offenders.append(str(path.relative_to(REPO_ROOT)))
     assert offenders == [], f"only tests/ may call _reset_for_testing(): found in {offenders}"
+
+
+# --- Broker-held SPY/QQQ stop-distance provenance boundary
+# (independent-review remediation, 6th round, Finding 3): the new
+# resolver must be a one-read, caller-owned-connection adapter -- no own
+# transaction, no second execution path into composed risk evidence. ---
+
+BROKER_POSITION_STOP_PROVENANCE_ADAPTER_PATH = (
+    SRC_ROOT / "execution" / "broker_position_stop_provenance_adapter.py"
+)
+
+
+def test_broker_position_stop_provenance_adapter_opens_no_transaction():
+    """Mirrors every other one-read adapter in this codebase
+    (`SpyQqqOpenRiskAdapter`, `ExposureLedgerAdapter`, ...): no own
+    `BEGIN`/`commit`/`rollback` call anywhere -- the composing caller
+    already holds the one retained transaction."""
+    text = BROKER_POSITION_STOP_PROVENANCE_ADAPTER_PATH.read_text(encoding="utf-8")
+    forbidden_substrings = ["BEGIN", ".commit(", ".rollback("]
+    offenders = [s for s in forbidden_substrings if s in text]
+    assert offenders == [], (
+        "execution/broker_position_stop_provenance_adapter.py must never open its own "
+        f"transaction; found: {offenders}"
+    )
+
+
+def test_broker_position_stop_provenance_adapter_used_only_by_risk_context_service():
+    """No other file under execution/ imports this adapter -- if one did,
+    it would be a second, uncontrolled path to broker-held SPY/QQQ
+    stop-distance provenance this codebase never intended."""
+    execution_root = SRC_ROOT / "execution"
+    offenders = []
+    for path in sorted(execution_root.rglob("*.py")):
+        if path == BROKER_POSITION_STOP_PROVENANCE_ADAPTER_PATH:
+            continue
+        modules = _imported_module_roots(path)
+        if (
+            "broker_position_stop_provenance_adapter" in modules
+            and path != RISK_CONTEXT_SERVICE_PATH
+        ):
+            offenders.append(str(path.relative_to(REPO_ROOT)))
+    assert offenders == [], (
+        "only execution/admission/risk_context_service.py may import "
+        f"broker_position_stop_provenance_adapter; found it imported in: {offenders}"
+    )

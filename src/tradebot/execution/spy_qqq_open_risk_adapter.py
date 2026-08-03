@@ -102,19 +102,25 @@ class SpyQqqOpenRiskAdapter:
         account identity/equity."""
         require_entry_snapshot_authoritative(portfolio_snapshot, evaluated_at=evaluated_at)
         require_entry_safe(portfolio_snapshot)
-        # Independent-review remediation, 5th round, Finding 1: the
-        # `require_entry_snapshot_authoritative` call above already
+        # Independent-review remediation, 6th round, Finding 1 (IMPORTANT):
+        # the `require_entry_snapshot_authoritative` call above already
         # performs a bottom-up canonical reconstruction of
         # `portfolio_snapshot.account` internally (that is how its own
         # identity check stays honest against a hostile float subclass
-        # whose `__str__` lies), but this adapter previously discarded
-        # that reconstruction and derived `account_equity` from the
-        # original, still-hostile object via `Decimal(str(...))`.
+        # whose `__str__` lies), but this adapter previously performed its
+        # own, second, independent reconstruction and then silently fell
+        # back to the original, unreconstructed object whenever that
+        # second reconstruction returned `None` -- letting `account_equity`
+        # below be derived from whatever the original object currently
+        # reports, never proven to agree with what authority validated.
         # `canonical_account` is the one reconstructed representation
-        # every check/derivation below reads from now on.
+        # every check/derivation below reads from now on; a reconstruction
+        # failure here is never papered over with the original object.
         canonical_account = _reconstruct_canonical_account(portfolio_snapshot.account)
         if canonical_account is None:
-            canonical_account = portfolio_snapshot.account
+            raise SpyQqqOpenRiskAdapterIntegrityError(
+                "broker account does not satisfy canonical AccountInfo semantics"
+            )
         if canonical_account.currency != "USD":
             raise SpyQqqOpenRiskAdapterIntegrityError(
                 "SPY/QQQ open-risk evidence requires a USD-denominated account, got "

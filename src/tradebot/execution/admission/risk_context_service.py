@@ -58,14 +58,17 @@ oversights):**
    `RiskContextServiceInputError` rather than inventing an anchor.
 2. `risk.spy_qqq_open_risk_guard.evaluate_spy_qqq_open_risk` requires
    complete, real stop-distance evidence for every existing broker-held
-   SPY/QQQ position, and no production authority anywhere in this
-   codebase can truthfully supply a stop distance for an *already open*
-   position (PHASE_7B_ARCHITECTURE.md's Slice 13 carry-forward -- ATR
-   remains caller-supplied per-candidate evidence, never persisted). This
-   service therefore evaluates the SPY/QQQ cap only when no real
-   broker-held SPY/QQQ position currently exists; if one does, it fails
-   closed with `MissingStopDistanceProvenanceError` rather than
-   fabricating a stop distance for a position it cannot truthfully price.
+   SPY/QQQ position. Independent-review remediation, 6th round, Finding
+   3: `execution.broker_position_stop_provenance_adapter.
+   BrokerPositionStopProvenanceAdapter` resolves this durably, from the
+   one currently-active `protective_stops` row bound to the position's
+   one currently-`OPEN` local `position_episodes` row (both already part
+   of this codebase's existing Phase 7B/7C schema) -- never a caller-
+   supplied or recomputed value. Missing, ambiguous, stale/cancelled/
+   superseded, quantity-incomplete, or identity-mismatched provenance
+   still fails closed with `MissingStopDistanceProvenanceError`, exactly
+   as the prior unconditional carry-forward did for every real holding --
+   only an ordinary, fully-reconciled holding now proceeds.
 3. Broker order submission/cancellation, the OTO stop-child dispatch
    itself, Phase 8's event loop, and paper/live wiring are all explicitly
    excluded -- this service creates durable intents/authorizations only,
@@ -137,6 +140,10 @@ from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.atr_evidence_adapter import AtrEvidenceAdapter, AtrEvidenceSource
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter, BrokerEvidenceSource
+from tradebot.execution.broker_position_stop_provenance_adapter import (
+    BrokerPositionStopProvenanceAdapter,
+    BrokerPositionStopProvenanceError,
+)
 from tradebot.execution.control_state_adapter import ControlStateAdapter
 from tradebot.execution.risk_evidence_composer import RiskEvidenceComposer
 from tradebot.risk.account_exclusivity import AccountExclusivityViolationError, require_entry_safe
@@ -481,6 +488,19 @@ _ATR_EVIDENCE_AUTHORITY_GUARD_INDEX = ADMISSION_GUARD_SEQUENCE.index("atr_eviden
 
 _GUARDS_NEVER_PERSISTED_AS_FAILED = frozenset({"atr_evidence_authority", "atr_stop_sizing"})
 
+_CAPITAL_CONTROL_TYPE_BY_GUARD: dict[str, str] = {
+    "daily_loss_guard": "daily_loss_breach",
+    "drawdown_guard": "drawdown_breach",
+}
+"""The two guards whose own rejection always mints a `control_epochs`/
+`liquidation_batches` pair (independent-review remediation, 6th round,
+Finding 2) -- `evaluate_daily_loss`/`evaluate_drawdown` both define
+`requires_liquidation=is_breached`, so a breach from either guard always
+mints both records together, never just one. Maps each guard name to the
+`control_epochs.control_type` its own mint always uses, so a replayed
+verdict's referenced epoch can be bound to the specific guard that
+supposedly failed, not just checked for bare existence."""
+
 
 def _validate_admission_guard_sequence(
     guard_findings: list[_CanonicalGuardFinding], outcome: str
@@ -635,6 +655,34 @@ class _CanonicalVerdictPayload(BaseModel):
         # duplicated by also breaking that sequence, which this rejects
         # unconditionally, independent of any single finding's name.
         _validate_admission_guard_sequence(self.guard_findings, self.outcome)
+
+        # Independent-review remediation, 6th round, Finding 2: the prior
+        # schema allowed control_epoch_id/liquidation_batch_id to be
+        # present or absent independent of which guard actually rejected
+        # the trigger -- a forged row that nulled both fields (while
+        # daily_loss_guard/drawdown_guard remained the recomputed failing
+        # guard) satisfied every pre-existing check. The deterministic
+        # failing guard -- the sequence's own final entry, already proven
+        # correct above -- is the single source of truth for whether these
+        # capital-control artifacts must exist: present together exactly
+        # when the failing guard is daily_loss_guard or drawdown_guard,
+        # absent together for every other outcome (ADMITTED, or REJECTED
+        # at any other guard).
+        failing_guard = self.guard_findings[-1].guard if self.outcome == "REJECTED" else None
+        requires_capital_control_artifacts = failing_guard in _CAPITAL_CONTROL_TYPE_BY_GUARD
+        has_control_epoch_id = self.control_epoch_id is not None
+        has_liquidation_batch_id = self.liquidation_batch_id is not None
+        if requires_capital_control_artifacts:
+            if not has_control_epoch_id or not has_liquidation_batch_id:
+                raise ValueError(
+                    f"a REJECTED verdict whose failing guard is {failing_guard!r} must carry "
+                    "both control_epoch_id and liquidation_batch_id"
+                )
+        elif has_control_epoch_id or has_liquidation_batch_id:
+            raise ValueError(
+                "control_epoch_id/liquidation_batch_id must both be absent unless the "
+                "deterministic failing guard is daily_loss_guard or drawdown_guard"
+            )
 
         # ATR presence is a direct, positional consequence of the guard
         # sequence above -- the sequence validator guarantees that any
@@ -1039,21 +1087,37 @@ class RiskContextService:
         )
 
     def _build_existing_spy_qqq_positions(
-        self, portfolio_snapshot
+        self, conn: sqlite3.Connection, portfolio_snapshot
     ) -> tuple[PositionStopRiskEvidence, ...]:
-        """Honest carry-forward 2 (module docstring): a real broker-held
-        SPY/QQQ position has no truthful stop-distance authority anywhere
-        in this codebase yet. Returns an empty tuple when no such position
-        exists (the common, safely representable case); fails closed
-        otherwise rather than fabricating evidence."""
+        """Independent-review remediation, 6th round, Finding 3: for each
+        broker-held SPY/QQQ position, resolves its exact stop distance
+        from the one currently-active protective stop bound to its one
+        currently-open local position episode, via
+        ``BrokerPositionStopProvenanceAdapter`` (one read per position,
+        on this same caller-owned, already-active connection). Returns an
+        empty tuple when no SPY/QQQ position exists (the common, safely
+        representable case). Missing, ambiguous, stale, quantity-
+        incomplete, or identity-mismatched provenance is never
+        distinguished from "no production authority exists" at this
+        boundary -- both fail closed with the same stable
+        ``MissingStopDistanceProvenanceError``, preserving this service's
+        existing public error contract while replacing the unconditional
+        block this carry-forward previously raised for every ordinary
+        reconciled holding."""
         held = [p for p in portfolio_snapshot.positions if p.symbol in ("SPY", "QQQ")]
-        if held:
-            raise MissingStopDistanceProvenanceError(
-                f"a real broker-held position exists for {sorted(p.symbol for p in held)!r} "
-                "but no production authority can supply its stop distance -- see module "
-                "docstring, honest carry-forward 2; refusing rather than fabricating evidence"
-            )
-        return ()
+        if not held:
+            return ()
+        adapter = BrokerPositionStopProvenanceAdapter(conn)
+        evidence: list[PositionStopRiskEvidence] = []
+        for position in sorted(held, key=lambda p: p.symbol):
+            try:
+                evidence.append(adapter.resolve(position))
+            except BrokerPositionStopProvenanceError as exc:
+                raise MissingStopDistanceProvenanceError(
+                    f"broker-held position {position.symbol!r} has no resolvable "
+                    f"stop-distance provenance: {exc}"
+                ) from exc
+        return tuple(evidence)
 
     def evaluate_and_admit_entry(
         self,
@@ -1546,7 +1610,7 @@ class RiskContextService:
             stop_distance=candidate.stop_distance,
             open_risk_amount=open_risk_amount,
         )
-        existing_positions = self._build_existing_spy_qqq_positions(bundle.portfolio_snapshot)
+        existing_positions = self._build_existing_spy_qqq_positions(conn, bundle.portfolio_snapshot)
         try:
             require_spy_qqq_open_risk(
                 risk_config=risk_config,
@@ -1965,6 +2029,54 @@ class RiskContextService:
                     "freshly reconstructed ATR economics combined with this row's own "
                     f"persisted atr_evidence_acquired_at {verdict.atr_evidence_acquired_at!r} "
                     "-- possible acquired_at tampering"
+                )
+
+        # (5d): control_epoch_id/liquidation_batch_id -- independent-review
+        # remediation, 6th round, Finding 2. `_CanonicalVerdictPayload.
+        # _validate_domain` (run above, both against this row's raw columns
+        # in `_row_to_verdict` and against canonical_json's reparsed
+        # content) already proves presence/absence is bound to the
+        # deterministic failing guard, but a forged pair could still name
+        # real-shaped IDs that reference no real row, or a batch minted for
+        # a *different* epoch. Verify both referenced rows actually exist
+        # and the batch's own control_epoch_id agrees with the verdict's.
+        if verdict.control_epoch_id is not None:
+            epoch_row = conn.execute(
+                "SELECT control_type FROM control_epochs WHERE control_epoch_id = ?",
+                (verdict.control_epoch_id,),
+            ).fetchone()
+            if epoch_row is None:
+                raise RiskContextServicePersistenceInvariantError(
+                    f"admission_verdicts row for trigger_key {trigger_key!r} references "
+                    f"control_epoch_id {verdict.control_epoch_id!r} but no such control_epochs "
+                    "row could be read back"
+                )
+            failing_guard = verdict.guard_findings[-1].guard
+            expected_control_type = _CAPITAL_CONTROL_TYPE_BY_GUARD[failing_guard]
+            if epoch_row["control_type"] != expected_control_type:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: control_epochs row "
+                    f"{verdict.control_epoch_id!r} has control_type {epoch_row['control_type']!r}, "
+                    f"disagreeing with failing guard {failing_guard!r}'s expected "
+                    f"{expected_control_type!r} -- a conflicting or substituted epoch"
+                )
+        if verdict.liquidation_batch_id is not None:
+            batch_row = conn.execute(
+                "SELECT control_epoch_id FROM liquidation_batches WHERE liquidation_batch_id = ?",
+                (verdict.liquidation_batch_id,),
+            ).fetchone()
+            if batch_row is None:
+                raise RiskContextServicePersistenceInvariantError(
+                    f"admission_verdicts row for trigger_key {trigger_key!r} references "
+                    f"liquidation_batch_id {verdict.liquidation_batch_id!r} but no such "
+                    "liquidation_batches row could be read back"
+                )
+            if batch_row["control_epoch_id"] != verdict.control_epoch_id:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: liquidation_batches row "
+                    f"{verdict.liquidation_batch_id!r} belongs to control_epoch_id "
+                    f"{batch_row['control_epoch_id']!r}, disagreeing with the verdict's own "
+                    f"{verdict.control_epoch_id!r} -- a conflicting or substituted batch"
                 )
 
         return verdict
