@@ -105,7 +105,7 @@ from tradebot.core.market_context import (
     MARKET_CONTEXT_EVIDENCE_SCHEMA_VERSION,
     MarketContextBarEvidence,
 )
-from tradebot.core.models import Bar, Signal, SignalAction
+from tradebot.core.models import AccountInfo, Bar, Signal, SignalAction
 from tradebot.core.scaled_decimal import (
     MAX_SUPPORTED_SCALE,
     ceil_money,
@@ -139,7 +139,10 @@ from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter, Br
 from tradebot.execution.control_state_adapter import ControlStateAdapter
 from tradebot.execution.risk_evidence_composer import RiskEvidenceComposer
 from tradebot.risk.account_exclusivity import AccountExclusivityViolationError, require_entry_safe
-from tradebot.risk.atr_evidence_authority import require_atr_evidence_authoritative
+from tradebot.risk.atr_evidence_authority import (
+    MAX_ATR_EVIDENCE_AGE,
+    require_atr_evidence_authoritative,
+)
 from tradebot.risk.atr_stop_sizing import (
     AtrSizedCandidate,
     build_atr_stop_candidate_for_strategy,
@@ -209,6 +212,20 @@ class IncoherentBrokerEvidenceError(RiskContextServiceError):
     """Raised when `BrokerEvidenceAdapter.acquire()` returns
     `is_coherent=False` -- refused immediately after acquisition, strictly
     before any SQLite connection is opened."""
+
+
+class BrokerAccountEvidenceIntegrityError(RiskContextServiceError):
+    """Raised when `broker_evidence.account` does not satisfy `AccountInfo`'s
+    own canonical bottom-up reconstruction -- the same defense
+    `risk.broker_snapshot_authority._reconstruct_canonical_model` already
+    applies to broker-account evidence elsewhere in this codebase. Catches
+    a `model_construct`-bypassed `AccountInfo` carrying a hostile field
+    value (e.g. a `float` subclass whose own `__str__`/`__repr__` lies
+    about its underlying numeric value) that an ordinary nested-model
+    field assignment never re-validates. Raised fail-closed before any
+    equity value derived from this evidence is ever trusted for the
+    durable pre-T0 high-water-mark checkpoint (independent-review
+    remediation, 4th round, Finding 1)."""
 
 
 class MissingStopDistanceProvenanceError(RiskContextServiceError):
@@ -408,6 +425,28 @@ def _is_hex64(value: str) -> bool:
     return len(value) == 64 and all(c in _HEX64_CHARS for c in value)
 
 
+def _reconstruct_canonical_broker_account(value: object) -> AccountInfo | None:
+    """Bottom-up reconstruction of one `AccountInfo` -- the same defense
+    `risk.broker_snapshot_authority._reconstruct_canonical_model` already
+    applies to broker-account evidence elsewhere in this codebase. Strict
+    pydantic re-validation of every field's *value* (never the original
+    object identity) discards any hostile subclass a `model_construct`
+    bypass smuggled in (e.g. a `float` subclass whose own `__str__` lies
+    about its underlying numeric value) and returns a genuine, built-in-
+    typed `AccountInfo` -- pydantic's float validator always returns a
+    plain `float` for a numeric input, regardless of strict/lax mode, so
+    this always strips a hostile subclass wrapper before any equity value
+    is ever read back out of it (independent-review remediation, 4th
+    round, Finding 1)."""
+    if type(value) is not AccountInfo:
+        return None
+    try:
+        field_values = {name: getattr(value, name) for name in AccountInfo.model_fields}
+        return AccountInfo.model_validate(field_values, strict=True)
+    except (AttributeError, TypeError, ValidationError, ValueError):
+        return None
+
+
 class _CanonicalGuardFinding(BaseModel):
     """Bottom-up authoritative reconstruction of one `guard_findings_json`
     array element -- `extra=\"forbid\"` rejects any key beyond the exact
@@ -500,6 +539,35 @@ class _CanonicalVerdictPayload(BaseModel):
                 "must be either all present or all absent together"
             )
 
+        # Independent-review remediation, 4th round, Finding 2a: the
+        # persisted guard_findings array is itself immutable, hashed
+        # content -- exactly one "atr_evidence_authority" finding is ever
+        # appended to it, and only ever with passed=True (a failed ATR
+        # acquisition/binding/freshness check raises uncaught in
+        # RiskContextService, rolling back the whole transaction with no
+        # persisted verdict at all -- see
+        # _evaluate_and_admit_entry_in_transaction). Its presence therefore
+        # proves ATR evidence was genuinely acquired for this exact
+        # decision -- whether the eventual outcome was ADMITTED or a later
+        # guard's REJECTED -- and its absence proves ATR acquisition never
+        # ran (a verdict rejected by an earlier guard). The prior
+        # all-present/all-absent check above is satisfied by a forged row
+        # that nulls out all three ATR fields while leaving this finding
+        # untouched (or the reverse); this cross-check against the
+        # guard_findings' own recorded content closes that gap,
+        # independent of whether canonical_json/verdict_hash were forged
+        # to stay internally self-consistent.
+        atr_guard_ran = any(
+            finding.guard == "atr_evidence_authority" and finding.passed
+            for finding in self.guard_findings
+        )
+        if atr_guard_ran != (self.atr_evidence_identity is not None):
+            raise ValueError(
+                "guard_findings' atr_evidence_authority(passed=True) presence must exactly "
+                "agree with atr_evidence_identity/atr_evidence_acquired_at/"
+                "atr_stable_evidence_identity being present"
+            )
+
         if not _is_canonical_utc_iso(self.evaluated_at):
             raise ValueError(f"evaluated_at {self.evaluated_at!r} is not canonical UTC ISO-8601")
         if self.atr_evidence_acquired_at is not None and not _is_canonical_utc_iso(
@@ -515,6 +583,32 @@ class _CanonicalVerdictPayload(BaseModel):
         ):
             if value is not None and not _is_hex64(value):
                 raise ValueError(f"{name} {value!r} is not a 64-character lowercase hex digest")
+
+        # Independent-review remediation, 4th round, Finding 2b: ATR
+        # acquisition and this verdict's own evaluation always happen
+        # inside the same synchronous call (risk.atr_evidence_authority.
+        # require_atr_evidence_authoritative already enforces, at original
+        # acquisition time, that acquired_at is neither after evaluated_at
+        # nor more than MAX_ATR_EVIDENCE_AGE before it) -- so a persisted
+        # atr_evidence_acquired_at that violates that same bound against
+        # this row's own persisted evaluated_at could never have been
+        # produced by a legitimate acquisition, even though
+        # atr_evidence_identity/canonical_json/verdict_hash were all
+        # forged to stay internally self-consistent with the forged
+        # acquired_at (evidence_identity's own acquisition-inclusive hash
+        # cannot be recomputed here -- the raw economic/provenance content
+        # it binds is never itself persisted -- so this freshness bound is
+        # the fail-closed proof available from what actually is).
+        if self.atr_evidence_acquired_at is not None:
+            acquired_at = datetime.fromisoformat(self.atr_evidence_acquired_at)
+            evaluated_at = datetime.fromisoformat(self.evaluated_at)
+            if acquired_at > evaluated_at or evaluated_at - acquired_at > MAX_ATR_EVIDENCE_AGE:
+                raise ValueError(
+                    f"atr_evidence_acquired_at {self.atr_evidence_acquired_at!r} is not within "
+                    f"MAX_ATR_EVIDENCE_AGE ({MAX_ATR_EVIDENCE_AGE!r}) of evaluated_at "
+                    f"{self.evaluated_at!r} -- this combination could never have passed the "
+                    "original acquisition's own freshness check"
+                )
         return self
 
 
@@ -1021,14 +1115,24 @@ class RiskContextService:
         (T0 through T3) in `_evaluate_and_admit_entry_in_transaction`.
         Uses only `broker_evidence.account.equity`/`account_snapshot_
         identity` (identical to what `core.exposure_ledger.build_
-        exposure_ledger` itself later derives from the same evidence --
-        `Decimal(str(...))`, never a separate reading), so no composer/ATR
-        work is required first. Still fails closed with
-        `RiskContextServiceInputError` if the high-water mark was never
-        initialized by the separate startup responsibility this module's
-        docstring already documents (honest carry-forward 1) -- this
-        checkpoint only ever advances an existing anchor, never silently
-        initializes one."""
+        exposure_ledger` itself later derives from the same evidence), so
+        no composer/ATR work is required first. Before deriving `equity`,
+        `broker_evidence.account` is bottom-up reconstructed via
+        `_reconstruct_canonical_broker_account` -- the same canonical-
+        reconstruction defense `risk.broker_snapshot_authority` already
+        applies to broker-account evidence elsewhere -- so a `model_
+        construct`-bypassed `AccountInfo` carrying a hostile field value
+        (e.g. a `float` subclass whose own `__str__` lies about its
+        underlying numeric value, which an ordinary nested-model field
+        assignment never re-validates) can never drive the durable
+        high-water-mark checkpoint away from the real, broker-grounded
+        equity that value is itself part of (independent-review
+        remediation, 4th round, Finding 1, CRITICAL). Still fails closed
+        with `RiskContextServiceInputError` if the high-water mark was
+        never initialized by the separate startup responsibility this
+        module's docstring already documents (honest carry-forward 1) --
+        this checkpoint only ever advances an existing anchor, never
+        silently initializes one."""
         conn.execute("BEGIN IMMEDIATE")
         try:
             capital_control_store = Phase7DCapitalControlStore(conn, clock=self._clock)
@@ -1039,10 +1143,17 @@ class RiskContextService:
                     "Phase7DCapitalControlStore.advance_high_water_mark must run first "
                     "(see module docstring, honest carry-forward 1)"
                 )
+            canonical_account = _reconstruct_canonical_broker_account(broker_evidence.account)
+            if canonical_account is None:
+                raise BrokerAccountEvidenceIntegrityError(
+                    "broker_evidence.account does not satisfy AccountInfo's own canonical "
+                    "bottom-up reconstruction -- refusing to derive a durable high-water-mark "
+                    "equity value from unvalidated broker account evidence"
+                )
             capital_control_store.advance_high_water_mark_using_connection(
                 conn,
                 snapshot_acquired_at=evaluated_at,
-                account_equity=Decimal(str(broker_evidence.account.equity)),
+                account_equity=Decimal(str(canonical_account.equity)),
                 money_scale=existing_high_water_mark.money_scale,
                 account_snapshot_identity=broker_evidence.account_snapshot_identity,
             )
