@@ -9,11 +9,16 @@ The caller must already have run, in order, on the supplied connection:
 `schema.init_schema`, `phase7b_schema.migrate_phase7b_schema`,
 `phase7d_schema.migrate_phase7d_schema` (v1),
 `phase7d_schema.migrate_phase7d_schema_v2` (v2),
-`phase7d_schema.migrate_phase7d_schema_v3` (v3), and
-`phase7d_schema.migrate_phase7d_schema_v4` (v4) -- this store assumes
+`phase7d_schema.migrate_phase7d_schema_v3` (v3),
+`phase7d_schema.migrate_phase7d_schema_v4` (v4), and
+`phase7d_schema.migrate_phase7d_schema_v5` (v5) -- this store assumes
 every table/trigger/constraint it depends on already exists in its final
 shape and raises a plain `sqlite3.OperationalError`/`sqlite3.IntegrityError`
-(never silently no-ops) if that assumption is violated.
+(never silently no-ops) if that assumption is violated. `_deactivate_epoch_row`
+deliberately writes its `operator_actions` audit row *before* its
+`control_epochs` UPDATE -- v5's `trg_control_epochs_deactivation_authorized`
+trigger requires that audit row to already exist before it permits a
+first deactivation to proceed at all.
 
 Injected clock: the constructor accepts an optional `clock` callable
 (defaulting to a real UTC wall-clock read) -- the *only* place this store
@@ -1388,10 +1393,18 @@ class Phase7DCapitalControlStore:
                 f"{control_epoch_id!r}'s own activated_at {activated_at!r}"
             )
 
-        conn.execute(
-            "UPDATE control_epochs SET deactivated_at = ? WHERE control_epoch_id = ?",
-            (deactivated_at.isoformat(), control_epoch_id),
-        )
+        # The operator_actions audit row is written *before* the
+        # control_epochs UPDATE -- deliberately reversed from the more
+        # obvious "update then audit" ordering. `phase_7d_v5`'s
+        # `trg_control_epochs_deactivation_authorized` trigger requires a
+        # matching, already-persisted operator_actions row to exist
+        # before it permits a first (NULL -> value) deactivation UPDATE
+        # to proceed at all -- so the audit row must already be visible
+        # to that BEFORE UPDATE trigger's own subquery when the UPDATE
+        # statement below executes. Both statements remain inside the
+        # same Phase7BUnitOfWork transaction, so this ordering has no
+        # atomicity or rollback implications: either both land or neither
+        # does.
         conn.execute(
             "INSERT INTO operator_actions "
             "(operator_action_id, action_type, target_table, target_id, justification, "
@@ -1404,6 +1417,10 @@ class Phase7DCapitalControlStore:
                 operator,
                 deactivated_at.isoformat(),
             ),
+        )
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = ? WHERE control_epoch_id = ?",
+            (deactivated_at.isoformat(), control_epoch_id),
         )
         updated_row = conn.execute(
             "SELECT * FROM control_epochs WHERE control_epoch_id = ?", (control_epoch_id,)
