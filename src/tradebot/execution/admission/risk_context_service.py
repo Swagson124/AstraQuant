@@ -105,14 +105,23 @@ from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase7b_signal_intake_models import RiskPolicySnapshotInput
 from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
-from tradebot.execution.admission.phase7e_admission_verdict_schema import migrate_phase7e_schema
+from tradebot.execution.admission.phase7e_admission_verdict_schema import (
+    migrate_phase7e_schema,
+    migrate_phase7e_schema_v2,
+)
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
+from tradebot.execution.atr_evidence_adapter import AtrEvidenceAdapter, AtrEvidenceSource
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter, BrokerEvidenceSource
 from tradebot.execution.control_state_adapter import ControlStateAdapter
 from tradebot.execution.risk_evidence_composer import RiskEvidenceComposer
 from tradebot.risk.account_exclusivity import AccountExclusivityViolationError, require_entry_safe
-from tradebot.risk.atr_stop_sizing import AtrSizedCandidate, build_atr_stop_candidate_for_strategy
+from tradebot.risk.atr_evidence_authority import require_atr_evidence_authoritative
+from tradebot.risk.atr_stop_sizing import (
+    AtrSizedCandidate,
+    build_atr_stop_candidate_for_strategy,
+    resolve_atr_period,
+)
 from tradebot.risk.broker_snapshot_authority import (
     BrokerSnapshotAuthorityViolationError,
     require_entry_snapshot_authoritative,
@@ -155,6 +164,22 @@ class RiskContextServiceInputError(RiskContextServiceError):
     prerequisite (an uninitialized daily baseline/high-water mark) --
     before any transaction opens, or immediately on discovery inside one
     (rolling it back)."""
+
+
+class EconomicSignalExpiredError(RiskContextServiceError):
+    """Raised when the final (possibly broker-evidence-clamped)
+    evaluated_at is not strictly before economic_expiry_at -- an expired
+    signal must never be admitted or mutate any store. Equality is
+    expired. Raised before any SQLite connection is opened (independent-
+    review remediation, Finding 2)."""
+
+
+class EntryReservationWindowExpiredError(RiskContextServiceError):
+    """Raised when the final (possibly broker-evidence-clamped)
+    evaluated_at is not strictly before entry_reservation_expires_at -- an
+    already-expired reservation window must never be admitted or mutate
+    any store. Equality is expired. Raised before any SQLite connection is
+    opened (independent-review remediation, Finding 2)."""
 
 
 class IncoherentBrokerEvidenceError(RiskContextServiceError):
@@ -219,6 +244,7 @@ class AdmissionVerdict:
     contingent_authorization_id: str | None
     control_epoch_id: str | None
     liquidation_batch_id: str | None
+    atr_evidence_identity: str | None
     canonical_json: str
     verdict_hash: str
     evaluated_at: datetime
@@ -236,6 +262,22 @@ def _exact_epoch_microseconds(value: datetime) -> int:
 
 def _canonical_json(payload: dict[str, object]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """`object_pairs_hook` for `json.loads` -- Python's `json` module
+    otherwise silently keeps only the *last* value for a duplicate JSON
+    object key. Used whenever re-parsing a persisted `guard_findings_json`/
+    `canonical_json` column for self-consistency verification (independent-
+    review remediation, Finding 3)."""
+    seen: set[str] = set()
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        seen.add(key)
+        result[key] = value
+    return result
 
 
 def _build_canonical_verdict_content(
@@ -261,6 +303,7 @@ def _build_canonical_verdict_content(
     contingent_authorization_id: str | None,
     control_epoch_id: str | None,
     liquidation_batch_id: str | None,
+    atr_evidence_identity: str | None,
     evaluated_at: datetime,
 ) -> tuple[str, str]:
     """Returns (canonical_json, verdict_hash). Pure, no I/O."""
@@ -288,6 +331,7 @@ def _build_canonical_verdict_content(
         "contingent_authorization_id": contingent_authorization_id,
         "control_epoch_id": control_epoch_id,
         "liquidation_batch_id": liquidation_batch_id,
+        "atr_evidence_identity": atr_evidence_identity,
         "evaluated_at": evaluated_at.isoformat(),
     }
     canonical_json = _canonical_json(payload)
@@ -296,7 +340,9 @@ def _build_canonical_verdict_content(
 
 
 def _row_to_verdict(row: sqlite3.Row) -> AdmissionVerdict:
-    findings_payload = json.loads(row["guard_findings_json"])
+    findings_payload = json.loads(
+        row["guard_findings_json"], object_pairs_hook=_reject_duplicate_keys
+    )
     findings = tuple(
         GuardFinding(guard=item["guard"], passed=item["passed"], detail=item["detail"])
         for item in findings_payload
@@ -325,6 +371,7 @@ def _row_to_verdict(row: sqlite3.Row) -> AdmissionVerdict:
         contingent_authorization_id=row["contingent_authorization_id"],
         control_epoch_id=row["control_epoch_id"],
         liquidation_batch_id=row["liquidation_batch_id"],
+        atr_evidence_identity=(row["atr_evidence_identity"] or None),
         canonical_json=row["canonical_json"],
         verdict_hash=row["verdict_hash"],
         evaluated_at=datetime.fromisoformat(row["evaluated_at"]),
@@ -387,6 +434,45 @@ def _persist_verdict_using_connection(conn: sqlite3.Connection, verdict: Admissi
             verdict.evaluated_at.isoformat(),
         ),
     )
+    # atr_evidence_identity lives in the phase7e-v2 companion table
+    # (admission_verdict_atr_evidence), never a column on admission_verdicts
+    # itself -- see phase7e_admission_verdict_schema.py's v2 docstring for
+    # why: v1 (already pushed) fingerprints admission_verdicts's own DDL
+    # text on every NOOP re-invocation, so altering that exact table would
+    # make v1's own frozen drift check permanently misfire. None means no
+    # ATR evidence was ever acquired (a verdict rejected before that guard
+    # ran) -- genuinely no row, not a placeholder.
+    if verdict.atr_evidence_identity is not None:
+        conn.execute(
+            "INSERT INTO admission_verdict_atr_evidence (verdict_id, atr_evidence_identity) "
+            "VALUES (?, ?)",
+            (verdict.verdict_id, verdict.atr_evidence_identity),
+        )
+
+
+class _RiskContextServiceBootstrapCapability:
+    """Module-private construction capability (independent-review
+    remediation, Finding 5): the *only* value `RiskContextService.__init__`
+    ever accepts as proof of a legitimate call. `bootstrap()` is the sole
+    holder of `_THE_BOOTSTRAP_CAPABILITY` below; ordinary code (production
+    or test) has no way to construct a second, unregistered, directly-
+    usable `RiskContextService` -- `RiskContextService(...)` called
+    directly, with no `_capability` (or any other object), always raises
+    `RiskContextServiceConstructionForbiddenError` before any authority
+    graph is even assigned. This is a structural seam, not merely a
+    docstring convention: `test_architecture_boundaries.py` proves no
+    other file in this codebase ever references this class or
+    `_THE_BOOTSTRAP_CAPABILITY`."""
+
+
+_THE_BOOTSTRAP_CAPABILITY = _RiskContextServiceBootstrapCapability()
+
+
+class RiskContextServiceConstructionForbiddenError(RiskContextServiceError):
+    """Raised by `RiskContextService.__init__` when called without the
+    module-private bootstrap capability -- direct construction is never
+    permitted; `RiskContextService.bootstrap(...)` is the sole production
+    entry point that can ever produce a usable instance."""
 
 
 class RiskContextService:
@@ -401,26 +487,47 @@ class RiskContextService:
         *,
         db_path,
         broker: BrokerEvidenceSource,
+        atr_provider: AtrEvidenceSource,
         clock=None,
         config_dir=DEFAULT_CONFIG_DIR,
+        _capability: object = None,
     ) -> None:
+        if _capability is not _THE_BOOTSTRAP_CAPABILITY:
+            raise RiskContextServiceConstructionForbiddenError(
+                "RiskContextService can never be constructed directly -- "
+                "RiskContextService.bootstrap(...) is the sole production entry point"
+            )
         self._db_path = db_path
         self._broker = broker
+        self._atr_provider = atr_provider
         self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
         self._config_dir = config_dir
 
     @classmethod
     def bootstrap(
-        cls, *, db_path, broker: BrokerEvidenceSource, clock=None, config_dir=DEFAULT_CONFIG_DIR
+        cls,
+        *,
+        db_path,
+        broker: BrokerEvidenceSource,
+        atr_provider: AtrEvidenceSource,
+        clock=None,
+        config_dir=DEFAULT_CONFIG_DIR,
     ) -> RiskContextService:
         with cls._lock:
             if cls._instance is not None:
                 raise RiskContextServiceAlreadyBootstrappedError(
                     "RiskContextService is already bootstrapped in this process -- there is no "
-                    "per-call caller-selected authority graph; call reset_for_testing() first if "
-                    "this is a genuine re-bootstrap in a test"
+                    "per-call caller-selected authority graph; call the private "
+                    "_reset_for_testing() seam first if this is a genuine re-bootstrap in a test"
                 )
-            instance = cls(db_path=db_path, broker=broker, clock=clock, config_dir=config_dir)
+            instance = cls(
+                db_path=db_path,
+                broker=broker,
+                atr_provider=atr_provider,
+                clock=clock,
+                config_dir=config_dir,
+                _capability=_THE_BOOTSTRAP_CAPABILITY,
+            )
             cls._instance = instance
         return instance
 
@@ -435,8 +542,12 @@ class RiskContextService:
             return cls._instance
 
     @classmethod
-    def reset_for_testing(cls) -> None:
-        """Test-only escape hatch. Never called from production code."""
+    def _reset_for_testing(cls) -> None:
+        """Test-only escape hatch -- deliberately private (leading
+        underscore), never called from production code
+        (`test_architecture_boundaries.py` proves only `tests/` files
+        ever call it). Deterministic test isolation still works exactly
+        as before; only the seam's visibility changed."""
         with cls._lock:
             cls._instance = None
 
@@ -453,6 +564,7 @@ class RiskContextService:
         phase7d_schema.migrate_phase7d_schema_v5(conn)
         phase7d_schema.migrate_phase7d_schema_v6(conn)
         migrate_phase7e_schema(conn)
+        migrate_phase7e_schema_v2(conn)
 
     def _resolve_strategy_parameters(self, strategy_id: str):
         for strategy_config in load_strategy_configs(self._config_dir):
@@ -484,14 +596,19 @@ class RiskContextService:
         *,
         signal: Signal,
         source_bar: Bar,
-        atr: Decimal,
         economic_expiry_at: datetime,
         entry_reservation_expires_at: datetime,
         evaluated_at: datetime,
         ownership_token: str,
     ) -> AdmissionVerdict:
         """The one sanctioned production entry point. See module
-        docstring for the complete atomicity/evidence contract."""
+        docstring for the complete atomicity/evidence contract.
+
+        No caller-supplied ``atr`` parameter (independent-review
+        remediation, Finding 4): ATR/market evidence is obtained
+        internally from this service's bootstrap-owned
+        ``AtrEvidenceSource`` after the persisted signal envelope/bar
+        evidence is composed, never accepted from a caller."""
         if signal.action != SignalAction.ENTER_LONG:
             raise RiskContextServiceInputError(
                 f"evaluate_and_admit_entry only accepts ENTER_LONG signals, got {signal.action!r}"
@@ -499,10 +616,6 @@ class RiskContextService:
         _require_utc("evaluated_at", evaluated_at)
         _require_utc("economic_expiry_at", economic_expiry_at)
         _require_utc("entry_reservation_expires_at", entry_reservation_expires_at)
-        if not isinstance(atr, Decimal) or not atr.is_finite() or atr <= 0:
-            raise RiskContextServiceInputError(
-                f"atr must be a finite positive Decimal, got {atr!r}"
-            )
 
         risk_config = load_risk_config(self._config_dir)
         strategy_parameters = self._resolve_strategy_parameters(signal.strategy_id)
@@ -540,6 +653,28 @@ class RiskContextService:
         if evaluated_at < broker_evidence.assembly_completed_at:
             evaluated_at = broker_evidence.assembly_completed_at
 
+        # Independent-review remediation, Finding 2: an expired signal or
+        # an already-expired reservation window must never be admitted or
+        # mutate any store. Checked against the final evaluated_at (after
+        # any broker-evidence clamp above), strictly before any SQLite
+        # connection is opened -- broker evidence has already been
+        # acquired per the existing ordering contract (objective 2), but
+        # no DB use of any kind follows for an expired request. Equality
+        # is expired, never admissible.
+        if not (evaluated_at < economic_expiry_at):
+            raise EconomicSignalExpiredError(
+                f"evaluated_at {evaluated_at!r} is not strictly before economic_expiry_at "
+                f"{economic_expiry_at!r} for trigger_key {trigger_key!r} -- an expired signal "
+                "must never be admitted; equality is expired"
+            )
+        if not (evaluated_at < entry_reservation_expires_at):
+            raise EntryReservationWindowExpiredError(
+                f"evaluated_at {evaluated_at!r} is not strictly before "
+                f"entry_reservation_expires_at {entry_reservation_expires_at!r} for trigger_key "
+                f"{trigger_key!r} -- an already-expired reservation window must never be "
+                "admitted; equality is expired"
+            )
+
         conn = open_connection(self._db_path)
         try:
             self._ensure_schema(conn)
@@ -549,7 +684,6 @@ class RiskContextService:
                     conn,
                     signal=signal,
                     source_bar=source_bar,
-                    atr=atr,
                     risk_config=risk_config,
                     strategy_parameters=strategy_parameters,
                     market_context_bar_identity=market_context_bar_identity,
@@ -575,7 +709,6 @@ class RiskContextService:
         *,
         signal: Signal,
         source_bar: Bar,
-        atr: Decimal,
         risk_config,
         strategy_parameters,
         market_context_bar_identity: str,
@@ -615,11 +748,25 @@ class RiskContextService:
         # any fresh broker-grounded evidence is composed (whose identity
         # would differ from the first decision's and could never honestly
         # replay it).
+        atr_period = resolve_atr_period(strategy_parameters)
         existing_row = conn.execute(
-            "SELECT * FROM admission_verdicts WHERE trigger_key = ?", (trigger_key,)
+            "SELECT av.*, ave.atr_evidence_identity AS atr_evidence_identity "
+            "FROM admission_verdicts av "
+            "LEFT JOIN admission_verdict_atr_evidence ave ON ave.verdict_id = av.verdict_id "
+            "WHERE av.trigger_key = ?",
+            (trigger_key,),
         ).fetchone()
         if existing_row is not None:
-            return _row_to_verdict(existing_row)
+            return self._verify_and_return_replayed_verdict(
+                conn,
+                existing_row,
+                trigger_key=trigger_key,
+                market_context_bar_identity=market_context_bar_identity,
+                entry_reservation_expires_at=entry_reservation_expires_at,
+                signal=signal,
+                atr_period=atr_period,
+                evaluated_at=evaluated_at,
+            )
 
         attempt_store = Phase7BAttemptStore(conn)
         attempt = attempt_store._claim_attempt_using_connection(  # noqa: SLF001
@@ -629,10 +776,22 @@ class RiskContextService:
             lease_duration_us=DEFAULT_LEASE_DURATION_US,
         )
 
+        # Independent-review remediation, Finding 6: one composer
+        # operation returns both the bundle and the risk-on correlation
+        # verdict from a single adapter-read pass -- correlation only ever
+        # depends on signal.symbol/signal.action (known now), never on
+        # anything computed later (candidate sizing), so composing it here
+        # is safe; the guard itself is still applied later, in the same
+        # position in the guard sequence as before.
         composer = RiskEvidenceComposer(conn)
-        bundle = composer.compose_for_trigger(
-            trigger_key, evaluated_at=evaluated_at, broker_evidence=broker_evidence
+        composed_evidence = composer.compose_for_trigger_with_risk_on_correlation(
+            trigger_key,
+            evaluated_at=evaluated_at,
+            broker_evidence=broker_evidence,
+            candidate_symbol=signal.symbol,
+            candidate_action=signal.action,
         )
+        bundle = composed_evidence.bundle
 
         findings: list[GuardFinding] = []
 
@@ -648,6 +807,7 @@ class RiskContextService:
                 market_context_bar_identity=market_context_bar_identity,
                 candidate=None,
                 candidate_symbol=signal.symbol,
+                atr_evidence_identity=None,
                 findings=tuple(findings),
                 rejection_reason=reason,
                 control_epoch_id=control_epoch_id,
@@ -714,13 +874,27 @@ class RiskContextService:
             )
         findings.append(GuardFinding("daily_loss_guard", True, "ok"))
 
-        high_water_mark = capital_control_store.get_current_high_water_mark()
-        if high_water_mark is None:
+        existing_high_water_mark = capital_control_store.get_current_high_water_mark()
+        if existing_high_water_mark is None:
             raise RiskContextServiceInputError(
                 "drawdown high-water mark is not initialized -- "
                 "Phase7DCapitalControlStore.advance_high_water_mark must run first "
                 "(see module docstring, honest carry-forward 1)"
             )
+        # Independent-review remediation, Finding 1 (CRITICAL): the durable
+        # HWM must be advanced/replayed from the current broker-grounded
+        # account equity, inside this same retained transaction, before
+        # drawdown is ever evaluated against it -- otherwise a real new
+        # equity high that is never durably recorded leaves the anchor
+        # stale, and a later drop is measured against the wrong (lower)
+        # peak, silently under-reporting the true drawdown.
+        high_water_mark = capital_control_store.advance_high_water_mark_using_connection(
+            conn,
+            snapshot_acquired_at=evaluated_at,
+            account_equity=bundle.exposure_ledger_snapshot.account_equity,
+            money_scale=existing_high_water_mark.money_scale,
+            account_snapshot_identity=bundle.exposure_ledger_snapshot.account_snapshot_identity,
+        )
         drawdown_result = evaluate_drawdown(
             snapshot=bundle.exposure_ledger_snapshot,
             risk_config=risk_config,
@@ -750,11 +924,43 @@ class RiskContextService:
             )
         findings.append(GuardFinding("drawdown_guard", True, "ok"))
 
+        # Independent-review remediation, Finding 4: ATR/market evidence is
+        # obtained internally, after the persisted signal envelope/bar
+        # evidence is already composed (market_context_bar_identity, bound
+        # above), never accepted as a caller-supplied atr parameter. Both
+        # acquisition (AtrEvidenceAdapter) and binding/freshness evaluation
+        # (risk.atr_evidence_authority) fail closed -- a missing, stale,
+        # mismatched, or hostile evidence answer raises uncaught here, the
+        # same structural-failure pattern as IncoherentBrokerEvidenceError/
+        # MissingStopDistanceProvenanceError: it rolls back the whole
+        # transaction with no persisted verdict, rather than being treated
+        # as an ordinary capital-policy guard rejection. atr_period was
+        # already resolved above, before the terminal-replay check, so a
+        # replay's own re-verification (_verify_and_return_replayed_verdict)
+        # queries the same authority for the exact same period.
+        raw_atr_evidence = AtrEvidenceAdapter(self._atr_provider).acquire(
+            symbol=signal.symbol,
+            timeframe=signal.timeframe,
+            decision_time=signal.decision_time,
+            bar_identity=market_context_bar_identity,
+            atr_period=atr_period,
+        )
+        atr_evidence = require_atr_evidence_authoritative(
+            raw_atr_evidence,
+            symbol=signal.symbol,
+            timeframe=signal.timeframe,
+            decision_time=signal.decision_time,
+            bar_identity=market_context_bar_identity,
+            atr_period=atr_period,
+            evaluated_at=evaluated_at,
+        )
+        findings.append(GuardFinding("atr_evidence_authority", True, "ok"))
+
         candidate: AtrSizedCandidate = build_atr_stop_candidate_for_strategy(
             parameters=strategy_parameters,
             risk_config=risk_config,
             account_equity=bundle.exposure_ledger_snapshot.account_equity,
-            atr=atr,
+            atr=atr_evidence.atr_value,
             reference_price=Decimal(str(source_bar.close)),
             quantity_scale=QUANTITY_SCALE,
             money_scale=MONEY_SCALE,
@@ -779,6 +985,7 @@ class RiskContextService:
                 market_context_bar_identity,
                 candidate,
                 signal.symbol,
+                atr_evidence.evidence_identity,
                 findings,
                 "position_limits",
                 str(exc),
@@ -813,6 +1020,7 @@ class RiskContextService:
                 market_context_bar_identity,
                 candidate,
                 signal.symbol,
+                atr_evidence.evidence_identity,
                 findings,
                 "spy_qqq_open_risk",
                 str(exc),
@@ -820,21 +1028,14 @@ class RiskContextService:
             )
         findings.append(GuardFinding("spy_qqq_open_risk", True, "ok"))
 
-        # evaluate_risk_on_correlation_for_trigger() delegates to
-        # risk.risk_on_correlation_guard.evaluate_risk_on_correlation (the
-        # non-raising evaluator, not require_risk_on_correlation) and
-        # returns its complete RiskOnCorrelationResult -- never raises for
-        # a blocked candidate, so this guard's own findings tuple is the
-        # single source of truth (test_architecture_boundaries.py restricts
-        # importing risk.risk_on_correlation_guard itself to this method's
-        # one sanctioned call site, RiskEvidenceComposer).
-        correlation_result = composer.evaluate_risk_on_correlation_for_trigger(
-            trigger_key,
-            evaluated_at=evaluated_at,
-            broker_evidence=broker_evidence,
-            candidate_symbol=signal.symbol,
-            candidate_action=signal.action,
-        )
+        # The correlation verdict was already computed above, in the same
+        # single-read-pass composer call as bundle itself (Finding 6) --
+        # never re-evaluated or re-composed here. It never raises for a
+        # blocked candidate (evaluate_risk_on_correlation is non-raising),
+        # so this guard's own findings tuple is the single source of truth
+        # (test_architecture_boundaries.py restricts importing
+        # risk.risk_on_correlation_guard itself to RiskEvidenceComposer).
+        correlation_result = composed_evidence.risk_on_correlation
         if correlation_result.findings:
             return self._reject_with_candidate(
                 conn,
@@ -846,6 +1047,7 @@ class RiskContextService:
                 market_context_bar_identity,
                 candidate,
                 signal.symbol,
+                atr_evidence.evidence_identity,
                 findings,
                 "risk_on_correlation",
                 "; ".join(finding.detail for finding in correlation_result.findings),
@@ -920,6 +1122,7 @@ class RiskContextService:
             contingent_authorization_id=cpa_row["contingent_authorization_id"],
             control_epoch_id=None,
             liquidation_batch_id=None,
+            atr_evidence_identity=atr_evidence.evidence_identity,
             evaluated_at=evaluated_at,
         )
         verdict = AdmissionVerdict(
@@ -946,6 +1149,7 @@ class RiskContextService:
             contingent_authorization_id=cpa_row["contingent_authorization_id"],
             control_epoch_id=None,
             liquidation_batch_id=None,
+            atr_evidence_identity=atr_evidence.evidence_identity,
             canonical_json=canonical_json,
             verdict_hash=verdict_hash,
             evaluated_at=evaluated_at,
@@ -963,6 +1167,181 @@ class RiskContextService:
         )
         return verdict
 
+    def _verify_and_return_replayed_verdict(
+        self,
+        conn: sqlite3.Connection,
+        existing_row: sqlite3.Row,
+        *,
+        trigger_key: str,
+        market_context_bar_identity: str,
+        entry_reservation_expires_at: datetime,
+        signal: Signal,
+        atr_period: int,
+        evaluated_at: datetime,
+    ) -> AdmissionVerdict:
+        """Independent-review remediation, Finding 3: a terminal replay
+        must never simply hand back the persisted row. It must (1)
+        independently reconstruct/validate every stored primitive/JSON
+        field, (2) require `canonical_json` is exact canonical bytes, (3)
+        recompute `verdict_hash` and the deterministic `verdict_id` and
+        require both agree, (4) verify every duplicated column (values
+        that exist both as their own SQL column and inside
+        `canonical_json`'s own recorded content) agrees exactly, and (5)
+        compare every stable request basis available at this production
+        entry point that no earlier layer already validates -- and raise
+        `AdmissionVerdictConflictError` fail-closed on any disagreement.
+        This holds even if the append-only immutability trigger was
+        temporarily bypassed and restored, since every check here is pure
+        Python-level recomputation, never a trust of the DB layer alone.
+
+        `economic_expiry_at`/the signal envelope/the source bar's own
+        `source_bar_identity` and the trigger's own shape are already
+        independently verified on every call, replay or not, by
+        `Phase7BSignalIntakeStore`'s own `_verify_replay` (raises
+        `EnvelopeConflictError`/`TriggerConflictError`/
+        `PolicySnapshotConflictError`), which always runs earlier in this
+        same transaction -- never duplicated here. This method verifies
+        exactly what only the admission verdict itself binds:
+        `entry_reservation_expires_at` (used only at admission time, not
+        part of the signal envelope) and the ATR/market evidence
+        authority's own answer (Finding 4 removed the caller-supplied
+        `atr` parameter that a conflicting retry used to be provable
+        with) -- plus this row's own internal integrity.
+        """
+        verdict = _row_to_verdict(existing_row)
+
+        # (1)-(4): recompute canonical_json/verdict_hash/verdict_id from
+        # this row's own other columns and require exact agreement --
+        # independent of whether the DB's own immutability trigger is
+        # even active right now.
+        recomputed_canonical_json, recomputed_verdict_hash = _build_canonical_verdict_content(
+            trigger_key=verdict.trigger_key,
+            policy_hash=verdict.policy_hash,
+            policy_schema_version=verdict.policy_schema_version,
+            evaluator_version=verdict.evaluator_version,
+            account_snapshot_identity=verdict.account_snapshot_identity,
+            exposure_ledger_snapshot_identity=verdict.exposure_ledger_snapshot_identity,
+            market_context_bar_identity=verdict.market_context_bar_identity,
+            candidate_symbol=verdict.candidate_symbol,
+            candidate_quantity_scaled=verdict.candidate_quantity_scaled,
+            candidate_notional_scaled=verdict.candidate_notional_scaled,
+            candidate_risk_amount_scaled=verdict.candidate_risk_amount_scaled,
+            quantity_scale=verdict.quantity_scale,
+            price_scale=verdict.price_scale,
+            money_scale=verdict.money_scale,
+            guard_findings=verdict.guard_findings,
+            outcome=verdict.outcome,
+            rejection_reason=verdict.rejection_reason,
+            entry_reservation_id=verdict.entry_reservation_id,
+            contingent_authorization_id=verdict.contingent_authorization_id,
+            control_epoch_id=verdict.control_epoch_id,
+            liquidation_batch_id=verdict.liquidation_batch_id,
+            atr_evidence_identity=verdict.atr_evidence_identity,
+            evaluated_at=verdict.evaluated_at,
+        )
+        if recomputed_canonical_json != verdict.canonical_json:
+            raise AdmissionVerdictConflictError(
+                f"trigger_key {trigger_key!r}: admission_verdicts row's canonical_json disagrees "
+                "with content freshly recomputed from this same row's other columns -- possible "
+                "persisted-row corruption or a duplicated-column tamper"
+            )
+        try:
+            reparsed_canonical = json.loads(
+                verdict.canonical_json, object_pairs_hook=_reject_duplicate_keys
+            )
+        except ValueError as exc:
+            raise AdmissionVerdictConflictError(
+                f"trigger_key {trigger_key!r}: admission_verdicts.canonical_json does not parse "
+                f"as duplicate-key-free canonical JSON: {exc}"
+            ) from exc
+        if _canonical_json(reparsed_canonical) != verdict.canonical_json:
+            raise AdmissionVerdictConflictError(
+                f"trigger_key {trigger_key!r}: admission_verdicts.canonical_json is not "
+                "byte-identical to its own canonical serialization -- possible whitespace or "
+                "key-order tampering"
+            )
+        if recomputed_verdict_hash != verdict.verdict_hash:
+            raise AdmissionVerdictConflictError(
+                f"trigger_key {trigger_key!r}: admission_verdicts.verdict_hash "
+                f"{verdict.verdict_hash!r} disagrees with the hash freshly recomputed from "
+                f"canonical_json ({recomputed_verdict_hash!r}) -- possible tampering"
+            )
+        expected_verdict_id = build_admission_verdict_id(trigger_key)
+        if verdict.verdict_id != expected_verdict_id:
+            raise AdmissionVerdictConflictError(
+                f"trigger_key {trigger_key!r}: admission_verdicts.verdict_id "
+                f"{verdict.verdict_id!r} disagrees with the deterministic id recomputed from "
+                "trigger_key alone "
+                f"({expected_verdict_id!r}) -- possible identity/basis corruption"
+            )
+
+        # (5a): market_context_bar_identity -- a differently-valued
+        # source_bar for the same trigger_key is a conflicting retry.
+        if verdict.market_context_bar_identity != market_context_bar_identity:
+            raise AdmissionVerdictConflictError(
+                f"trigger_key {trigger_key!r}: replay supplied a source_bar whose identity "
+                f"{market_context_bar_identity!r} disagrees with the persisted verdict's own "
+                f"{verdict.market_context_bar_identity!r} -- a conflicting retry, never silently "
+                "replayed against the wrong bar"
+            )
+
+        # (5b): entry_reservation_expires_at -- only bound at admission
+        # time (never part of the signal envelope), so only checkable
+        # here, against the real persisted entry_reservations row.
+        if verdict.outcome == "ADMITTED":
+            reservation_row = conn.execute(
+                "SELECT expires_at FROM entry_reservations WHERE entry_reservation_id = ?",
+                (verdict.entry_reservation_id,),
+            ).fetchone()
+            if reservation_row is None:
+                raise RiskContextServicePersistenceInvariantError(
+                    f"admission_verdicts row for trigger_key {trigger_key!r} references "
+                    f"entry_reservation_id {verdict.entry_reservation_id!r} but no such "
+                    "entry_reservations row could be read back"
+                )
+            persisted_expires_at = datetime.fromisoformat(reservation_row["expires_at"])
+            if persisted_expires_at != entry_reservation_expires_at:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: replay supplied entry_reservation_expires_at "
+                    f"{entry_reservation_expires_at!r}, disagreeing with the persisted "
+                    f"entry_reservations row's own {persisted_expires_at!r} -- a conflicting "
+                    "retry, never silently resolved to the first decision's reservation window"
+                )
+
+        # (5c): the ATR/market evidence authority's own answer -- Finding
+        # 4 removed the caller-supplied atr parameter a conflicting retry
+        # used to be provable with; a changed authoritative answer is the
+        # replacement proof. Only checked when the original decision ever
+        # reached ATR acquisition at all (a verdict rejected by an earlier
+        # guard has no companion row -- verdict.atr_evidence_identity is
+        # None -- and never needs one to replay honestly).
+        if verdict.atr_evidence_identity is not None:
+            raw_atr_evidence = AtrEvidenceAdapter(self._atr_provider).acquire(
+                symbol=signal.symbol,
+                timeframe=signal.timeframe,
+                decision_time=signal.decision_time,
+                bar_identity=market_context_bar_identity,
+                atr_period=atr_period,
+            )
+            fresh_atr_evidence = require_atr_evidence_authoritative(
+                raw_atr_evidence,
+                symbol=signal.symbol,
+                timeframe=signal.timeframe,
+                decision_time=signal.decision_time,
+                bar_identity=market_context_bar_identity,
+                atr_period=atr_period,
+                evaluated_at=evaluated_at,
+            )
+            if fresh_atr_evidence.evidence_identity != verdict.atr_evidence_identity:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: the ATR/market evidence authority's freshly "
+                    f"acquired evidence_identity {fresh_atr_evidence.evidence_identity!r} "
+                    f"disagrees with the persisted verdict's own {verdict.atr_evidence_identity!r} "
+                    "-- a conflicting retry proven by changed authoritative ATR provider evidence"
+                )
+
+        return verdict
+
     def _reject_with_candidate(
         self,
         conn,
@@ -974,6 +1353,7 @@ class RiskContextService:
         market_context_bar_identity,
         candidate,
         candidate_symbol,
+        atr_evidence_identity,
         findings,
         guard,
         reason,
@@ -990,6 +1370,7 @@ class RiskContextService:
             market_context_bar_identity=market_context_bar_identity,
             candidate=candidate,
             candidate_symbol=candidate_symbol,
+            atr_evidence_identity=atr_evidence_identity,
             findings=findings,
             rejection_reason=reason,
             control_epoch_id=None,
@@ -1009,6 +1390,7 @@ class RiskContextService:
         market_context_bar_identity: str,
         candidate: AtrSizedCandidate | None,
         candidate_symbol: str,
+        atr_evidence_identity: str | None,
         findings: tuple[GuardFinding, ...],
         rejection_reason: str,
         control_epoch_id: str | None,
@@ -1044,6 +1426,7 @@ class RiskContextService:
             contingent_authorization_id=None,
             control_epoch_id=control_epoch_id,
             liquidation_batch_id=liquidation_batch_id,
+            atr_evidence_identity=atr_evidence_identity,
             evaluated_at=evaluated_at,
         )
         verdict = AdmissionVerdict(
@@ -1070,6 +1453,7 @@ class RiskContextService:
             contingent_authorization_id=None,
             control_epoch_id=control_epoch_id,
             liquidation_batch_id=liquidation_batch_id,
+            atr_evidence_identity=atr_evidence_identity,
             canonical_json=canonical_json,
             verdict_hash=verdict_hash,
             evaluated_at=evaluated_at,

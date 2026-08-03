@@ -574,60 +574,87 @@ class Phase7DCapitalControlStore:
         anchor correctly recognizes a fresh $101 (scale 0) reading as a
         genuine new high, and the reverse comparison correctly recognizes
         it is not."""
+        with self._uow.transaction() as conn:
+            return self.advance_high_water_mark_using_connection(
+                conn,
+                snapshot_acquired_at=snapshot_acquired_at,
+                account_equity=account_equity,
+                money_scale=money_scale,
+                account_snapshot_identity=account_snapshot_identity,
+            )
+
+    def advance_high_water_mark_using_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        snapshot_acquired_at: datetime,
+        account_equity: Decimal,
+        money_scale: int,
+        account_snapshot_identity: str,
+    ) -> HighWaterMarkRecord:
+        """Narrow internal primitive: the complete `advance_high_water_mark`
+        behavior, but assuming `conn` already has an active, caller-owned
+        transaction -- see `mint_daily_loss_breach_epoch_using_connection`'s
+        docstring for why this exists. This is the sole production seam a
+        trusted orchestrator (`RiskContextService`) must call, inside its
+        own retained transaction, with the current broker-grounded account
+        equity, *before* ever reading `get_current_high_water_mark()` for a
+        drawdown evaluation -- a stale, un-advanced anchor otherwise
+        under-measures true drawdown from the real historical peak
+        (independent-review remediation, Finding 1)."""
         _require_utc("snapshot_acquired_at", snapshot_acquired_at)
         account_snapshot_identity = _require_nonempty_text(
             "account_snapshot_identity", account_snapshot_identity
         )
         account_equity = _require_finite_decimal("account_equity", account_equity)
 
-        with self._uow.transaction() as conn:
-            current = conn.execute(
-                "SELECT * FROM high_water_mark_events ORDER BY applied_order DESC LIMIT 1"
-            ).fetchone()
-            canonical_scale = _canonical_money_scale(
-                conn, "high_water_mark_events", requested=money_scale
+        current = conn.execute(
+            "SELECT * FROM high_water_mark_events ORDER BY applied_order DESC LIMIT 1"
+        ).fetchone()
+        canonical_scale = _canonical_money_scale(
+            conn, "high_water_mark_events", requested=money_scale
+        )
+        equity_scaled = _ceil_money_or_raise("account_equity", account_equity, canonical_scale)
+
+        if current is not None:
+            current_scale = _require_stored_scale(
+                "high_water_mark_events.money_scale", current["money_scale"]
             )
-            equity_scaled = _ceil_money_or_raise("account_equity", account_equity, canonical_scale)
-
-            if current is not None:
-                current_scale = _require_stored_scale(
-                    "high_water_mark_events.money_scale", current["money_scale"]
-                )
-                current_decimal = from_scaled_int(
-                    _require_stored_int(
-                        "high_water_mark_events.high_water_mark_equity",
-                        current["high_water_mark_equity"],
-                    ),
-                    current_scale,
-                )
-                if account_equity <= current_decimal:
-                    return _row_to_high_water_mark_record(current)
-                applied_order = current["applied_order"] + 1
-                basis = "NEW_EQUITY_HIGH"
-            else:
-                applied_order = 1
-                basis = "INITIALIZE"
-
-            event_id = _new_id("hwe")
-            conn.execute(
-                "INSERT INTO high_water_mark_events "
-                "(event_id, applied_order, high_water_mark_equity, money_scale, "
-                "account_snapshot_identity, basis, source_activity_id, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
-                (
-                    event_id,
-                    applied_order,
-                    equity_scaled,
-                    canonical_scale,
-                    account_snapshot_identity,
-                    basis,
-                    snapshot_acquired_at.isoformat(),
+            current_decimal = from_scaled_int(
+                _require_stored_int(
+                    "high_water_mark_events.high_water_mark_equity",
+                    current["high_water_mark_equity"],
                 ),
+                current_scale,
             )
-            row = conn.execute(
-                "SELECT * FROM high_water_mark_events WHERE event_id = ?", (event_id,)
-            ).fetchone()
-            return _row_to_high_water_mark_record(row)
+            if account_equity <= current_decimal:
+                return _row_to_high_water_mark_record(current)
+            applied_order = current["applied_order"] + 1
+            basis = "NEW_EQUITY_HIGH"
+        else:
+            applied_order = 1
+            basis = "INITIALIZE"
+
+        event_id = _new_id("hwe")
+        conn.execute(
+            "INSERT INTO high_water_mark_events "
+            "(event_id, applied_order, high_water_mark_equity, money_scale, "
+            "account_snapshot_identity, basis, source_activity_id, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+            (
+                event_id,
+                applied_order,
+                equity_scaled,
+                canonical_scale,
+                account_snapshot_identity,
+                basis,
+                snapshot_acquired_at.isoformat(),
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM high_water_mark_events WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        return _row_to_high_water_mark_record(row)
 
     # --- account-activity adjustment (deposits/withdrawals) --------------
 

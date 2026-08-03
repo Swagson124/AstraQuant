@@ -296,3 +296,197 @@ def migrate_phase7e_schema(
     finally:
         conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
     return "APPLIED"
+
+
+# --- v2: additive admission_verdict_atr_evidence companion table
+# (independent-review remediation, Finding 4). `MIGRATION_VERSION` (v1,
+# above) is a pushed, potentially-already-applied migration -- its own
+# DDL/checksum/table/trigger definitions, and (critically) its own
+# `compute_owned_schema_fingerprint`'s hash of `admission_verdicts`'s live
+# `sqlite_master.sql` text, are left completely untouched here. This is
+# why v2 is a genuinely new, separate table -- keyed 1:1 onto
+# `admission_verdicts.verdict_id` -- rather than an `ALTER TABLE
+# admission_verdicts ADD COLUMN`: v1 already fingerprints
+# `admission_verdicts`'s own schema text on every NOOP re-invocation
+# (`Phase7ESchemaFingerprintDriftError`), so altering that exact table
+# would make v1's own already-pushed, unmodifiable drift check
+# immediately and permanently fail against v2's own legitimate change --
+# not a hypothetical, this was verified by driving `migrate_phase7e_schema`
+# a second time after an `ALTER TABLE` prototype of this migration and
+# observing exactly that false-positive drift. A new table sharing no
+# name with anything v1 owns/fingerprints has zero overlap with v1's
+# frozen ownership set, structurally, not by convention alone.
+#
+# `admission_verdict_atr_evidence.atr_evidence_identity` is the canonical
+# identity binding a trusted admission decision's ATR/market evidence
+# authority answer (`core.atr_evidence.AtrEvidence.evidence_identity`) so
+# a replay can independently verify the exact ATR evidence a candidate's
+# stop distance/sizing was decided from -- the same identity-only
+# convention `market_context_bar_identity`/`account_snapshot_identity`
+# already use directly on `admission_verdicts`. One row per verdict that
+# ever reached ATR evidence acquisition (every ADMITTED verdict, and every
+# REJECTED verdict from position_limits/spy_qqq_open_risk/
+# risk_on_correlation onward) -- a verdict rejected by an earlier guard
+# (broker_snapshot_authority/account_exclusivity/control_state/
+# daily_loss_guard/drawdown_guard) never acquired ATR evidence at all, so
+# it has no companion row (a `LEFT JOIN` read returns NULL, not an
+# absent/malformed identity). ---
+
+MIGRATION_VERSION_V2 = "phase_7e_v2"
+
+NEW_TABLE_DDL_V2: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS admission_verdict_atr_evidence (
+        verdict_id TEXT PRIMARY KEY REFERENCES admission_verdicts(verdict_id),
+        atr_evidence_identity TEXT NOT NULL CHECK (length(atr_evidence_identity) = 64)
+    )
+    """,
+]
+
+TRIGGER_DDL_V2: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_admission_verdict_atr_evidence_immutable_update
+    BEFORE UPDATE ON admission_verdict_atr_evidence
+    BEGIN
+        SELECT RAISE(ABORT,
+            'admission_verdict_atr_evidence is append-only: UPDATE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_admission_verdict_atr_evidence_immutable_delete
+    BEFORE DELETE ON admission_verdict_atr_evidence
+    BEGIN
+        SELECT RAISE(ABORT,
+            'admission_verdict_atr_evidence is append-only: DELETE is never permitted');
+    END
+    """,
+]
+
+MIGRATION_CHECKSUM_V2: str = hashlib.sha256(
+    "\n".join(NEW_TABLE_DDL_V2 + TRIGGER_DDL_V2).encode("utf-8")
+).hexdigest()
+
+EXPECTED_NEW_TABLES_V2: set[str] = {"admission_verdict_atr_evidence"}
+EXPECTED_ACTIVE_TRIGGERS_V2: set[str] = {
+    "trg_admission_verdict_atr_evidence_immutable_update",
+    "trg_admission_verdict_atr_evidence_immutable_delete",
+}
+
+
+def compute_owned_schema_fingerprint_v2(conn: sqlite3.Connection) -> str:
+    """Hashes only v2's own owned table/triggers -- disjoint from every
+    object `compute_owned_schema_fingerprint` (v1) hashes -- mirroring
+    that function's enumerated-object convention exactly."""
+    owned = sorted(EXPECTED_NEW_TABLES_V2 | EXPECTED_ACTIVE_TRIGGERS_V2)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase7e_schema_v2(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
+    """Idempotent Phase 7E v2 migration entry point. Requires
+    `migrate_phase7e_schema` (v1) to have already applied on this
+    connection -- raises `Phase7ESchemaPrerequisiteError` fail-closed
+    otherwise, and `Phase7EMigrationDriftError` if v1's own recorded
+    checksum disagrees with this module's current `MIGRATION_CHECKSUM`
+    (a changed v1 must never be silently built on top of). Returns
+    `"APPLIED"` the first time it runs, `"NOOP"` on every subsequent call
+    -- and on every NOOP call, recomputes the live fingerprint of v2's own
+    owned table/triggers and compares it against the one recorded at APPLY
+    time, raising `Phase7ESchemaFingerprintDriftError` if either was
+    altered or dropped out from under this migration since.
+
+    `now`/`fail_at` are the same injectable clock/instrumentation seams
+    `migrate_phase7e_schema` already documents (`fail_at="new_tables"`/
+    `"triggers"`/`"ledger_row"` are this version's own atomic-rollback
+    proof points, mirroring v1's own three-phase instrumentation)."""
+    if now is not None:
+        _require_utc("now", now)
+
+    v1_row = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version = ?",
+        (MIGRATION_VERSION,),
+    ).fetchone()
+    if v1_row is None:
+        raise Phase7ESchemaPrerequisiteError(
+            f"migrate_phase7e_schema(conn) ({MIGRATION_VERSION!r}) must run before "
+            "migrate_phase7e_schema_v2(conn) on this connection"
+        )
+    if v1_row["migration_checksum"] != MIGRATION_CHECKSUM:
+        raise Phase7EMigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION!r} has checksum "
+            f"{v1_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM!r}"
+        )
+
+    existing = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    if existing is not None:
+        if existing["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+            raise Phase7EMigrationDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
+                f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+            )
+        live_fingerprint = compute_owned_schema_fingerprint_v2(conn)
+        if live_fingerprint != existing["schema_fingerprint"]:
+            raise Phase7ESchemaFingerprintDriftError(
+                f"live Phase-7E-v2-owned schema fingerprint {live_fingerprint!r} disagrees "
+                f"with the fingerprint {existing['schema_fingerprint']!r} recorded when "
+                f"{MIGRATION_VERSION_V2!r} was applied -- a table/trigger this migration owns "
+                "was dropped or altered outside this migration"
+            )
+        return "NOOP"
+
+    original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in NEW_TABLE_DDL_V2:
+                conn.execute(stmt)
+            if fail_at == "new_tables":
+                raise InjectedPhase7EMigrationFailure("new_tables")
+
+            for stmt in TRIGGER_DDL_V2:
+                conn.execute(stmt)
+            if fail_at == "triggers":
+                raise InjectedPhase7EMigrationFailure("triggers")
+
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(
+                    f"phase7e v2 migration produced foreign-key violations: {violations}"
+                )
+
+            now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+            conn.execute(
+                "INSERT INTO schema_migrations "
+                "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+                "application_version) VALUES (?, ?, ?, ?, ?)",
+                (
+                    MIGRATION_VERSION_V2,
+                    MIGRATION_CHECKSUM_V2,
+                    compute_owned_schema_fingerprint_v2(conn),
+                    now_us,
+                    MIGRATION_VERSION_V2,
+                ),
+            )
+            if fail_at == "ledger_row":
+                raise InjectedPhase7EMigrationFailure("ledger_row")
+        except Exception:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+    finally:
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
+    return "APPLIED"

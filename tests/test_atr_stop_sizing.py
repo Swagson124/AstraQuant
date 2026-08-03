@@ -50,6 +50,7 @@ from tradebot.risk.atr_stop_sizing import (
     AtrStopSizingInputError,
     build_atr_stop_candidate_for_strategy,
     compute_atr_stop_distance,
+    resolve_atr_period,
     resolve_stop_atr_multiple,
     size_atr_stop_candidate,
 )
@@ -195,6 +196,44 @@ def test_resolves_mean_reversion_stop_atr_multiple_not_atr_trail_multiple():
 def test_resolve_stop_atr_multiple_rejects_unrecognized_type():
     with pytest.raises(AtrStopSizingInputError):
         resolve_stop_atr_multiple(object())
+
+
+# --- resolve_atr_period: configured ATR period ownership resolution
+# (independent-review remediation, Finding 4) -- mirrors
+# resolve_stop_atr_multiple's own per-strategy-type dispatch, since the
+# bootstrap-owned ATR evidence authority must query for exactly the
+# configured period each strategy type owns, never a caller-fabricated one ---
+
+
+def test_resolves_momentum_breakout_atr_period():
+    parameters = _momentum_breakout_parameters(atr_period=10)
+    assert resolve_atr_period(parameters) == 10
+
+
+def test_resolves_trend_following_atr_period():
+    parameters = _trend_following_parameters(atr_period=21)
+    assert resolve_atr_period(parameters) == 21
+
+
+def test_resolves_mean_reversion_stop_atr_period_not_atr_period():
+    parameters = _mean_reversion_parameters(stop_atr_period=7)
+    assert resolve_atr_period(parameters) == 7
+
+
+def test_resolve_atr_period_rejects_unrecognized_type():
+    with pytest.raises(AtrStopSizingInputError):
+        resolve_atr_period(object())
+
+
+def test_resolve_atr_period_matches_real_btc_gld_uso_yaml():
+    from tradebot.core.config import DEFAULT_CONFIG_DIR, load_strategy_configs
+
+    by_name = {c.name: c for c in load_strategy_configs(DEFAULT_CONFIG_DIR)}
+    assert resolve_atr_period(by_name["btc_momentum_breakout"].parameters) == 14
+    assert resolve_atr_period(by_name["gld_trend_following"].parameters) == 14
+    assert resolve_atr_period(by_name["uso_trend_following"].parameters) == 14
+    assert resolve_atr_period(by_name["spy_mean_reversion"].parameters) == 14
+    assert resolve_atr_period(by_name["qqq_mean_reversion"].parameters) == 14
 
 
 def test_resolve_stop_atr_multiple_rejects_unsafe_model_construct_bypass():

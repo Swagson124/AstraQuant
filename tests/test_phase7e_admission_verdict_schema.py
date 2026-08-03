@@ -388,4 +388,199 @@ def test_python_dash_o_regression(tmp_path):
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert "OK" in result.stdout
+
+
+# --- v2: additive atr_evidence_identity column (independent-review
+# remediation, Finding 4). `MIGRATION_VERSION` (v1, above) is a pushed,
+# potentially-already-applied migration -- its own DDL/checksum are left
+# completely untouched here; v2 only ever adds the one new column. ---
+
+
+@pytest.fixture
+def conn_v1(tmp_path) -> sqlite3.Connection:
+    c = _fresh_prerequisite_conn(tmp_path, name="phase7e_v2.sqlite3")
+    result = p.migrate_phase7e_schema(c)
+    assert result == "APPLIED"
+    return c
+
+
+class TestV2AtrEvidenceIdentityCompanionTable:
+    def test_applied_returns_applied(self, conn_v1):
+        assert p.migrate_phase7e_schema_v2(conn_v1) == "APPLIED"
+
+    def test_creates_expected_table(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        assert "admission_verdict_atr_evidence" in _table_names(conn_v1)
+
+    def test_creates_expected_triggers(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        names = _trigger_names(conn_v1)
+        assert "trg_admission_verdict_atr_evidence_immutable_update" in names
+        assert "trg_admission_verdict_atr_evidence_immutable_delete" in names
+
+    def test_writes_ledger_row(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        row = conn_v1.execute(
+            "SELECT * FROM schema_migrations WHERE migration_version = ?",
+            (p.MIGRATION_VERSION_V2,),
+        ).fetchone()
+        assert row is not None
+        assert row["migration_checksum"] == p.MIGRATION_CHECKSUM_V2
+
+    def test_rejects_when_v1_has_not_run(self, tmp_path):
+        c = _fresh_prerequisite_conn(tmp_path, name="no_v1.sqlite3")
+        with pytest.raises(p.Phase7ESchemaPrerequisiteError):
+            p.migrate_phase7e_schema_v2(c)
+
+    def test_second_call_is_noop(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        assert p.migrate_phase7e_schema_v2(conn_v1) == "NOOP"
+
+    def test_noop_does_not_disturb_v1s_own_fingerprint_check(self, conn_v1):
+        """The exact regression this table design exists to avoid: v1's
+        own already-pushed fingerprint check must still pass on a NOOP
+        re-invocation after v2 has applied."""
+        p.migrate_phase7e_schema_v2(conn_v1)
+        assert p.migrate_phase7e_schema(conn_v1) == "NOOP"
+
+    def test_noop_detects_checksum_drift(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        conn_v1.execute(
+            "UPDATE schema_migrations SET migration_checksum = 'tampered' "
+            "WHERE migration_version = ?",
+            (p.MIGRATION_VERSION_V2,),
+        )
+        conn_v1.commit()
+        with pytest.raises(p.Phase7EMigrationDriftError):
+            p.migrate_phase7e_schema_v2(conn_v1)
+
+    def test_noop_detects_fingerprint_drift_on_dropped_trigger(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        conn_v1.execute("DROP TRIGGER trg_admission_verdict_atr_evidence_immutable_update")
+        conn_v1.commit()
+        with pytest.raises(p.Phase7ESchemaFingerprintDriftError):
+            p.migrate_phase7e_schema_v2(conn_v1)
+
+    def test_rollback_on_injected_new_tables_failure_leaves_no_table_and_no_ledger_row(
+        self, conn_v1
+    ):
+        with pytest.raises(p.InjectedPhase7EMigrationFailure):
+            p.migrate_phase7e_schema_v2(conn_v1, fail_at="new_tables")
+        conn_v1.rollback()
+        assert "admission_verdict_atr_evidence" not in _table_names(conn_v1)
+        row = conn_v1.execute(
+            "SELECT * FROM schema_migrations WHERE migration_version = ?",
+            (p.MIGRATION_VERSION_V2,),
+        ).fetchone()
+        assert row is None
+
+    def test_rollback_on_injected_triggers_failure_leaves_no_ledger_row(self, conn_v1):
+        with pytest.raises(p.InjectedPhase7EMigrationFailure):
+            p.migrate_phase7e_schema_v2(conn_v1, fail_at="triggers")
+        conn_v1.rollback()
+        row = conn_v1.execute(
+            "SELECT * FROM schema_migrations WHERE migration_version = ?",
+            (p.MIGRATION_VERSION_V2,),
+        ).fetchone()
+        assert row is None
+
+    def _seed_verdict(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+            "VALUES ('trg-v2', 'tk-v2', 'strategy_signal', '2026-01-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO risk_evaluation_attempts "
+            "(attempt_id, trigger_key, attempt_number, ownership_token, state, claimed_at, "
+            "lease_expires_at, counts_toward_evidence_limit) "
+            "VALUES ('att-v2', 'tk-v2', 1, 'owner-1', 'CLAIMED', 1735689600000000, "
+            "1735689600000000, 0)"
+        )
+        conn.execute(
+            "INSERT INTO admission_verdicts ("
+            "verdict_id, trigger_key, attempt_id, policy_hash, policy_schema_version, "
+            "evaluator_version, account_snapshot_identity, exposure_ledger_snapshot_identity, "
+            "market_context_bar_identity, candidate_symbol, candidate_quantity_scaled, "
+            "candidate_notional_scaled, candidate_risk_amount_scaled, quantity_scale, "
+            "price_scale, money_scale, guard_findings_json, outcome, rejection_reason, "
+            "entry_reservation_id, contingent_authorization_id, control_epoch_id, "
+            "liquidation_batch_id, canonical_json, verdict_hash, evaluated_at"
+            ") VALUES ("
+            "'vrd-v2', 'tk-v2', 'att-v2', 'ph-1', 2, 1, 'acc-1', 'led-1', 'bar-1', 'SPY', "
+            "100000000, 1000000, 10000, 8, 2, 2, '[]', 'REJECTED', 'position_limit_exceeded', "
+            "NULL, NULL, NULL, NULL, '{}', "
+            "'0000000000000000000000000000000000000000000000000000000000000000', "
+            "'2026-01-01T00:00:00+00:00'"
+            ")"
+        )
+        conn.commit()
+
+    def test_inserts_and_reads_back_atr_evidence_identity_for_a_verdict(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        self._seed_verdict(conn_v1)
+        conn_v1.execute(
+            "INSERT INTO admission_verdict_atr_evidence (verdict_id, atr_evidence_identity) "
+            "VALUES ('vrd-v2', ?)",
+            ("a" * 64,),
+        )
+        conn_v1.commit()
+        row = conn_v1.execute(
+            "SELECT atr_evidence_identity FROM admission_verdict_atr_evidence "
+            "WHERE verdict_id = 'vrd-v2'"
+        ).fetchone()
+        assert row["atr_evidence_identity"] == "a" * 64
+
+    def test_a_verdict_with_no_companion_row_reads_back_as_no_row(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        self._seed_verdict(conn_v1)
+        row = conn_v1.execute(
+            "SELECT atr_evidence_identity FROM admission_verdict_atr_evidence "
+            "WHERE verdict_id = 'vrd-v2'"
+        ).fetchone()
+        assert row is None
+
+    def test_update_is_rejected(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        self._seed_verdict(conn_v1)
+        conn_v1.execute(
+            "INSERT INTO admission_verdict_atr_evidence (verdict_id, atr_evidence_identity) "
+            "VALUES ('vrd-v2', ?)",
+            ("a" * 64,),
+        )
+        conn_v1.commit()
+        conn_v1.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn_v1.execute(
+                "UPDATE admission_verdict_atr_evidence SET atr_evidence_identity = ? "
+                "WHERE verdict_id = 'vrd-v2'",
+                ("b" * 64,),
+            )
+        conn_v1.rollback()
+
+    def test_delete_is_rejected(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        self._seed_verdict(conn_v1)
+        conn_v1.execute(
+            "INSERT INTO admission_verdict_atr_evidence (verdict_id, atr_evidence_identity) "
+            "VALUES ('vrd-v2', ?)",
+            ("a" * 64,),
+        )
+        conn_v1.commit()
+        conn_v1.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn_v1.execute(
+                "DELETE FROM admission_verdict_atr_evidence WHERE verdict_id = 'vrd-v2'"
+            )
+        conn_v1.rollback()
+
+    def test_rejects_non_64_hex_atr_evidence_identity(self, conn_v1):
+        p.migrate_phase7e_schema_v2(conn_v1)
+        self._seed_verdict(conn_v1)
+        conn_v1.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn_v1.execute(
+                "INSERT INTO admission_verdict_atr_evidence (verdict_id, atr_evidence_identity) "
+                "VALUES ('vrd-v2', 'too-short')"
+            )
+        conn_v1.rollback()

@@ -329,6 +329,7 @@ def test_identity_import_surface_is_pure():
         "__future__",
         "hashlib",
         "datetime",
+        "decimal",
         "tradebot.core.models",
         "tradebot.core.timeframe",
     }, f"core/identity.py has an unexpected import surface: {imported_modules}"
@@ -543,6 +544,8 @@ def test_only_risk_evidence_composer_imports_the_correlation_guard_in_execution(
 # verdict onto this class (evaluate_risk_on_correlation_for_trigger), which
 # is why tradebot.core.models (SignalAction) and
 # tradebot.risk.risk_on_correlation_guard now appear in its import surface.
+# Finding 6 added compose_for_trigger_with_risk_on_correlation's own
+# ComposedRiskEvidence frozen dataclass, hence "dataclasses" below.
 
 
 def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
@@ -558,6 +561,7 @@ def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
     assert set(imported_modules) == {
         "__future__",
         "sqlite3",
+        "dataclasses",
         "datetime",
         "tradebot.core.models",
         "tradebot.core.portfolio_snapshot",
@@ -603,6 +607,28 @@ def test_risk_evidence_composer_correlation_method_accepts_no_caller_supplied_ev
         "candidate_action",
     }, (
         "RiskEvidenceComposer.evaluate_risk_on_correlation_for_trigger must accept only "
+        f"trigger/evidence-acquisition/candidate parameters, got: {set(signature.parameters)}"
+    )
+
+
+def test_compose_for_trigger_with_risk_on_correlation_accepts_no_caller_supplied_evidence():
+    """Finding 6's own single-read-pass composition method must not
+    reintroduce a public caller-supplied bundle/portfolio/ledger decision
+    API -- the exact bypass class Finding 2 already closed once."""
+    import inspect
+
+    from tradebot.execution.risk_evidence_composer import RiskEvidenceComposer
+
+    signature = inspect.signature(RiskEvidenceComposer.compose_for_trigger_with_risk_on_correlation)
+    assert set(signature.parameters) == {
+        "self",
+        "trigger_key",
+        "evaluated_at",
+        "broker_evidence",
+        "candidate_symbol",
+        "candidate_action",
+    }, (
+        "RiskEvidenceComposer.compose_for_trigger_with_risk_on_correlation must accept only "
         f"trigger/evidence-acquisition/candidate parameters, got: {set(signature.parameters)}"
     )
 
@@ -718,6 +744,76 @@ def test_atr_stop_sizing_import_surface_is_pure():
             "tradebot.core.scaled_decimal",
         },
     )
+
+
+def test_atr_evidence_import_surface_is_pure():
+    """core.atr_evidence.AtrEvidence (independent-review remediation,
+    Finding 4) must remain a pure evidence DTO -- no SQLite/execution/
+    broker/filesystem/environment/network dependency, exactly like
+    core.market_context.MarketContextBarEvidence."""
+    _assert_pure_import_surface(
+        "core/atr_evidence.py",
+        {
+            "__future__",
+            "datetime",
+            "decimal",
+            "pydantic",
+            "tradebot.core.identity",
+            "tradebot.core.timeframe",
+        },
+    )
+
+
+def test_atr_evidence_authority_import_surface_is_pure():
+    """risk.atr_evidence_authority (independent-review remediation,
+    Finding 4) must remain a pure binding/freshness evaluator -- no I/O of
+    its own, matching risk.broker_snapshot_authority's own purity."""
+    _assert_pure_import_surface(
+        "risk/atr_evidence_authority.py",
+        {
+            "__future__",
+            "datetime",
+            "pydantic",
+            "tradebot.core.atr_evidence",
+            "tradebot.core.timeframe",
+        },
+    )
+
+
+# --- execution/atr_evidence_adapter.py purity (independent-review
+# remediation, Finding 4) -- must have zero SQLite import surface at all,
+# matching test_broker_evidence_adapter_has_no_sqlite_import_surface above:
+# this is the same "acquisition and SQLite access are structurally
+# separated" property, just for the ATR/market evidence authority port. ---
+
+
+def test_atr_evidence_adapter_has_no_sqlite_import_surface():
+    path = SRC_ROOT / "execution" / "atr_evidence_adapter.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+
+    assert set(imported_modules) == {
+        "__future__",
+        "datetime",
+        "typing",
+        "tradebot.core.atr_evidence",
+        "tradebot.core.timeframe",
+    }, f"execution/atr_evidence_adapter.py has an unexpected import surface: {imported_modules}"
+    forbidden_roots = {"sqlite3", "tradebot.core.sqlite_util", "tradebot.execution.journal"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert (
+        offenders == []
+    ), f"execution/atr_evidence_adapter.py imports forbidden SQLite surface: {offenders}"
 
 
 def test_daily_loss_guard_import_surface_is_pure():
@@ -1100,3 +1196,96 @@ def test_risk_context_service_never_mutates_broker_state_or_touches_phase8():
         "execution/admission/risk_context_service.py must never submit/cancel broker orders or "
         f"reference Phase 8/backtest/paper/live wiring; found: {offenders}"
     )
+
+
+# --- ATR/market evidence authority boundary (independent-review
+# remediation, Finding 4): evaluate_and_admit_entry must never accept a
+# caller-supplied atr parameter again, and AtrEvidenceAdapter must be the
+# sole production seam that acquires it. ---
+
+
+def test_evaluate_and_admit_entry_has_no_caller_supplied_atr_parameter():
+    method = _find_method(
+        RISK_CONTEXT_SERVICE_PATH, "RiskContextService", "evaluate_and_admit_entry"
+    )
+    arg_names = {arg.arg for arg in method.args.kwonlyargs} | {arg.arg for arg in method.args.args}
+    assert "atr" not in arg_names, (
+        "evaluate_and_admit_entry must never accept a caller-supplied atr parameter -- ATR/"
+        f"market evidence is obtained internally; found parameters: {sorted(arg_names)}"
+    )
+
+
+def test_only_risk_context_service_composes_atr_evidence_adapter_with_risk_evidence():
+    """Mirrors test_only_risk_context_service_composes_broker_evidence_with_
+    risk_evidence: no other file under execution/ imports both
+    atr_evidence_adapter and risk_evidence_composer -- if one did, it
+    would be a second, uncontrolled path to ATR-bound admission evidence
+    this codebase never intended."""
+    execution_root = SRC_ROOT / "execution"
+    offenders = []
+    for path in sorted(execution_root.rglob("*.py")):
+        modules = _imported_module_roots(path)
+        if (
+            "tradebot.execution.atr_evidence_adapter" in modules
+            and "tradebot.execution.risk_evidence_composer" in modules
+        ):
+            offenders.append(str(path.relative_to(SRC_ROOT.parent)))
+
+    assert offenders == [str(RISK_CONTEXT_SERVICE_PATH.relative_to(SRC_ROOT.parent))], (
+        "only execution/admission/risk_context_service.py may compose atr_evidence_adapter "
+        f"with risk_evidence_composer; found: {offenders}"
+    )
+
+
+# --- bootstrap-capability boundary (independent-review remediation,
+# Finding 5): RiskContextService.bootstrap(...) must be the sole path to a
+# usable instance, and the test-reset seam must be clearly private and
+# restricted to tests/. ---
+
+REPO_ROOT = SRC_ROOT.parents[1]
+
+
+def test_bootstrap_capability_is_never_referenced_outside_risk_context_service():
+    """The module-private `_RiskContextServiceBootstrapCapability`/
+    `_THE_BOOTSTRAP_CAPABILITY` singleton must never be imported or
+    otherwise named anywhere else -- if any other file could reference it,
+    it could forge the one token `RiskContextService.__init__` accepts as
+    proof of a legitimate `bootstrap()` call."""
+    this_test_file = Path(__file__).resolve()
+    offenders = []
+    for path in sorted(REPO_ROOT.rglob("*.py")):
+        if path in (RISK_CONTEXT_SERVICE_PATH, this_test_file) or "__pycache__" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "_RiskContextServiceBootstrapCapability" in text or "_THE_BOOTSTRAP_CAPABILITY" in text:
+            offenders.append(str(path.relative_to(REPO_ROOT)))
+    assert offenders == [], (
+        "only execution/admission/risk_context_service.py may reference the bootstrap "
+        f"capability token; found it referenced in: {offenders}"
+    )
+
+
+def test_reset_for_testing_is_private_and_only_called_from_tests():
+    """`_reset_for_testing` (leading underscore) must never be called from
+    src/ -- the deterministic test-isolation seam is real, but restricted
+    to tests/ alone, never production code. The old public
+    `reset_for_testing` name must be gone entirely, not merely
+    deprecated -- proven at the AST level (no method by that name defined
+    on the class), not by importing and instantiating anything."""
+    method = None
+    tree = ast.parse(RISK_CONTEXT_SERVICE_PATH.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "RiskContextService":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "reset_for_testing":
+                    method = item
+    assert method is None, "RiskContextService must not define a public reset_for_testing method"
+
+    offenders = []
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "_reset_for_testing(" in text and path != RISK_CONTEXT_SERVICE_PATH:
+            offenders.append(str(path.relative_to(REPO_ROOT)))
+    assert offenders == [], f"only tests/ may call _reset_for_testing(): found in {offenders}"

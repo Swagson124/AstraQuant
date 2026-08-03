@@ -1114,3 +1114,100 @@ def test_hand_assembled_exposure_ledger_omitting_the_real_qqq_reservation_would_
     )
 
     assert result.findings == ()
+
+
+# --- compose_for_trigger_with_risk_on_correlation (independent-review
+# remediation, Finding 6): RiskContextService previously called
+# compose_for_trigger() for its own bundle, then separately called
+# evaluate_risk_on_correlation_for_trigger() (which internally calls
+# compose_for_trigger() *again*) -- two full adapter-read passes for one
+# admission evaluation. This single composer operation performs exactly
+# one adapter-read pass and returns both the bundle and the correlation
+# verdict computed from that same read. ---
+
+
+def test_compose_for_trigger_with_risk_on_correlation_matches_separate_calls(tmp_path):
+    db_path, spy_trigger_key, _qqq_trigger_key = _seeded_fixture(
+        tmp_path, with_qqq_reservation=True
+    )
+    broker_evidence = _broker_evidence()
+    evaluated_at = _evaluated_at()
+
+    conn = open_connection(db_path)
+    conn.execute("BEGIN")
+    try:
+        composed = RiskEvidenceComposer(conn).compose_for_trigger_with_risk_on_correlation(
+            spy_trigger_key,
+            evaluated_at=evaluated_at,
+            broker_evidence=broker_evidence,
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+    finally:
+        conn.rollback()
+        conn.close()
+
+    conn = open_connection(db_path)
+    conn.execute("BEGIN")
+    try:
+        expected_bundle = RiskEvidenceComposer(conn).compose_for_trigger(
+            spy_trigger_key, evaluated_at=evaluated_at, broker_evidence=broker_evidence
+        )
+    finally:
+        conn.rollback()
+        conn.close()
+
+    expected_correlation = evaluate_risk_on_correlation(
+        risk_config=expected_bundle.policy_evidence.risk_config,
+        portfolio_snapshot=expected_bundle.portfolio_snapshot,
+        exposure_ledger_snapshot=expected_bundle.exposure_ledger_snapshot,
+        candidate_symbol="BTC/USD",
+        candidate_action=SignalAction.ENTER_LONG,
+    )
+
+    assert composed.bundle == expected_bundle
+    assert composed.risk_on_correlation == expected_correlation
+    assert [f.kind for f in composed.risk_on_correlation.findings] == [
+        RiskOnCorrelationFindingKind.RISK_ON_CORRELATION_BLOCKED
+    ]
+
+
+def test_compose_for_trigger_with_risk_on_correlation_performs_exactly_one_adapter_read_pass(
+    tmp_path, monkeypatch
+):
+    """The exact regression this method exists to close: only one
+    `list_orders_using_connection` call (compose_for_trigger's own
+    journal read, called once per full composition) -- never two."""
+    import tradebot.execution.risk_evidence_composer as risk_evidence_composer_module
+
+    db_path, spy_trigger_key, _qqq_trigger_key = _seeded_fixture(
+        tmp_path, with_qqq_reservation=True
+    )
+    broker_evidence = _broker_evidence()
+
+    call_count = {"n": 0}
+    real_list_orders = risk_evidence_composer_module.list_orders_using_connection
+
+    def _counting_list_orders(conn):
+        call_count["n"] += 1
+        return real_list_orders(conn)
+
+    monkeypatch.setattr(
+        risk_evidence_composer_module, "list_orders_using_connection", _counting_list_orders
+    )
+
+    conn = open_connection(db_path)
+    conn.execute("BEGIN")
+    try:
+        RiskEvidenceComposer(conn).compose_for_trigger_with_risk_on_correlation(
+            spy_trigger_key,
+            evaluated_at=_evaluated_at(),
+            broker_evidence=broker_evidence,
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+    finally:
+        conn.rollback()
+        conn.close()
+
+    assert call_count["n"] == 1

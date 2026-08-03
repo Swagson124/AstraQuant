@@ -173,6 +173,30 @@ def resolve_stop_atr_multiple(
     )
 
 
+def resolve_atr_period(
+    parameters: MeanReversionParameters | MomentumBreakoutParameters | TrendFollowingParameters,
+) -> int:
+    """Return the configured ATR period that owns one strategy's candidate
+    ATR query: ``atr_period`` for momentum breakout/trend following, or
+    mean reversion's distinct ``stop_atr_period`` -- mirrors
+    :func:`resolve_stop_atr_multiple`'s own per-strategy-type dispatch.
+    The bootstrap-owned ATR evidence authority (independent-review
+    remediation, Finding 4) always queries for exactly this period, never
+    a caller-fabricated one."""
+    for expected_type in _STRATEGY_PARAMETER_TYPES:
+        if type(parameters) is expected_type:
+            canonical = _reconstruct_canonical(parameters, expected_type)
+            if canonical is None:
+                break
+            if isinstance(canonical, MeanReversionParameters):
+                return canonical.stop_atr_period
+            return canonical.atr_period
+    raise AtrStopSizingInputError(
+        "parameters must be a canonical MeanReversionParameters, "
+        f"MomentumBreakoutParameters, or TrendFollowingParameters instance, got {parameters!r}"
+    )
+
+
 _MAX_EXACT_DECIMAL_INTEGER_DIGITS = 19
 """Matches ``core.scaled_decimal.MAX_SCALED_INT``'s digit count and
 ``risk.position_limits``'s own bound: the repository's persisted-money

@@ -3,11 +3,13 @@ identities (Phase 7 architecture review item 5, item 2) and the shared
 bar-identity authority (Phase 7B Slice 13, Task 1)."""
 
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 
 from tradebot.core.identity import (
     build_admission_verdict_id,
+    build_atr_evidence_identity,
     build_bar_identity,
     build_control_epoch_id,
     build_control_liquidation_hold_id,
@@ -318,3 +320,63 @@ def test_admission_verdict_id_is_deterministic_and_keyed_by_trigger():
 
 def test_admission_verdict_id_never_collides_with_entry_reservation_id():
     assert build_admission_verdict_id("trg-1") != build_entry_reservation_id("trg-1")
+
+
+# --- build_atr_evidence_identity (independent-review remediation, Finding 4) ---
+
+
+def _atr_identity_kwargs(**overrides: object) -> dict[str, object]:
+    fields: dict[str, object] = {
+        "symbol": "GLD",
+        "timeframe": Timeframe(amount=4, unit=TimeframeUnit.HOUR, anchor=AnchorMode.SESSION_OPEN),
+        "decision_time": DECISION_TIME,
+        "bar_identity": build_bar_identity(_make_bar(symbol="GLD")),
+        "atr_period": 14,
+        "atr_value": Decimal("3.00"),
+        "atr_scale": 2,
+        "source_identity": "fake-atr-authority",
+        "source_version": "v1",
+        "acquired_at": DECISION_TIME,
+    }
+    fields.update(overrides)
+    return fields
+
+
+def test_build_atr_evidence_identity_is_deterministic():
+    kwargs = _atr_identity_kwargs()
+    assert build_atr_evidence_identity(**kwargs) == build_atr_evidence_identity(**kwargs)
+
+
+def test_build_atr_evidence_identity_is_a_bare_64_hex_digest():
+    identity = build_atr_evidence_identity(**_atr_identity_kwargs())
+    assert len(identity) == 64
+    assert all(c in "0123456789abcdef" for c in identity)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"symbol": "SPY"},
+        {"decision_time": DECISION_TIME.replace(hour=14)},
+        {"bar_identity": build_bar_identity(_make_bar(symbol="SPY"))},
+        {"atr_period": 20},
+        {"atr_value": Decimal("3.01")},
+        {"atr_scale": 4},
+        {"source_identity": "other-authority"},
+        {"source_version": "v2"},
+        {"acquired_at": DECISION_TIME.replace(hour=14)},
+    ],
+)
+def test_build_atr_evidence_identity_sensitive_to_every_field(override):
+    base = build_atr_evidence_identity(**_atr_identity_kwargs())
+    assert base != build_atr_evidence_identity(**_atr_identity_kwargs(**override))
+
+
+def test_build_atr_evidence_identity_rejects_naive_decision_time():
+    with pytest.raises(ValueError):
+        build_atr_evidence_identity(**_atr_identity_kwargs(decision_time=datetime(2026, 7, 19)))
+
+
+def test_build_atr_evidence_identity_rejects_naive_acquired_at():
+    with pytest.raises(ValueError):
+        build_atr_evidence_identity(**_atr_identity_kwargs(acquired_at=datetime(2026, 7, 19)))

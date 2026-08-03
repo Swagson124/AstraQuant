@@ -66,6 +66,7 @@ way to substitute independently hand-assembled evidence for this verdict.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from tradebot.core.models import SignalAction
@@ -106,6 +107,17 @@ class RiskEvidenceComposerJournalReadError(RiskEvidenceComposerError):
 def _require_utc(name: str, value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() != timedelta(0):
         raise RiskEvidenceComposerError(f"{name} must be timezone-aware UTC, got {value!r}")
+
+
+@dataclass(frozen=True)
+class ComposedRiskEvidence:
+    """The result of one single-read-pass composition (independent-review
+    remediation, Finding 6): a `CoherentRiskEvidenceBundle` plus the risk-on
+    correlation verdict evaluated against that exact same bundle's own
+    evidence -- never a second, independent adapter-read pass."""
+
+    bundle: CoherentRiskEvidenceBundle
+    risk_on_correlation: RiskOnCorrelationResult
 
 
 class RiskEvidenceComposer:
@@ -200,3 +212,37 @@ class RiskEvidenceComposer:
             candidate_symbol=candidate_symbol,
             candidate_action=candidate_action,
         )
+
+    def compose_for_trigger_with_risk_on_correlation(
+        self,
+        trigger_key: str,
+        *,
+        evaluated_at: datetime,
+        broker_evidence: BrokerOnlyEvidence,
+        candidate_symbol: str,
+        candidate_action: SignalAction,
+    ) -> ComposedRiskEvidence:
+        """Independent-review remediation, Finding 6: the single sanctioned
+        way to obtain both a `CoherentRiskEvidenceBundle` and its risk-on
+        correlation verdict from *one* adapter-read pass. Before this
+        method existed, a caller needing both (the only real caller,
+        `RiskContextService`) had to call `compose_for_trigger()` once for
+        its own bundle and separately call
+        `evaluate_risk_on_correlation_for_trigger()` (which internally
+        calls `compose_for_trigger()` *again*) for the correlation verdict
+        -- two full, independent adapter-read passes for one admission
+        evaluation. This method composes exactly once and evaluates the
+        correlation guard against that same bundle's own evidence, so a
+        caller composing through here has one bundle identity for every
+        guard and the verdict alike."""
+        bundle = self.compose_for_trigger(
+            trigger_key, evaluated_at=evaluated_at, broker_evidence=broker_evidence
+        )
+        risk_on_correlation = evaluate_risk_on_correlation(
+            risk_config=bundle.policy_evidence.risk_config,
+            portfolio_snapshot=bundle.portfolio_snapshot,
+            exposure_ledger_snapshot=bundle.exposure_ledger_snapshot,
+            candidate_symbol=candidate_symbol,
+            candidate_action=candidate_action,
+        )
+        return ComposedRiskEvidence(bundle=bundle, risk_on_correlation=risk_on_correlation)

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from tradebot.core.models import Bar
 from tradebot.core.timeframe import Timeframe
@@ -235,6 +236,55 @@ def build_admission_verdict_id(trigger_key: str) -> str:
     canonical = _DELIMITER.join(["admission_verdict", trigger_key])
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"vrd-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_atr_evidence_identity(
+    *,
+    symbol: str,
+    timeframe: Timeframe,
+    decision_time: datetime,
+    bar_identity: str,
+    atr_period: int,
+    atr_value: Decimal,
+    atr_scale: int,
+    source_identity: str,
+    source_version: str,
+    acquired_at: datetime,
+) -> str:
+    """The `atr_evidence_v1` content-identity scheme for one bootstrap-
+    owned ATR/market evidence authority's answer to one candidate's ATR
+    query (independent-review remediation, Finding 4): binds the exact
+    symbol/timeframe/decision_time/bar_identity the evidence was acquired
+    for, the configured ATR period, the resulting value/scale, the
+    source's own identity/version, and the acquisition time. A bare
+    64-character lowercase-hex sha256 digest -- no prefix -- matching the
+    `account_snapshot_identity`/`exposure_ledger_snapshot_identity` style
+    already used for other evidence-identity columns in this table."""
+    for name, value in (
+        ("symbol", symbol),
+        ("bar_identity", bar_identity),
+        ("source_identity", source_identity),
+        ("source_version", source_version),
+    ):
+        _require_no_delimiter(name, value)
+    _require_utc("decision_time", decision_time)
+    _require_utc("acquired_at", acquired_at)
+    canonical = _DELIMITER.join(
+        [
+            "atr_evidence_v1",
+            symbol,
+            _bar_timeframe_text(timeframe),
+            decision_time.isoformat(),
+            bar_identity,
+            repr(atr_period),
+            repr(atr_value),
+            repr(atr_scale),
+            source_identity,
+            source_version,
+            acquired_at.isoformat(),
+        ]
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def build_bar_identity(bar: Bar) -> str:
