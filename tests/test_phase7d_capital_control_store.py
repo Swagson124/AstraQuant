@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import decimal
 import inspect
+import json
 import sqlite3
 import subprocess
 import sys
@@ -46,6 +47,7 @@ from tradebot.execution.admission.phase7d_schema import (
     migrate_phase7d_schema,
     migrate_phase7d_schema_v2,
     migrate_phase7d_schema_v3,
+    migrate_phase7d_schema_v4,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.risk.daily_loss_guard import evaluate_daily_loss
@@ -60,6 +62,7 @@ def _prepared_conn(db_path) -> sqlite3.Connection:
     migrate_phase7d_schema(conn)
     migrate_phase7d_schema_v2(conn)
     migrate_phase7d_schema_v3(conn)
+    migrate_phase7d_schema_v4(conn)
     return conn
 
 
@@ -876,6 +879,82 @@ def test_mint_daily_loss_breach_epoch_replay_detects_duplicate_key_evidence_json
         store.mint_daily_loss_breach_epoch(**kwargs)
 
 
+def test_mint_daily_loss_breach_epoch_replay_detects_whitespace_tampered_evidence_json(conn, store):
+    """Minor finding, store/replay path: whitespace tampering that still
+    canonicalizes (and therefore re-hashes) to the exact same semantic
+    content as the original must still be rejected -- the persisted
+    bytes themselves are the contract, not merely their meaning after
+    re-canonicalization."""
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    kwargs = dict(
+        activated_at=ACTIVATED_AT,
+        activated_by="system:daily_loss_guard",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
+    )
+    epoch = store.mint_daily_loss_breach_epoch(**kwargs)
+
+    original_json = conn.execute(
+        "SELECT evidence_json FROM control_epoch_causation_evidence WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    ).fetchone()["evidence_json"]
+    whitespace_tampered = original_json.replace('","', '", "')
+    assert whitespace_tampered != original_json
+    assert json.loads(whitespace_tampered) == json.loads(original_json)
+
+    conn.execute("DROP TRIGGER trg_control_epoch_causation_evidence_immutable_update")
+    conn.execute(
+        "UPDATE control_epoch_causation_evidence SET evidence_json = ? "
+        "WHERE control_epoch_id = ?",
+        (whitespace_tampered, epoch.control_epoch_id),
+    )
+    conn.commit()
+
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.mint_daily_loss_breach_epoch(**kwargs)
+
+
+def test_mint_daily_loss_breach_epoch_replay_detects_activated_at_spelled_non_canonically(
+    conn, store
+):
+    """Minor finding, store/replay path: a 'Z'-spelled UTC offset is
+    rejected even though it parses as an equivalent instant to the
+    canonical '+00:00' spelling this store always writes."""
+    baseline = _init_baseline(store, equity=Decimal("99500.00"))
+    risk_config = _risk_config()
+    snapshot = _snapshot(account_equity=Decimal("90000.00"), computed_at=SNAPSHOT_ACQUIRED_AT)
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    kwargs = dict(
+        activated_at=ACTIVATED_AT,
+        activated_by="system:daily_loss_guard",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
+    )
+    epoch = store.mint_daily_loss_breach_epoch(**kwargs)
+
+    conn.execute("DROP TRIGGER trg_control_epochs_immutable_identity")
+    conn.execute(
+        "UPDATE control_epochs SET activated_at = '2026-08-02T15:00:00Z' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn.commit()
+
+    with pytest.raises(CapitalControlPersistenceInvariantError):
+        store.mint_daily_loss_breach_epoch(**kwargs)
+
+
 def test_mint_daily_loss_breach_epoch_replay_detects_tampered_activated_at(conn, store):
     """CRITICAL regression: a replay recomputes the deterministic
     control_epoch_id from the row's own persisted (control_type,
@@ -1524,6 +1603,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
     from tradebot.execution.admission.phase7d_schema import (
         migrate_phase7d_schema, migrate_phase7d_schema_v2, migrate_phase7d_schema_v3,
+        migrate_phase7d_schema_v4,
     )
     from tradebot.execution.admission.phase7d_capital_control_store import (
         Phase7DCapitalControlStore,
@@ -1566,6 +1646,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     migrate_phase7d_schema(conn)
     migrate_phase7d_schema_v2(conn)
     migrate_phase7d_schema_v3(conn)
+    migrate_phase7d_schema_v4(conn)
     store = Phase7DCapitalControlStore(conn)
 
     acquired_at = datetime(2026, 8, 2, 9, 0, tzinfo=UTC)
@@ -1648,6 +1729,63 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     except CapitalControlPersistenceInvariantError:
         pass
 
+    # Minor finding: whitespace-only tampering of evidence_json that
+    # still canonicalizes to the exact same semantic content (and
+    # therefore the exact same semantic hash) must still be rejected --
+    # exact persisted bytes are the contract.
+    import json as _json
+    original_json = conn.execute(
+        "SELECT evidence_json FROM control_epoch_causation_evidence WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    ).fetchone()[0]
+    whitespace_tampered = original_json.replace('","', '", "')
+    if whitespace_tampered == original_json:
+        print("FAIL: whitespace tamper fixture did not differ under -O", file=sys.stderr)
+        sys.exit(14)
+    if _json.loads(whitespace_tampered) != _json.loads(original_json):
+        print("FAIL: whitespace tamper changed semantic content under -O", file=sys.stderr)
+        sys.exit(15)
+    conn.execute(
+        "UPDATE control_epoch_causation_evidence SET evidence_json = ? "
+        "WHERE control_epoch_id = ?",
+        (whitespace_tampered, epoch.control_epoch_id),
+    )
+    conn.commit()
+    try:
+        store.mint_daily_loss_breach_epoch(**replay_kwargs)
+        print("FAIL: whitespace-tampered evidence_json did not raise under -O", file=sys.stderr)
+        sys.exit(16)
+    except CapitalControlPersistenceInvariantError:
+        pass
+    conn.execute(
+        "UPDATE control_epoch_causation_evidence SET evidence_json = ? "
+        "WHERE control_epoch_id = ?",
+        (original_json, epoch.control_epoch_id),
+    )
+    conn.commit()
+
+    # Minor finding: a 'Z'-spelled UTC offset on activated_at is rejected
+    # even though it parses as an equivalent instant.
+    conn.execute("DROP TRIGGER trg_control_epochs_immutable_identity")
+    conn.execute(
+        "UPDATE control_epochs SET activated_at = '2026-08-02T15:00:00Z' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn.commit()
+    try:
+        store.mint_daily_loss_breach_epoch(**replay_kwargs)
+        print("FAIL: Z-spelled activated_at did not raise under -O", file=sys.stderr)
+        sys.exit(17)
+    except CapitalControlPersistenceInvariantError:
+        pass
+    conn.execute(
+        "UPDATE control_epochs SET activated_at = '2026-08-02T15:00:00+00:00' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn.commit()
+
     # Two independent daily_loss_breach epochs, both active -- a rollover
     # must deactivate all of them, not just the most recent.
     conn2 = open_connection(pathlib.Path(d) / "opt2.sqlite3")
@@ -1657,6 +1795,7 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     migrate_phase7d_schema(conn2)
     migrate_phase7d_schema_v2(conn2)
     migrate_phase7d_schema_v3(conn2)
+    migrate_phase7d_schema_v4(conn2)
     store2 = Phase7DCapitalControlStore(conn2)
     baseline2 = store2.initialize_or_roll_daily_baseline(
         snapshot_acquired_at=acquired_at, account_equity=Decimal("99500.00"),
@@ -1716,6 +1855,27 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
     if historical != batch:
         print("FAIL: historical read disagreed with the original mint under -O", file=sys.stderr)
         sys.exit(9)
+
+    # Important 2: reactivation (deactivated_at non-NULL -> NULL) must be
+    # blocked at the schema layer, without dropping any trigger, and
+    # liquidation must never reauthorize as a result.
+    try:
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = NULL WHERE control_epoch_id = ?",
+            (epoch.control_epoch_id,),
+        )
+        print("FAIL: reactivation was not blocked under -O", file=sys.stderr)
+        sys.exit(18)
+    except Exception:
+        pass
+    conn.rollback()
+    try:
+        store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+        msg = "FAIL: liquidation batch reauthorized after failed reactivation attempt under -O"
+        print(msg, file=sys.stderr)
+        sys.exit(19)
+    except ControlEpochNotActiveError:
+        pass
 
     conn.close()
     print("OK")

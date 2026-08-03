@@ -8,8 +8,9 @@ exactly: this store never opens, migrates, or closes a connection itself.
 The caller must already have run, in order, on the supplied connection:
 `schema.init_schema`, `phase7b_schema.migrate_phase7b_schema`,
 `phase7d_schema.migrate_phase7d_schema` (v1),
-`phase7d_schema.migrate_phase7d_schema_v2` (v2), and
-`phase7d_schema.migrate_phase7d_schema_v3` (v3) -- this store assumes
+`phase7d_schema.migrate_phase7d_schema_v2` (v2),
+`phase7d_schema.migrate_phase7d_schema_v3` (v3), and
+`phase7d_schema.migrate_phase7d_schema_v4` (v4) -- this store assumes
 every table/trigger/constraint it depends on already exists in its final
 shape and raises a plain `sqlite3.OperationalError`/`sqlite3.IntegrityError`
 (never silently no-ops) if that assumption is violated.
@@ -192,12 +193,23 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
 
 def _recompute_canonical_evidence_hash(evidence_json: str) -> str:
     """Re-parses `evidence_json` (rejecting a duplicate key fail-closed)
-    and recomputes its canonical-form sha256 hash -- never trusts a
-    persisted `evidence_hash` column at face value. Raises `ValueError`
-    for malformed JSON or a duplicate key; the caller translates this
-    into a typed, fail-closed domain exception."""
+    and requires the persisted bytes are already byte-identical to their
+    own canonical serialization -- not merely "hashes the same after
+    re-canonicalizing" (a whitespace- or key-order-only tamper that
+    still canonicalizes to the same semantic content, and therefore the
+    same *semantic* hash, is rejected here precisely because the exact
+    persisted bytes are the contract, not just their meaning). Returns
+    the recomputed canonical-form sha256 hash -- never trusts a persisted
+    `evidence_hash` column at face value. Raises `ValueError` for
+    malformed JSON, a duplicate key, or non-canonical bytes; the caller
+    translates this into a typed, fail-closed domain exception."""
     parsed = json.loads(evidence_json, object_pairs_hook=_reject_duplicate_keys)
     canonical = _dumps(parsed)
+    if evidence_json != canonical:
+        raise ValueError(
+            "evidence_json is not byte-identical to its own canonical serialization (e.g. "
+            "whitespace or key-order tampering)"
+        )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -226,6 +238,14 @@ def _ceil_money_or_raise(name: str, value: Decimal, money_scale: int) -> int:
 
 
 def _parse_utc(name: str, raw: object) -> datetime:
+    """Requires `raw` to be canonical UTC ISO-8601 spelling -- exact
+    `.isoformat()` output only. Every timestamp this store ever persists
+    is written via `datetime.isoformat()` on an already-UTC-aware value,
+    which never emits anything but this one exact form (never a `Z`
+    suffix, never any other zero-offset spelling), so a value that parses
+    as equivalent under a *different* spelling can only have originated
+    out-of-band, bypassing this store -- rejected fail-closed rather than
+    silently normalized."""
     if type(raw) is not str:
         raise CapitalControlPersistenceInvariantError(
             f"{name} must be a persisted TEXT timestamp, got {raw!r} ({type(raw).__name__})"
@@ -238,6 +258,11 @@ def _parse_utc(name: str, raw: object) -> datetime:
         ) from exc
     if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
         raise CapitalControlPersistenceInvariantError(f"{name} {raw!r} must be timezone-aware UTC")
+    if raw != parsed.isoformat():
+        raise CapitalControlPersistenceInvariantError(
+            f"{name} {raw!r} is not canonical UTC ISO-8601 spelling (expected "
+            f"{parsed.isoformat()!r})"
+        )
     return parsed
 
 

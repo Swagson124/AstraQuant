@@ -65,7 +65,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+
+from tradebot.core.identity import build_control_epoch_id
 
 MIGRATION_VERSION = "phase_7d_v1"
 
@@ -255,6 +257,33 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 def _table_column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _parse_canonical_utc(raw: object) -> datetime:
+    """Parses `raw` as a canonical UTC ISO-8601 timestamp -- exact
+    `.isoformat()` spelling only. A value that parses as a valid,
+    genuinely UTC timestamp under a *different* spelling (a `Z` suffix,
+    a zero offset spelled some other way) is still rejected: every
+    timestamp this codebase's stores ever persist is written via
+    `datetime.isoformat()` on an already-UTC-aware value, which never
+    emits anything but this one exact form, so any other spelling can
+    only originate from a source that bypassed the store -- exactly the
+    out-of-band tampering these preflight scans exist to catch. Raises
+    plain `ValueError` for anything else; every caller translates this
+    into its own typed, fail-closed domain exception with row context."""
+    if type(raw) is not str:
+        raise ValueError(f"must be a persisted TEXT timestamp, got {raw!r} ({type(raw).__name__})")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{raw!r} could not be parsed as an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ValueError(f"{raw!r} must be timezone-aware UTC")
+    if raw != parsed.isoformat():
+        raise ValueError(
+            f"{raw!r} is not canonical UTC ISO-8601 spelling (expected {parsed.isoformat()!r})"
+        )
+    return parsed
 
 
 def _rebuild_trigger_integrity_holds(conn: sqlite3.Connection) -> None:
@@ -592,19 +621,25 @@ def _canonical_json_dumps(obj: object) -> str:
 def _scan_causation_evidence_integrity(conn: sqlite3.Connection) -> None:
     """Preflight integrity scan over every existing
     `control_epoch_causation_evidence` row, run before any v2 DDL/write:
-    each row's `evidence_json` must parse as duplicate-key-free JSON;
-    re-serializing the parsed value canonically and hashing it must
-    exactly match the row's own persisted `evidence_hash` (never trust
-    the stored hash column at face value); the parsed value's own
-    embedded `cause_type` (if present) must agree with the column; and
-    the row's `cause_type` must be consistent with its linked
+    each row's `evidence_json` must parse as duplicate-key-free JSON, and
+    the persisted bytes must already be byte-identical to their own
+    canonical serialization (never merely "hashes the same after
+    re-canonicalizing" -- a whitespace- or key-order-only tamper that
+    still canonicalizes to the same semantic content, and therefore the
+    same *semantic* hash, is rejected here precisely because the exact
+    persisted bytes are the contract, not just their meaning); the
+    recomputed canonical hash must exactly match the row's own persisted
+    `evidence_hash` (never trust the stored hash column at face value);
+    `recorded_at` must be canonical UTC ISO-8601 spelling; the parsed
+    value's own embedded `cause_type` (if present) must agree with the
+    column; and the row's `cause_type` must be consistent with its linked
     `control_epochs.control_type`. Raises
     `Phase7DSchemaV2CausationIntegrityError` fail-closed on the first
     disagreement found. No-op if the table does not exist yet."""
     if not _table_exists(conn, "control_epoch_causation_evidence"):
         return
     rows = conn.execute(
-        "SELECT control_epoch_id, cause_type, evidence_json, evidence_hash "
+        "SELECT control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at "
         "FROM control_epoch_causation_evidence"
     ).fetchall()
     for row in rows:
@@ -617,6 +652,13 @@ def _scan_causation_evidence_integrity(conn: sqlite3.Connection) -> None:
                 f"not valid duplicate-key-free JSON: {exc}"
             ) from exc
         canonical = _canonical_json_dumps(parsed)
+        if row["evidence_json"] != canonical:
+            raise Phase7DSchemaV2CausationIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json is "
+                "not byte-identical to its own canonical serialization (e.g. whitespace or "
+                "key-order tampering) -- exact canonical bytes are required, not just a "
+                "matching hash after re-canonicalization"
+            )
         recomputed_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         if recomputed_hash != row["evidence_hash"]:
             raise Phase7DSchemaV2CausationIntegrityError(
@@ -624,6 +666,12 @@ def _scan_causation_evidence_integrity(conn: sqlite3.Connection) -> None:
                 f"canonical evidence hash {recomputed_hash!r} disagrees with the persisted "
                 f"evidence_hash {row['evidence_hash']!r}"
             )
+        try:
+            _parse_canonical_utc(row["recorded_at"])
+        except ValueError as exc:
+            raise Phase7DSchemaV2CausationIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r}: recorded_at: {exc}"
+            ) from exc
         embedded_cause_type = parsed.get("cause_type") if isinstance(parsed, dict) else None
         if embedded_cause_type is not None and embedded_cause_type != row["cause_type"]:
             raise Phase7DSchemaV2CausationIntegrityError(
@@ -1014,6 +1062,155 @@ def migrate_phase7d_schema_v2(
 
 MIGRATION_VERSION_V3 = "phase_7d_v3"
 
+
+class Phase7DSchemaV3EpochIntegrityError(Exception):
+    """Raised by `migrate_phase7d_schema_v3`'s (and
+    `migrate_phase7d_schema_v4`'s) preflight integrity scan
+    (`_scan_control_epochs_integrity`) when an existing `control_epochs`
+    row fails any of: exact storage classes; canonical UTC timestamp
+    spelling for `activated_at`/`deactivated_at`; the deterministic
+    `control_epoch_id` recomputed from the row's own persisted
+    `(control_type, activated_at)` matching its own primary key; a
+    linked `control_epoch_causation_evidence` row existing with a
+    `cause_type` consistent with `control_type`; or (when
+    `deactivated_at` is set) a matching `operator_actions` audit row
+    existing. v3 installs an identity-immutability trigger and v4 a
+    deactivation-one-way trigger -- once either applies, a row already
+    corrupted before that point would be frozen that way forever, or
+    (for the specific tampered-`activated_at`-then-early-deactivation
+    scenario this finding reproduced) would let a *subsequent*
+    deactivation succeed against a falsified `activated_at` that was
+    never the row's true activation time. This scan runs before any
+    DDL/write, so a corrupt row blocks the migration from running at all
+    rather than silently building new guarantees on top of it."""
+
+
+_CONTROL_TYPE_TO_ACTION_TYPE: dict[str, str] = {
+    "kill_switch": "DEACTIVATE_KILL_SWITCH",
+    "drawdown_breach": "ACKNOWLEDGE_DRAWDOWN_RESET",
+    "daily_loss_breach": "ACKNOWLEDGE_DAILY_LOSS_RESET",
+}
+
+
+def _scan_control_epochs_integrity(conn: sqlite3.Connection) -> None:
+    """Preflight integrity scan over every existing `control_epochs` row,
+    run before any v3/v4 DDL/write -- see `Phase7DSchemaV3EpochIntegrityError`
+    for exactly what is checked and why. No-op if `control_epochs` does
+    not exist yet (should not happen given v3/v4's own prerequisites, but
+    defensive rather than assumed)."""
+    if not _table_exists(conn, "control_epochs"):
+        return
+    rows = conn.execute(
+        "SELECT control_epoch_id, control_type, activated_at, deactivated_at, activated_by "
+        "FROM control_epochs"
+    ).fetchall()
+    for row in rows:
+        control_epoch_id = row["control_epoch_id"]
+        if type(control_epoch_id) is not str:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs.control_epoch_id must be a persisted TEXT value, got "
+                f"{control_epoch_id!r} ({type(control_epoch_id).__name__})"
+            )
+        if type(row["control_type"]) is not str:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r}: control_type must be a persisted "
+                f"TEXT value, got {row['control_type']!r} ({type(row['control_type']).__name__})"
+            )
+        if row["activated_by"] is not None and type(row["activated_by"]) is not str:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r}: activated_by must be a persisted "
+                f"TEXT value or NULL, got {row['activated_by']!r} "
+                f"({type(row['activated_by']).__name__})"
+            )
+
+        try:
+            activated_at = _parse_canonical_utc(row["activated_at"])
+        except ValueError as exc:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r}: activated_at: {exc}"
+            ) from exc
+
+        recomputed_id = build_control_epoch_id(row["control_type"], activated_at)
+        if recomputed_id != control_epoch_id:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r} does not match the deterministic id "
+                f"recomputed from its own persisted control_type/activated_at "
+                f"({recomputed_id!r}) -- possible identity/basis corruption"
+            )
+
+        causation_row = conn.execute(
+            "SELECT cause_type FROM control_epoch_causation_evidence WHERE control_epoch_id = ?",
+            (control_epoch_id,),
+        ).fetchone()
+        if causation_row is None:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r} has no matching "
+                "control_epoch_causation_evidence row"
+            )
+        expected_control_type = _CAUSE_TYPE_TO_CONTROL_TYPE.get(causation_row["cause_type"])
+        if expected_control_type is None or expected_control_type != row["control_type"]:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r}: control_type "
+                f"{row['control_type']!r} is inconsistent with its causation row's cause_type "
+                f"{causation_row['cause_type']!r}"
+            )
+
+        # The most recent operator_actions deactivation audit row for this
+        # epoch (if any) is checked regardless of the row's *current*
+        # deactivated_at value -- an audit row proving a deactivation was
+        # once genuinely performed, paired with a *current* deactivated_at
+        # of NULL, is exactly the reactivation-evidence signature this
+        # scan must catch (only the current value skipping this section
+        # entirely, as an earlier version of this scan did, would miss a
+        # deactivated_at that was rewritten back to NULL out-of-band).
+        expected_action_type = _CONTROL_TYPE_TO_ACTION_TYPE.get(row["control_type"])
+        latest_audit_row = conn.execute(
+            "SELECT performed_at FROM operator_actions WHERE target_table = 'control_epochs' "
+            "AND target_id = ? AND action_type = ? ORDER BY performed_at DESC LIMIT 1",
+            (control_epoch_id, expected_action_type),
+        ).fetchone()
+
+        if row["deactivated_at"] is None:
+            if latest_audit_row is not None:
+                raise Phase7DSchemaV3EpochIntegrityError(
+                    f"control_epochs row {control_epoch_id!r} has deactivated_at NULL, but a "
+                    f"prior operator_actions deactivation audit row exists (performed_at "
+                    f"{latest_audit_row['performed_at']!r}) -- possible reactivation "
+                    "(deactivated_at rewritten back to NULL) bypassing the store's own "
+                    "one-way deactivation guarantee"
+                )
+            continue
+
+        try:
+            deactivated_at = _parse_canonical_utc(row["deactivated_at"])
+        except ValueError as exc:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r}: deactivated_at: {exc}"
+            ) from exc
+        # Defense-in-depth, not reachable through any currently-existing
+        # write path: v2's own CHECK (deactivated_at >= activated_at) --
+        # enforced on every INSERT, including v2's own table-rebuild copy
+        # -- already makes this unreachable for a database that ever
+        # legitimately reached v2, and canonical same-format ISO-8601 UTC
+        # strings compare lexicographically identically to chronological
+        # order. Kept as an explicit, independently-verified invariant
+        # here rather than trusted-by-implication from a constraint this
+        # function does not itself own.
+        if deactivated_at < activated_at:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r}: deactivated_at "
+                f"{row['deactivated_at']!r} precedes its own activated_at "
+                f"{row['activated_at']!r}"
+            )
+
+        if latest_audit_row is None or latest_audit_row["performed_at"] != row["deactivated_at"]:
+            raise Phase7DSchemaV3EpochIntegrityError(
+                f"control_epochs row {control_epoch_id!r} is deactivated at "
+                f"{row['deactivated_at']!r} but has no matching operator_actions audit row -- "
+                "possible out-of-band deactivation bypassing the store's own audited path"
+            )
+
+
 IDENTITY_TRIGGER_DDL_V3: list[str] = [
     """
     CREATE TRIGGER IF NOT EXISTS trg_control_epochs_immutable_identity
@@ -1056,11 +1253,21 @@ def migrate_phase7d_schema_v3(
 ) -> str:
     """Idempotent Phase 7D v3 migration entry point -- must run strictly
     after `migrate_phase7d_schema_v2` has already `"APPLIED"` on this
-    connection with an unchanged `MIGRATION_CHECKSUM_V2` (raises
+    connection with an unchanged `MIGRATION_CHECKSUM_V2` *and* an
+    unchanged live v2-owned schema fingerprint (recomputed and compared
+    here, not just the static ledger checksum -- a dropped/altered v2
+    trigger, index, or table must block v3 from ever running on top of
+    it, raising `Phase7DSchemaFingerprintDriftError`). Raises
     `Phase7DSchemaPrerequisiteError`/`Phase7DMigrationDriftError`
-    otherwise). Returns `"APPLIED"` the first time it runs, `"NOOP"` on
-    every subsequent call (recomputing and comparing the live v3-owned
-    schema fingerprint every time, exactly like v1/v2).
+    otherwise. Also raises `Phase7DSchemaV3EpochIntegrityError`
+    fail-closed, before touching any schema, if any existing
+    `control_epochs` row fails `_scan_control_epochs_integrity` -- v3 is
+    about to make this table's identity/basis columns immutable, so a row
+    already corrupted before v3 ran (e.g. a directly-tampered
+    `activated_at`) must never be silently built on top of. Returns
+    `"APPLIED"` the first time it runs, `"NOOP"` on every subsequent call
+    (recomputing and comparing the live v3-owned schema fingerprint every
+    time, exactly like v1/v2).
 
     `now` is an injectable clock seam (defaults to a real UTC wall-clock
     read only if omitted).
@@ -1075,7 +1282,8 @@ def migrate_phase7d_schema_v3(
             "connection"
         )
     v2_row = conn.execute(
-        "SELECT migration_checksum FROM schema_migrations WHERE migration_version = ?",
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
         (MIGRATION_VERSION_V2,),
     ).fetchone()
     if v2_row is None:
@@ -1087,6 +1295,14 @@ def migrate_phase7d_schema_v3(
         raise Phase7DMigrationDriftError(
             f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
             f"{v2_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+        )
+    live_v2_fingerprint = compute_owned_schema_fingerprint_v2(conn)
+    if live_v2_fingerprint != v2_row["schema_fingerprint"]:
+        raise Phase7DSchemaFingerprintDriftError(
+            f"live Phase-7D-v2-owned schema fingerprint {live_v2_fingerprint!r} disagrees "
+            f"with the fingerprint {v2_row['schema_fingerprint']!r} recorded when "
+            f"{MIGRATION_VERSION_V2!r} was applied -- a table/index/trigger v2 owns was "
+            "dropped or altered outside this migration; refusing to apply v3 on top of it"
         )
 
     existing = conn.execute(
@@ -1110,6 +1326,14 @@ def migrate_phase7d_schema_v3(
             )
         return "NOOP"
 
+    # Preflight integrity scan, before any DDL/write: v3 is about to make
+    # control_epochs' identity/basis columns immutable, which would build
+    # a false sense of integrity on top of a row already tampered before
+    # v3 ran (this finding's own reproduced scenario: activated_at
+    # silently rewritten earlier, then a later deactivation succeeds
+    # against the falsified value). A corrupt row blocks v3 entirely.
+    _scan_control_epochs_integrity(conn)
+
     now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -1128,6 +1352,170 @@ def migrate_phase7d_schema_v3(
                 compute_owned_schema_fingerprint_v3(conn),
                 now_us,
                 MIGRATION_VERSION_V3,
+            ),
+        )
+        if fail_at == "ledger_row":
+            raise InjectedPhase7DMigrationFailure("ledger_row")
+    except Exception:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+    return "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# Phase 7D v4: further additive remediation, sequenced strictly after v3.
+#
+# `phase_7d_v3` is itself now a pushed, potentially-already-applied
+# candidate (`0ddd469`) -- its own DDL/checksum/`MIGRATION_VERSION_V3` are
+# left completely untouched here. v3's own identity-immutability trigger
+# only ever inspected `control_epoch_id`/`control_type`/`activated_at`/
+# `activated_by` -- it never constrained `deactivated_at` at all, so any
+# `UPDATE` touching only `deactivated_at` (non-NULL -> NULL reactivation,
+# or non-NULL -> a *different* non-NULL value, rewriting history) passed
+# through completely unguarded. The one new schema object this remediation
+# requires (a second, independent `control_epochs` UPDATE guard enforcing
+# `deactivated_at` is a strictly one-way transition -- unset, or set once
+# and thereafter immutable, no matter what value is attempted) is a
+# fourth, independent, additive migration: its own checksum, its own
+# schema_fingerprint, its own schema_migrations ledger row, gated on v3
+# having already applied with an unchanged checksum *and* an unchanged
+# live v3-owned schema fingerprint. No table rebuild is needed.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V4 = "phase_7d_v4"
+
+DEACTIVATION_TRIGGER_DDL_V4: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_control_epochs_deactivation_one_way
+    BEFORE UPDATE ON control_epochs
+    WHEN OLD.deactivated_at IS NOT NULL AND NEW.deactivated_at IS NOT OLD.deactivated_at
+    BEGIN
+        SELECT RAISE(ABORT, 'control_epochs: deactivated_at is immutable once set -- no reactivation, no rewriting history');
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V4: str = hashlib.sha256(
+    "\n".join(DEACTIVATION_TRIGGER_DDL_V4).encode("utf-8")
+).hexdigest()
+
+EXPECTED_ACTIVE_TRIGGERS_V4: set[str] = owned_trigger_names(DEACTIVATION_TRIGGER_DDL_V4)
+
+
+def compute_owned_schema_fingerprint_v4(conn: sqlite3.Connection) -> str:
+    """The v4 analog of `compute_owned_schema_fingerprint`/`_v2`/`_v3`,
+    scoped only to v4-owned objects -- kept entirely separate so v1/v2/v3's
+    own already-recorded fingerprints are never perturbed by v4's
+    introduction."""
+    owned = sorted(EXPECTED_ACTIVE_TRIGGERS_V4)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase7d_schema_v4(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
+    """Idempotent Phase 7D v4 migration entry point -- must run strictly
+    after `migrate_phase7d_schema_v3` has already `"APPLIED"` on this
+    connection with an unchanged `MIGRATION_CHECKSUM_V3` *and* an
+    unchanged live v3-owned schema fingerprint (raises
+    `Phase7DSchemaPrerequisiteError`/`Phase7DMigrationDriftError`/
+    `Phase7DSchemaFingerprintDriftError` otherwise). Also raises
+    `Phase7DSchemaV3EpochIntegrityError` fail-closed, before touching any
+    schema, from the same `_scan_control_epochs_integrity` preflight v3
+    uses -- between v3's own apply and v4's, `deactivated_at` could still
+    have been reactivated or rewritten (only v4's own trigger prevents
+    that going forward), so re-scanning here before installing it is
+    required, not redundant. Returns `"APPLIED"` the first time it runs,
+    `"NOOP"` on every subsequent call (recomputing and comparing the live
+    v4-owned schema fingerprint every time, exactly like v1/v2/v3).
+
+    `now` is an injectable clock seam (defaults to a real UTC wall-clock
+    read only if omitted).
+
+    `fail_at` is a test-only instrumentation seam (one of `"trigger"`,
+    `"ledger_row"`) proving atomic rollback. Never set by any production
+    caller.
+    """
+    if not _table_exists(conn, "schema_migrations"):
+        raise Phase7DSchemaPrerequisiteError(
+            "schema.init_schema(conn) must run before migrate_phase7d_schema_v4(conn) on this "
+            "connection"
+        )
+    v3_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
+        (MIGRATION_VERSION_V3,),
+    ).fetchone()
+    if v3_row is None:
+        raise Phase7DSchemaPrerequisiteError(
+            f"migrate_phase7d_schema_v3(conn) ({MIGRATION_VERSION_V3!r}) must run before "
+            "migrate_phase7d_schema_v4(conn) on this connection"
+        )
+    if v3_row["migration_checksum"] != MIGRATION_CHECKSUM_V3:
+        raise Phase7DMigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V3!r} has checksum "
+            f"{v3_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V3!r}"
+        )
+    live_v3_fingerprint = compute_owned_schema_fingerprint_v3(conn)
+    if live_v3_fingerprint != v3_row["schema_fingerprint"]:
+        raise Phase7DSchemaFingerprintDriftError(
+            f"live Phase-7D-v3-owned schema fingerprint {live_v3_fingerprint!r} disagrees "
+            f"with the fingerprint {v3_row['schema_fingerprint']!r} recorded when "
+            f"{MIGRATION_VERSION_V3!r} was applied -- a trigger v3 owns was dropped or "
+            "altered outside this migration; refusing to apply v4 on top of it"
+        )
+
+    existing = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
+        (MIGRATION_VERSION_V4,),
+    ).fetchone()
+    if existing is not None:
+        if existing["migration_checksum"] != MIGRATION_CHECKSUM_V4:
+            raise Phase7DMigrationDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION_V4!r} has checksum "
+                f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V4!r}"
+            )
+        live_fingerprint = compute_owned_schema_fingerprint_v4(conn)
+        if live_fingerprint != existing["schema_fingerprint"]:
+            raise Phase7DSchemaFingerprintDriftError(
+                f"live Phase-7D-v4-owned schema fingerprint {live_fingerprint!r} disagrees "
+                f"with the fingerprint {existing['schema_fingerprint']!r} recorded when "
+                f"{MIGRATION_VERSION_V4!r} was applied -- a trigger v4 owns was dropped or "
+                "altered outside this migration"
+            )
+        return "NOOP"
+
+    # Preflight integrity scan, before any DDL/write -- see docstring.
+    _scan_control_epochs_integrity(conn)
+
+    now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in DEACTIVATION_TRIGGER_DDL_V4:
+            conn.execute(stmt)
+        if fail_at == "trigger":
+            raise InjectedPhase7DMigrationFailure("trigger")
+
+        conn.execute(
+            "INSERT INTO schema_migrations "
+            "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+            "application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V4,
+                MIGRATION_CHECKSUM_V4,
+                compute_owned_schema_fingerprint_v4(conn),
+                now_us,
+                MIGRATION_VERSION_V4,
             ),
         )
         if fail_at == "ledger_row":

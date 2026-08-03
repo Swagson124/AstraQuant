@@ -59,6 +59,8 @@ def conn(tmp_path) -> sqlite3.Connection:
     assert result_v2 == "APPLIED"
     result_v3 = p.migrate_phase7d_schema_v3(c)
     assert result_v3 == "APPLIED"
+    result_v4 = p.migrate_phase7d_schema_v4(c)
+    assert result_v4 == "APPLIED"
     yield c
     c.close()
 
@@ -86,6 +88,21 @@ def conn_v2_only(tmp_path) -> sqlite3.Connection:
     migrate_phase7b_schema(c)
     assert p.migrate_phase7d_schema(c) == "APPLIED"
     assert p.migrate_phase7d_schema_v2(c) == "APPLIED"
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def conn_v3_only(tmp_path) -> sqlite3.Connection:
+    """A database migrated through v1+v2+v3 only -- exercises v4's own
+    prerequisite/upgrade path in isolation."""
+    c = open_connection(tmp_path / "phase7d_v3_only.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    assert p.migrate_phase7d_schema(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v2(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v3(c) == "APPLIED"
     yield c
     c.close()
 
@@ -951,6 +968,7 @@ def _seed_causation_row(
     cause_type: str = "kill_switch_file",
     evidence_json: str,
     evidence_hash: str,
+    recorded_at: str = "2026-08-02T00:00:00+00:00",
 ) -> None:
     conn.execute(
         "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
@@ -960,8 +978,8 @@ def _seed_causation_row(
     conn.execute(
         "INSERT INTO control_epoch_causation_evidence "
         "(control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at) "
-        "VALUES (?, ?, ?, ?, '2026-08-02T00:00:00+00:00')",
-        (control_epoch_id, cause_type, evidence_json, evidence_hash),
+        "VALUES (?, ?, ?, ?, ?)",
+        (control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at),
     )
     conn.commit()
 
@@ -1028,6 +1046,60 @@ def test_v2_rejects_upgrade_when_evidence_json_embedded_cause_type_disagrees_wit
         cause_type="kill_switch_file",
         evidence_json=canonical,
         evidence_hash=evidence_hash,
+    )
+    with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+
+
+def test_v2_rejects_upgrade_when_evidence_json_is_whitespace_tampered_with_matching_semantic_hash(
+    conn_v1_only,
+):
+    """Minor finding, core reproduction: whitespace/key-order tampering
+    that still canonicalizes (and therefore re-hashes) to the exact same
+    semantic content must still be rejected -- the persisted bytes
+    themselves are the contract, not just their meaning after
+    re-canonicalization. A hash recomputed from the *tampered* raw bytes
+    (via re-canonicalizing them first) would silently match the
+    original's real hash, which is exactly why the exact-bytes check must
+    run independently of, and before, the hash comparison."""
+    evidence = {"cause_type": "kill_switch_file", "reason": "x"}
+    canonical = p._canonical_json_dumps(evidence)  # noqa: SLF001
+    evidence_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    whitespace_tampered = '{"cause_type": "kill_switch_file", "reason": "x"}'
+    assert whitespace_tampered != canonical
+    assert json.loads(whitespace_tampered) == json.loads(canonical)
+    _seed_causation_row(
+        conn_v1_only, evidence_json=whitespace_tampered, evidence_hash=evidence_hash
+    )
+    with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+
+
+def test_v2_rejects_upgrade_when_evidence_json_key_order_tampered_with_matching_semantic_hash(
+    conn_v1_only,
+):
+    evidence = {"cause_type": "kill_switch_file", "reason": "x"}
+    canonical = p._canonical_json_dumps(evidence)  # noqa: SLF001
+    evidence_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    key_order_tampered = '{"reason":"x","cause_type":"kill_switch_file"}'
+    assert key_order_tampered != canonical
+    assert json.loads(key_order_tampered) == json.loads(canonical)
+    _seed_causation_row(conn_v1_only, evidence_json=key_order_tampered, evidence_hash=evidence_hash)
+    with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
+        p.migrate_phase7d_schema_v2(conn_v1_only)
+
+
+def test_v2_rejects_upgrade_when_recorded_at_spelled_non_canonically(conn_v1_only):
+    """Minor finding: a 'Z'-spelled UTC offset is rejected even though it
+    parses as an equivalent instant to the canonical '+00:00' spelling."""
+    evidence = {"cause_type": "kill_switch_file", "reason": "x"}
+    canonical = p._canonical_json_dumps(evidence)  # noqa: SLF001
+    evidence_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    _seed_causation_row(
+        conn_v1_only,
+        evidence_json=canonical,
+        evidence_hash=evidence_hash,
+        recorded_at="2026-08-02T00:00:00Z",
     )
     with pytest.raises(p.Phase7DSchemaV2CausationIntegrityError):
         p.migrate_phase7d_schema_v2(conn_v1_only)
@@ -1113,6 +1185,223 @@ def test_v3_does_not_change_v2_recorded_fingerprint(conn_v2_only):
     ).fetchone()["schema_fingerprint"]
     assert v2_fingerprint_before == v2_fingerprint_after
     assert p.migrate_phase7d_schema_v2(conn_v2_only) == "NOOP"
+
+
+# ---------------------------------------------------------------------------
+# Important 3: v3 must recompute/compare v2's *live* schema fingerprint,
+# not just the static ledger checksum -- a dropped/altered v2 trigger/
+# index/table must block v3 from applying on top of it.
+# ---------------------------------------------------------------------------
+
+
+def test_v3_rejects_upgrade_when_v2_trigger_dropped(conn_v2_only):
+    conn_v2_only.execute("DROP TRIGGER trg_daily_baseline_events_immutable_update")
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+    # No v3 object was created, no v3 ledger row.
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V3 & _trigger_names(conn_v2_only))
+    ledger_row = conn_v2_only.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version = ?", (p.MIGRATION_VERSION_V3,)
+    ).fetchone()
+    assert ledger_row is None
+
+
+def test_v3_rejects_upgrade_when_v2_index_dropped(conn_v2_only):
+    conn_v2_only.execute("DROP INDEX idx_one_active_kill_switch_epoch")
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_rejects_upgrade_when_v2_shape_trigger_altered(conn_v2_only):
+    conn_v2_only.execute("DROP TRIGGER trg_control_epoch_causation_evidence_shape")
+    conn_v2_only.execute(
+        "CREATE TRIGGER trg_control_epoch_causation_evidence_shape "
+        "BEFORE INSERT ON control_epoch_causation_evidence BEGIN SELECT 1; END"
+    )
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_accepts_upgrade_when_v2_schema_is_genuinely_unchanged(conn_v2_only):
+    assert p.migrate_phase7d_schema_v3(conn_v2_only) == "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# Important 1: v3 must transactionally scan every existing control_epochs
+# row before any DDL/ledger write -- reproduces the exact finding: tamper
+# activated_at (bypassing v3's own not-yet-installed identity trigger),
+# then v3 must refuse to apply at all (not apply and let a later
+# deactivation succeed against the falsified activated_at).
+# ---------------------------------------------------------------------------
+
+
+def _mint_kill_switch_epoch_via_store(conn_v2_only, *, activated_at: str, operator: str = "mark"):
+    """Mints one real, fully-consistent kill_switch control_epochs +
+    control_epoch_causation_evidence row pair through the real store --
+    against a v2-only connection, since the store itself has no migration
+    version check of its own (only the schema modules gate that), so it
+    works identically against v1/v2/v3/v4 as long as the tables/columns
+    it touches already exist in their final shape (true as of v2)."""
+    from datetime import datetime as _datetime
+
+    from tradebot.execution.admission.phase7d_capital_control_store import (
+        Phase7DCapitalControlStore,
+    )
+
+    store = Phase7DCapitalControlStore(conn_v2_only)
+    return store.activate_kill_switch(
+        activated_at=_datetime.fromisoformat(activated_at),
+        activated_by=operator,
+        reason="manual halt",
+    )
+
+
+def test_v3_rejects_upgrade_when_activated_at_tampered_before_v3(conn_v2_only):
+    """The exact reproduced scenario: a genuine v2 database mints a real
+    kill_switch epoch activated at 15:00. Before v3 ever runs (so no
+    identity-immutability trigger exists yet to prevent it), activated_at
+    is tampered 15:00 -> 14:00 directly. v3 must now refuse to apply at
+    all -- the old code applied cleanly and let a later deactivation at
+    14:30 (which is < the true 15:00 activation, but >= the falsified
+    14:00 one) succeed."""
+    epoch = _mint_kill_switch_epoch_via_store(
+        conn_v2_only, activated_at="2026-08-02T15:00:00+00:00"
+    )
+    conn_v2_only.execute(
+        "UPDATE control_epochs SET activated_at = '2026-08-02T14:00:00+00:00' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn_v2_only.commit()
+
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+    # Full rollback: no v3 object exists, no v3 ledger row.
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V3 & _trigger_names(conn_v2_only))
+    ledger_row = conn_v2_only.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version = ?", (p.MIGRATION_VERSION_V3,)
+    ).fetchone()
+    assert ledger_row is None
+
+    # And the exploit itself never becomes reachable: since v3 never
+    # applied, the identity trigger never exists, but more importantly
+    # v3 (once fixed forward) never lets this database progress at all,
+    # so the store's own real deactivate_control_epoch path -- which an
+    # operator would only ever call against a fully-migrated database --
+    # is never exercised against this corrupted row through this
+    # connection's intended migration sequence.
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_rejects_upgrade_when_control_epoch_id_itself_tampered(conn_v2_only):
+    """A rewired primary key (with the causation row deliberately left
+    behind, unlinked) is a distinct corruption shape from a tampered
+    activated_at -- the scan catches it via the causation-linkage check
+    rather than the recompute-id check, but must still fail closed."""
+    epoch = _mint_kill_switch_epoch_via_store(
+        conn_v2_only, activated_at="2026-08-02T15:00:00+00:00"
+    )
+    conn_v2_only.execute("PRAGMA foreign_keys = OFF")
+    conn_v2_only.execute(
+        "UPDATE control_epochs SET control_epoch_id = 'cep-rewired' WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn_v2_only.execute("PRAGMA foreign_keys = ON")
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_rejects_upgrade_when_control_type_tampered(conn_v2_only):
+    epoch = _mint_kill_switch_epoch_via_store(
+        conn_v2_only, activated_at="2026-08-02T15:00:00+00:00"
+    )
+    conn_v2_only.execute(
+        "UPDATE control_epochs SET control_type = 'daily_loss_breach' WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_rejects_upgrade_when_activated_at_spelled_non_canonically(conn_v2_only):
+    """Minor finding: a 'Z'-spelled (or any other non-'+00:00') UTC
+    offset spelling is rejected even though it parses as an equivalent
+    instant -- canonical byte-exact spelling is the contract."""
+    epoch = _mint_kill_switch_epoch_via_store(
+        conn_v2_only, activated_at="2026-08-02T15:00:00+00:00"
+    )
+    conn_v2_only.execute(
+        "UPDATE control_epochs SET activated_at = '2026-08-02T15:00:00Z' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_rejects_upgrade_when_causation_row_missing(conn_v2_only):
+    epoch_id = "cep-orphan"
+    conn_v2_only.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "(?, 'kill_switch', '2026-08-02T15:00:00+00:00', NULL, 'mark')",
+        (epoch_id,),
+    )
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_rejects_upgrade_when_deactivated_epoch_has_no_audit_row(conn_v2_only):
+    """A deactivated_at value with no matching operator_actions row proves
+    an out-of-band UPDATE bypassed the store's own audited deactivation
+    path entirely."""
+    epoch = _mint_kill_switch_epoch_via_store(
+        conn_v2_only, activated_at="2026-08-02T15:00:00+00:00"
+    )
+    conn_v2_only.execute(
+        "UPDATE control_epochs SET deactivated_at = '2026-08-02T16:00:00+00:00' "
+        "WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn_v2_only.commit()
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v3(conn_v2_only)
+
+
+def test_v3_accepts_upgrade_with_genuinely_consistent_epoch(conn_v2_only):
+    _mint_kill_switch_epoch_via_store(conn_v2_only, activated_at="2026-08-02T15:00:00+00:00")
+    assert p.migrate_phase7d_schema_v3(conn_v2_only) == "APPLIED"
+
+
+def test_v3_accepts_upgrade_with_genuinely_consistent_deactivated_epoch(conn_v2_only):
+    from datetime import datetime as _datetime
+
+    from tradebot.execution.admission.phase7d_capital_control_store import (
+        Phase7DCapitalControlStore,
+    )
+
+    store = Phase7DCapitalControlStore(conn_v2_only)
+    epoch = store.activate_kill_switch(
+        activated_at=_datetime.fromisoformat("2026-08-02T15:00:00+00:00"),
+        activated_by="mark",
+        reason="halt",
+    )
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=_datetime.fromisoformat("2026-08-02T16:00:00+00:00"),
+        operator="mark",
+        justification="reviewed",
+    )
+    assert p.migrate_phase7d_schema_v3(conn_v2_only) == "APPLIED"
 
 
 # ---------------------------------------------------------------------------
@@ -1279,6 +1568,505 @@ def test_v3_migration_timestamp_is_injectable_and_exact(conn_v2_only):
 
 
 # ---------------------------------------------------------------------------
+# v4: prerequisite ordering
+# ---------------------------------------------------------------------------
+
+
+def test_v4_fresh_upgrade_from_v3_only_returns_applied(conn_v3_only):
+    assert p.migrate_phase7d_schema_v4(conn_v3_only) == "APPLIED"
+
+
+def test_v4_repeat_invocation_is_noop(conn):
+    assert p.migrate_phase7d_schema_v4(conn) == "NOOP"
+
+
+def test_v4_raises_without_v3(tmp_path):
+    c = open_connection(tmp_path / "no_v3.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    p.migrate_phase7d_schema(c)
+    p.migrate_phase7d_schema_v2(c)
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v4(c)
+    c.close()
+
+
+def test_v4_raises_without_base_schema():
+    c = sqlite3.connect(":memory:")
+    c.row_factory = sqlite3.Row
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v4(c)
+    c.close()
+
+
+def test_v4_raises_if_v3_checksum_drifted(conn_v3_only):
+    conn_v3_only.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'tampered' "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V3,),
+    )
+    conn_v3_only.commit()
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v4(conn_v3_only)
+
+
+def test_v4_rejects_upgrade_when_v3_trigger_dropped(conn_v3_only):
+    conn_v3_only.execute("DROP TRIGGER trg_control_epochs_immutable_identity")
+    conn_v3_only.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v4(conn_v3_only)
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V4 & _trigger_names(conn_v3_only))
+    ledger_row = conn_v3_only.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version = ?", (p.MIGRATION_VERSION_V4,)
+    ).fetchone()
+    assert ledger_row is None
+
+
+def test_v4_checksum_drift_against_existing_ledger_row_fails_closed(conn):
+    conn.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'tampered' "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V4,),
+    )
+    conn.commit()
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v4(conn)
+
+
+def test_v4_does_not_change_v3_recorded_fingerprint(conn_v3_only):
+    v3_fingerprint_before = conn_v3_only.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V3,),
+    ).fetchone()["schema_fingerprint"]
+    p.migrate_phase7d_schema_v4(conn_v3_only)
+    v3_fingerprint_after = conn_v3_only.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V3,),
+    ).fetchone()["schema_fingerprint"]
+    assert v3_fingerprint_before == v3_fingerprint_after
+    assert p.migrate_phase7d_schema_v3(conn_v3_only) == "NOOP"
+
+
+# ---------------------------------------------------------------------------
+# v4: preflight integrity scan re-runs the same control_epochs scan v3
+# uses -- between v3's apply and v4's, deactivated_at could still have
+# been reactivated/rewritten (only v4's own trigger prevents that going
+# forward).
+# ---------------------------------------------------------------------------
+
+
+def test_v4_rejects_upgrade_when_deactivated_at_was_reactivated_between_v3_and_v4(conn_v3_only):
+    from datetime import datetime as _datetime
+
+    from tradebot.execution.admission.phase7d_capital_control_store import (
+        Phase7DCapitalControlStore,
+    )
+
+    store = Phase7DCapitalControlStore(conn_v3_only)
+    epoch = store.activate_kill_switch(
+        activated_at=_datetime.fromisoformat("2026-08-02T15:00:00+00:00"),
+        activated_by="mark",
+        reason="halt",
+    )
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=_datetime.fromisoformat("2026-08-02T16:00:00+00:00"),
+        operator="mark",
+        justification="reviewed",
+    )
+    # v3 is already applied (its identity trigger only guards
+    # control_epoch_id/control_type/activated_at/activated_by -- it never
+    # constrained deactivated_at at all), so this reactivation succeeds
+    # unguarded, exactly as the finding describes.
+    conn_v3_only.execute(
+        "UPDATE control_epochs SET deactivated_at = NULL WHERE control_epoch_id = ?",
+        (epoch.control_epoch_id,),
+    )
+    conn_v3_only.commit()
+
+    with pytest.raises(p.Phase7DSchemaV3EpochIntegrityError):
+        p.migrate_phase7d_schema_v4(conn_v3_only)
+
+
+def test_v4_accepts_upgrade_with_genuinely_consistent_epochs(conn_v3_only):
+    from datetime import datetime as _datetime
+
+    from tradebot.execution.admission.phase7d_capital_control_store import (
+        Phase7DCapitalControlStore,
+    )
+
+    store = Phase7DCapitalControlStore(conn_v3_only)
+    epoch = store.activate_kill_switch(
+        activated_at=_datetime.fromisoformat("2026-08-02T15:00:00+00:00"),
+        activated_by="mark",
+        reason="halt",
+    )
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=_datetime.fromisoformat("2026-08-02T16:00:00+00:00"),
+        operator="mark",
+        justification="reviewed",
+    )
+    assert p.migrate_phase7d_schema_v4(conn_v3_only) == "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# v4: NOOP fingerprint recompute
+# ---------------------------------------------------------------------------
+
+
+def test_v4_all_new_triggers_created(conn):
+    assert p.EXPECTED_ACTIVE_TRIGGERS_V4 <= _trigger_names(conn)
+
+
+def test_v4_noop_recomputes_and_compares_live_fingerprint(conn):
+    assert p.migrate_phase7d_schema_v4(conn) == "NOOP"
+
+
+def test_v4_dropped_owned_trigger_is_detected_on_noop_recheck(conn):
+    conn.execute("DROP TRIGGER trg_control_epochs_deactivation_one_way")
+    conn.commit()
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v4(conn)
+
+
+# ---------------------------------------------------------------------------
+# Important 2: control_epochs.deactivated_at is a strictly one-way
+# transition once set -- no reactivation (non-NULL -> NULL), no rewriting
+# history (non-NULL -> a different non-NULL value). Every one of these
+# is proven directly at the SQL layer, without dropping any trigger.
+# ---------------------------------------------------------------------------
+
+
+def _seed_deactivated_epoch(
+    conn: sqlite3.Connection,
+    *,
+    control_epoch_id: str = "cep-deact-1",
+    activated_at: str = "2026-08-02T12:00:00+00:00",
+    deactivated_at: str = "2026-08-02T13:00:00+00:00",
+) -> None:
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES (?, 'kill_switch', ?, ?, 'mark')",
+        (control_epoch_id, activated_at, deactivated_at),
+    )
+    conn.commit()
+
+
+def test_v4_rejects_reactivation_of_kill_switch_epoch(conn):
+    _seed_deactivated_epoch(conn, control_epoch_id="cep-kill")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = NULL WHERE control_epoch_id = 'cep-kill'"
+        )
+
+
+def test_v4_rejects_reactivation_of_daily_loss_breach_epoch(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('cep-dl', 'daily_loss_breach', '2026-08-02T12:00:00+00:00', "
+        "'2026-08-02T13:00:00+00:00', 'system')"
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = NULL WHERE control_epoch_id = 'cep-dl'"
+        )
+
+
+def test_v4_rejects_reactivation_of_drawdown_breach_epoch(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('cep-dd', 'drawdown_breach', '2026-08-02T12:00:00+00:00', "
+        "'2026-08-02T13:00:00+00:00', 'system')"
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = NULL WHERE control_epoch_id = 'cep-dd'"
+        )
+
+
+def test_v4_rejects_rewriting_deactivated_at_to_a_different_value(conn):
+    _seed_deactivated_epoch(conn, control_epoch_id="cep-rewrite")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = '2026-08-02T23:00:00+00:00' "
+            "WHERE control_epoch_id = 'cep-rewrite'"
+        )
+
+
+def test_v4_rejects_rewriting_deactivated_at_earlier_too(conn):
+    """Rewriting *earlier* (which would still satisfy deactivated_at >=
+    activated_at) is blocked identically to rewriting later -- the
+    invariant is "immutable once set", not merely "monotonically later"."""
+    _seed_deactivated_epoch(
+        conn,
+        control_epoch_id="cep-rewrite-earlier",
+        activated_at="2026-08-02T10:00:00+00:00",
+        deactivated_at="2026-08-02T13:00:00+00:00",
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = '2026-08-02T11:00:00+00:00' "
+            "WHERE control_epoch_id = 'cep-rewrite-earlier'"
+        )
+
+
+def test_v4_permits_first_deactivation_null_to_value(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('cep-first', 'kill_switch', '2026-08-02T12:00:00+00:00', NULL, 'mark')"
+    )
+    conn.commit()
+    conn.execute(
+        "UPDATE control_epochs SET deactivated_at = '2026-08-02T13:00:00+00:00' "
+        "WHERE control_epoch_id = 'cep-first'"
+    )
+    row = conn.execute(
+        "SELECT deactivated_at FROM control_epochs WHERE control_epoch_id = 'cep-first'"
+    ).fetchone()
+    assert row["deactivated_at"] == "2026-08-02T13:00:00+00:00"
+
+
+def test_v4_permits_idempotent_replay_of_the_same_deactivated_at(conn):
+    _seed_deactivated_epoch(conn, control_epoch_id="cep-replay")
+    conn.execute(
+        "UPDATE control_epochs SET deactivated_at = '2026-08-02T13:00:00+00:00' "
+        "WHERE control_epoch_id = 'cep-replay'"
+    )
+    row = conn.execute(
+        "SELECT deactivated_at FROM control_epochs WHERE control_epoch_id = 'cep-replay'"
+    ).fetchone()
+    assert row["deactivated_at"] == "2026-08-02T13:00:00+00:00"
+
+
+def test_v4_permits_null_to_null_no_op(conn):
+    conn.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('cep-null', 'kill_switch', '2026-08-02T12:00:00+00:00', NULL, 'mark')"
+    )
+    conn.commit()
+    conn.execute(
+        "UPDATE control_epochs SET activated_by = 'mark' WHERE control_epoch_id = 'cep-null'"
+    )
+
+
+def test_v4_still_permits_identity_trigger_own_rejections(conn):
+    """v3's own identity-immutability trigger is unaffected by v4 --
+    both triggers fire independently on the same table."""
+    _seed_deactivated_epoch(conn, control_epoch_id="cep-both")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET control_type = 'daily_loss_breach' "
+            "WHERE control_epoch_id = 'cep-both'"
+        )
+
+
+def test_v4_end_to_end_store_deactivation_replay_still_works(conn):
+    """The real store's own idempotent-replay deactivation path (an
+    UPDATE of deactivated_at to the *same* already-set value, driven
+    through deactivate_control_epoch's own replay branch, not a raw
+    UPDATE) is completely unaffected by the one-way trigger."""
+    from datetime import datetime as _datetime
+
+    from tradebot.execution.admission.phase7d_capital_control_store import (
+        Phase7DCapitalControlStore,
+    )
+
+    store = Phase7DCapitalControlStore(conn)
+    epoch = store.activate_kill_switch(
+        activated_at=_datetime.fromisoformat("2026-08-02T15:00:00+00:00"),
+        activated_by="mark",
+        reason="halt",
+    )
+    deactivated_at = _datetime.fromisoformat("2026-08-02T16:00:00+00:00")
+    a = store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=deactivated_at,
+        operator="mark",
+        justification="reviewed",
+    )
+    b = store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=deactivated_at,
+        operator="mark",
+        justification="reviewed",
+    )
+    assert a == b
+
+
+def test_v4_liquidation_cannot_reauthorize_after_deactivation_even_with_reactivation_attempt(
+    conn,
+):
+    """End-to-end proof that "liquidation cannot reauthorize" once
+    deactivated: even attempting the reactivation UPDATE directly (which
+    v4 now blocks) can never succeed, so
+    mint_liquidation_batch_for_control_epoch's own active-epoch
+    requirement can never be defeated by resurrecting deactivated_at."""
+    from datetime import datetime as _datetime
+    from decimal import Decimal as _Decimal
+
+    from tradebot.core.config import RiskConfig
+    from tradebot.core.exposure_ledger import (
+        EXPOSURE_LEDGER_SCHEMA_VERSION,
+        ExposureLedgerSnapshot,
+        compute_exposure_ledger_snapshot_identity,
+    )
+    from tradebot.execution.admission.phase7d_capital_control_models import (
+        ControlEpochNotActiveError,
+    )
+    from tradebot.execution.admission.phase7d_capital_control_store import (
+        Phase7DCapitalControlStore,
+    )
+    from tradebot.risk.daily_loss_guard import evaluate_daily_loss
+
+    store = Phase7DCapitalControlStore(conn)
+    acquired_at = _datetime.fromisoformat("2026-08-02T09:00:00+00:00")
+    baseline = store.initialize_or_roll_daily_baseline(
+        snapshot_acquired_at=acquired_at,
+        account_equity=_Decimal("99500.00"),
+        money_scale=4,
+        account_snapshot_identity="snap1",
+    )
+    risk_config = RiskConfig(
+        risk_per_trade_pct=1.0,
+        hard_stop_required=True,
+        never_increase_risk_after_loss=True,
+        never_scale_up_after_wins=True,
+        per_position_max_pct=25.0,
+        gross_exposure_max_pct=100.0,
+        spy_qqq_combined_open_risk_max_pct=1.5,
+        daily_loss_limit_pct=3.0,
+        max_drawdown_circuit_breaker_pct=10.0,
+        risk_on_correlation_rule=True,
+        kill_switch_enabled=True,
+        min_order_notional_usd=10.0,
+    )
+    account_equity = _Decimal("90000.00")
+    identity = compute_exposure_ledger_snapshot_identity(
+        schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
+        account_snapshot_identity="a" * 64,
+        account_currency="USD",
+        account_equity=account_equity,
+        positions=(),
+        entry_obligations=(),
+        gross_position_notional=_Decimal("0"),
+        reserved_entry_notional=_Decimal("0"),
+        gross_committed_notional=_Decimal("0"),
+        computed_at=acquired_at,
+    )
+    snapshot = ExposureLedgerSnapshot(
+        schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
+        account_snapshot_identity="a" * 64,
+        account_currency="USD",
+        account_equity=account_equity,
+        positions=(),
+        entry_obligations=(),
+        gross_position_notional=_Decimal("0"),
+        reserved_entry_notional=_Decimal("0"),
+        gross_committed_notional=_Decimal("0"),
+        computed_at=acquired_at,
+        exposure_ledger_snapshot_identity=identity,
+    )
+    result = evaluate_daily_loss(
+        snapshot=snapshot, risk_config=risk_config, daily_baseline_equity=baseline.baseline_equity
+    )
+    epoch = store.mint_daily_loss_breach_epoch(
+        activated_at=_datetime.fromisoformat("2026-08-02T15:00:00+00:00"),
+        activated_by="system",
+        result=result,
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline=baseline,
+    )
+    store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+    store.deactivate_control_epoch(
+        control_epoch_id=epoch.control_epoch_id,
+        deactivated_at=_datetime.fromisoformat("2026-08-02T16:00:00+00:00"),
+        operator="mark",
+        justification="reviewed",
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE control_epochs SET deactivated_at = NULL WHERE control_epoch_id = ?",
+            (epoch.control_epoch_id,),
+        )
+    # The failed UPDATE above leaves conn in an open implicit transaction
+    # (Python's sqlite3 module does not auto-rollback on a driver-level
+    # error) -- roll it back so the store's own Phase7BUnitOfWork can
+    # begin its own transaction next, exactly as a real caller must.
+    conn.rollback()
+
+    with pytest.raises(ControlEpochNotActiveError):
+        store.mint_liquidation_batch_for_control_epoch(control_epoch_id=epoch.control_epoch_id)
+
+
+# ---------------------------------------------------------------------------
+# v4: injected-failure rollback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fail_at", ["trigger", "ledger_row"])
+def test_v4_injected_failure_rolls_back_completely(conn_v3_only, fail_at):
+    pre_triggers = _trigger_names(conn_v3_only)
+
+    with pytest.raises(p.InjectedPhase7DMigrationFailure):
+        p.migrate_phase7d_schema_v4(conn_v3_only, fail_at=fail_at)
+
+    assert not (p.EXPECTED_ACTIVE_TRIGGERS_V4 & _trigger_names(conn_v3_only))
+    assert _trigger_names(conn_v3_only) == pre_triggers
+
+    ledger_row = conn_v3_only.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version = ?", (p.MIGRATION_VERSION_V4,)
+    ).fetchone()
+    assert ledger_row is None
+
+    assert p.migrate_phase7d_schema_v4(conn_v3_only) == "APPLIED"
+
+
+def test_v4_restart_recovery_reads_back_identical_fingerprint(tmp_path):
+    db_path = tmp_path / "v4_restart.sqlite3"
+    c1 = open_connection(db_path)
+    init_schema(c1)
+    c1.commit()
+    migrate_phase7b_schema(c1)
+    p.migrate_phase7d_schema(c1)
+    p.migrate_phase7d_schema_v2(c1)
+    p.migrate_phase7d_schema_v3(c1)
+    p.migrate_phase7d_schema_v4(c1)
+    fingerprint_before = p.compute_owned_schema_fingerprint_v4(c1)
+    c1.close()
+
+    c2 = open_connection(db_path)
+    assert p.migrate_phase7d_schema_v4(c2) == "NOOP"
+    fingerprint_after = p.compute_owned_schema_fingerprint_v4(c2)
+    assert fingerprint_after == fingerprint_before
+    c2.close()
+
+
+def test_v4_migration_timestamp_is_injectable_and_exact(conn_v3_only):
+    injected = datetime(2026, 8, 2, 12, 0, 0, 111111, tzinfo=UTC)
+    p.migrate_phase7d_schema_v4(conn_v3_only, now=injected)
+    row = conn_v3_only.execute(
+        "SELECT applied_at FROM schema_migrations WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V4,),
+    ).fetchone()
+    expected_us = (
+        (injected - datetime(1970, 1, 1, tzinfo=UTC)).days * 86_400_000_000
+        + (injected - datetime(1970, 1, 1, tzinfo=UTC)).seconds * 1_000_000
+        + injected.microsecond
+    )
+    assert row["applied_at"] == expected_us
+
+
+# ---------------------------------------------------------------------------
 # python -O parity
 # ---------------------------------------------------------------------------
 
@@ -1336,6 +2124,105 @@ _OPTIMIZED_SUBPROCESS_SCRIPT = textwrap.dedent("""
         sys.exit(7)
     except Exception:
         pass
+
+    # Minor finding: v2's preflight scan rejects whitespace-tampered
+    # evidence_json even when it re-canonicalizes to the exact same
+    # semantic content (and therefore the exact same semantic hash).
+    import json as _json, hashlib as _hashlib
+    conn2 = open_connection(pathlib.Path(d) / "opt_v2_corrupt.sqlite3")
+    init_schema(conn2)
+    conn2.commit()
+    migrate_phase7b_schema(conn2)
+    p.migrate_phase7d_schema(conn2)
+    canonical = p._canonical_json_dumps({"cause_type": "kill_switch_file", "reason": "x"})
+    tampered = canonical.replace('","', '", "')
+    if tampered == canonical:
+        print("FAIL: tamper fixture did not actually differ under -O", file=sys.stderr)
+        sys.exit(8)
+    if _json.loads(tampered) != _json.loads(canonical):
+        print("FAIL: tamper fixture changed semantic content under -O", file=sys.stderr)
+        sys.exit(9)
+    valid_hash = _hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    conn2.execute(
+        "INSERT INTO control_epochs (control_epoch_id, control_type, activated_at, "
+        "deactivated_at, activated_by) VALUES "
+        "('c2', 'kill_switch', '2026-08-02T00:00:00+00:00', NULL, 'mark')"
+    )
+    conn2.execute(
+        "INSERT INTO control_epoch_causation_evidence "
+        "(control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at) VALUES "
+        "('c2', 'kill_switch_file', ?, ?, '2026-08-02T00:00:00+00:00')",
+        (tampered, valid_hash),
+    )
+    conn2.commit()
+    try:
+        p.migrate_phase7d_schema_v2(conn2)
+        print("FAIL: whitespace-tampered evidence_json did not raise under -O", file=sys.stderr)
+        sys.exit(10)
+    except p.Phase7DSchemaV2CausationIntegrityError:
+        pass
+    conn2.close()
+
+    # Important 1: v3 refuses to apply against a control_epochs row whose
+    # activated_at was tampered before v3 ever ran.
+    conn3 = open_connection(pathlib.Path(d) / "opt_v3_corrupt.sqlite3")
+    init_schema(conn3)
+    conn3.commit()
+    migrate_phase7b_schema(conn3)
+    p.migrate_phase7d_schema(conn3)
+    p.migrate_phase7d_schema_v2(conn3)
+    from tradebot.execution.admission.phase7d_capital_control_store import (
+        Phase7DCapitalControlStore as _Store,
+    )
+    from datetime import datetime as _dt, UTC as _UTC
+    store3 = _Store(conn3)
+    epoch3 = store3.activate_kill_switch(
+        activated_at=_dt(2026, 8, 2, 15, 0, tzinfo=_UTC), activated_by="mark", reason="halt"
+    )
+    conn3.execute(
+        "UPDATE control_epochs SET activated_at = '2026-08-02T14:00:00+00:00' "
+        "WHERE control_epoch_id = ?",
+        (epoch3.control_epoch_id,),
+    )
+    conn3.commit()
+    try:
+        p.migrate_phase7d_schema_v3(conn3)
+        print("FAIL: tampered activated_at did not block v3 under -O", file=sys.stderr)
+        sys.exit(11)
+    except p.Phase7DSchemaV3EpochIntegrityError:
+        pass
+    conn3.close()
+
+    # Important 2: v4's one-way deactivation trigger rejects reactivation
+    # even without dropping any trigger.
+    conn4 = open_connection(pathlib.Path(d) / "opt_v4.sqlite3")
+    init_schema(conn4)
+    conn4.commit()
+    migrate_phase7b_schema(conn4)
+    p.migrate_phase7d_schema(conn4)
+    p.migrate_phase7d_schema_v2(conn4)
+    p.migrate_phase7d_schema_v3(conn4)
+    p.migrate_phase7d_schema_v4(conn4)
+    store4 = _Store(conn4)
+    epoch4 = store4.activate_kill_switch(
+        activated_at=_dt(2026, 8, 2, 15, 0, tzinfo=_UTC), activated_by="mark", reason="halt"
+    )
+    store4.deactivate_control_epoch(
+        control_epoch_id=epoch4.control_epoch_id,
+        deactivated_at=_dt(2026, 8, 2, 16, 0, tzinfo=_UTC),
+        operator="mark",
+        justification="reviewed",
+    )
+    try:
+        conn4.execute(
+            "UPDATE control_epochs SET deactivated_at = NULL WHERE control_epoch_id = ?",
+            (epoch4.control_epoch_id,),
+        )
+        print("FAIL: reactivation was not blocked under -O", file=sys.stderr)
+        sys.exit(12)
+    except Exception:
+        pass
+    conn4.close()
 
     conn.close()
     print("OK")
