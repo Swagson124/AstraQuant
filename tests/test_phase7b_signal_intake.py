@@ -72,7 +72,10 @@ from tradebot.execution.admission.store import (
     StrategySignalEntryReservationActionMismatchError,
     StrategySignalEnvelopePrerequisiteError,
 )
-from tradebot.risk.policy_authority import UnsupportedRiskEvaluatorVersionError
+from tradebot.risk.policy_authority import (
+    POLICY_CONTENT_SCHEMA_VERSION_V1,
+    UnsupportedRiskEvaluatorVersionError,
+)
 
 STRATEGY_ID = "spy_mean_reversion"
 SYMBOL = "SPY"
@@ -247,9 +250,9 @@ def test_signal_intake_uses_shared_canonical_policy_authority(tmp_path, monkeypa
     calls = []
     real_builder = signal_intake_module.build_canonical_policy
 
-    def recording_builder(policy, evaluator_version):
-        calls.append((policy, evaluator_version))
-        return real_builder(policy, evaluator_version)
+    def recording_builder(policy, evaluator_version, *, schema_version):
+        calls.append((policy, evaluator_version, schema_version))
+        return real_builder(policy, evaluator_version, schema_version=schema_version)
 
     monkeypatch.setattr(signal_intake_module, "build_canonical_policy", recording_builder)
     db_path = _migrated_db(tmp_path)
@@ -262,8 +265,10 @@ def test_signal_intake_uses_shared_canonical_policy_authority(tmp_path, monkeypa
         economic_expiry_at=_economic_expiry(),
     )
 
-    assert calls == [(policy_snapshot.policy, 1)]
-    assert record.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    assert calls == [
+        (policy_snapshot.policy, 1, signal_intake_module.LATEST_POLICY_CONTENT_SCHEMA_VERSION)
+    ]
+    assert record.policy_hash == "df6f78e0d5a741b8d84b57af5984cd0b874745183fb0a5d15b7dedff587486b9"
     conn.close()
 
 
@@ -1595,18 +1600,161 @@ def test_risk_config_subclass_extra_field_excluded_from_policy_hash(tmp_path):
     conn.close()
 
 
-def test_committed_version_one_policy_hash_is_stable(tmp_path):
+def test_committed_policy_hash_is_stable(tmp_path):
     conn, _, _, _, _, _, record = _seeded(tmp_path)
-    assert record.policy_hash == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    assert record.policy_hash == "df6f78e0d5a741b8d84b57af5984cd0b874745183fb0a5d15b7dedff587486b9"
     snapshot = conn.execute(
         "SELECT evaluator_version, canonical_policy_json FROM risk_policy_snapshots "
         "WHERE policy_hash = ?",
         (record.policy_hash,),
     ).fetchone()
     assert snapshot["evaluator_version"] == 1
-    assert json.loads(snapshot["canonical_policy_json"])["risk_config"] == (
-        load_risk_config(DEFAULT_CONFIG_DIR).model_dump()
+    assert json.loads(snapshot["canonical_policy_json"])["risk_config"] == json.loads(
+        json.dumps(load_risk_config(DEFAULT_CONFIG_DIR).model_dump())
     )
+    conn.close()
+
+
+def test_replay_of_a_genuinely_persisted_schema_version_one_row_succeeds(tmp_path):
+    """A trigger/envelope/snapshot recorded before risk_on_symbols existed
+    (schema_version=1, the byte-for-byte historical shape -- see
+    risk.policy_authority.POLICY_CONTENT_SCHEMA_VERSION_V1) must still
+    replay successfully today: this store must never force a replay to
+    match the latest schema version's shape, only the version its own
+    persisted evidence actually recorded."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    signal = _signal()
+    bar = _bar()
+    policy_snapshot = _policy_snapshot()
+    expiry = _economic_expiry()
+
+    identity = signal_intake_module._validate_and_derive_identity(
+        signal, bar, policy_snapshot, expiry
+    )
+    canonical_policy_json, policy_hash = signal_intake_module._derive_policy_content(
+        policy_snapshot, schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1
+    )
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots "
+        "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+        "first_recorded_at) VALUES (?, ?, ?, ?, ?)",
+        (policy_hash, POLICY_CONTENT_SCHEMA_VERSION_V1, canonical_policy_json, 1, now),
+    )
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, source_signal_key, "
+        "control_epoch_id, liquidation_batch_id, created_at) "
+        "VALUES (?, ?, 'strategy_signal', NULL, NULL, NULL, ?)",
+        (identity.trigger_id, identity.trigger_key, now),
+    )
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
+        "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
+        "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            identity.trigger_key,
+            signal.strategy_id,
+            signal.symbol,
+            signal.action.value,
+            signal.decision_time.isoformat(),
+            identity.timeframe_text,
+            identity.source_bar_identity,
+            identity.payload_json,
+            identity.payload_hash,
+            policy_hash,
+            expiry.isoformat(),
+            now,
+        ),
+    )
+    conn.commit()
+
+    record = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=signal, source_bar=bar, policy_snapshot=policy_snapshot, economic_expiry_at=expiry
+    )
+
+    assert (
+        record.policy_hash
+        == policy_hash
+        == "dee111259795b92855b0ca9a92ab571afa5579799e43dc69a20d2b652228ade1"
+    )
+    snapshot_row = conn.execute(
+        "SELECT schema_version, canonical_policy_json FROM risk_policy_snapshots "
+        "WHERE policy_hash = ?",
+        (policy_hash,),
+    ).fetchone()
+    assert snapshot_row["schema_version"] == 1
+    assert snapshot_row["canonical_policy_json"] == canonical_policy_json
+    assert "risk_on_symbols" not in snapshot_row["canonical_policy_json"]
+    triggers, envelopes, snapshots = _row_counts(conn)
+    assert (triggers, envelopes, snapshots) == (1, 1, 1)
+    conn.close()
+
+
+def test_replay_of_historical_schema_version_one_row_with_changed_policy_conflicts(tmp_path):
+    """A replay whose freshly-supplied policy content can no longer be
+    expressed at the historically-persisted schema version (e.g. a
+    non-default risk_on_symbols, which schema version 1 predates entirely)
+    must fail closed, never silently upgrade or downgrade the row."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    signal = _signal()
+    bar = _bar()
+    policy_snapshot = _policy_snapshot()
+    expiry = _economic_expiry()
+
+    identity = signal_intake_module._validate_and_derive_identity(
+        signal, bar, policy_snapshot, expiry
+    )
+    canonical_policy_json, policy_hash = signal_intake_module._derive_policy_content(
+        policy_snapshot, schema_version=POLICY_CONTENT_SCHEMA_VERSION_V1
+    )
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots "
+        "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+        "first_recorded_at) VALUES (?, ?, ?, ?, ?)",
+        (policy_hash, POLICY_CONTENT_SCHEMA_VERSION_V1, canonical_policy_json, 1, now),
+    )
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, source_signal_key, "
+        "control_epoch_id, liquidation_batch_id, created_at) "
+        "VALUES (?, ?, 'strategy_signal', NULL, NULL, NULL, ?)",
+        (identity.trigger_id, identity.trigger_key, now),
+    )
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
+        "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
+        "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            identity.trigger_key,
+            signal.strategy_id,
+            signal.symbol,
+            signal.action.value,
+            signal.decision_time.isoformat(),
+            identity.timeframe_text,
+            identity.source_bar_identity,
+            identity.payload_json,
+            identity.payload_hash,
+            policy_hash,
+            expiry.isoformat(),
+            now,
+        ),
+    )
+    conn.commit()
+
+    changed_policy_snapshot = _policy_snapshot(
+        policy=_real_risk_config(risk_on_symbols=("BTC/USD", "GLD"))
+    )
+    with pytest.raises(InvalidRiskPolicySnapshotError):
+        Phase7BSignalIntakeStore(conn).record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=changed_policy_snapshot,
+            economic_expiry_at=expiry,
+        )
     conn.close()
 
 
@@ -1727,7 +1875,7 @@ def test_new_trigger_same_authoritative_policy_reuses_single_snapshot(tmp_path):
     ).fetchall()
     assert len(snapshot_rows) == 1
     assert snapshot_rows[0]["evaluator_version"] == policy_snapshot.evaluator_version
-    assert snapshot_rows[0]["schema_version"] == 1
+    assert snapshot_rows[0]["schema_version"] == 2
     total_snapshots = conn.execute("SELECT COUNT(*) AS n FROM risk_policy_snapshots").fetchone()[
         "n"
     ]

@@ -36,6 +36,12 @@ from tradebot.core.portfolio_snapshot import (
     PortfolioSnapshot,
     compute_account_snapshot_identity,
 )
+from tradebot.core.spy_qqq_open_risk_evidence import (
+    SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
+    SpyQqqEntryRiskEvidence,
+    SpyQqqOpenRiskSnapshot,
+    compute_spy_qqq_open_risk_snapshot_identity,
+)
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.coherent_risk_evidence_bundle import CoherentRiskEvidenceBundle
 from tradebot.execution.risk_policy_adapter import PersistedRiskPolicyEvidence
@@ -239,6 +245,41 @@ def _exposure_ledger_snapshot(
     )
 
 
+def _spy_qqq_entry_risk(**overrides) -> SpyQqqEntryRiskEvidence:
+    defaults = dict(
+        entry_reservation_id="er-1",
+        symbol=SYMBOL,
+        state="RESERVED",
+        original_risk_amount=Decimal("450.00"),
+        money_scale=2,
+    )
+    defaults.update(overrides)
+    return SpyQqqEntryRiskEvidence(**defaults)
+
+
+def _spy_qqq_open_risk_snapshot(
+    *, account_snapshot_identity: str, **overrides
+) -> SpyQqqOpenRiskSnapshot:
+    account_equity = overrides.pop("account_equity", Decimal("100000.00"))
+    active_entry_risk = overrides.pop("active_entry_risk", (_spy_qqq_entry_risk(),))
+    computed_at = overrides.pop("computed_at", EVALUATED_AT)
+    identity = compute_spy_qqq_open_risk_snapshot_identity(
+        schema_version=SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
+        account_snapshot_identity=account_snapshot_identity,
+        account_equity=account_equity,
+        active_entry_risk=active_entry_risk,
+        computed_at=computed_at,
+    )
+    return SpyQqqOpenRiskSnapshot(
+        schema_version=SPY_QQQ_OPEN_RISK_SNAPSHOT_SCHEMA_VERSION,
+        account_snapshot_identity=account_snapshot_identity,
+        account_equity=account_equity,
+        active_entry_risk=active_entry_risk,
+        computed_at=computed_at,
+        snapshot_identity=identity,
+    )
+
+
 def _mutually_agreeing_bundle_kwargs() -> dict:
     portfolio_snapshot = _portfolio_snapshot()
     return dict(
@@ -248,6 +289,9 @@ def _mutually_agreeing_bundle_kwargs() -> dict:
         policy_evidence=_policy_evidence(),
         envelope_evidence=_envelope_evidence(),
         exposure_ledger_snapshot=_exposure_ledger_snapshot(
+            account_snapshot_identity=portfolio_snapshot.account_snapshot_identity
+        ),
+        spy_qqq_open_risk_snapshot=_spy_qqq_open_risk_snapshot(
             account_snapshot_identity=portfolio_snapshot.account_snapshot_identity
         ),
     )
@@ -312,6 +356,25 @@ def test_rejects_exposure_ledger_computed_at_disagreement_with_evaluated_at():
 def test_rejects_naive_or_non_utc_evaluated_at():
     kwargs = _mutually_agreeing_bundle_kwargs()
     kwargs["evaluated_at"] = datetime(2026, 8, 2, 12, 0, 2)
+    with pytest.raises(ValidationError):
+        CoherentRiskEvidenceBundle(**kwargs)
+
+
+def test_rejects_spy_qqq_open_risk_account_snapshot_identity_mismatch():
+    kwargs = _mutually_agreeing_bundle_kwargs()
+    kwargs["spy_qqq_open_risk_snapshot"] = _spy_qqq_open_risk_snapshot(
+        account_snapshot_identity="c" * 64
+    )
+    with pytest.raises(ValidationError):
+        CoherentRiskEvidenceBundle(**kwargs)
+
+
+def test_rejects_spy_qqq_open_risk_computed_at_disagreement_with_evaluated_at():
+    kwargs = _mutually_agreeing_bundle_kwargs()
+    kwargs["spy_qqq_open_risk_snapshot"] = _spy_qqq_open_risk_snapshot(
+        account_snapshot_identity=kwargs["portfolio_snapshot"].account_snapshot_identity,
+        computed_at=EVALUATED_AT + timedelta(microseconds=1),
+    )
     with pytest.raises(ValidationError):
         CoherentRiskEvidenceBundle(**kwargs)
 
@@ -433,6 +496,41 @@ def test_rejects_model_copy_bypassed_nested_obligation_via_exposure_ledger_snaps
     kwargs = _mutually_agreeing_bundle_kwargs()
     kwargs["portfolio_snapshot"] = portfolio_snapshot
     kwargs["exposure_ledger_snapshot"] = tampered
+    with pytest.raises(ValueError):
+        CoherentRiskEvidenceBundle(**kwargs)
+
+
+def test_rejects_model_construct_bypassed_nested_entry_risk_via_spy_qqq_open_risk_snapshot():
+    portfolio_snapshot = _portfolio_snapshot()
+    honest = _spy_qqq_open_risk_snapshot(
+        account_snapshot_identity=portfolio_snapshot.account_snapshot_identity
+    )
+    honest_entry_fields = honest.active_entry_risk[0].__dict__.copy()
+    bypassed_entry = SpyQqqEntryRiskEvidence.model_construct(
+        **{**honest_entry_fields, "original_risk_amount": Decimal("-1.00")}
+    )
+    tampered = SpyQqqOpenRiskSnapshot.model_construct(
+        **{**honest.__dict__, "active_entry_risk": (bypassed_entry,)}
+    )
+    kwargs = _mutually_agreeing_bundle_kwargs()
+    kwargs["portfolio_snapshot"] = portfolio_snapshot
+    kwargs["spy_qqq_open_risk_snapshot"] = tampered
+    with pytest.raises(ValueError):
+        CoherentRiskEvidenceBundle(**kwargs)
+
+
+def test_rejects_model_copy_bypassed_nested_entry_risk_via_spy_qqq_open_risk_snapshot():
+    portfolio_snapshot = _portfolio_snapshot()
+    honest = _spy_qqq_open_risk_snapshot(
+        account_snapshot_identity=portfolio_snapshot.account_snapshot_identity
+    )
+    bypassed_entry = honest.active_entry_risk[0].model_copy(
+        update={"original_risk_amount": Decimal("-1.00")}
+    )
+    tampered = honest.model_copy(update={"active_entry_risk": (bypassed_entry,)})
+    kwargs = _mutually_agreeing_bundle_kwargs()
+    kwargs["portfolio_snapshot"] = portfolio_snapshot
+    kwargs["spy_qqq_open_risk_snapshot"] = tampered
     with pytest.raises(ValueError):
         CoherentRiskEvidenceBundle(**kwargs)
 

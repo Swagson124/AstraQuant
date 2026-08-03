@@ -522,6 +522,8 @@ def test_v2_injected_failure_rolls_back_completely(tmp_path, fail_at):
     # A subsequent clean call must still succeed.
     result = p._migrate_v2(c)
     assert result == "APPLIED"
+    assert p._migrate_v3(c) == "APPLIED"
+    assert p._migrate_v4(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -917,6 +919,8 @@ def test_v2_converts_genuine_v1_upgrade_legacy_text_expired_at(tmp_path):
 
     violations = c.execute("PRAGMA foreign_key_check").fetchall()
     assert not violations
+    assert p._migrate_v3(c) == "APPLIED"
+    assert p._migrate_v4(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -991,10 +995,10 @@ def test_v2_rejects_various_non_canonical_legacy_expired_at_values(tmp_path, hos
 
 def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_path):
     """A fresh install (init_schema + migrate_phase7b_schema in one call,
-    no legacy rows) and a genuine phase_7b_v1-then-phase_7b_v2 upgrade
-    (real legacy data present, migrated in two separate calls) must produce
+    no legacy rows) and a genuine phase_7b_v1-then-v2-then-v3 upgrade (real
+    legacy data present, migrated in separate calls) must produce
     byte-identical owned schema (tables/indexes/triggers, normalized) and
-    identical migration-ledger checksums for both versions -- the upgrade
+    identical migration-ledger checksums for every version -- the upgrade
     path is never a structurally different final schema than a fresh
     install, only a different data history."""
     fresh_path = tmp_path / "fresh.sqlite3"
@@ -1011,6 +1015,8 @@ def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_p
     seeded = _seed_and_release_linked_safety_row_under_v1_only(tmp_path / "upgrade.sqlite3")
     uc = open_connection(seeded["db_path"])
     assert p._migrate_v2(uc) == "APPLIED"
+    assert p._migrate_v3(uc) == "APPLIED"
+    assert p._migrate_v4(uc) == "APPLIED"
     upgrade_fingerprint = p.compute_owned_schema_fingerprint(uc)
     upgrade_ledger = {
         row["migration_version"]: row["migration_checksum"]
@@ -1023,6 +1029,8 @@ def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_p
     assert fresh_ledger == {
         p.MIGRATION_VERSION: p.MIGRATION_CHECKSUM,
         p.MIGRATION_VERSION_V2: p.MIGRATION_CHECKSUM_V2,
+        p.MIGRATION_VERSION_V3: p.MIGRATION_CHECKSUM_V3,
+        p.MIGRATION_VERSION_V4: p.MIGRATION_CHECKSUM_V4,
     }
 
 
@@ -1037,6 +1045,507 @@ def test_migration_checksum_v2_matches_pinned_value():
         p.MIGRATION_CHECKSUM_V2
         == "5a9524d37a0dbc57612f5328c6588b5409a412226c1c6a2410ecbd1b7f84798c"
     )
+
+
+# ---------------------------------------------------------------------------
+# phase_7b_v3: entry_reservations.original_risk_amount strict positivity
+# ---------------------------------------------------------------------------
+
+
+def test_migration_checksum_v3_matches_pinned_value():
+    """Regression pin: `MIGRATION_CHECKSUM_V3` must not silently drift."""
+    assert (
+        p.MIGRATION_CHECKSUM_V3
+        == "b1932030c0b4fc644abe3dbfb5a774daf4cf8022f090fb2fedff06cbe46d2d32"
+    )
+
+
+def test_v3_trigger_name_is_in_expected_active_triggers():
+    assert p.V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME in p.EXPECTED_ACTIVE_TRIGGERS
+
+
+def test_v3_fresh_install_applies_and_installs_trigger(tmp_path):
+    c = open_connection(tmp_path / "v3_fresh.sqlite3")
+    init_schema(c)
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    assert p.V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME in _trigger_names(c)
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v3_repeat_invocation_is_verified_noop(conn):
+    result = p._migrate_v3(conn)
+    assert result == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(conn)
+
+
+def test_v3_cannot_run_before_v2(tmp_path):
+    c = open_connection(tmp_path / "v3_no_v2.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    with pytest.raises(p.Phase7BSchemaVerificationError):
+        p._migrate_v3(c)
+    c.close()
+
+
+def test_v3_checksum_drift_against_existing_ledger_row_fails_closed(tmp_path):
+    c = open_connection(tmp_path / "v3_drift.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    c.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V3,),
+    )
+    c.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v3(c)
+    c.close()
+
+
+def test_v3_new_row_with_zero_risk_amount_is_rejected(conn):
+    seed_trigger(conn, "v3-trg-1")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+            "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+            "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+            "state, created_at, expires_at) VALUES ('er-zero', 'v3-trg-1', 'strat', 'SPY', "
+            "6, 2, 2, 100000000, 100000000, 20000, 2000000, 0, 'RESERVED', ?, ?)",
+            (iso_now(), iso_now()),
+        )
+
+
+def test_v3_new_row_with_negative_risk_amount_is_rejected(conn):
+    seed_trigger(conn, "v3-trg-2")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+            "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+            "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+            "state, created_at, expires_at) VALUES ('er-neg', 'v3-trg-2', 'strat', 'SPY', "
+            "6, 2, 2, 100000000, 100000000, 20000, 2000000, -1, 'RESERVED', ?, ?)",
+            (iso_now(), iso_now()),
+        )
+
+
+def test_v3_new_row_with_positive_risk_amount_is_accepted(conn):
+    seed_trigger(conn, "v3-trg-3")
+    conn.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) VALUES ('er-pos', 'v3-trg-3', 'strat', 'SPY', "
+        "6, 2, 2, 100000000, 100000000, 20000, 2000000, 100000, 'RESERVED', ?, ?)",
+        (iso_now(), iso_now()),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT original_risk_amount FROM entry_reservations WHERE entry_reservation_id='er-pos'"
+    ).fetchone()
+    assert row["original_risk_amount"] == 100000
+
+
+def _insert_legacy_entry_reservation_bypassing_v3(
+    c: sqlite3.Connection, *, entry_reservation_id: str, trigger_key: str, original_risk_amount
+) -> None:
+    """Inserts a row directly, before phase_7b_v3's trigger exists yet --
+    simulating a real legacy row already on disk under phase_7b_v1/v2 only,
+    with whatever (possibly non-positive) original_risk_amount it happens to
+    already carry."""
+    seed_trigger(c, trigger_key)
+    c.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) VALUES (?, ?, 'strat', 'SPY', 6, 2, 2, 100000000, "
+        "100000000, 20000, 2000000, ?, 'RESERVED', ?, ?)",
+        (entry_reservation_id, trigger_key, original_risk_amount, iso_now(), iso_now()),
+    )
+    c.commit()
+
+
+def test_v3_preflight_rejects_legacy_zero_risk_amount_and_rolls_back_completely(tmp_path):
+    c = open_connection(tmp_path / "v3_legacy_zero.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    _insert_legacy_entry_reservation_bypassing_v3(
+        c,
+        entry_reservation_id="er-legacy-zero",
+        trigger_key="v3-legacy-trg-1",
+        original_risk_amount=0,
+    )
+
+    with pytest.raises(p.EntryReservationNonPositiveRiskAmountMigrationError):
+        p._migrate_v3(c)
+
+    v3_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V3,)
+    ).fetchone()
+    assert v3_ledger is None, "phase_7b_v3 ledger row must not survive a rolled-back migration"
+    installed_triggers = _trigger_names(c)
+    assert p.V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME not in installed_triggers
+    c.close()
+
+
+def test_v3_preflight_rejects_legacy_negative_risk_amount(tmp_path):
+    c = open_connection(tmp_path / "v3_legacy_negative.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    _insert_legacy_entry_reservation_bypassing_v3(
+        c,
+        entry_reservation_id="er-legacy-neg",
+        trigger_key="v3-legacy-trg-2",
+        original_risk_amount=-500,
+    )
+
+    with pytest.raises(p.EntryReservationNonPositiveRiskAmountMigrationError):
+        p._migrate_v3(c)
+    c.close()
+
+
+def test_v3_preflight_rejects_legacy_noncanonical_storage_class(tmp_path):
+    """A REAL-storage-class original_risk_amount (never producible by
+    genuine production INSERTs, which always bind a Python int) must still
+    be caught fail-closed by the preflight, exactly like
+    `SpyQqqOpenRiskAdapter`'s own storage-class defense."""
+    c = open_connection(tmp_path / "v3_legacy_real.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    _insert_legacy_entry_reservation_bypassing_v3(
+        c,
+        entry_reservation_id="er-legacy-real",
+        trigger_key="v3-legacy-trg-3",
+        original_risk_amount=450.5,
+    )
+
+    with pytest.raises(p.EntryReservationNonPositiveRiskAmountMigrationError):
+        p._migrate_v3(c)
+    c.close()
+
+
+def test_v3_preflight_accepts_legacy_positive_risk_amount(tmp_path):
+    c = open_connection(tmp_path / "v3_legacy_positive.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    _insert_legacy_entry_reservation_bypassing_v3(
+        c,
+        entry_reservation_id="er-legacy-positive",
+        trigger_key="v3-legacy-trg-4",
+        original_risk_amount=100000,
+    )
+
+    assert p._migrate_v3(c) == "APPLIED"
+    assert p._migrate_v4(c) == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+V3_FAIL_AT_PHASES = ["v3_after_preflight", "v3_after_trigger_created", "v3_after_ledger_write"]
+
+
+@pytest.mark.parametrize("fail_at", V3_FAIL_AT_PHASES)
+def test_v3_injected_failure_rolls_back_completely(tmp_path, fail_at):
+    c = open_connection(tmp_path / f"v3_fail_{fail_at}.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+
+    with pytest.raises(p.InjectedMigrationFailure):
+        p._migrate_v3(c, fail_at=fail_at)
+
+    v3_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V3,)
+    ).fetchone()
+    assert v3_ledger is None
+    installed_triggers = _trigger_names(c)
+    assert p.V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME not in installed_triggers
+
+    # A subsequent clean call must still succeed -- rollback must not have
+    # left the connection or database in a poisoned state.
+    result = p._migrate_v3(c)
+    assert result == "APPLIED"
+    assert p._migrate_v4(c) == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# phase_7b_v4: typed (INTEGER storage-class)/positive original_risk_amount,
+# enforced on both INSERT and UPDATE -- closes phase_7b_v3's two remaining
+# gaps without editing phase_7b_v3's own already-pushed DDL/checksum.
+# ---------------------------------------------------------------------------
+
+
+def test_migration_checksum_v4_matches_pinned_value():
+    """Regression pin: `MIGRATION_CHECKSUM_V4` must not silently drift."""
+    assert (
+        p.MIGRATION_CHECKSUM_V4
+        == "2a16921e65c1cbc7431a28ba7eda944d2c8a17f425b5125bb85fa48ad1e42e1d"
+    )
+
+
+def test_v4_trigger_names_are_in_expected_active_triggers():
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_INSERT_TRIGGER_NAME in p.EXPECTED_ACTIVE_TRIGGERS
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_UPDATE_TRIGGER_NAME in p.EXPECTED_ACTIVE_TRIGGERS
+
+
+def test_v4_fresh_install_applies_and_installs_triggers(tmp_path):
+    c = open_connection(tmp_path / "v4_fresh.sqlite3")
+    init_schema(c)
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    installed = _trigger_names(c)
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_INSERT_TRIGGER_NAME in installed
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_UPDATE_TRIGGER_NAME in installed
+    # phase_7b_v3's own trigger must remain untouched, still installed alongside v4's.
+    assert p.V3_ENTRY_RESERVATION_POSITIVE_RISK_TRIGGER_NAME in installed
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v4_repeat_invocation_is_verified_noop(conn):
+    result = p._migrate_v4(conn)
+    assert result == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(conn)
+
+
+def test_v4_cannot_run_before_v3(tmp_path):
+    c = open_connection(tmp_path / "v4_no_v3.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    with pytest.raises(p.Phase7BSchemaVerificationError):
+        p._migrate_v4(c)
+    c.close()
+
+
+def test_v4_checksum_drift_against_existing_ledger_row_fails_closed(tmp_path):
+    c = open_connection(tmp_path / "v4_drift.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+    c.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V4,),
+    )
+    c.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v4(c)
+    c.close()
+
+
+def test_v4_new_insert_with_real_risk_amount_is_rejected(conn):
+    """The exact gap phase_7b_v3 left open: `0.5 > 0` is true, so v3's own
+    `NEW.original_risk_amount > 0` INSERT trigger alone would have admitted
+    this row; v4's typed guard must reject it."""
+    seed_trigger(conn, "v4-trg-real")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+            "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+            "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+            "state, created_at, expires_at) VALUES ('er-v4-real', 'v4-trg-real', 'strat', 'SPY', "
+            "6, 2, 2, 100000000, 100000000, 20000, 2000000, 0.5, 'RESERVED', ?, ?)",
+            (iso_now(), iso_now()),
+        )
+
+
+def test_v4_new_insert_with_positive_integer_risk_amount_is_accepted(conn):
+    seed_trigger(conn, "v4-trg-pos")
+    conn.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) VALUES ('er-v4-pos', 'v4-trg-pos', 'strat', 'SPY', "
+        "6, 2, 2, 100000000, 100000000, 20000, 2000000, 100000, 'RESERVED', ?, ?)",
+        (iso_now(), iso_now()),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT original_risk_amount FROM entry_reservations WHERE entry_reservation_id='er-v4-pos'"
+    ).fetchone()
+    assert row["original_risk_amount"] == 100000
+
+
+def _seed_valid_entry_reservation(conn, *, entry_reservation_id: str, trigger_key: str) -> None:
+    seed_trigger(conn, trigger_key)
+    conn.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) VALUES (?, ?, 'strat', 'SPY', 6, 2, 2, 100000000, "
+        "100000000, 20000, 2000000, 100000, 'RESERVED', ?, ?)",
+        (entry_reservation_id, trigger_key, iso_now(), iso_now()),
+    )
+    conn.commit()
+
+
+def test_v4_direct_update_to_zero_is_rejected(conn):
+    """Regression for the second phase_7b_v3 gap: no trigger of any kind
+    previously guarded a direct `UPDATE ... SET original_risk_amount = ...`
+    that does not also touch `validation_revision` in the same statement --
+    `trg_entry_reservation_validation_revision_guard` only fires on `UPDATE
+    OF validation_revision`, which such a statement never names."""
+    _seed_valid_entry_reservation(
+        conn, entry_reservation_id="er-v4-upd-zero", trigger_key="v4-trg-upd-1"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE entry_reservations SET original_risk_amount = 0 "
+            "WHERE entry_reservation_id = 'er-v4-upd-zero'"
+        )
+
+
+def test_v4_direct_update_to_negative_is_rejected(conn):
+    _seed_valid_entry_reservation(
+        conn, entry_reservation_id="er-v4-upd-neg", trigger_key="v4-trg-upd-2"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE entry_reservations SET original_risk_amount = -1 "
+            "WHERE entry_reservation_id = 'er-v4-upd-neg'"
+        )
+
+
+def test_v4_direct_update_to_real_is_rejected(conn):
+    _seed_valid_entry_reservation(
+        conn, entry_reservation_id="er-v4-upd-real", trigger_key="v4-trg-upd-3"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE entry_reservations SET original_risk_amount = 0.5 "
+            "WHERE entry_reservation_id = 'er-v4-upd-real'"
+        )
+
+
+def test_v4_direct_update_to_positive_integer_is_accepted(conn):
+    """The new UPDATE guard enforces only the typed/positive shape, not a
+    blanket immutability -- proving it does not over-block a value-shape-
+    valid direct UPDATE that touches only this column."""
+    _seed_valid_entry_reservation(
+        conn, entry_reservation_id="er-v4-upd-ok", trigger_key="v4-trg-upd-4"
+    )
+    conn.execute(
+        "UPDATE entry_reservations SET original_risk_amount = 250000 "
+        "WHERE entry_reservation_id = 'er-v4-upd-ok'"
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT original_risk_amount FROM entry_reservations "
+        "WHERE entry_reservation_id='er-v4-upd-ok'"
+    ).fetchone()
+    assert row["original_risk_amount"] == 250000
+
+
+def test_v4_preflight_rejects_legacy_real_risk_amount_admitted_through_v3s_weaker_trigger(tmp_path):
+    """The realistic legacy scenario v4 exists to close: a database with
+    phase_7b_v1/v2/v3 already applied (v3's own preflight and INSERT trigger
+    both green-lit this row, since `0.5 > 0` is true) must still be caught
+    fail-closed by v4's preflight before v4's own ledger row is written."""
+    c = open_connection(tmp_path / "v4_legacy_real.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    seed_trigger(c, "v4-legacy-trg-1")
+    c.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) VALUES ('er-v4-legacy-real', 'v4-legacy-trg-1', 'strat', "
+        "'SPY', 6, 2, 2, 100000000, 100000000, 20000, 2000000, 0.5, 'RESERVED', ?, ?)",
+        (iso_now(), iso_now()),
+    )
+    c.commit()
+
+    with pytest.raises(p.EntryReservationNonPositiveRiskAmountMigrationError):
+        p._migrate_v4(c)
+
+    v4_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V4,)
+    ).fetchone()
+    assert v4_ledger is None, "phase_7b_v4 ledger row must not survive a rolled-back migration"
+    installed_triggers = _trigger_names(c)
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_INSERT_TRIGGER_NAME not in installed_triggers
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_UPDATE_TRIGGER_NAME not in installed_triggers
+    c.close()
+
+
+V4_FAIL_AT_PHASES = [
+    "v4_after_preflight",
+    "v4_after_insert_trigger_created",
+    "v4_after_update_trigger_created",
+    "v4_after_ledger_write",
+]
+
+
+@pytest.mark.parametrize("fail_at", V4_FAIL_AT_PHASES)
+def test_v4_injected_failure_rolls_back_completely(tmp_path, fail_at):
+    c = open_connection(tmp_path / f"v4_fail_{fail_at}.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+
+    with pytest.raises(p.InjectedMigrationFailure):
+        p._migrate_v4(c, fail_at=fail_at)
+
+    v4_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V4,)
+    ).fetchone()
+    assert v4_ledger is None
+    installed_triggers = _trigger_names(c)
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_INSERT_TRIGGER_NAME not in installed_triggers
+    assert p.V4_ENTRY_RESERVATION_RISK_AMOUNT_UPDATE_TRIGGER_NAME not in installed_triggers
+
+    # A subsequent clean call must still succeed -- rollback must not have
+    # left the connection or database in a poisoned state.
+    result = p._migrate_v4(c)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v4_replay_across_process_boundary_converges_on_same_ledger(tmp_path):
+    """Simulates a real restart mid-upgrade: apply v1-v3 in one connection,
+    close it, reopen a fresh connection against the same file, and finish
+    with v4 -- proving migrate_phase7b_schema() is safely re-entrant/replay-
+    safe across a genuine connection boundary, not merely within one
+    long-lived Python object."""
+    db_path = tmp_path / "v4_replay.sqlite3"
+    c1 = open_connection(db_path)
+    init_schema(c1)
+    p._migrate_v1(c1)
+    p._migrate_v2(c1)
+    p._migrate_v3(c1)
+    c1.close()
+
+    c2 = open_connection(db_path)
+    result = p.migrate_phase7b_schema(c2)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c2)
+    ledger = {
+        row["migration_version"]: row["migration_checksum"]
+        for row in c2.execute("SELECT migration_version, migration_checksum FROM schema_migrations")
+    }
+    assert ledger[p.MIGRATION_VERSION_V4] == p.MIGRATION_CHECKSUM_V4
+    c2.close()
+
+    # A third connection replaying the now-fully-applied migration set must
+    # be a pure no-op end to end.
+    c3 = open_connection(db_path)
+    assert p.migrate_phase7b_schema(c3) == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(c3)
+    c3.close()
 
 
 # ---------------------------------------------------------------------------
