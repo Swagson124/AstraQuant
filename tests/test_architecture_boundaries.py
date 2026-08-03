@@ -412,14 +412,15 @@ def test_broker_evidence_adapter_has_no_sqlite_import_surface():
 
 
 # --- execution/coherent_risk_evidence_bundle.py purity (Phase 7B Slice 14,
-# Task 4; Phase 7 policy-fast final remediation, Finding 4) ---
+# Task 4; Phase 7 policy-fast final remediation, Finding 4; Phase 7
+# policy-fast independent-review remediation, Finding 2) ---
 #
 # CoherentRiskEvidenceBundle proves internal coherence between five
 # already-supplied evidence pieces with zero I/O: no sqlite3, no broker,
-# no open() call. Its evaluate_risk_on_correlation() method adds a
-# dependency on risk.risk_on_correlation_guard (still zero I/O, a pure
-# function call) — the sanctioned production boundary for a risk-on
-# correlation verdict; see that module's own docstring. Enforced as an
+# no open() call. It is a coherence DTO only -- it no longer exposes an
+# evaluate_risk_on_correlation() method (Finding 2: a publicly
+# constructible DTO cannot itself prove production provenance), so it no
+# longer imports risk.risk_on_correlation_guard at all. Enforced as an
 # exact import allowlist, matching test_identity_import_surface_is_pure
 # above.
 
@@ -453,7 +454,6 @@ def test_coherent_risk_evidence_bundle_has_no_io_surface():
         "tradebot.core.timeframe",
         "tradebot.execution.risk_policy_adapter",
         "tradebot.execution.signal_envelope_adapter",
-        "tradebot.risk.risk_on_correlation_guard",
     }, (
         "execution/coherent_risk_evidence_bundle.py has an unexpected import surface: "
         f"{imported_modules}"
@@ -473,15 +473,38 @@ def test_coherent_risk_evidence_bundle_has_no_io_surface():
     ), f"execution/coherent_risk_evidence_bundle.py calls open() on lines {open_calls}"
 
 
-# --- Finding 4 (independent review, Phase 7 policy-fast final remediation):
-# risk.risk_on_correlation_guard's pure evaluator must never be reachable
-# from execution/ except through CoherentRiskEvidenceBundle.
-# evaluate_risk_on_correlation -- otherwise a second, uncontrolled
-# production call site could reintroduce the same caller-omittable-evidence
-# gap this remediation closes. Enforced codebase-wide, not just documented.
+def test_coherent_risk_evidence_bundle_exposes_no_correlation_evaluation_method():
+    """Call-site regression for Finding 2: CoherentRiskEvidenceBundle must
+    never regain an evaluate_risk_on_correlation() (or similarly named)
+    method -- reintroducing one would recreate the exact bypass a publicly
+    constructible DTO cannot structurally prevent (see module docstring).
+    A bundle built from real, coherent evidence is used here only to prove
+    the *absence* of any such attribute, not to exercise a decision."""
+    from tradebot.execution.coherent_risk_evidence_bundle import CoherentRiskEvidenceBundle
+
+    public_method_names = {
+        name
+        for name in vars(CoherentRiskEvidenceBundle)
+        if not name.startswith("_") and callable(getattr(CoherentRiskEvidenceBundle, name, None))
+    }
+    forbidden = {name for name in public_method_names if "correlation" in name.lower()}
+    assert forbidden == set(), (
+        "CoherentRiskEvidenceBundle must not expose a correlation-evaluation method -- found: "
+        f"{forbidden}"
+    )
 
 
-def test_only_coherent_risk_evidence_bundle_imports_the_correlation_guard_in_execution():
+# --- Finding 4 (independent review, Phase 7 policy-fast final remediation);
+# re-scoped by Finding 2 (independent review, Phase 7 policy-fast
+# remediation): risk.risk_on_correlation_guard's pure evaluator must never
+# be reachable from execution/ except through RiskEvidenceComposer.
+# evaluate_risk_on_correlation_for_trigger -- otherwise a second,
+# uncontrolled production call site could reintroduce the same
+# caller-omittable-evidence gap this remediation closes. Enforced
+# codebase-wide, not just documented.
+
+
+def test_only_risk_evidence_composer_imports_the_correlation_guard_in_execution():
     execution_root = SRC_ROOT / "execution"
     offenders: list[str] = []
     for path in sorted(execution_root.rglob("*.py")):
@@ -500,14 +523,15 @@ def test_only_coherent_risk_evidence_bundle_imports_the_correlation_guard_in_exe
             offenders.append(str(path.relative_to(SRC_ROOT.parent)))
 
     assert offenders == [
-        str((execution_root / "coherent_risk_evidence_bundle.py").relative_to(SRC_ROOT.parent))
+        str((execution_root / "risk_evidence_composer.py").relative_to(SRC_ROOT.parent))
     ], (
-        "only execution/coherent_risk_evidence_bundle.py may import "
+        "only execution/risk_evidence_composer.py may import "
         f"risk.risk_on_correlation_guard; found it also imported in: {offenders}"
     )
 
 
-# --- execution/risk_evidence_composer.py purity (Phase 7B Slice 14, Task 5) ---
+# --- execution/risk_evidence_composer.py purity (Phase 7B Slice 14, Task 5;
+# Phase 7 policy-fast independent-review remediation, Finding 2) ---
 #
 # RiskEvidenceComposer must never call a broker or open/manage a SQLite
 # connection under any caller misuse — it includes sqlite3 only for the
@@ -515,7 +539,10 @@ def test_only_coherent_risk_evidence_bundle_imports_the_correlation_guard_in_exe
 # (which is how every other caller opens a connection) and never
 # tradebot.brokers (any submodule). Complements
 # test_broker_evidence_adapter_has_no_sqlite_import_surface's opposite
-# structural proof.
+# structural proof. Finding 2 moved the sanctioned production correlation
+# verdict onto this class (evaluate_risk_on_correlation_for_trigger), which
+# is why tradebot.core.models (SignalAction) and
+# tradebot.risk.risk_on_correlation_guard now appear in its import surface.
 
 
 def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
@@ -532,6 +559,7 @@ def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
         "__future__",
         "sqlite3",
         "datetime",
+        "tradebot.core.models",
         "tradebot.core.portfolio_snapshot",
         "tradebot.execution.coherent_risk_evidence_bundle",
         "tradebot.execution.exposure_ledger_adapter",
@@ -539,6 +567,7 @@ def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
         "tradebot.execution.risk_policy_adapter",
         "tradebot.execution.signal_envelope_adapter",
         "tradebot.execution.spy_qqq_open_risk_adapter",
+        "tradebot.risk.risk_on_correlation_guard",
     }, f"execution/risk_evidence_composer.py has an unexpected import surface: {imported_modules}"
     forbidden_roots = {"tradebot.brokers", "tradebot.core.sqlite_util"}
     offenders = [
@@ -550,6 +579,31 @@ def test_risk_evidence_composer_cannot_call_a_broker_or_open_a_connection():
     assert offenders == [], (
         f"execution/risk_evidence_composer.py imports forbidden broker/connection surface: "
         f"{offenders}"
+    )
+
+
+def test_risk_evidence_composer_correlation_method_accepts_no_caller_supplied_evidence():
+    """Structural regression for Finding 2: evaluate_risk_on_correlation_for_trigger
+    must never grow a parameter through which a caller could substitute a
+    hand-assembled PortfolioSnapshot/ExposureLedgerSnapshot/bundle for the
+    evidence this method composes itself -- that is exactly the second
+    bypass entrypoint this remediation closes. Enforced via the method's
+    own signature, not merely documented."""
+    import inspect
+
+    from tradebot.execution.risk_evidence_composer import RiskEvidenceComposer
+
+    signature = inspect.signature(RiskEvidenceComposer.evaluate_risk_on_correlation_for_trigger)
+    assert set(signature.parameters) == {
+        "self",
+        "trigger_key",
+        "evaluated_at",
+        "broker_evidence",
+        "candidate_symbol",
+        "candidate_action",
+    }, (
+        "RiskEvidenceComposer.evaluate_risk_on_correlation_for_trigger must accept only "
+        f"trigger/evidence-acquisition/candidate parameters, got: {set(signature.parameters)}"
     )
 
 

@@ -42,6 +42,25 @@ neither this class nor `BrokerEvidenceAdapter` can prove a caller actually
 invoked them in the documented staged order, or that a supplied
 `BrokerOnlyEvidence` was produced by `BrokerEvidenceAdapter.acquire()`
 rather than hand-built.
+
+**`evaluate_risk_on_correlation_for_trigger()` (independent-review
+remediation, Finding 2).** The sanctioned production entry point for a
+risk-on correlation verdict. `risk.risk_on_correlation_guard.
+evaluate_risk_on_correlation` is a pure, non-production evidence-only fold
+(a caller can feed it a hand-assembled `ExposureLedgerSnapshot` that
+silently omits a real pending entry obligation while still matching
+`portfolio_snapshot`'s `account_snapshot_identity` — self-consistency, not
+completeness — see that module's own docstring), and
+`execution.coherent_risk_evidence_bundle.CoherentRiskEvidenceBundle` is a
+publicly constructible coherence DTO that cannot itself prove where its
+evidence came from and therefore exposes no evaluation method (see that
+module's own docstring). This method closes both gaps structurally: it
+composes a fresh `CoherentRiskEvidenceBundle` for the trigger (via
+`compose_for_trigger()`, on the caller's own already-retained transaction)
+and evaluates the correlation guard against that bundle's own evidence in
+the same call — no parameter here accepts a caller-supplied
+`PortfolioSnapshot`, `ExposureLedgerSnapshot`, or bundle, so there is no
+way to substitute independently hand-assembled evidence for this verdict.
 """
 
 from __future__ import annotations
@@ -49,6 +68,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta
 
+from tradebot.core.models import SignalAction
 from tradebot.core.portfolio_snapshot import BrokerOnlyEvidence, merge_broker_and_journal_evidence
 from tradebot.execution.coherent_risk_evidence_bundle import CoherentRiskEvidenceBundle
 from tradebot.execution.exposure_ledger_adapter import ExposureLedgerAdapter
@@ -56,6 +76,10 @@ from tradebot.execution.journal import list_orders_using_connection
 from tradebot.execution.risk_policy_adapter import RiskPolicyAdapter
 from tradebot.execution.signal_envelope_adapter import SignalEnvelopeAdapter
 from tradebot.execution.spy_qqq_open_risk_adapter import SpyQqqOpenRiskAdapter
+from tradebot.risk.risk_on_correlation_guard import (
+    RiskOnCorrelationResult,
+    evaluate_risk_on_correlation,
+)
 
 
 class RiskEvidenceComposerError(RuntimeError):
@@ -142,4 +166,37 @@ class RiskEvidenceComposer:
             envelope_evidence=envelope_evidence,
             exposure_ledger_snapshot=exposure_ledger_snapshot,
             spy_qqq_open_risk_snapshot=spy_qqq_open_risk_snapshot,
+        )
+
+    def evaluate_risk_on_correlation_for_trigger(
+        self,
+        trigger_key: str,
+        *,
+        evaluated_at: datetime,
+        broker_evidence: BrokerOnlyEvidence,
+        candidate_symbol: str,
+        candidate_action: SignalAction,
+    ) -> RiskOnCorrelationResult:
+        """The sanctioned production entry point for a risk-on correlation
+        verdict (independent-review remediation, Finding 2 — see module
+        docstring). Composes a fresh `CoherentRiskEvidenceBundle` for
+        `trigger_key` exactly like `compose_for_trigger()` (same caller-owned,
+        already-active transaction), then evaluates
+        `risk.risk_on_correlation_guard.evaluate_risk_on_correlation`
+        strictly against that freshly composed bundle's own
+        `policy_evidence.risk_config`/`portfolio_snapshot`/
+        `exposure_ledger_snapshot` in the same call. Accepts no
+        caller-supplied bundle, portfolio snapshot, or ledger snapshot —
+        the only evidence this method ever evaluates against is the one
+        complete `ExposureLedgerAdapter` SQL read this call itself just
+        performed."""
+        bundle = self.compose_for_trigger(
+            trigger_key, evaluated_at=evaluated_at, broker_evidence=broker_evidence
+        )
+        return evaluate_risk_on_correlation(
+            risk_config=bundle.policy_evidence.risk_config,
+            portfolio_snapshot=bundle.portfolio_snapshot,
+            exposure_ledger_snapshot=bundle.exposure_ledger_snapshot,
+            candidate_symbol=candidate_symbol,
+            candidate_action=candidate_action,
         )

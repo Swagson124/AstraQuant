@@ -34,26 +34,28 @@ otherwise let a `model_construct`/`model_copy(update=...)` bypass on a
 nested field (e.g. `Order.side` stored as a raw `str`) survive a
 single-level reconstruction of the parent alone.
 
-**`evaluate_risk_on_correlation()` (independent-review remediation.)**
-`risk.risk_on_correlation_guard.evaluate_risk_on_correlation` is a pure,
-non-production evidence-only fold: it accepts any independently supplied
-`PortfolioSnapshot`/`ExposureLedgerSnapshot` pair whose
-`account_snapshot_identity` strings merely agree with each other, which is
-a self-consistency proof only — a caller could construct a matching-identity
-`ExposureLedgerSnapshot` that silently omits a real pending entry
-obligation (e.g. a real in-flight QQQ reservation), and that pure evaluator
-has no way to detect the omission. Calling it directly is therefore never
-the trusted production path. This bundle's own `evaluate_risk_on_correlation`
-method is that production path instead: it evaluates strictly against
-*this* bundle's own already-coherence-checked evidence, which — because
-this bundle can only be produced in production by
-`execution.risk_evidence_composer.RiskEvidenceComposer.compose_for_trigger()`'s
-one retained transaction — always has an `exposure_ledger_snapshot` built
-from one complete, real `ExposureLedgerAdapter` SQL read. This keeps
-`risk/` free of any dependency on `execution/` (the method lives here, in
-`execution/`, which already depends on `risk/` elsewhere, e.g.
-`execution.spy_qqq_open_risk_adapter`); no risk-module purity boundary is
-weakened to make this possible.
+**Not a production decision authority (independent-review remediation,
+Finding 2).** This class is a publicly constructible pydantic `BaseModel`:
+any caller holding five independently acquired (and possibly hand-assembled)
+evidence pieces can construct one directly, so its own coherence checks
+(matching `trigger_key`/`policy_hash`/`account_snapshot_identity`) prove
+only internal self-consistency, never that the evidence actually came from
+one real, same-transaction `ExposureLedgerAdapter` SQL read — a caller can
+rebuild a same-identity `ExposureLedgerSnapshot` that silently omits a real
+pending entry obligation (e.g. a real in-flight QQQ reservation) and still
+construct a valid bundle from it. A previous revision exposed a bundle
+method, `evaluate_risk_on_correlation()`, documented as "the sanctioned
+production entry point" on the strength of that self-consistency check
+alone; that overclaimed provenance this DTO's public constructor cannot
+verify, and was reachable through exactly that hand-assembled-evidence
+path. This class therefore exposes no evaluation method at all — it is a
+coherence DTO only. The sanctioned production correlation verdict lives on
+`execution.risk_evidence_composer.RiskEvidenceComposer.
+evaluate_risk_on_correlation_for_trigger()` instead, which composes its own
+evidence (via this same module's `compose_for_trigger()`, on the caller's
+already-retained transaction) and evaluates it in the same call — no API
+there accepts a caller-supplied bundle, portfolio snapshot, or ledger
+snapshot as production authority.
 """
 
 from __future__ import annotations
@@ -68,7 +70,7 @@ from tradebot.core.exposure_ledger import (
     ExposureLedgerSnapshot,
     SymbolExposure,
 )
-from tradebot.core.models import AccountInfo, Order, Position, SignalAction
+from tradebot.core.models import AccountInfo, Order, Position
 from tradebot.core.portfolio_snapshot import (
     AccountExclusivityEvidence,
     LocalPositionQuantity,
@@ -78,10 +80,6 @@ from tradebot.core.spy_qqq_open_risk_evidence import SpyQqqEntryRiskEvidence, Sp
 from tradebot.core.timeframe import Timeframe
 from tradebot.execution.risk_policy_adapter import PersistedRiskPolicyEvidence
 from tradebot.execution.signal_envelope_adapter import PersistedSignalEnvelopeEvidence
-from tradebot.risk.risk_on_correlation_guard import (
-    RiskOnCorrelationResult,
-    evaluate_risk_on_correlation,
-)
 
 
 def _require_utc(name: str, value: datetime) -> None:
@@ -316,34 +314,3 @@ class CoherentRiskEvidenceBundle(BaseModel):
                 "with evaluated_at"
             )
         return self
-
-    def evaluate_risk_on_correlation(
-        self, *, candidate_symbol: str, candidate_action: SignalAction
-    ) -> RiskOnCorrelationResult:
-        """The sanctioned production entry point for the risk-on
-        correlation verdict (independent-review remediation: closes the gap
-        left by calling ``risk.risk_on_correlation_guard.
-        evaluate_risk_on_correlation`` directly with independently supplied
-        evidence, see that module's own docstring). Evaluates strictly
-        against *this* bundle's own ``portfolio_snapshot``/
-        ``exposure_ledger_snapshot`` -- in production, this bundle can only
-        have been produced by ``execution.risk_evidence_composer.
-        RiskEvidenceComposer.compose_for_trigger()``'s one retained
-        transaction, whose ``exposure_ledger_snapshot`` came from one
-        complete ``ExposureLedgerAdapter`` SQL read over every active entry
-        obligation for the account -- there is no parameter here through
-        which a caller could substitute a different, potentially
-        incomplete, independently hand-assembled ``ExposureLedgerSnapshot``
-        (e.g. one silently omitting a real pending QQQ entry reservation)
-        for this evaluation. This method takes no ``risk_config`` parameter
-        for the same reason: it always uses ``self.policy_evidence.
-        risk_config``, this bundle's own already-coherence-checked policy
-        evidence.
-        """
-        return evaluate_risk_on_correlation(
-            risk_config=self.policy_evidence.risk_config,
-            portfolio_snapshot=self.portfolio_snapshot,
-            exposure_ledger_snapshot=self.exposure_ledger_snapshot,
-            candidate_symbol=candidate_symbol,
-            candidate_action=candidate_action,
-        )

@@ -1045,6 +1045,127 @@ def test_unsafe_portfolio_snapshot_model_construct_bypass_is_rejected():
         )
 
 
+# --- nested AccountInfo bypass (independent-review remediation, Finding 1):
+# a bypassed nested AccountInfo whose `equity` is a float/int subclass with
+# an overridden __str__ must never let that overridden string reach
+# Decimal(str(...)) -- bottom-up reconstruction of the nested AccountInfo
+# must normalize `equity` back to a genuine primitive float first. json.dumps
+# (used by PortfolioSnapshot's own account_snapshot_identity hash) reads the
+# real underlying float value regardless of __str__/__repr__ overrides, so
+# the identity self-check alone cannot catch this -- only bottom-up
+# reconstruction of the nested AccountInfo can.
+
+
+class _HostileEquityFloat(float):
+    """Genuine float value 100000.0, but an overridden __str__/__repr__
+    that would smuggle a wildly inflated string into Decimal(str(...)) if
+    the nested AccountInfo were trusted as-is instead of reconstructed."""
+
+    def __str__(self) -> str:
+        return "999999999.00"
+
+    def __repr__(self) -> str:
+        return "999999999.00"
+
+
+def _bad_portfolio_with_hostile_account_equity(hostile_equity: object) -> PortfolioSnapshot:
+    honest = _DEFAULT_PORTFOLIO_SNAPSHOT
+    bad_account = AccountInfo.model_construct(
+        **(honest.account.__dict__ | {"equity": hostile_equity})
+    )
+    bad_portfolio = honest.model_copy(update={"account": bad_account})
+    # The identity hash is computed over the real underlying numeric value
+    # (json.dumps ignores __str__/__repr__ overrides), so a hostile-equity
+    # bypass keeps a *matching* recomputed identity -- this is exactly what
+    # makes the bypass dangerous: the self-consistency check alone cannot
+    # catch it.
+    assert bad_portfolio.account_snapshot_identity == honest.account_snapshot_identity
+    return bad_portfolio
+
+
+def test_nested_account_info_hostile_equity_bypass_with_matching_snapshot_is_rejected():
+    """Reproduces the independent-review finding exactly: a
+    model-constructed AccountInfo whose real underlying equity is
+    100000.0 but whose __str__/__repr__ return an inflated value, paired
+    with a SpyQqqOpenRiskSnapshot.account_equity crafted to match that
+    same inflated string, would pass the equity cross-check (and silently
+    inflate the cap, admitting a $2,000 candidate that strictly exceeds
+    the real $1,500 cap) if the nested AccountInfo were trusted as-is
+    instead of reconstructed bottom-up. Bottom-up reconstruction recovers
+    the true equity, so the (now-disagreeing) attacker-supplied snapshot
+    is instead rejected fail-closed rather than silently admitting the
+    candidate."""
+    claimed_str = "999999999.00"
+    hostile_equity = _HostileEquityFloat(100_000.0)
+    assert type(hostile_equity) is not float
+    assert str(hostile_equity) == claimed_str
+    bad_portfolio = _bad_portfolio_with_hostile_account_equity(hostile_equity)
+    matching_snapshot = _snapshot(account_equity=Decimal(claimed_str))
+
+    # $2,000 open risk strictly exceeds the real 1.5%-of-$100,000 = $1,500
+    # cap -- if the hostile equity string were trusted instead, the cap
+    # would be enormous and this candidate would be wrongly admitted.
+    candidate = _evidence(
+        symbol="SPY",
+        quantity=Decimal("400"),
+        stop_distance=Decimal("5.00"),
+        open_risk_amount=Decimal("2000.00"),
+    )
+
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=bad_portfolio,
+            snapshot=matching_snapshot,
+            existing_positions=(),
+            candidate=candidate,
+        )
+
+
+def test_nested_account_info_hostile_equity_bypass_under_cap_is_still_admissible():
+    """The reconstruction defense must recover the *real* equity, not
+    merely reject every hostile-equity bundle outright -- a candidate that
+    genuinely fits under the real $1,500 cap must still be admitted."""
+    bad_portfolio = _bad_portfolio_with_hostile_account_equity(_HostileEquityFloat(100_000.0))
+
+    candidate = _evidence(
+        symbol="SPY",
+        quantity=Decimal("200"),
+        stop_distance=Decimal("5.00"),
+        open_risk_amount=Decimal("1000.00"),
+    )
+
+    result = _evaluate(
+        risk_config=_risk_config(),
+        portfolio_snapshot=bad_portfolio,
+        snapshot=_snapshot(),
+        existing_positions=(),
+        candidate=candidate,
+    )
+
+    assert result.findings == ()
+
+
+def test_unsafe_portfolio_snapshot_nested_account_extra_field_bypass_is_rejected():
+    """A `model_copy(update=...)`-smuggled extra field on the nested
+    AccountInfo (not merely a hostile-`__str__` equity) must also be
+    caught by bottom-up reconstruction -- the same
+    `_has_exact_declared_field_shape` defense already used for positions."""
+    honest = _DEFAULT_PORTFOLIO_SNAPSHOT
+    bad_account = honest.account.model_copy(update={"unexpected_field": "smuggled"})
+    assert "unexpected_field" in vars(bad_account)
+    bad_portfolio = honest.model_copy(update={"account": bad_account})
+
+    with pytest.raises(SpyQqqOpenRiskInputError):
+        _evaluate(
+            risk_config=_risk_config(),
+            portfolio_snapshot=bad_portfolio,
+            snapshot=_snapshot(),
+            existing_positions=(),
+            candidate=_noop_candidate(),
+        )
+
+
 # --- unsafe bypasses must never reach capital math ---
 
 

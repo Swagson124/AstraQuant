@@ -68,17 +68,21 @@ completeness one -- a caller can construct a matching-identity
 obligation (e.g. a real in-flight QQQ reservation), and neither function
 can detect that. Calling either directly is appropriate for unit tests and
 research, never for a real admission decision. The trusted production
-boundary is ``execution.coherent_risk_evidence_bundle.
-CoherentRiskEvidenceBundle.evaluate_risk_on_correlation`` — it evaluates
-against a bundle whose evidence, in production, can only have come from
-``execution.risk_evidence_composer.RiskEvidenceComposer.
-compose_for_trigger()``'s one retained transaction and its one complete
-``ExposureLedgerAdapter`` SQL read, closing the omission gap these two
-free functions leave open. This module does not import that boundary
-itself (nor anything from ``execution/``) — the dependency runs the other
-way, execution/ depending on risk/, never risk/ depending on execution/ —
-so this module's own purity (enforced by
-``tests/test_architecture_boundaries.py::
+boundary is ``execution.risk_evidence_composer.RiskEvidenceComposer.
+evaluate_risk_on_correlation_for_trigger()`` (independent-review
+remediation, Finding 2) — it composes its own evidence, on the caller's
+own already-retained transaction, and evaluates this module's function
+against that freshly composed evidence in the same call; no API there
+accepts a caller-supplied bundle, portfolio snapshot, or ledger snapshot,
+closing the omission gap these two free functions leave open.
+``execution.coherent_risk_evidence_bundle.CoherentRiskEvidenceBundle`` is a
+publicly constructible coherence DTO and therefore exposes no evaluation
+method of its own (see that module's own docstring) -- it is never a
+second production boundary. This module does not import
+``RiskEvidenceComposer`` or ``CoherentRiskEvidenceBundle`` itself (nor
+anything from ``execution/``) — the dependency runs the other way,
+execution/ depending on risk/, never risk/ depending on execution/ — so
+this module's own purity (enforced by ``tests/test_architecture_boundaries.py::
 test_risk_on_correlation_guard_import_surface_is_pure``) is unaffected.
 """
 

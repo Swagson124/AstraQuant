@@ -44,6 +44,7 @@ from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSign
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter
+from tradebot.execution.coherent_risk_evidence_bundle import CoherentRiskEvidenceBundle
 from tradebot.execution.exposure_ledger_adapter import (
     ExposureLedgerAdapter,
     ExposureLedgerAdapterIntegrityError,
@@ -904,24 +905,26 @@ def test_a_fresh_transaction_does_see_the_committed_write(tmp_path):
 
 
 # --- Finding 4 (independent review): production risk-on correlation
-# boundary must see a real pending QQQ reservation, not an omittable one ---
+# boundary must see a real pending QQQ reservation, not an omittable one.
+# Re-scoped by Finding 2 (independent review, Phase 7 policy-fast
+# remediation): the sanctioned production boundary moved from
+# CoherentRiskEvidenceBundle.evaluate_risk_on_correlation (removed --
+# a publicly constructible DTO could not structurally prove its evidence's
+# provenance, see that module's own docstring) onto RiskEvidenceComposer.
+# evaluate_risk_on_correlation_for_trigger, which composes and evaluates in
+# one call on the caller's own retained transaction. ---
 
 
-def test_bundle_evaluate_risk_on_correlation_sees_a_real_pending_qqq_reservation(tmp_path):
-    """Independent-review remediation: `risk.risk_on_correlation_guard.
-    evaluate_risk_on_correlation` is a pure evidence-only fold that a caller
-    could feed a hand-assembled `ExposureLedgerSnapshot` silently omitting a
-    real pending QQQ reservation, while still matching `portfolio_snapshot`'s
-    `account_snapshot_identity` (self-consistency, not completeness). The
-    sanctioned production boundary is `CoherentRiskEvidenceBundle.
-    evaluate_risk_on_correlation`, which only ever evaluates against a
-    bundle whose `exposure_ledger_snapshot` came from `RiskEvidenceComposer.
-    compose_for_trigger()`'s one retained transaction and one complete
-    `ExposureLedgerAdapter` SQL read -- this test seeds one real, genuinely
-    persisted, still-RESERVED (never filled) QQQ entry reservation alongside
-    a real SPY one, and proves the production boundary sees it and blocks a
-    new BTC/USD long, closing the omission path structurally rather than
-    relying on caller discipline."""
+def test_composer_evaluate_risk_on_correlation_sees_a_real_pending_qqq_reservation(tmp_path):
+    """The sanctioned production boundary is `RiskEvidenceComposer.
+    evaluate_risk_on_correlation_for_trigger`, which only ever evaluates
+    against evidence it composed itself in the same call -- an
+    `exposure_ledger_snapshot` from one retained transaction and one
+    complete `ExposureLedgerAdapter` SQL read. This test seeds one real,
+    genuinely persisted, still-RESERVED (never filled) QQQ entry
+    reservation alongside a real SPY one, and proves the production
+    boundary sees it and blocks a new BTC/USD long, closing the omission
+    path structurally rather than relying on caller discipline."""
     db_path, spy_trigger_key, _qqq_trigger_key = _seeded_fixture(
         tmp_path, with_qqq_reservation=True
     )
@@ -930,14 +933,19 @@ def test_bundle_evaluate_risk_on_correlation_sees_a_real_pending_qqq_reservation
     conn = open_connection(db_path)
     conn.execute("BEGIN")
     try:
-        bundle = RiskEvidenceComposer(conn).compose_for_trigger(
+        composer = RiskEvidenceComposer(conn)
+        bundle = composer.compose_for_trigger(
             spy_trigger_key, evaluated_at=_evaluated_at(), broker_evidence=broker_evidence
         )
         obligation_symbols = {o.symbol for o in bundle.exposure_ledger_snapshot.entry_obligations}
         assert {"SPY", "QQQ"} <= obligation_symbols
 
-        result = bundle.evaluate_risk_on_correlation(
-            candidate_symbol="BTC/USD", candidate_action=SignalAction.ENTER_LONG
+        result = composer.evaluate_risk_on_correlation_for_trigger(
+            spy_trigger_key,
+            evaluated_at=_evaluated_at(),
+            broker_evidence=broker_evidence,
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
         )
     finally:
         conn.rollback()
@@ -948,14 +956,15 @@ def test_bundle_evaluate_risk_on_correlation_sees_a_real_pending_qqq_reservation
     ]
 
 
-def test_bundle_evaluate_risk_on_correlation_delegates_to_pure_evaluator_with_the_same_evidence(
+def test_composer_evaluate_risk_on_correlation_delegates_to_pure_evaluator_with_the_same_evidence(
     tmp_path,
 ):
-    """The bundle method must be a pure delegation -- calling the free
-    function directly with exactly the bundle's own already-coherent
-    evidence must produce an identical result, proving the production
-    boundary adds no independent decision logic of its own, only a
-    structural guarantee about where the evidence came from."""
+    """The composer method must be a pure delegation onto its own freshly
+    composed evidence -- calling the free function directly with exactly
+    the same trigger's composed bundle evidence must produce an identical
+    result, proving the production boundary adds no independent decision
+    logic of its own, only a structural guarantee about where the evidence
+    came from."""
     db_path, spy_trigger_key, _qqq_trigger_key = _seeded_fixture(
         tmp_path, with_qqq_reservation=True
     )
@@ -964,11 +973,10 @@ def test_bundle_evaluate_risk_on_correlation_delegates_to_pure_evaluator_with_th
     conn = open_connection(db_path)
     conn.execute("BEGIN")
     try:
-        bundle = RiskEvidenceComposer(conn).compose_for_trigger(
-            spy_trigger_key, evaluated_at=_evaluated_at(), broker_evidence=broker_evidence
-        )
-        via_bundle = bundle.evaluate_risk_on_correlation(
-            candidate_symbol="BTC/USD", candidate_action=SignalAction.ENTER_LONG
+        composer = RiskEvidenceComposer(conn)
+        evaluated_at = _evaluated_at()
+        bundle = composer.compose_for_trigger(
+            spy_trigger_key, evaluated_at=evaluated_at, broker_evidence=broker_evidence
         )
         via_direct_call = evaluate_risk_on_correlation(
             risk_config=bundle.policy_evidence.risk_config,
@@ -981,23 +989,40 @@ def test_bundle_evaluate_risk_on_correlation_delegates_to_pure_evaluator_with_th
         conn.rollback()
         conn.close()
 
-    assert via_bundle == via_direct_call
+    conn = open_connection(db_path)
+    conn.execute("BEGIN")
+    try:
+        via_composer = RiskEvidenceComposer(conn).evaluate_risk_on_correlation_for_trigger(
+            spy_trigger_key,
+            evaluated_at=evaluated_at,
+            broker_evidence=broker_evidence,
+            candidate_symbol="BTC/USD",
+            candidate_action=SignalAction.ENTER_LONG,
+        )
+    finally:
+        conn.rollback()
+        conn.close()
+
+    assert via_composer == via_direct_call
 
 
 def test_hand_assembled_exposure_ledger_omitting_the_real_qqq_reservation_would_wrongly_admit(
     tmp_path,
 ):
     """Characterization test proving exactly the omission the independent
-    review identified, and why the bundle boundary (not the free function)
-    is production-sanctioned: a hand-assembled ExposureLedgerSnapshot that
+    review identified, and why a caller-suppliable evidence path is never
+    production-sanctioned: a hand-assembled ExposureLedgerSnapshot that
     matches portfolio_snapshot's account_snapshot_identity but simply drops
     the real QQQ obligation the composer's own adapter read would have
     included lets the pure evaluator wrongly admit a BTC/USD long. This is
     not a defect in evaluate_risk_on_correlation itself (its contract never
     promised completeness, only self-consistency, see its own docstring) --
     it demonstrates why calling it directly, instead of through
-    CoherentRiskEvidenceBundle.evaluate_risk_on_correlation, is never the
-    trusted production path."""
+    RiskEvidenceComposer.evaluate_risk_on_correlation_for_trigger (which
+    accepts no caller-supplied ledger/portfolio evidence at all -- see
+    test_risk_evidence_composer_correlation_method_accepts_no_caller_supplied_evidence
+    in test_architecture_boundaries.py), is never the trusted production
+    path."""
     db_path, spy_trigger_key, _qqq_trigger_key = _seeded_fixture(
         tmp_path, with_qqq_reservation=True
     )
@@ -1021,7 +1046,14 @@ def test_hand_assembled_exposure_ledger_omitting_the_real_qqq_reservation_would_
     # notional totals), but genuinely-incomplete ledger snapshot -- the
     # exact "matching-identity ledger omitting a real pending QQQ
     # reservation" the independent review described, not merely a stale
-    # model_copy() whose old identity hash would fail reconstruction.
+    # model_copy() whose old identity hash would fail reconstruction. A
+    # caller could go on to build a structurally valid
+    # CoherentRiskEvidenceBundle from this (its own coherence checks only
+    # prove self-consistency, never completeness) -- but that bundle would
+    # expose no evaluation method to invoke (Finding 2), so the only
+    # remaining route to a decision is calling this pure free function
+    # directly, which this test's docstring documents is never the trusted
+    # production path.
     truncated_obligations = tuple(o for o in real_ledger.entry_obligations if o.symbol != "QQQ")
     reserved_entry_notional = sum(
         (o.original_notional for o in truncated_obligations), start=Decimal("0")
@@ -1051,6 +1083,26 @@ def test_hand_assembled_exposure_ledger_omitting_the_real_qqq_reservation_would_
         gross_committed_notional=gross_committed_notional,
         computed_at=real_ledger.computed_at,
         exposure_ledger_snapshot_identity=identity,
+    )
+
+    # The exact reproduced bypass shape: a structurally valid
+    # CoherentRiskEvidenceBundle built from the real portfolio/policy/
+    # envelope/spy_qqq evidence but the hand-rebuilt, QQQ-omitting ledger.
+    # Its own coherence checks (identity/trigger_key/policy_hash agreement)
+    # all pass -- proving construction alone can never be the safeguard.
+    bad_bundle = CoherentRiskEvidenceBundle(
+        trigger_key=bundle.trigger_key,
+        evaluated_at=bundle.evaluated_at,
+        portfolio_snapshot=bundle.portfolio_snapshot,
+        policy_evidence=bundle.policy_evidence,
+        envelope_evidence=bundle.envelope_evidence,
+        exposure_ledger_snapshot=omitting_ledger_snapshot,
+        spy_qqq_open_risk_snapshot=bundle.spy_qqq_open_risk_snapshot,
+    )
+    assert not hasattr(bad_bundle, "evaluate_risk_on_correlation"), (
+        "CoherentRiskEvidenceBundle must never expose a correlation-evaluation method -- "
+        "reintroducing one would let this hand-assembled, QQQ-omitting bundle produce a "
+        "trusted-looking verdict"
     )
 
     result = evaluate_risk_on_correlation(

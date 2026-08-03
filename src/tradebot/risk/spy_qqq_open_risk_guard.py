@@ -91,7 +91,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from tradebot.core.config import RiskConfig
 from tradebot.core.exposure_ledger import _exact_product, _exact_sum
-from tradebot.core.models import Position
+from tradebot.core.models import AccountInfo, Position
 from tradebot.core.portfolio_snapshot import PortfolioSnapshot
 from tradebot.core.spy_qqq_open_risk_evidence import (
     PositionStopRiskEvidence,
@@ -333,11 +333,24 @@ def _cap_open_risk_amount(account_equity: Decimal, max_pct: float) -> Decimal:
 
 def _reconstruct_canonical_portfolio_snapshot(value: object) -> PortfolioSnapshot:
     """Strictly re-derive ``portfolio_snapshot`` as a genuine
-    ``PortfolioSnapshot``, reconstructing each nested ``Position`` bottom-up
-    (the only nested evidence this module actually reads) and re-running
-    ``PortfolioSnapshot``'s own identity self-check -- defeating a
-    ``model_construct``/``model_copy(update=...)`` bypass on the snapshot
-    itself or on any position nested inside it."""
+    ``PortfolioSnapshot``, reconstructing each nested ``Position`` and the
+    nested ``account: AccountInfo`` bottom-up (the only nested evidence
+    this module actually reads) and re-running ``PortfolioSnapshot``'s own
+    identity self-check -- defeating a ``model_construct``/
+    ``model_copy(update=...)`` bypass on the snapshot itself or on any
+    position/account nested inside it. Reconstructing ``account`` matters
+    even though pydantic's default ``revalidate_instances="never"`` would
+    otherwise let an already-``AccountInfo``-typed field pass through
+    unexamined: its ``equity`` is declared ``float`` but nothing stops a
+    ``model_construct`` bypass from storing a ``float``/``int`` *subclass*
+    instance there whose overridden ``__str__``/``__repr__`` would smuggle
+    an arbitrary string into ``_require_portfolio_account_equity_as_decimal``'s
+    later ``Decimal(str(...))`` call -- while ``PortfolioSnapshot``'s own
+    identity hash (via ``json.dumps``) is computed from the real underlying
+    numeric value regardless of that override, so the identity self-check
+    alone cannot catch it. Reconstructing ``account`` through ordinary
+    strict validation normalizes ``equity`` back to a genuine primitive
+    ``float`` first."""
     if type(value) is not PortfolioSnapshot:
         raise SpyQqqOpenRiskInputError(
             f"portfolio_snapshot must be a PortfolioSnapshot instance, got {value!r}"
@@ -346,6 +359,12 @@ def _reconstruct_canonical_portfolio_snapshot(value: object) -> PortfolioSnapsho
         raise SpyQqqOpenRiskInputError("portfolio_snapshot does not satisfy canonical field shape")
     if type(value.positions) is not tuple:
         raise SpyQqqOpenRiskInputError("portfolio_snapshot.positions must be an exact tuple")
+
+    canonical_account = _reconstruct_canonical(value.account, AccountInfo)
+    if canonical_account is None:
+        raise SpyQqqOpenRiskInputError(
+            "portfolio_snapshot.account must satisfy canonical AccountInfo semantics"
+        )
 
     canonical_positions: list[Position] = []
     for index, item in enumerate(value.positions):
@@ -361,6 +380,7 @@ def _reconstruct_canonical_portfolio_snapshot(value: object) -> PortfolioSnapsho
         field_values = {name: getattr(value, name) for name in PortfolioSnapshot.model_fields}
     except AttributeError as exc:
         raise SpyQqqOpenRiskInputError("portfolio_snapshot is missing a declared field") from exc
+    field_values["account"] = canonical_account
     field_values["positions"] = tuple(canonical_positions)
     try:
         return PortfolioSnapshot.model_validate(field_values, strict=True)
@@ -375,9 +395,18 @@ def _require_portfolio_account_equity_as_decimal(portfolio_snapshot: PortfolioSn
     equity`` performs, duplicated here (this module has no dependency on
     ``execution/``): ``AccountInfo.equity`` is declared ``float``, so it
     must be converted through the exact same ``Decimal(str(...))`` path
-    before it can ever be compared against ``snapshot.account_equity``."""
+    before it can ever be compared against ``snapshot.account_equity``.
+    Requires the exact primitive ``int``/``float`` type (``type(equity) in
+    (int, float)``, never merely ``isinstance``) as defense-in-depth on top
+    of ``_reconstruct_canonical_portfolio_snapshot``'s own bottom-up
+    ``AccountInfo`` reconstruction -- a ``float``/``int`` *subclass* can
+    override ``__str__``/``__repr__`` to smuggle an arbitrary string past
+    ``Decimal(str(...))`` while its real numeric value (and therefore any
+    identity hash computed over it, e.g. via ``json.dumps``) stays
+    unchanged, so this call site never trusts a subclass instance even if
+    one somehow reached this point."""
     equity = portfolio_snapshot.account.equity
-    if isinstance(equity, bool) or not isinstance(equity, (int, float)):
+    if isinstance(equity, bool) or type(equity) not in (int, float):
         raise SpyQqqOpenRiskInputError(
             f"portfolio_snapshot.account.equity must be a real numeric value, got {equity!r}"
         )
