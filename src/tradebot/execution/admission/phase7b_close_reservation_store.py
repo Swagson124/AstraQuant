@@ -122,10 +122,22 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     InvalidCloseReservationStateError,
     InvalidReservationQuantityError,
     NoBrokerLongHoldingForCloseError,
+    NoClosableQuantityForPendingEntryPartialCloseError,
     OrderJournalConflictError,
     OrderSpecificationInvalidError,
     OrderSpecificationMismatchError,
     OrderSpecificationRequiredError,
+    ParentEntryEnvelopeActionMismatchError,
+    ParentEntryEnvelopeMismatchError,
+    ParentEntryEnvelopeNotFoundError,
+    ParentEntryOrderMismatchError,
+    ParentEntryOrderNotFoundError,
+    ParentEntryReservationEpisodeNotLinkedError,
+    ParentEntryReservationMismatchError,
+    ParentEntryReservationNotEligibleError,
+    ParentEntryReservationNotFoundError,
+    ParentFillFullyReservedError,
+    ParentOrderEvidenceInvalidError,
     PositionEpisodeMismatchError,
     PositionEpisodeNotFoundError,
     PositionEpisodeNotOpenError,
@@ -139,6 +151,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     SellOrderExposureEvidenceInvalidError,
     UnsupportedMarketTypeForCloseAdmissionError,
     UnsupportedOrderTypeForMarketError,
+    ZeroFillError,
 )
 from tradebot.execution.admission.phase7b_schema import new_id, now_epoch_us
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
@@ -157,6 +170,23 @@ _ORDINARY_HOLD_BLOCK_MESSAGE_FRAGMENT = "ordinary close reservation blocked"
 
 _ADMITTABLE_STATES = frozenset({"RESERVED", "CLAIMED"})
 _ONLY_RELEASE_REASON = "operator_abandonment"
+
+# entry_reservations.state values a parent entry reservation may be in for a
+# pending_entry_partial_close to be *created* against it — claimed (an order
+# exists) and not yet terminal. FILLED belongs to the ordinary strategy_exit
+# path (the entry is done); RESERVED has no order yet at all.
+_ELIGIBLE_PARENT_STATES_FOR_CREATION = frozenset({"CLAIMED", "SUBMITTED", "PARTIALLY_FILLED"})
+
+# entry_reservations.state values that make a parent entry reservation
+# ineligible to back a pending_entry_partial_close *admission* — RESERVED
+# (no order/claim exists yet) or RELEASED (nothing left to close). Every
+# other state (CLAIMED, SUBMITTED, PARTIALLY_FILLED, FILLED, UNCONFIRMED,
+# CANCELLATION_PENDING) is a benign progression this admission tolerates,
+# since the reservation was already validated eligible at creation time and
+# a parent reaching FILLED between creation and admission does not
+# invalidate a close reservation already claiming a subset of its real,
+# already-filled shares.
+_INELIGIBLE_PARENT_STATES_AT_ADMISSION = frozenset({"RESERVED", "RELEASED"})
 
 # Order_type is fixed at 'market' for every ordinary strategy-exit close —
 # see module docstring — so only time_in_force varies by market_type.
@@ -254,6 +284,7 @@ def _order_field_to_conservative_scaled_int(
     value: object,
     quantity_scale: int,
     direction: RoundingDirection,
+    error_cls: type[Exception] = SellOrderExposureEvidenceInvalidError,
 ) -> int:
     """Converts one order's own `quantity`/`filled_quantity` field to a
     scaled integer via `to_scaled_int` alone — which builds its result
@@ -265,19 +296,21 @@ def _order_field_to_conservative_scaled_int(
     field: that is exactly the operation a hostile low-precision context
     (e.g. `prec=1`) can silently round, understating real exposure. Rejects
     a non-exact numeric runtime type (including `bool`), a non-finite
-    (NaN/Infinity) value, and a negative value before any conversion."""
+    (NaN/Infinity) value, and a negative value before any conversion.
+    `error_cls` lets callers outside the SELL-exposure computation (e.g. a
+    parent entry reservation's own BUY order) raise their own typed
+    exception through the exact same hardened conversion, rather than a
+    generically-named SELL one."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise SellOrderExposureEvidenceInvalidError(
+        raise error_cls(
             f"order {client_order_id!r}'s {field_name} must be an exact int or float, "
             f"got {value!r}"
         )
     decimal_value = Decimal(str(value))
     if not decimal_value.is_finite():
-        raise SellOrderExposureEvidenceInvalidError(
-            f"order {client_order_id!r}'s {field_name} must be finite, got {value!r}"
-        )
+        raise error_cls(f"order {client_order_id!r}'s {field_name} must be finite, got {value!r}")
     if decimal_value < 0:
-        raise SellOrderExposureEvidenceInvalidError(
+        raise error_cls(
             f"order {client_order_id!r}'s {field_name} must not be negative, got {value!r}"
         )
     return to_scaled_int(decimal_value, quantity_scale, direction)
@@ -415,6 +448,94 @@ def _symbol_wide_committed_sell_quantity_scaled(
     return reservation_total + order_total
 
 
+def _parent_fill_and_available_scaled(
+    conn: sqlite3.Connection,
+    portfolio_snapshot: PortfolioSnapshot,
+    parent_row: sqlite3.Row,
+    *,
+    exclude_close_reservation_id: str,
+) -> tuple[int, int]:
+    """The pending_entry_partial_close-specific half of CRITICAL 2's dual
+    cap: the parent entry reservation's own verified filled quantity
+    (conservatively floor-rounded, from the same broker/journal-merged
+    nonterminal-order evidence `_live_sell_order_exposure_scaled` already
+    trusts for SELL exposure), and the quantity of it still available after
+    subtracting every other active (RESERVED/CLAIMED)
+    pending_entry_partial_close reservation already claimed against this
+    same parent. Never the parent's own persisted `entry_reservations.
+    filled_quantity` column — no production writer updates that column yet,
+    so the only trustworthy fill evidence is the parent's own claimed order
+    as freshly observed at the broker (preferred) or journal (fallback),
+    exactly mirroring how every other quantity decision in this module is
+    grounded. Returns `(filled_quantity_scaled, available_scaled)`;
+    `available_scaled` may be zero or negative, left for the caller to
+    reject with a precise, purpose-specific exception."""
+    client_order_id = parent_row["claimed_client_order_id"]
+    order = next(
+        (o for o in portfolio_snapshot.nonterminal_orders if o.client_order_id == client_order_id),
+        None,
+    )
+    if order is None:
+        raise ParentEntryOrderNotFoundError(
+            f"parent entry_reservation {parent_row['entry_reservation_id']!r}'s claimed order "
+            f"{client_order_id!r} is not present in the freshly acquired broker/journal "
+            "nonterminal-order evidence — it may already be fully terminal"
+        )
+    if order.side != OrderSide.BUY or order.symbol != parent_row["symbol"]:
+        raise ParentEntryOrderMismatchError(
+            f"parent entry_reservation {parent_row['entry_reservation_id']!r}'s claimed order "
+            f"{client_order_id!r} has side/symbol ({order.side.value!r}, {order.symbol!r}) "
+            f"disagreeing with the parent's own (buy, {parent_row['symbol']!r})"
+        )
+
+    quantity_scale = parent_row["quantity_scale"]
+    quantity_scaled = _order_field_to_conservative_scaled_int(
+        client_order_id,
+        "quantity",
+        order.quantity,
+        quantity_scale,
+        RoundingDirection.CEIL,
+        ParentOrderEvidenceInvalidError,
+    )
+    filled_scaled = _order_field_to_conservative_scaled_int(
+        client_order_id,
+        "filled_quantity",
+        order.filled_quantity,
+        quantity_scale,
+        RoundingDirection.FLOOR,
+        ParentOrderEvidenceInvalidError,
+    )
+    if filled_scaled > quantity_scaled:
+        raise ParentOrderEvidenceInvalidError(
+            f"parent entry_reservation {parent_row['entry_reservation_id']!r}'s claimed order "
+            f"{client_order_id!r} has filled_quantity {order.filled_quantity!r} exceeding its "
+            f"own quantity {order.quantity!r}"
+        )
+    if filled_scaled <= 0:
+        raise ZeroFillError(
+            f"parent entry_reservation {parent_row['entry_reservation_id']!r}'s claimed order "
+            f"{client_order_id!r} shows no positive filled quantity — nothing to close"
+        )
+
+    other_reserved_row = conn.execute(
+        "SELECT COALESCE(SUM(remaining_quantity), 0) FROM close_reservations "
+        "WHERE parent_entry_reservation_id = ? AND close_reservation_id != ? "
+        "AND state IN ('RESERVED', 'CLAIMED')",
+        (parent_row["entry_reservation_id"], exclude_close_reservation_id),
+    ).fetchone()
+    other_reserved = other_reserved_row[0]
+    available_scaled = filled_scaled - other_reserved
+    if available_scaled < 0:
+        raise ReservationPersistenceInvariantError(
+            f"parent entry_reservation {parent_row['entry_reservation_id']!r} has "
+            f"{other_reserved!r} scaled units already reserved by other active "
+            f"pending_entry_partial_close reservations, exceeding its own freshly observed "
+            f"filled quantity {filled_scaled!r} — corrupt persisted state, refusing to compute "
+            "closable quantity from it"
+        )
+    return filled_scaled, available_scaled
+
+
 def _parse_utc_timestamp(field_label: str, raw_value: str | None) -> datetime:
     """Parses a persisted ISO-8601 text column as a timezone-aware UTC
     timestamp. Never lets a raw ValueError/TypeError escape from malformed,
@@ -539,6 +660,7 @@ def _row_to_record(row: sqlite3.Row) -> CloseReservationRecord:
         close_reservation_id=row["close_reservation_id"],
         trigger_key=row["trigger_key"],
         position_episode_id=row["position_episode_id"],
+        parent_entry_reservation_id=row["parent_entry_reservation_id"],
         reservation_kind=row["reservation_kind"],
         strategy_id=row["strategy_id"],
         symbol=row["symbol"],
@@ -1099,10 +1221,20 @@ class Phase7BCloseReservationStore:
 
             if state == "CLAIMED":
                 return self._verify_ordinary_replay(
-                    conn, reservation_row, client_order_id, decision_time, time_in_force
+                    conn,
+                    reservation_row,
+                    client_order_id,
+                    decision_time,
+                    time_in_force,
+                    reservation_row["trigger_key"],
                 )
             return self._admit_ordinary_reserved(
-                conn, reservation_row, client_order_id, decision_time, time_in_force
+                conn,
+                reservation_row,
+                client_order_id,
+                decision_time,
+                time_in_force,
+                reservation_row["trigger_key"],
             )
 
     def _verify_ordinary_replay(
@@ -1112,7 +1244,15 @@ class Phase7BCloseReservationStore:
         client_order_id: str,
         decision_time: datetime,
         time_in_force: str,
+        identity_source_id: str,
     ) -> CloseReservationRecord:
+        """Shared by both ordinary close kinds — `strategy_exit` (whose
+        `identity_source_id` is its own `trigger_key`) and
+        `pending_entry_partial_close` (whose `identity_source_id` is its
+        *parent* entry reservation's `trigger_key`, per
+        `trg_close_reservation_expected_client_order_id_assignment`'s own
+        per-kind identity-source rule) — never a parallel, near-duplicate
+        implementation for the second kind."""
         close_reservation_id = reservation_row["close_reservation_id"]
         if (
             reservation_row["expected_client_order_id"] != client_order_id
@@ -1120,7 +1260,7 @@ class Phase7BCloseReservationStore:
             or reservation_row["client_order_id_scheme"] != "strategy_signal_v1"
             or reservation_row["client_order_id_scheme_version"] != 1
             or reservation_row["identity_source_type"] != "trigger_signal_envelope"
-            or reservation_row["identity_source_id"] != reservation_row["trigger_key"]
+            or reservation_row["identity_source_id"] != identity_source_id
         ):
             raise IdentityConflictError(
                 f"close_reservation {close_reservation_id!r} is CLAIMED but its persisted "
@@ -1177,11 +1317,13 @@ class Phase7BCloseReservationStore:
         client_order_id: str,
         decision_time: datetime,
         time_in_force: str,
+        identity_source_id: str,
     ) -> CloseReservationRecord:
+        """See `_verify_ordinary_replay`'s docstring: shared by both
+        ordinary close kinds, parameterized only by `identity_source_id`."""
         close_reservation_id = reservation_row["close_reservation_id"]
         strategy_id = reservation_row["strategy_id"]
         symbol = reservation_row["symbol"]
-        trigger_key = reservation_row["trigger_key"]
 
         existing_order = conn.execute(
             "SELECT status FROM orders WHERE client_order_id = ?", (client_order_id,)
@@ -1205,7 +1347,7 @@ class Phase7BCloseReservationStore:
             "client_order_id_scheme = 'strategy_signal_v1', client_order_id_scheme_version = 1, "
             "identity_source_type = 'trigger_signal_envelope', identity_source_id = ? "
             "WHERE close_reservation_id = ?",
-            (client_order_id, trigger_key, close_reservation_id),
+            (client_order_id, identity_source_id, close_reservation_id),
         )
 
         quantity = float(
@@ -1267,6 +1409,461 @@ class Phase7BCloseReservationStore:
                 "back in the same transaction"
             )
         return _row_to_record(final_row)
+
+    # ------------------------------------------------------------------
+    # pending_entry_partial_close creation and admission
+    # ------------------------------------------------------------------
+
+    def create_pending_entry_partial_close_reservation(
+        self,
+        *,
+        trigger_key: str,
+        parent_entry_reservation_id: str,
+        strategy_id: str,
+        symbol: str,
+        price_scale: int = 2,
+        expires_at: datetime,
+    ) -> CloseReservationRecord:
+        """Creates (or, on an exact-basis retry, idempotently returns) a
+        RESERVED pending_entry_partial_close reservation for the entry BUY
+        reservation `parent_entry_reservation_id` — the case where a parent
+        entry order has already partially filled and a close is needed
+        before that entry's own lifecycle reaches a terminal state.
+
+        Unlike `create_strategy_exit_reservation`, this call accepts no
+        `granted_quantity`/`requested_quantity`/`quantity_scale` parameter
+        at all — a caller-selected or caller-fabricated closable quantity is
+        never accepted. `quantity_scale` and `position_episode_id` are
+        always read from the parent entry reservation's own persisted rows,
+        never supplied here. The maximum safely closable quantity is
+        derived entirely from this call's own fresh acquisition of broker
+        evidence (the same CRITICAL-1 ordering `admit_ordinary_close_
+        reservation` uses: `BrokerEvidenceAdapter.acquire()` runs before
+        this caller-owned transaction ever opens, and `is_coherent=False`
+        is refused immediately, before any mutation) combined with the
+        parent's own authoritative journal state, as the lesser of two
+        independently computed caps: (a) broker-held long quantity for
+        `symbol` minus every other already-committed SELL obligation
+        symbol-wide (`_symbol_wide_committed_sell_quantity_scaled` — the
+        same CRITICAL 2 authority `admit_ordinary_close_reservation` uses),
+        and (b) the parent's own verified filled quantity minus every other
+        active pending_entry_partial_close reservation already claimed
+        against that same parent (`_parent_fill_and_available_scaled`).
+        Neither cap is ever exceeded; the computed quantity becomes both
+        this reservation's `requested_quantity` and `granted_quantity`."""
+        broker_evidence = self._broker_evidence_adapter.acquire()
+        if not broker_evidence.is_coherent:
+            raise IncoherentBrokerEvidenceError(
+                f"broker evidence for a pending_entry_partial_close reservation against parent "
+                f"entry_reservation {parent_entry_reservation_id!r} did not stabilize after "
+                f"{broker_evidence.retry_count} attempt(s) — refusing to admit against "
+                "unconfirmed evidence, no transaction opened"
+            )
+
+        with self._uow.transaction() as conn:
+            canonical_portfolio_snapshot = _merge_journal_evidence(conn, broker_evidence)
+
+            existing = conn.execute(
+                "SELECT * FROM close_reservations WHERE trigger_key = ? "
+                "AND reservation_kind = 'pending_entry_partial_close' "
+                "AND safety_authorization_id IS NULL",
+                (trigger_key,),
+            ).fetchone()
+            if existing is not None:
+                mismatches = {
+                    field: (existing[field], expected)
+                    for field, expected in (
+                        ("parent_entry_reservation_id", parent_entry_reservation_id),
+                        ("strategy_id", strategy_id),
+                        ("symbol", symbol),
+                        ("price_scale", price_scale),
+                        ("expires_at", expires_at.isoformat()),
+                    )
+                    if existing[field] != expected
+                }
+                if mismatches:
+                    raise CloseReservationBasisMismatchError(
+                        f"a close_reservations row already exists for trigger_key "
+                        f"{trigger_key!r} with a disagreeing basis: {mismatches!r}"
+                    )
+                return _row_to_record(existing)
+
+            parent_row = conn.execute(
+                "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
+                (parent_entry_reservation_id,),
+            ).fetchone()
+            if parent_row is None:
+                raise ParentEntryReservationNotFoundError(
+                    f"no entry_reservations row for parent_entry_reservation_id "
+                    f"{parent_entry_reservation_id!r}"
+                )
+            if parent_row["strategy_id"] != strategy_id or parent_row["symbol"] != symbol:
+                raise ParentEntryReservationMismatchError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} has "
+                    f"strategy_id/symbol ({parent_row['strategy_id']!r}, {parent_row['symbol']!r}) "
+                    f"disagreeing with the requested close reservation's own "
+                    f"({strategy_id!r}, {symbol!r})"
+                )
+            if (
+                parent_row["permanently_quarantined_at"] is not None
+                or parent_row["state"] not in _ELIGIBLE_PARENT_STATES_FOR_CREATION
+                or parent_row["claimed_client_order_id"] is None
+            ):
+                raise ParentEntryReservationNotEligibleError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} is not eligible "
+                    f"to back a pending_entry_partial_close (state={parent_row['state']!r}, "
+                    f"permanently_quarantined_at={parent_row['permanently_quarantined_at']!r}, "
+                    f"claimed_client_order_id={parent_row['claimed_client_order_id']!r})"
+                )
+
+            position_episode_id = parent_row["position_episode_id"]
+            if position_episode_id is None:
+                raise ParentEntryReservationEpisodeNotLinkedError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} has no linked "
+                    "position_episode_id — no position_episodes row has been opened for it yet"
+                )
+            episode_row = conn.execute(
+                "SELECT * FROM position_episodes WHERE position_episode_id = ?",
+                (position_episode_id,),
+            ).fetchone()
+            if episode_row is None:
+                raise PositionEpisodeNotFoundError(
+                    f"no position_episodes row for {position_episode_id!r}"
+                )
+            if episode_row["state"] != "OPEN":
+                raise PositionEpisodeNotOpenError(
+                    f"position_episode {position_episode_id!r} is in state "
+                    f"{episode_row['state']!r}, not OPEN"
+                )
+            if episode_row["strategy_id"] != strategy_id or episode_row["symbol"] != symbol:
+                raise PositionEpisodeMismatchError(
+                    f"position_episode {position_episode_id!r} has strategy_id/symbol "
+                    f"({episode_row['strategy_id']!r}, {episode_row['symbol']!r}) disagreeing "
+                    f"with the requested close reservation's own ({strategy_id!r}, {symbol!r})"
+                )
+
+            parent_envelope_row = conn.execute(
+                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (parent_row["trigger_key"],),
+            ).fetchone()
+            if parent_envelope_row is None:
+                raise ParentEntryEnvelopeNotFoundError(
+                    f"no trigger_signal_envelopes row for parent entry_reservation "
+                    f"{parent_entry_reservation_id!r}'s own trigger_key "
+                    f"{parent_row['trigger_key']!r}"
+                )
+            if (
+                parent_envelope_row["strategy_id"] != parent_row["strategy_id"]
+                or parent_envelope_row["symbol"] != parent_row["symbol"]
+            ):
+                raise ParentEntryEnvelopeMismatchError(
+                    f"trigger_signal_envelopes row for parent entry_reservation "
+                    f"{parent_entry_reservation_id!r}'s trigger_key "
+                    f"{parent_row['trigger_key']!r} has strategy_id/symbol "
+                    f"({parent_envelope_row['strategy_id']!r}, {parent_envelope_row['symbol']!r}) "
+                    f"disagreeing with the parent's own "
+                    f"({parent_row['strategy_id']!r}, {parent_row['symbol']!r})"
+                )
+            if parent_envelope_row["action"] != SignalAction.ENTER_LONG.value:
+                raise ParentEntryEnvelopeActionMismatchError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} requires an "
+                    f"ENTER_LONG strategy_signal envelope, got "
+                    f"action={parent_envelope_row['action']!r}"
+                )
+
+            quantity_scale = parent_row["quantity_scale"]
+            _filled_scaled, cap_b = _parent_fill_and_available_scaled(
+                conn,
+                canonical_portfolio_snapshot,
+                parent_row,
+                exclude_close_reservation_id="",
+            )
+            if cap_b <= 0:
+                raise ParentFillFullyReservedError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r}'s entire filled "
+                    f"quantity {_filled_scaled!r} is already claimed by other active "
+                    "pending_entry_partial_close reservations against it"
+                )
+
+            broker_quantity_scaled = _broker_long_quantity_scaled(
+                canonical_portfolio_snapshot, symbol, quantity_scale
+            )
+            if broker_quantity_scaled <= 0:
+                raise NoBrokerLongHoldingForCloseError(
+                    f"pending_entry_partial_close for parent entry_reservation "
+                    f"{parent_entry_reservation_id!r}: portfolio_snapshot shows no positive "
+                    f"long holding for symbol {symbol!r} — refusing to create a reservation "
+                    "with no order created"
+                )
+            other_committed = _symbol_wide_committed_sell_quantity_scaled(
+                conn,
+                canonical_portfolio_snapshot,
+                symbol=symbol,
+                quantity_scale=quantity_scale,
+                exclude_close_reservation_id="",
+            )
+            cap_a = broker_quantity_scaled - other_committed
+
+            granted_quantity = min(cap_a, cap_b)
+            if granted_quantity <= 0:
+                raise NoClosableQuantityForPendingEntryPartialCloseError(
+                    f"pending_entry_partial_close for parent entry_reservation "
+                    f"{parent_entry_reservation_id!r}: computed maximum safely closable "
+                    f"quantity is {granted_quantity!r} (symbol-wide cap={cap_a!r} = broker long "
+                    f"{broker_quantity_scaled!r} minus {other_committed!r} already committed; "
+                    f"parent-attributable cap={cap_b!r} of filled {_filled_scaled!r}) — refusing "
+                    "to create a reservation, no mutation"
+                )
+
+            close_reservation_id = new_id("cr")
+            now = _now_iso()
+            conn.execute(
+                """
+                INSERT INTO close_reservations (
+                    close_reservation_id, trigger_key, position_episode_id,
+                    parent_entry_reservation_id, reservation_kind, strategy_id, symbol,
+                    quantity_scale, price_scale, requested_quantity, granted_quantity,
+                    remaining_quantity, state, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, 'pending_entry_partial_close', ?, ?, ?, ?, ?, ?, ?,
+                          'RESERVED', ?, ?)
+                """,
+                (
+                    close_reservation_id,
+                    trigger_key,
+                    position_episode_id,
+                    parent_entry_reservation_id,
+                    strategy_id,
+                    symbol,
+                    quantity_scale,
+                    price_scale,
+                    granted_quantity,
+                    granted_quantity,
+                    granted_quantity,
+                    now,
+                    expires_at.isoformat(),
+                ),
+            )
+            created_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if created_row is None:
+                raise ReservationPersistenceInvariantError(
+                    f"just-created close_reservation {close_reservation_id!r} could not be "
+                    "read back in the same transaction"
+                )
+            return _row_to_record(created_row)
+
+    def admit_pending_entry_partial_close_reservation(
+        self,
+        close_reservation_id: str,
+        *,
+        evaluated_at: datetime,
+    ) -> CloseReservationRecord:
+        """Admits a RESERVED pending_entry_partial_close reservation into a
+        pending_submit MARKET SELL order, or idempotently verifies a replay
+        of an already-CLAIMED one — the pending_entry_partial_close
+        counterpart of `admit_ordinary_close_reservation`.
+
+        Identity is bound to the *parent* entry reservation's own
+        `trigger_signal_envelopes` row (`decision_time`, hence the derived
+        `client_order_id`, and `identity_source_id`), never to this close
+        reservation's own `trigger_key` — exactly as
+        `trg_close_reservation_expected_client_order_id_assignment`'s
+        pending_entry_partial_close branch requires. The same CRITICAL-1
+        (broker evidence acquired and confirmed coherent before this
+        transaction ever opens) and CRITICAL-2 (fresh, independently
+        recomputed dual-cap safely-closable-quantity check —
+        `_symbol_wide_committed_sell_quantity_scaled` and
+        `_parent_fill_and_available_scaled` together, never a caller-
+        supplied or previously-computed value) guarantees apply, evaluated
+        only on the RESERVED path; a CLAIMED replay only re-verifies its
+        already-recorded identity."""
+        _require_utc("evaluated_at", evaluated_at)
+        broker_evidence = self._broker_evidence_adapter.acquire()
+        if not broker_evidence.is_coherent:
+            raise IncoherentBrokerEvidenceError(
+                f"broker evidence for close_reservation {close_reservation_id!r} did not "
+                f"stabilize after {broker_evidence.retry_count} attempt(s) — refusing to admit "
+                "against unconfirmed evidence, no transaction opened"
+            )
+
+        with self._uow.transaction() as conn:
+            canonical_portfolio_snapshot = _merge_journal_evidence(conn, broker_evidence)
+            reservation_row = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+                (close_reservation_id,),
+            ).fetchone()
+            if reservation_row is None:
+                raise CloseReservationNotFoundError(
+                    f"no close_reservations row for {close_reservation_id!r}"
+                )
+            if reservation_row["reservation_kind"] != "pending_entry_partial_close" or (
+                reservation_row["safety_authorization_id"] is not None
+            ):
+                raise CloseReservationKindMismatchError(
+                    f"close_reservation {close_reservation_id!r} has reservation_kind "
+                    f"{reservation_row['reservation_kind']!r} "
+                    f"(safety_authorization_id={reservation_row['safety_authorization_id']!r}), "
+                    "not a pending_entry_partial_close reservation"
+                )
+
+            state = reservation_row["state"]
+            if state not in _ADMITTABLE_STATES:
+                raise InvalidCloseReservationStateError(
+                    f"close_reservation {close_reservation_id!r} is in state {state!r}, "
+                    "not RESERVED or CLAIMED"
+                )
+            if reservation_row["permanently_quarantined_at"] is not None:
+                raise InvalidCloseReservationStateError(
+                    f"close_reservation {close_reservation_id!r} is permanently quarantined"
+                )
+            if state == "RESERVED" and reservation_row["expected_client_order_id"] is not None:
+                raise ReservationPersistenceInvariantError(
+                    f"close_reservation {close_reservation_id!r} is RESERVED but already has "
+                    "an expected_client_order_id — a shape this operation's atomic design "
+                    "cannot itself produce"
+                )
+
+            parent_entry_reservation_id = reservation_row["parent_entry_reservation_id"]
+            if parent_entry_reservation_id is None:
+                raise ReservationPersistenceInvariantError(
+                    f"close_reservation {close_reservation_id!r} is reservation_kind "
+                    "pending_entry_partial_close but has no parent_entry_reservation_id"
+                )
+            parent_row = conn.execute(
+                "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
+                (parent_entry_reservation_id,),
+            ).fetchone()
+            if parent_row is None:
+                raise ParentEntryReservationNotFoundError(
+                    f"no entry_reservations row for parent_entry_reservation_id "
+                    f"{parent_entry_reservation_id!r}"
+                )
+            if (
+                parent_row["strategy_id"] != reservation_row["strategy_id"]
+                or parent_row["symbol"] != reservation_row["symbol"]
+            ):
+                raise ParentEntryReservationMismatchError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} has "
+                    f"strategy_id/symbol ({parent_row['strategy_id']!r}, {parent_row['symbol']!r}) "
+                    f"disagreeing with close_reservation {close_reservation_id!r}'s own "
+                    f"({reservation_row['strategy_id']!r}, {reservation_row['symbol']!r})"
+                )
+            if (
+                parent_row["permanently_quarantined_at"] is not None
+                or parent_row["state"] in _INELIGIBLE_PARENT_STATES_AT_ADMISSION
+                or parent_row["claimed_client_order_id"] is None
+            ):
+                raise ParentEntryReservationNotEligibleError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} is not eligible "
+                    f"to back a pending_entry_partial_close admission "
+                    f"(state={parent_row['state']!r}, "
+                    f"permanently_quarantined_at={parent_row['permanently_quarantined_at']!r}, "
+                    f"claimed_client_order_id={parent_row['claimed_client_order_id']!r})"
+                )
+
+            parent_envelope_row = conn.execute(
+                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (parent_row["trigger_key"],),
+            ).fetchone()
+            if parent_envelope_row is None:
+                raise ParentEntryEnvelopeNotFoundError(
+                    f"no trigger_signal_envelopes row for parent entry_reservation "
+                    f"{parent_entry_reservation_id!r}'s own trigger_key "
+                    f"{parent_row['trigger_key']!r}"
+                )
+            if (
+                parent_envelope_row["strategy_id"] != parent_row["strategy_id"]
+                or parent_envelope_row["symbol"] != parent_row["symbol"]
+            ):
+                raise ParentEntryEnvelopeMismatchError(
+                    f"trigger_signal_envelopes row for parent entry_reservation "
+                    f"{parent_entry_reservation_id!r}'s trigger_key "
+                    f"{parent_row['trigger_key']!r} has strategy_id/symbol "
+                    f"({parent_envelope_row['strategy_id']!r}, {parent_envelope_row['symbol']!r}) "
+                    f"disagreeing with the parent's own "
+                    f"({parent_row['strategy_id']!r}, {parent_row['symbol']!r})"
+                )
+            if parent_envelope_row["action"] != SignalAction.ENTER_LONG.value:
+                raise ParentEntryEnvelopeActionMismatchError(
+                    f"parent entry_reservation {parent_entry_reservation_id!r} requires an "
+                    f"ENTER_LONG strategy_signal envelope, got "
+                    f"action={parent_envelope_row['action']!r}"
+                )
+
+            decision_time = _parse_decision_time(parent_envelope_row["decision_time"])
+            strategy_id = reservation_row["strategy_id"]
+            symbol = reservation_row["symbol"]
+            client_order_id = generate_client_order_id(
+                strategy_id, symbol, OrderSide.SELL, decision_time
+            )
+            time_in_force = _resolve_time_in_force(symbol)
+
+            if state == "RESERVED":
+                expires_at = _parse_utc_timestamp(
+                    "close_reservations.expires_at", reservation_row["expires_at"]
+                )
+                if evaluated_at >= expires_at:
+                    raise CloseReservationExpiredError(
+                        f"close_reservation {close_reservation_id!r} expired at "
+                        f"{expires_at.isoformat()!r}, evaluated_at={evaluated_at.isoformat()!r}"
+                    )
+
+                quantity_scale = reservation_row["quantity_scale"]
+                _filled_scaled, cap_b = _parent_fill_and_available_scaled(
+                    conn,
+                    canonical_portfolio_snapshot,
+                    parent_row,
+                    exclude_close_reservation_id=close_reservation_id,
+                )
+                broker_quantity_scaled = _broker_long_quantity_scaled(
+                    canonical_portfolio_snapshot, symbol, quantity_scale
+                )
+                if broker_quantity_scaled <= 0:
+                    raise NoBrokerLongHoldingForCloseError(
+                        f"close_reservation {close_reservation_id!r}: portfolio_snapshot shows "
+                        f"no positive long holding for symbol {symbol!r} — refusing to admit an "
+                        "EXIT_LONG close with no order created"
+                    )
+                other_committed = _symbol_wide_committed_sell_quantity_scaled(
+                    conn,
+                    canonical_portfolio_snapshot,
+                    symbol=symbol,
+                    quantity_scale=quantity_scale,
+                    exclude_close_reservation_id=close_reservation_id,
+                )
+                cap_a = broker_quantity_scaled - other_committed
+                available_scaled = min(cap_a, cap_b)
+                if reservation_row["remaining_quantity"] > available_scaled:
+                    raise InsufficientClosableQuantityError(
+                        f"close_reservation {close_reservation_id!r} requests "
+                        f"remaining_quantity={reservation_row['remaining_quantity']!r} but only "
+                        f"{available_scaled!r} (scaled at quantity_scale={quantity_scale!r}) is "
+                        f"safely closable: symbol-wide cap={cap_a!r} (broker long "
+                        f"{broker_quantity_scaled!r} minus {other_committed!r} already "
+                        f"committed), parent-attributable cap={cap_b!r} (of filled "
+                        f"{_filled_scaled!r}) for parent entry_reservation "
+                        f"{parent_entry_reservation_id!r}"
+                    )
+
+            if state == "CLAIMED":
+                return self._verify_ordinary_replay(
+                    conn,
+                    reservation_row,
+                    client_order_id,
+                    decision_time,
+                    time_in_force,
+                    parent_row["trigger_key"],
+                )
+            return self._admit_ordinary_reserved(
+                conn,
+                reservation_row,
+                client_order_id,
+                decision_time,
+                time_in_force,
+                parent_row["trigger_key"],
+            )
 
     # ------------------------------------------------------------------
     # Safety-authorized admission

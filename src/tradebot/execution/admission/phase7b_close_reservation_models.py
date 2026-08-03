@@ -25,6 +25,7 @@ class CloseReservationRecord(BaseModel):
     close_reservation_id: str
     trigger_key: str
     position_episode_id: str
+    parent_entry_reservation_id: str | None
     reservation_kind: str
     strategy_id: str
     symbol: str
@@ -347,6 +348,107 @@ class UnsupportedOrderTypeForMarketError(Phase7CCloseReservationError):
     """Raised when a caller-supplied `order_type` is not supported for the
     reservation's symbol's configured `market_type` — e.g. plain STOP for
     crypto (Alpaca crypto supports only stop_limit, never a bare stop)."""
+
+
+class ParentEntryReservationNotFoundError(Phase7CCloseReservationError):
+    """Raised when a pending_entry_partial_close creation or admission
+    references a parent_entry_reservation_id with no entry_reservations
+    row."""
+
+
+class ParentEntryReservationNotEligibleError(Phase7CCloseReservationError):
+    """Raised when the referenced parent entry_reservations row exists but
+    is not eligible to back a pending_entry_partial_close: permanently
+    quarantined, not yet claimed (no claimed_client_order_id), or — at
+    creation only — not in one of the nonterminal post-claim states
+    (CLAIMED, SUBMITTED, PARTIALLY_FILLED). A FILLED or RELEASED parent is
+    never eligible: a fully filled entry belongs to the ordinary
+    strategy_exit path, and a released entry has nothing to close."""
+
+
+class ParentEntryReservationMismatchError(Phase7CCloseReservationError):
+    """Raised when the parent entry_reservations row's own strategy_id or
+    symbol disagrees with the pending_entry_partial_close request/
+    reservation it is supposed to back."""
+
+
+class ParentEntryEnvelopeNotFoundError(Phase7CCloseReservationError):
+    """Raised when no trigger_signal_envelopes row exists for the parent
+    entry reservation's own trigger_key — the sole identity source a
+    pending_entry_partial_close's derived SELL client_order_id is bound
+    to."""
+
+
+class ParentEntryEnvelopeMismatchError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own trigger_signal_
+    envelopes row exists but its strategy_id/symbol disagree with the
+    parent entry reservation's own — corrupt persisted evidence."""
+
+
+class ParentEntryEnvelopeActionMismatchError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own signal envelope is
+    not exactly ``enter_long``. A pending_entry_partial_close's identity is
+    always derived from the entry decision that opened the position being
+    partially closed; any other action is corrupt or mismatched evidence."""
+
+
+class ParentEntryReservationEpisodeNotLinkedError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own position_episode_id
+    is NULL — no position_episodes row has yet been opened for it (episode
+    opening on partial fill is a separate, not-yet-implemented production
+    writer; see phase7b_close_reservation_store module docstring). A
+    pending_entry_partial_close's own position_episode_id is always derived
+    from the parent, never caller-supplied, so it cannot be created until
+    that link exists."""
+
+
+class ParentEntryOrderNotFoundError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own claimed_client_order_id
+    is not present in the freshly acquired, broker/journal-merged
+    nonterminal-order evidence — the order is already fully terminal (or
+    otherwise unobservable), so there is no live partial-fill evidence left
+    to derive a safely closable quantity from."""
+
+
+class ParentEntryOrderMismatchError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own claimed order is found
+    in nonterminal-order evidence but its side or symbol disagrees with the
+    parent entry reservation's own — corrupt persisted/broker evidence,
+    never silently trusted."""
+
+
+class ParentOrderEvidenceInvalidError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own claimed order's
+    `quantity`/`filled_quantity` fails the same hardened validation
+    SellOrderExposureEvidenceInvalidError applies to SELL exposure: a
+    non-exact numeric runtime type (including `bool`), a non-finite
+    (NaN/Infinity) value, a negative value, or `filled_quantity` exceeding
+    `quantity`. Never silently accepted as a smaller-than-real fill."""
+
+
+class ZeroFillError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own claimed order shows
+    zero (or non-positive, after conservative floor-rounding) filled
+    quantity — there is nothing yet to close. Never admitted as a
+    deterministic no-op order; no reservation is created."""
+
+
+class ParentFillFullyReservedError(Phase7CCloseReservationError):
+    """Raised when the parent entry reservation's own filled quantity is
+    positive, but every unit of it is already claimed by other active
+    (RESERVED/CLAIMED) pending_entry_partial_close reservations against the
+    same parent — nothing remains to back a new request."""
+
+
+class NoClosableQuantityForPendingEntryPartialCloseError(Phase7CCloseReservationError):
+    """Raised when the computed maximum safely closable quantity for a
+    pending_entry_partial_close request — the lesser of (a) broker-held
+    long quantity for the symbol minus every other already-committed SELL
+    obligation, and (b) the parent's own verified filled quantity minus
+    every other active pending_entry_partial_close reservation already
+    claimed against that same parent — is not strictly positive. Never
+    admitted partially or rounded; no reservation is created and no
+    existing reservation's remaining_quantity is treated as satisfied."""
 
 
 class CloseReservationReleaseConflictError(Phase7CCloseReservationError):

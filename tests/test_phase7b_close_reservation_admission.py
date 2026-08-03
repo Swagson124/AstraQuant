@@ -65,9 +65,18 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     InvalidCloseReservationStateError,
     InvalidReservationQuantityError,
     NoBrokerLongHoldingForCloseError,
+    NoClosableQuantityForPendingEntryPartialCloseError,
     OrderSpecificationInvalidError,
     OrderSpecificationMismatchError,
     OrderSpecificationRequiredError,
+    ParentEntryEnvelopeActionMismatchError,
+    ParentEntryOrderNotFoundError,
+    ParentEntryReservationEpisodeNotLinkedError,
+    ParentEntryReservationMismatchError,
+    ParentEntryReservationNotEligibleError,
+    ParentEntryReservationNotFoundError,
+    ParentFillFullyReservedError,
+    ParentOrderEvidenceInvalidError,
     PositionEpisodeMismatchError,
     PositionEpisodeNotFoundError,
     PositionEpisodeNotOpenError,
@@ -78,13 +87,19 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     SafetyAuthorizationNotFoundError,
     SellOrderExposureEvidenceInvalidError,
     UnsupportedOrderTypeForMarketError,
+    ZeroFillError,
 )
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
     _live_sell_order_exposure_scaled,
+    _parent_fill_and_available_scaled,
+)
+from tradebot.execution.admission.phase7b_entry_reservation_store import (
+    Phase7BEntryReservationStore,
 )
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema, new_id, now_epoch_us
 from tradebot.execution.admission.schema import init_schema
+from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.idempotency import generate_client_order_id
 
 STRATEGY_ID = "spy_mean_reversion"
@@ -597,6 +612,245 @@ def _seed_consumption_evidence(
 
 def _exit_client_order_id(strategy_id: str = STRATEGY_ID, symbol: str = SYMBOL) -> str:
     return generate_client_order_id(strategy_id, symbol, OrderSide.SELL, DECISION_TIME)
+
+
+# --------------------------------------------------------------------------
+# pending_entry_partial_close fixtures
+#
+# No production writer of order-fill tracking (entry_reservations.state
+# advancing past SUBMITTED, orders.filled_quantity, or position_episodes
+# opening on partial fill) exists yet anywhere in this repository -- exactly
+# the carried-forward gap PHASE_7B_ARCHITECTURE.md's "Partial-fill episode
+# opening" section and PROJECT.md's Slice-3-era entry-reservation-release
+# note both already record. `_seed_partial_entry` below reaches a real,
+# schema-legal PARTIALLY_FILLED parent with a real, reciprocally-linked OPEN
+# episode using only real production writers (T1, `Phase7BEntryReservation
+# Store.admit_entry_reservation`) plus real schema-legal UPDATE/INSERT
+# statements exercising the actual triggers that govern each transition --
+# never a hand-built row imitating a shape no writer produces.
+# --------------------------------------------------------------------------
+
+PARTIAL_ENTRY_DECISION_TIME = datetime(2026, 7, 19, 9, 30, 0, tzinfo=UTC)
+
+
+def _seed_partial_entry(
+    db_path: Path,
+    *,
+    entry_reservation_id: str = "er-parent-1",
+    entry_trigger_key: str = "trg-entry-parent-1",
+    position_episode_id: str = "ep-partial-1",
+    strategy_id: str = STRATEGY_ID,
+    symbol: str = SYMBOL,
+    quantity_scale: int = 6,
+    original_quantity: int = 100_000_000,
+    filled_quantity: int = 60_000_000,
+    decision_time: datetime = PARTIAL_ENTRY_DECISION_TIME,
+) -> dict:
+    _seed_envelope(
+        db_path,
+        trigger_key=entry_trigger_key,
+        strategy_id=strategy_id,
+        symbol=symbol,
+        decision_time_text=decision_time.isoformat(),
+        action=SignalAction.ENTER_LONG.value,
+    )
+    admission_store = AdmissionStore(db_path=db_path)
+    admission_store.t1_decision_and_initial_reservation(
+        trigger_key=entry_trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": strategy_id,
+            "symbol": symbol,
+            "quantity_scale": quantity_scale,
+            "price_scale": 2,
+            "money_scale": 2,
+            "original_quantity": original_quantity,
+            "max_limit_price": 10_000,
+            "original_notional": 1_000_000,
+            "original_risk_amount": 10_000,
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        },
+    )
+
+    conn = open_connection(db_path)
+    entry_store = Phase7BEntryReservationStore(conn)
+    entry_record = entry_store.admit_entry_reservation(entry_reservation_id)
+    conn.close()
+    client_order_id = entry_record.claimed_client_order_id
+
+    remaining = original_quantity - filled_quantity
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'SUBMITTED' WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    )
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'PARTIALLY_FILLED', filled_quantity = ?, "
+        "remaining_quantity = ? WHERE entry_reservation_id = ?",
+        (filled_quantity, remaining, entry_reservation_id),
+    )
+    fill_id = new_id("fill")
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, filled_at) "
+        "VALUES (?, ?, ?, 'buy', ?, 100.0, ?)",
+        (
+            fill_id,
+            client_order_id,
+            symbol,
+            float(from_scaled_int(filled_quantity, quantity_scale)),
+            now,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+        "state, quantity_scale, opening_entry_reservation_id, opening_fill_id) "
+        "VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?)",
+        (
+            position_episode_id,
+            symbol,
+            strategy_id,
+            now,
+            quantity_scale,
+            entry_reservation_id,
+            fill_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    return {
+        "entry_reservation_id": entry_reservation_id,
+        "entry_trigger_key": entry_trigger_key,
+        "position_episode_id": position_episode_id,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "quantity_scale": quantity_scale,
+        "original_quantity": original_quantity,
+        "filled_quantity": filled_quantity,
+        "remaining_quantity": remaining,
+        "client_order_id": client_order_id,
+        "decision_time": decision_time,
+    }
+
+
+def _partial_fill_buy_order(
+    client_order_id: str,
+    *,
+    symbol: str = SYMBOL,
+    quantity: float = 100.0,
+    filled_quantity: float = 60.0,
+    status: OrderStatus = OrderStatus.PARTIALLY_FILLED,
+) -> Order:
+    return Order(
+        client_order_id=client_order_id,
+        symbol=symbol,
+        side=OrderSide.BUY,
+        quantity=quantity,
+        filled_quantity=filled_quantity,
+        order_type=OrderType.LIMIT,
+        time_in_force=TimeInForce.DAY,
+        status=status,
+        limit_price=100.0,
+        broker_order_id=f"broker-{client_order_id}",
+    )
+
+
+def _partial_broker(
+    parent: dict,
+    *,
+    broker_long_quantity: float | None = None,
+    order_status: OrderStatus = OrderStatus.PARTIALLY_FILLED,
+) -> _FakeBroker:
+    """A broker exactly reflecting `parent`'s own filled quantity: the BUY
+    order itself (still nonterminal, `order_status`) plus a real Position of
+    the same size -- unless `broker_long_quantity` overrides it (e.g. to
+    simulate a shrunken/oversold holding)."""
+    scale = parent["quantity_scale"]
+    filled_shares = float(from_scaled_int(parent["filled_quantity"], scale))
+    original_shares = float(from_scaled_int(parent["original_quantity"], scale))
+    long_quantity = broker_long_quantity if broker_long_quantity is not None else filled_shares
+    positions = (
+        (_long_position(parent["symbol"], quantity=long_quantity),) if long_quantity > 0 else ()
+    )
+    return _FakeBroker(
+        positions=positions,
+        open_orders=(
+            _partial_fill_buy_order(
+                parent["client_order_id"],
+                symbol=parent["symbol"],
+                quantity=original_shares,
+                filled_quantity=filled_shares,
+                status=order_status,
+            ),
+        ),
+    )
+
+
+def _seed_bare_trigger(db_path: Path, *, trigger_key: str) -> None:
+    """A close reservation's own trigger_key must satisfy `close_
+    reservations`' FK to `triggers`, but (unlike `strategy_exit`)
+    pending_entry_partial_close's identity is bound to the *parent* entry
+    reservation's own envelope, never to this trigger_key's own envelope --
+    so only a bare `triggers` row is seeded here, deliberately no
+    `trigger_signal_envelopes` row."""
+    conn = open_connection(db_path)
+    conn.execute(
+        "INSERT OR IGNORE INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+        "VALUES (?, ?, 'strategy_signal', ?)",
+        (f"trg-id-{trigger_key}", trigger_key, datetime.now(UTC).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _alternating_partial_broker(parent: dict) -> _AlternatingBroker:
+    """Mirrors `_flat_then_long_alternating_broker`'s own precedent: the
+    parent's own claimed BUY order stays part of every reading (broker
+    open-order evidence, unrelated to the position-coherence probe), while
+    the symbol's Position alternates flat/filled on every single read, so
+    every attempt is unstable and `BrokerEvidenceAdapter.acquire()`'s
+    bounded retry always exhausts with `is_coherent=False`."""
+    scale = parent["quantity_scale"]
+    filled_shares = float(from_scaled_int(parent["filled_quantity"], scale))
+    original_shares = float(from_scaled_int(parent["original_quantity"], scale))
+    order = (
+        _partial_fill_buy_order(
+            parent["client_order_id"],
+            symbol=parent["symbol"],
+            quantity=original_shares,
+            filled_quantity=filled_shares,
+        ),
+    )
+    account = _account_info()
+    flat = (account, (), order)
+    filled = (account, (_long_position(parent["symbol"], quantity=filled_shares),), order)
+    return _AlternatingBroker([flat, filled, flat, filled, flat, filled])
+
+
+def _create_pending_partial_close(
+    conn,
+    broker: _FakeBroker,
+    parent: dict,
+    *,
+    db_path: Path,
+    close_trigger_key: str = "trg-partial-close-1",
+    expires_at: datetime = EXPIRES_AT,
+    price_scale: int = 2,
+):
+    _seed_bare_trigger(db_path, trigger_key=close_trigger_key)
+    store = Phase7BCloseReservationStore(conn, broker)
+    return store.create_pending_entry_partial_close_reservation(
+        trigger_key=close_trigger_key,
+        parent_entry_reservation_id=parent["entry_reservation_id"],
+        strategy_id=parent["strategy_id"],
+        symbol=parent["symbol"],
+        price_scale=price_scale,
+        expires_at=expires_at,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -3342,6 +3596,859 @@ def test_domain_exceptions_survive_python_dash_o(tmp_path):
         src=str(Path(__file__).resolve().parents[1] / "src"),
         tests_dir=str(Path(__file__).resolve().parent),
         db_path=str(tmp_path / "opt_journal.sqlite3"),
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+########################################################################
+# pending_entry_partial_close — creation
+########################################################################
+
+
+def test_create_pending_entry_partial_close_success(tmp_path):
+    """Binds deterministically to the parent: strategy_id, symbol,
+    quantity_scale, and position_episode_id are all read from the parent
+    entry reservation, never caller-supplied. The computed granted_quantity
+    is exactly the parent's own filled quantity when broker holding exactly
+    matches it and no other obligation competes — the exact-equality
+    boundary, admitted in full, never rounded or partially granted."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    record = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+
+    assert record.state == "RESERVED"
+    assert record.reservation_kind == "pending_entry_partial_close"
+    assert record.parent_entry_reservation_id == parent["entry_reservation_id"]
+    assert record.position_episode_id == parent["position_episode_id"]
+    assert record.strategy_id == parent["strategy_id"]
+    assert record.symbol == parent["symbol"]
+    assert record.requested_quantity == parent["filled_quantity"]
+    assert record.granted_quantity == parent["filled_quantity"]
+    assert record.remaining_quantity == parent["filled_quantity"]
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_is_idempotent(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    first = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    second = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    assert first.close_reservation_id == second.close_reservation_id
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_conflicting_replay_raises_basis_mismatch(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    with pytest.raises(CloseReservationBasisMismatchError):
+        _create_pending_partial_close(
+            conn, broker, parent, db_path=db_path, expires_at=EXPIRES_AT + timedelta(days=1)
+        )
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_zero_fill_raises(tmp_path):
+    """`entry_reservations.filled_quantity` is never trusted for this
+    (module docstring: no production writer updates it) -- the parent's
+    persisted evidence shows a real 60-share fill, but the *freshly
+    acquired broker evidence* itself reports zero, which is what this call
+    must actually reject against."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    zero_fill_order = _partial_fill_buy_order(
+        parent["client_order_id"], quantity=100.0, filled_quantity=0.0
+    )
+    broker = _FakeBroker(positions=(), open_orders=(zero_fill_order,))
+    with pytest.raises(ZeroFillError):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    assert conn.execute("SELECT 1 FROM close_reservations").fetchone() is None
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_parent_not_found_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    _seed_bare_trigger(db_path, trigger_key="trg-partial-orphan")
+    store = Phase7BCloseReservationStore(conn, _ample_broker())
+    with pytest.raises(ParentEntryReservationNotFoundError):
+        store.create_pending_entry_partial_close_reservation(
+            trigger_key="trg-partial-orphan",
+            parent_entry_reservation_id="does-not-exist",
+            strategy_id=STRATEGY_ID,
+            symbol=SYMBOL,
+            expires_at=EXPIRES_AT,
+        )
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_terminal_parent_state_raises(tmp_path):
+    """A FILLED parent belongs to the ordinary strategy_exit path, not
+    pending_entry_partial_close — the entry itself has already reached a
+    terminal state."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'FILLED', filled_quantity = original_quantity, "
+        "remaining_quantity = 0 WHERE entry_reservation_id = ?",
+        (parent["entry_reservation_id"],),
+    )
+    conn.commit()
+    broker = _partial_broker(parent)
+    with pytest.raises(ParentEntryReservationNotEligibleError):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_unclaimed_parent_raises(tmp_path):
+    """A still-RESERVED parent has no order at all yet — nothing has
+    filled."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-unclaimed-1"
+    trigger_key = "trg-entry-unclaimed-1"
+    _seed_envelope(
+        db_path,
+        trigger_key=trigger_key,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        action=SignalAction.ENTER_LONG.value,
+    )
+    admission_store = AdmissionStore(db_path=db_path)
+    admission_store.t1_decision_and_initial_reservation(
+        trigger_key=trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": STRATEGY_ID,
+            "symbol": SYMBOL,
+            "quantity_scale": 6,
+            "price_scale": 2,
+            "money_scale": 2,
+            "original_quantity": 100_000_000,
+            "max_limit_price": 10_000,
+            "original_notional": 1_000_000,
+            "original_risk_amount": 10_000,
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        },
+    )
+    conn = open_connection(db_path)
+    _seed_bare_trigger(db_path, trigger_key="trg-partial-unclaimed")
+    store = Phase7BCloseReservationStore(conn, _ample_broker())
+    with pytest.raises(ParentEntryReservationNotEligibleError):
+        store.create_pending_entry_partial_close_reservation(
+            trigger_key="trg-partial-unclaimed",
+            parent_entry_reservation_id=entry_reservation_id,
+            strategy_id=STRATEGY_ID,
+            symbol=SYMBOL,
+            expires_at=EXPIRES_AT,
+        )
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_strategy_mismatch_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    _seed_bare_trigger(db_path, trigger_key="trg-partial-mismatch")
+    store = Phase7BCloseReservationStore(conn, _partial_broker(parent))
+    with pytest.raises(ParentEntryReservationMismatchError):
+        store.create_pending_entry_partial_close_reservation(
+            trigger_key="trg-partial-mismatch",
+            parent_entry_reservation_id=parent["entry_reservation_id"],
+            strategy_id="some_other_strategy",
+            symbol=parent["symbol"],
+            expires_at=EXPIRES_AT,
+        )
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_symbol_mismatch_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    _seed_bare_trigger(db_path, trigger_key="trg-partial-symbol-mismatch")
+    store = Phase7BCloseReservationStore(conn, _partial_broker(parent))
+    with pytest.raises(ParentEntryReservationMismatchError):
+        store.create_pending_entry_partial_close_reservation(
+            trigger_key="trg-partial-symbol-mismatch",
+            parent_entry_reservation_id=parent["entry_reservation_id"],
+            strategy_id=parent["strategy_id"],
+            symbol="QQQ",
+            expires_at=EXPIRES_AT,
+        )
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_episode_not_linked_raises(tmp_path):
+    """The parent is CLAIMED and PARTIALLY_FILLED but no position_episodes
+    row has been opened for it yet — position_episode_id remains NULL.
+    Never caller-suppliable; this call cannot invent one."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-no-episode-1"
+    trigger_key = "trg-entry-no-episode-1"
+    _seed_envelope(
+        db_path,
+        trigger_key=trigger_key,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        action=SignalAction.ENTER_LONG.value,
+    )
+    admission_store = AdmissionStore(db_path=db_path)
+    admission_store.t1_decision_and_initial_reservation(
+        trigger_key=trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": STRATEGY_ID,
+            "symbol": SYMBOL,
+            "quantity_scale": 6,
+            "price_scale": 2,
+            "money_scale": 2,
+            "original_quantity": 100_000_000,
+            "max_limit_price": 10_000,
+            "original_notional": 1_000_000,
+            "original_risk_amount": 10_000,
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        },
+    )
+    conn = open_connection(db_path)
+    entry_store = Phase7BEntryReservationStore(conn)
+    entry_record = entry_store.admit_entry_reservation(entry_reservation_id)
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'SUBMITTED' WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    )
+    conn.execute(
+        "UPDATE entry_reservations SET state = 'PARTIALLY_FILLED', filled_quantity = 60000000, "
+        "remaining_quantity = 40000000 WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    )
+    conn.commit()
+    _seed_bare_trigger(db_path, trigger_key="trg-partial-no-episode")
+    broker = _FakeBroker(
+        positions=(_long_position(SYMBOL, quantity=60.0),),
+        open_orders=(
+            _partial_fill_buy_order(
+                entry_record.claimed_client_order_id, quantity=100.0, filled_quantity=60.0
+            ),
+        ),
+    )
+    store = Phase7BCloseReservationStore(conn, broker)
+    with pytest.raises(ParentEntryReservationEpisodeNotLinkedError):
+        store.create_pending_entry_partial_close_reservation(
+            trigger_key="trg-partial-no-episode",
+            parent_entry_reservation_id=entry_reservation_id,
+            strategy_id=STRATEGY_ID,
+            symbol=SYMBOL,
+            expires_at=EXPIRES_AT,
+        )
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_episode_not_open_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE position_episodes SET state = 'CLOSED', closed_at = ? "
+        "WHERE position_episode_id = ?",
+        (datetime.now(UTC).isoformat(), parent["position_episode_id"]),
+    )
+    conn.commit()
+    broker = _partial_broker(parent)
+    with pytest.raises(PositionEpisodeNotOpenError):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_parent_envelope_action_mismatch_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    # Corrupts the parent's own envelope after real production admission
+    # already required ENTER_LONG at claim time (module docstring
+    # precedent: intentionally exercising mismatched evidence post hoc).
+    _seed_envelope(
+        db_path,
+        trigger_key=parent["entry_trigger_key"],
+        strategy_id=parent["strategy_id"],
+        symbol=parent["symbol"],
+        decision_time_text=parent["decision_time"].isoformat(),
+        action=SignalAction.EXIT_LONG.value,
+    )
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    with pytest.raises(ParentEntryEnvelopeActionMismatchError):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_order_not_found_raises(tmp_path):
+    """The parent's claimed order is already fully terminal (FILLED) at
+    both broker and journal -- no live partial-fill evidence remains."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "UPDATE orders SET status = 'filled', filled_quantity = 100.0 WHERE client_order_id = ?",
+        (parent["client_order_id"],),
+    )
+    conn.commit()
+    broker = _FakeBroker(
+        positions=(_long_position(parent["symbol"], quantity=100.0),), open_orders=()
+    )
+    with pytest.raises(ParentEntryOrderNotFoundError):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
+def test_parent_fill_and_available_scaled_rejects_nonfinite_filled_quantity():
+    """A NaN/Infinity `filled_quantity` cannot reach this function through
+    the real production acquisition path -- `core.portfolio_snapshot.
+    compute_account_snapshot_identity` itself already rejects it earlier,
+    inside `BrokerEvidenceAdapter.acquire()` (json.dumps(...,
+    allow_nan=False)), exactly mirroring `_live_sell_order_exposure_scaled`'s
+    own equivalent proof. This proves `_parent_fill_and_available_scaled`
+    itself still fails closed (ParentOrderEvidenceInvalidError) directly, as
+    genuine defense-in-depth rather than a reachability assumption."""
+    hostile_order = _partial_fill_buy_order(
+        "tb-parent-hostile", quantity=100.0, filled_quantity=float("nan")
+    )
+    snapshot = SimpleNamespace(nonterminal_orders=(hostile_order,))
+    parent_row = {
+        "entry_reservation_id": "er-hostile",
+        "claimed_client_order_id": "tb-parent-hostile",
+        "symbol": SYMBOL,
+        "quantity_scale": 6,
+    }
+    with pytest.raises(ParentOrderEvidenceInvalidError):
+        _parent_fill_and_available_scaled(
+            None, snapshot, parent_row, exclude_close_reservation_id=""
+        )
+
+
+def test_parent_fill_and_available_scaled_rejects_filled_exceeding_quantity():
+    """Reached only via a `model_copy(update=...)` bypass of `Order`'s own
+    validator, exactly mirroring `_live_sell_order_exposure_scaled`'s own
+    equivalent proof — `Order` itself blocks constructing this shape
+    ordinarily."""
+    order = _partial_fill_buy_order(
+        "tb-parent-overfilled", quantity=10.0, filled_quantity=10.0
+    ).model_copy(update={"filled_quantity": 20.0})
+    snapshot = SimpleNamespace(nonterminal_orders=(order,))
+    parent_row = {
+        "entry_reservation_id": "er-overfilled",
+        "claimed_client_order_id": "tb-parent-overfilled",
+        "symbol": SYMBOL,
+        "quantity_scale": 6,
+    }
+    with pytest.raises(ParentOrderEvidenceInvalidError):
+        _parent_fill_and_available_scaled(
+            None, snapshot, parent_row, exclude_close_reservation_id=""
+        )
+
+
+def test_create_pending_entry_partial_close_no_broker_long_holding_raises(tmp_path):
+    """A flat broker holding despite the parent's order showing a positive
+    fill is a genuine evidence contradiction — refused outright, exactly
+    like the ordinary strategy_exit path's own zero-holding rejection."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent, broker_long_quantity=0.0)
+    with pytest.raises(NoBrokerLongHoldingForCloseError):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_no_closable_quantity_when_symbol_wide_committed(
+    tmp_path,
+):
+    """CRITICAL 2's symbol-wide cap: an already-outstanding strategy_exit
+    reservation for the same symbol already consumes the entire broker
+    holding, leaving nothing for a new pending_entry_partial_close request
+    even though the parent's own fill is nonzero."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    episode_id_other = "ep-other-exit"
+    trigger_other = "trg-other-exit"
+    _create_position_episode(
+        db_path, position_episode_id=episode_id_other, opened_at=datetime(2026, 7, 1, tzinfo=UTC)
+    )
+    _seed_envelope(db_path, trigger_key=trigger_other)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, broker)
+    store.create_strategy_exit_reservation(
+        trigger_key=trigger_other,
+        position_episode_id=episode_id_other,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=60_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(NoClosableQuantityForPendingEntryPartialCloseError):
+        _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_parent_fill_fully_reserved_raises(tmp_path):
+    """A second pending_entry_partial_close request against the same parent
+    finds nothing left: the first already claimed the parent's entire
+    filled quantity."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    _create_pending_partial_close(
+        conn, broker, parent, db_path=db_path, close_trigger_key="trg-partial-close-first"
+    )
+    with pytest.raises(ParentFillFullyReservedError):
+        _create_pending_partial_close(
+            conn, broker, parent, db_path=db_path, close_trigger_key="trg-partial-close-second"
+        )
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_rejects_incoherent_broker_evidence(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    _seed_bare_trigger(db_path, trigger_key="trg-partial-incoherent")
+    alternating = _alternating_partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, alternating)
+    with pytest.raises(IncoherentBrokerEvidenceError):
+        store.create_pending_entry_partial_close_reservation(
+            trigger_key="trg-partial-incoherent",
+            parent_entry_reservation_id=parent["entry_reservation_id"],
+            strategy_id=parent["strategy_id"],
+            symbol=parent["symbol"],
+            expires_at=EXPIRES_AT,
+        )
+    assert conn.execute("SELECT 1 FROM close_reservations").fetchone() is None
+    conn.close()
+
+
+def test_create_pending_entry_partial_close_hostile_low_precision_context_exact(tmp_path):
+    """Fractional shares, exact boundary, under a hostile prec=1 all-traps
+    Decimal context: the computed granted_quantity is still exact, never
+    silently rounded by the ambient context."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(
+        db_path, quantity_scale=6, original_quantity=1_000_000, filled_quantity=600_000
+    )
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    with _hostile_decimal_context():
+        record = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    assert record.granted_quantity == 600_000
+    conn.close()
+
+
+########################################################################
+# pending_entry_partial_close — admission
+########################################################################
+
+
+def _reserved_partial(tmp_path, **seed_kwargs):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path, **seed_kwargs)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    record = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    conn.close()
+    return db_path, parent, record
+
+
+def test_admit_pending_entry_partial_close_success(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, broker)
+    admitted = store.admit_pending_entry_partial_close_reservation(
+        record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+    )
+    assert admitted.state == "CLAIMED"
+    expected_client_order_id = generate_client_order_id(
+        parent["strategy_id"], parent["symbol"], OrderSide.SELL, parent["decision_time"]
+    )
+    assert admitted.claimed_client_order_id == expected_client_order_id
+    assert admitted.expected_client_order_id == expected_client_order_id
+    assert admitted.client_order_id_scheme == "strategy_signal_v1"
+    assert admitted.identity_source_type == "trigger_signal_envelope"
+    # Bound to the *parent's* trigger_key, never the close reservation's own.
+    assert admitted.identity_source_id == parent["entry_trigger_key"]
+
+    order_row = conn.execute(
+        "SELECT * FROM orders WHERE client_order_id = ?", (expected_client_order_id,)
+    ).fetchone()
+    assert order_row is not None
+    assert order_row["side"] == "sell"
+    assert order_row["status"] == "pending_submit"
+    assert order_row["quantity"] == 60.0
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_replay_is_idempotent(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, broker)
+    first = store.admit_pending_entry_partial_close_reservation(
+        record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+    )
+    second = store.admit_pending_entry_partial_close_reservation(
+        record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=2)
+    )
+    assert first.claimed_client_order_id == second.claimed_client_order_id
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_oversell_raises(tmp_path):
+    """Broker holding shrinks between create and admit -- refused, no
+    order created."""
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent, broker_long_quantity=10.0)
+    store = Phase7BCloseReservationStore(conn, broker)
+    with pytest.raises(InsufficientClosableQuantityError):
+        store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+        )
+    assert conn.execute("SELECT 1 FROM orders WHERE side = 'sell'").fetchone() is None
+    row = conn.execute(
+        "SELECT state FROM close_reservations WHERE close_reservation_id = ?",
+        (record.close_reservation_id,),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_expired_at_boundary_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    close_expires_at = parent["decision_time"] + timedelta(minutes=5)
+    record = _create_pending_partial_close(
+        conn, broker, parent, db_path=db_path, expires_at=close_expires_at
+    )
+    store = Phase7BCloseReservationStore(conn, broker)
+    with pytest.raises(CloseReservationExpiredError):
+        store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id, evaluated_at=close_expires_at
+        )
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_kind_mismatch_on_strategy_exit_raises(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    episode_id = "ep-kind-mismatch"
+    trigger_key = "trg-kind-mismatch"
+    _create_position_episode(db_path, position_episode_id=episode_id)
+    _seed_envelope(db_path, trigger_key=trigger_key)
+    conn = open_connection(db_path)
+    store = _store(conn)
+    reservation = store.create_strategy_exit_reservation(
+        trigger_key=trigger_key,
+        position_episode_id=episode_id,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=6,
+        granted_quantity=100_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(CloseReservationKindMismatchError):
+        store.admit_pending_entry_partial_close_reservation(
+            reservation.close_reservation_id, evaluated_at=EVALUATED_AT
+        )
+    conn.close()
+
+
+def test_admit_ordinary_on_pending_entry_partial_close_raises_kind_mismatch(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BCloseReservationStore(conn, _partial_broker(parent))
+    with pytest.raises(CloseReservationKindMismatchError):
+        store.admit_ordinary_close_reservation(
+            record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+        )
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_cancellation_pending_parent_order_admits(tmp_path):
+    """A cancellation-pending parent BUY order is still nonterminal --
+    whatever already filled remains legitimately closable."""
+    db_path = _migrated_db(tmp_path)
+    parent = _seed_partial_entry(db_path)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent, order_status=OrderStatus.PENDING_CANCEL)
+    record = _create_pending_partial_close(conn, broker, parent, db_path=db_path)
+    store = Phase7BCloseReservationStore(conn, broker)
+    admitted = store.admit_pending_entry_partial_close_reservation(
+        record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+    )
+    assert admitted.state == "CLAIMED"
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_active_hold_blocks_claim_and_rolls_back(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    conn.execute(
+        "INSERT INTO trigger_integrity_holds "
+        "(hold_id, hold_type, trigger_key, observing_attempt_id, "
+        "observed_terminal_evaluation_id, reason, detail_json, created_at, state) "
+        "VALUES (?, 'MIGRATION_ANOMALY', ?, NULL, NULL, 'trigger_relationship_unresolvable', "
+        "'{}', ?, 'ACTIVE')",
+        (new_id("hold"), record.trigger_key, now_epoch_us()),
+    )
+    conn.commit()
+    broker = _partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, broker)
+    with pytest.raises(CloseReservationBlockedByHoldError):
+        store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+        )
+    row = conn.execute(
+        "SELECT state, expected_client_order_id FROM close_reservations "
+        "WHERE close_reservation_id = ?",
+        (record.close_reservation_id,),
+    ).fetchone()
+    assert (
+        row["state"] == "RESERVED"
+    ), "blocked claim must roll back to RESERVED, not partially claim"
+    assert row["expected_client_order_id"] is None
+    assert conn.execute("SELECT 1 FROM orders WHERE side = 'sell'").fetchone() is None
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_incoherent_broker_evidence_raises(tmp_path):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    conn = open_connection(db_path)
+    alternating = _alternating_partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, alternating)
+    with pytest.raises(IncoherentBrokerEvidenceError):
+        store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+        )
+    row = conn.execute(
+        "SELECT state FROM close_reservations WHERE close_reservation_id = ?",
+        (record.close_reservation_id,),
+    ).fetchone()
+    assert row["state"] == "RESERVED"
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_rejects_symbol_wide_quantity_scale_disagreement(
+    tmp_path,
+):
+    db_path, parent, record = _reserved_partial(tmp_path)
+    episode_b = "ep-corrupt-scale-b"
+    trigger_b = "trg-corrupt-scale-b"
+    _create_position_episode(
+        db_path, position_episode_id=episode_b, opened_at=datetime(2026, 7, 2, tzinfo=UTC)
+    )
+    _seed_envelope(db_path, trigger_key=trigger_b)
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, broker)
+    store.create_strategy_exit_reservation(
+        trigger_key=trigger_b,
+        position_episode_id=episode_b,
+        strategy_id=STRATEGY_ID,
+        symbol=SYMBOL,
+        quantity_scale=4,
+        granted_quantity=1_000_000,
+        expires_at=EXPIRES_AT,
+    )
+    with pytest.raises(ReservationPersistenceInvariantError):
+        store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+        )
+    conn.close()
+
+
+def test_admit_pending_entry_partial_close_hostile_low_precision_context_exact(tmp_path):
+    db_path, parent, record = _reserved_partial(
+        tmp_path, quantity_scale=6, original_quantity=1_000_000, filled_quantity=600_000
+    )
+    conn = open_connection(db_path)
+    broker = _partial_broker(parent)
+    store = Phase7BCloseReservationStore(conn, broker)
+    with _hostile_decimal_context():
+        admitted = store.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id, evaluated_at=parent["decision_time"] + timedelta(minutes=1)
+        )
+    assert admitted.state == "CLAIMED"
+    conn.close()
+
+
+########################################################################
+# python -O
+########################################################################
+
+
+def test_pending_entry_partial_close_domain_exceptions_survive_python_dash_o(tmp_path):
+    script = textwrap.dedent("""
+        import sys
+        sys.path.insert(0, {src!r})
+        sys.path.insert(0, {tests_dir!r})
+
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.execution.admission.phase7b_close_reservation_models import (
+            InsufficientClosableQuantityError,
+            ParentEntryReservationNotFoundError,
+            Phase7CCloseReservationError,
+            ZeroFillError,
+        )
+        from tradebot.execution.admission.phase7b_close_reservation_store import (
+            Phase7BCloseReservationStore,
+        )
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.schema import init_schema
+
+        import test_phase7b_close_reservation_admission as fixtures
+
+        def require(condition, message):
+            if not condition:
+                raise RuntimeError("FAILED: " + message)
+
+        require(
+            issubclass(ZeroFillError, Phase7CCloseReservationError),
+            "ZeroFillError must subclass Phase7CCloseReservationError",
+        )
+
+        db_path = Path({db_path!r})
+        conn = open_connection(db_path)
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+        conn.close()
+
+        # -- parent not found --
+        fixtures._seed_bare_trigger(db_path, trigger_key="trg-o-partial-nf")
+        conn = open_connection(db_path)
+        store = Phase7BCloseReservationStore(conn, fixtures._ample_broker())
+        try:
+            store.create_pending_entry_partial_close_reservation(
+                trigger_key="trg-o-partial-nf",
+                parent_entry_reservation_id="does-not-exist",
+                strategy_id=fixtures.STRATEGY_ID,
+                symbol=fixtures.SYMBOL,
+                expires_at=fixtures.EXPIRES_AT,
+            )
+            raise RuntimeError("FAILED: expected ParentEntryReservationNotFoundError")
+        except ParentEntryReservationNotFoundError:
+            pass
+        conn.close()
+
+        # -- zero fill: fresh broker evidence itself reports zero (never the
+        # parent's own persisted entry_reservations.filled_quantity, which
+        # no production writer updates) -- no reservation created --
+        parent_zero = fixtures._seed_partial_entry(
+            db_path,
+            entry_reservation_id="er-o-zero",
+            entry_trigger_key="trg-o-entry-zero",
+            position_episode_id="ep-o-zero",
+            decision_time=datetime(2026, 7, 19, 10, 0, 0, tzinfo=UTC),
+        )
+        conn = open_connection(db_path)
+        zero_fill_order = fixtures._partial_fill_buy_order(
+            parent_zero["client_order_id"], quantity=100.0, filled_quantity=0.0
+        )
+        broker_zero = fixtures._FakeBroker(positions=(), open_orders=(zero_fill_order,))
+        try:
+            fixtures._create_pending_partial_close(
+                conn, broker_zero, parent_zero, db_path=db_path,
+                close_trigger_key="trg-o-partial-zero",
+            )
+            raise RuntimeError("FAILED: expected ZeroFillError")
+        except ZeroFillError:
+            pass
+        require(
+            conn.execute("SELECT 1 FROM close_reservations").fetchone() is None,
+            "zero-fill rejection must create no reservation",
+        )
+        conn.close()
+
+        # -- oversell at admit time: no order created, no mutation --
+        parent = fixtures._seed_partial_entry(
+            db_path,
+            entry_reservation_id="er-o-partial",
+            entry_trigger_key="trg-o-entry-partial",
+            position_episode_id="ep-o-partial",
+        )
+        conn = open_connection(db_path)
+        broker = fixtures._partial_broker(parent)
+        record = fixtures._create_pending_partial_close(
+            conn, broker, parent, db_path=db_path, close_trigger_key="trg-o-partial-close",
+        )
+        conn.close()
+
+        conn = open_connection(db_path)
+        shrunk_broker = fixtures._partial_broker(parent, broker_long_quantity=1.0)
+        store = Phase7BCloseReservationStore(conn, shrunk_broker)
+        try:
+            store.admit_pending_entry_partial_close_reservation(
+                record.close_reservation_id,
+                evaluated_at=parent["decision_time"] + timedelta(minutes=1),
+            )
+            raise RuntimeError("FAILED: expected InsufficientClosableQuantityError")
+        except InsufficientClosableQuantityError:
+            pass
+        require(
+            conn.execute("SELECT 1 FROM orders WHERE side = 'sell'").fetchone() is None,
+            "oversell rejection must create no order row",
+        )
+
+        # -- successful admission, then idempotent replay --
+        broker_ok = fixtures._partial_broker(parent)
+        store_ok = Phase7BCloseReservationStore(conn, broker_ok)
+        admitted_first = store_ok.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id,
+            evaluated_at=parent["decision_time"] + timedelta(minutes=1),
+        )
+        admitted_second = store_ok.admit_pending_entry_partial_close_reservation(
+            record.close_reservation_id,
+            evaluated_at=parent["decision_time"] + timedelta(minutes=2),
+        )
+        require(
+            admitted_first.claimed_client_order_id == admitted_second.claimed_client_order_id,
+            "pending_entry_partial_close replay must be idempotent",
+        )
+        require(
+            admitted_first.identity_source_id == parent["entry_trigger_key"],
+            "identity_source_id must bind to the parent's own trigger_key",
+        )
+
+        conn.close()
+        print("OK")
+        """).format(
+        src=str(Path(__file__).resolve().parents[1] / "src"),
+        tests_dir=str(Path(__file__).resolve().parent),
+        db_path=str(tmp_path / "opt_partial_journal.sqlite3"),
     )
     result = subprocess.run(
         [sys.executable, "-O", "-c", script],
