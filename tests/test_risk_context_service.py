@@ -79,8 +79,12 @@ def _account(**overrides) -> AccountInfo:
 
 
 class _FakeBroker(BrokerInterface):
-    def __init__(self, positions: list[Position] | None = None) -> None:
-        self._reading = (_account(), positions or [], [])
+    def __init__(
+        self,
+        positions: list[Position] | None = None,
+        open_orders: list[Order] | None = None,
+    ) -> None:
+        self._reading = (_account(), positions or [], open_orders or [])
 
     def health_check(self) -> HealthCheckResult:  # pragma: no cover - unused
         raise NotImplementedError
@@ -1927,9 +1931,12 @@ class TestCapitalControlArtifactsBoundToFailingGuard:
     partial deletion, substitution for an unrelated real epoch/batch, or
     an extra artifact grafted onto an unrelated outcome."""
 
-    def _reject_via_daily_loss(self, tmp_path: Path) -> tuple[Path, AdmissionVerdict]:
-        db_path = tmp_path / "j.sqlite3"
+    def _reject_via_daily_loss(
+        self, tmp_path: Path, *, suffix: str = "1"
+    ) -> tuple[Path, AdmissionVerdict]:
+        db_path = tmp_path / f"j-{suffix}.sqlite3"
         _initialize_anchors(db_path, daily_baseline_equity=Decimal("200000"))
+        RiskContextService._reset_for_testing()
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
         )
@@ -1947,9 +1954,12 @@ class TestCapitalControlArtifactsBoundToFailingGuard:
         assert verdict.liquidation_batch_id is not None
         return db_path, verdict
 
-    def _reject_via_drawdown(self, tmp_path: Path) -> tuple[Path, AdmissionVerdict]:
-        db_path = tmp_path / "j.sqlite3"
+    def _reject_via_drawdown(
+        self, tmp_path: Path, *, suffix: str = "1"
+    ) -> tuple[Path, AdmissionVerdict]:
+        db_path = tmp_path / f"j-{suffix}.sqlite3"
         _initialize_anchors(db_path, high_water_mark_equity=Decimal("200000"))
+        RiskContextService._reset_for_testing()
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
         )
@@ -2190,6 +2200,230 @@ class TestCapitalControlArtifactsBoundToFailingGuard:
             expected_exception=AdmissionVerdictConflictError,
         )
 
+    @staticmethod
+    def _copy_capital_control_artifacts(
+        source_db_path: Path,
+        dest_db_path: Path,
+        *,
+        control_epoch_id: str,
+        liquidation_batch_id: str,
+    ) -> None:
+        """Copies one real, fully-minted `control_epochs` +
+        `control_epoch_causation_evidence` + `liquidation_batches` row
+        triple from `source_db_path` into `dest_db_path` unmodified --
+        used to construct a genuinely real but causally-unrelated
+        artifact pair (minted by a real, independent admission
+        evaluation against a wholly separate database) without the
+        second evaluation's own `control_state` guard blocking on the
+        first database's already-ACTIVE epoch."""
+        source_conn = open_connection(source_db_path)
+        try:
+            epoch = source_conn.execute(
+                "SELECT * FROM control_epochs WHERE control_epoch_id = ?", (control_epoch_id,)
+            ).fetchone()
+            causation = source_conn.execute(
+                "SELECT * FROM control_epoch_causation_evidence WHERE control_epoch_id = ?",
+                (control_epoch_id,),
+            ).fetchone()
+            batch = source_conn.execute(
+                "SELECT * FROM liquidation_batches WHERE liquidation_batch_id = ?",
+                (liquidation_batch_id,),
+            ).fetchone()
+        finally:
+            source_conn.close()
+        assert epoch is not None and causation is not None and batch is not None
+
+        dest_conn = open_connection(dest_db_path)
+        try:
+            dest_conn.execute(
+                "INSERT INTO control_epochs "
+                "(control_epoch_id, control_type, activated_at, deactivated_at, activated_by) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    epoch["control_epoch_id"],
+                    epoch["control_type"],
+                    epoch["activated_at"],
+                    epoch["deactivated_at"],
+                    epoch["activated_by"],
+                ),
+            )
+            dest_conn.execute(
+                "INSERT INTO control_epoch_causation_evidence "
+                "(control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    causation["control_epoch_id"],
+                    causation["cause_type"],
+                    causation["evidence_json"],
+                    causation["evidence_hash"],
+                    causation["recorded_at"],
+                ),
+            )
+            dest_conn.execute(
+                "INSERT INTO liquidation_batches "
+                "(liquidation_batch_id, control_epoch_id, created_at, state) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    batch["liquidation_batch_id"],
+                    batch["control_epoch_id"],
+                    batch["created_at"],
+                    batch["state"],
+                ),
+            )
+            dest_conn.commit()
+        finally:
+            dest_conn.close()
+
+    def test_daily_loss_rejection_replay_rejects_causally_unrelated_but_real_pair_substitution(
+        self, tmp_path
+    ):
+        """Independent-review remediation, 7th round, Finding 3 -- the
+        exact exploit: replace both control_epoch_id and
+        liquidation_batch_id on a genuine daily-loss REJECTED verdict
+        with an unrelated, real daily_loss_breach epoch + its own
+        matching batch (minted for a wholly different evaluation, via the
+        real `mint_daily_loss_breach_epoch_using_connection` path, not a
+        bare `_mint_control_epoch` stub), recompute canonical_json/
+        verdict_hash to stay internally self-consistent. Existence, type,
+        and epoch/batch linkage checks (5d) all pass by construction --
+        only causation-evidence binding (5e) can catch this."""
+        db_path, verdict_a = self._reject_via_daily_loss(tmp_path)
+
+        # A second, wholly independent daily-loss REJECTED verdict, in
+        # its own separate database (so its own control_state guard is
+        # never affected by db_path's already-ACTIVE epoch) -- minted
+        # through the same real production path, so its own
+        # control_epoch_causation_evidence is completely genuine, just
+        # causally unrelated to verdict_a.
+        other_db_path, verdict_b = self._reject_via_daily_loss(tmp_path, suffix="other")
+        assert verdict_b.control_epoch_id != verdict_a.control_epoch_id
+        assert verdict_b.liquidation_batch_id != verdict_a.liquidation_batch_id
+        self._copy_capital_control_artifacts(
+            other_db_path,
+            db_path,
+            control_epoch_id=verdict_b.control_epoch_id,
+            liquidation_batch_id=verdict_b.liquidation_batch_id,
+        )
+
+        self._forge_and_replay(
+            db_path,
+            verdict_a,
+            column_overrides={
+                "control_epoch_id": verdict_b.control_epoch_id,
+                "liquidation_batch_id": verdict_b.liquidation_batch_id,
+            },
+            payload_overrides={
+                "control_epoch_id": verdict_b.control_epoch_id,
+                "liquidation_batch_id": verdict_b.liquidation_batch_id,
+            },
+            expected_exception=AdmissionVerdictConflictError,
+        )
+
+    def test_drawdown_rejection_replay_rejects_causally_unrelated_but_real_pair_substitution(
+        self, tmp_path
+    ):
+        db_path, verdict_a = self._reject_via_drawdown(tmp_path)
+        other_db_path, verdict_b = self._reject_via_drawdown(tmp_path, suffix="other")
+        assert verdict_b.control_epoch_id != verdict_a.control_epoch_id
+        assert verdict_b.liquidation_batch_id != verdict_a.liquidation_batch_id
+        self._copy_capital_control_artifacts(
+            other_db_path,
+            db_path,
+            control_epoch_id=verdict_b.control_epoch_id,
+            liquidation_batch_id=verdict_b.liquidation_batch_id,
+        )
+
+        self._forge_and_replay(
+            db_path,
+            verdict_a,
+            column_overrides={
+                "control_epoch_id": verdict_b.control_epoch_id,
+                "liquidation_batch_id": verdict_b.liquidation_batch_id,
+            },
+            payload_overrides={
+                "control_epoch_id": verdict_b.control_epoch_id,
+                "liquidation_batch_id": verdict_b.liquidation_batch_id,
+            },
+            expected_exception=AdmissionVerdictConflictError,
+        )
+
+    def test_daily_loss_rejection_replay_succeeds_for_the_genuine_causally_bound_pair(
+        self, tmp_path
+    ):
+        """The non-exploit counterpart: an ordinary replay of a genuine,
+        untampered daily-loss REJECTED verdict -- whose control_epoch_id/
+        liquidation_batch_id are its own real, causally-bound pair --
+        must still succeed via the terminal-verdict short-circuit, not be
+        newly broken by the 7th-round causation-evidence check."""
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        replayed = service_2.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-2",
+        )
+        assert replayed.verdict_hash == verdict.verdict_hash
+        assert replayed.control_epoch_id == verdict.control_epoch_id
+        assert replayed.liquidation_batch_id == verdict.liquidation_batch_id
+
+    def test_daily_loss_rejection_replay_rejects_domain_forged_causation_evidence(self, tmp_path):
+        """Independent-review remediation, 7th round, Finding 3 -- a
+        storage/domain check on `control_epoch_causation_evidence`
+        itself: the *same* real, causally-bound control_epoch_id/
+        liquidation_batch_id (no ID substitution at all), but its own
+        `evidence_json`'s `account_snapshot_identity` is directly forged
+        (with `evidence_hash` recomputed to stay internally consistent)
+        -- must still be rejected, proving the check reads and verifies
+        the evidence content itself, not merely ID existence/linkage."""
+        from tradebot.execution.admission.phase7d_schema import IMMUTABILITY_TRIGGER_DDL_V2
+
+        db_path, verdict = self._reject_via_daily_loss(tmp_path)
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT evidence_json FROM control_epoch_causation_evidence "
+                "WHERE control_epoch_id = ?",
+                (verdict.control_epoch_id,),
+            ).fetchone()
+            forged_payload = json.loads(row["evidence_json"])
+            forged_payload["account_snapshot_identity"] = "0" * 64
+            forged_json = rcs._canonical_json(forged_payload)  # noqa: SLF001
+            forged_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+
+            conn.execute("DROP TRIGGER trg_control_epoch_causation_evidence_immutable_update")
+            conn.execute(
+                "UPDATE control_epoch_causation_evidence "
+                "SET evidence_json = ?, evidence_hash = ? WHERE control_epoch_id = ?",
+                (forged_json, forged_hash, verdict.control_epoch_id),
+            )
+            for stmt in IMMUTABILITY_TRIGGER_DDL_V2:
+                if "control_epoch_causation_evidence" in stmt:
+                    conn.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+        RiskContextService._reset_for_testing()
+        service_2 = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(AdmissionVerdictConflictError):
+            service_2.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-2",
+            )
+
 
 def _seed_protected_spy_qqq_position(
     db_path: Path,
@@ -2200,28 +2434,39 @@ def _seed_protected_spy_qqq_position(
     stop_price: Decimal,
     strategy_id: str = "momentum",
     suffix: str = "1",
-) -> None:
-    """Independent-review remediation, 6th round, Finding 3: seeds a
-    fully-reconciled, already-protected broker-held SPY/QQQ position --
-    an OPEN position_episode with a currently-ACTIVE, fully-covering
-    protective_stops row bound to it -- exactly the durable local state a
-    real prior session's full OTO-stop dispatch/confirmation/
-    reconciliation lifecycle (Phase 7B/7C, not itself under test here)
-    would have left behind. `_seed_local_filled_position` must also be
-    called separately so `risk.account_exclusivity` reconciles the
-    broker-reported quantity.
+) -> str:
+    """Independent-review remediation, 6th round Finding 3 / 7th round
+    Finding 1: seeds a fully-reconciled, already-protected broker-held
+    SPY/QQQ position -- an OPEN position_episode; a genuinely FILLED
+    parent entry reservation; a CLAIMED protective-stop close reservation
+    naming a real broker order identity; and a currently-ACTIVE,
+    fully-covering protective_stops row bound to all of the above --
+    exactly the durable local state a real prior session's full OTO-stop
+    dispatch/confirmation/reconciliation lifecycle (Phase 7B/7C, not
+    itself under test here) would have left behind. `_seed_local_filled_
+    position` must also be called separately so `risk.account_exclusivity`
+    reconciles the broker-reported quantity. Returns the protective
+    stop's own `claimed_client_order_id`, which the caller must supply as
+    a matching, live SELL stop/stop_limit `Order` in `broker_open_orders`
+    for the 7th-round broker-groundedness requirement to resolve.
 
     Phase 7B's own insert-shape/linkage triggers (entry_reservations,
     close_reservations, contingent_protective_authorizations) require
     each row to be minted through that full multi-step lifecycle -- not
-    itself what this round's Finding 3 remediation changed or is
-    responsible for re-proving. This seed instead writes the terminal,
-    already-consistent row shape directly, with phase7b's own triggers
-    temporarily dropped and restored using their own unmodified DDL text
-    (the same established pattern this file already uses for phase7e's
-    admission_verdicts trigger), so this test isolates the new resolver's
-    own read/validation behavior against realistic durable content,
-    without reimplementing Phase 7B/7C's own already-tested write path."""
+    itself what this round's remediation changed or is responsible for
+    re-proving. This seed instead writes the terminal, already-consistent
+    row shape directly, with phase7b's own triggers temporarily dropped
+    and restored using their own unmodified DDL text (the same
+    established pattern this file already uses for phase7e's
+    admission_verdicts trigger), so this test isolates the resolver's own
+    read/validation behavior against realistic durable content, without
+    reimplementing Phase 7B/7C's own already-tested write path. The
+    table-level CHECK constraints on `entry_reservations`/
+    `close_reservations` (not triggers, so never dropped) are satisfied
+    directly via the simplest available identity scheme,
+    `legacy_migration_v1` (self-referential `identity_source_id` equal to
+    the row's own id) -- the same scheme this codebase's real legacy-row
+    migration path already uses."""
     import re
 
     from tradebot.execution.admission.phase7b_schema import TRIGGER_DDL as PHASE7B_TRIGGER_DDL
@@ -2229,6 +2474,9 @@ def _seed_protected_spy_qqq_position(
     price_scale = 2
     quantity_scale = 0
     now = "2026-08-03T00:00:00+00:00"
+    claimed_at_us = (
+        1_700_000_000_000_000  # a real epoch-microseconds value within the CHECK's bound
+    )
 
     def scaled(value: Decimal, scale: int) -> int:
         return to_scaled_int(value, scale, RoundingDirection.FLOOR)
@@ -2267,21 +2515,25 @@ def _seed_protected_spy_qqq_position(
                 price_scale,
             ),
         )
-        # entry_reservations' own table-level CHECK constraint (not just a
-        # trigger, so it cannot be dropped/restored) requires 'FILLED' to
-        # carry a real claimed_client_order_id/claimed_at/
-        # expected_client_order_id triple -- this seed's resolver-facing
-        # invariants (symbol/position_episode_id) are independent of that
-        # order-claim machinery, so the row is left in the simplest
-        # CHECK-satisfying shape, 'RESERVED' with no claim fields set.
+
+        # Reuses `_seed_local_filled_position`'s own already-journaled
+        # FILLED buy order (`seed-{symbol}-1`) as this entry reservation's
+        # claim, rather than minting a second, independent BUY order --
+        # `risk.account_exclusivity`'s local-position reconstruction sums
+        # every FILLED order for the symbol, so a second row would double
+        # the broker-reconciled quantity and always fail closed.
+        entry_client_order_id = f"seed-{symbol.lower()}-1"
         entry_reservation_id = f"er-{symbol.lower()}-{suffix}"
         conn.execute(
             "INSERT INTO entry_reservations "
             "(entry_reservation_id, trigger_key, position_episode_id, strategy_id, symbol, "
             "quantity_scale, price_scale, money_scale, original_quantity, filled_quantity, "
             "remaining_quantity, released_quantity, max_limit_price, original_notional, "
-            "original_risk_amount, state, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 'RESERVED', ?, ?)",
+            "original_risk_amount, state, created_at, expires_at, claimed_client_order_id, "
+            "claimed_at, expected_client_order_id, client_order_id_scheme, "
+            "client_order_id_scheme_version, identity_source_type, identity_source_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 'FILLED', ?, ?, ?, ?, ?, "
+            "'legacy_migration_v1', 1, 'legacy_migration', ?)",
             (
                 entry_reservation_id,
                 trigger_key,
@@ -2298,6 +2550,26 @@ def _seed_protected_spy_qqq_position(
                 scaled(quantity * (entry_price - stop_price), price_scale),
                 now,
                 now,
+                entry_client_order_id,
+                claimed_at_us,
+                entry_client_order_id,
+                entry_reservation_id,
+            ),
+        )
+
+        stop_client_order_id = f"co-{symbol.lower()}-{suffix}-stop"
+        conn.execute(
+            "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+            "side, quantity, order_type, time_in_force, status, stop_price, created_at) "
+            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'gtc', 'submitted', ?, ?)",
+            (
+                stop_client_order_id,
+                f"identity-{stop_client_order_id}",
+                strategy_id,
+                symbol,
+                float(quantity),
+                float(stop_price),
+                now,
             ),
         )
         close_reservation_id = f"cr-{symbol.lower()}-{suffix}"
@@ -2307,8 +2579,11 @@ def _seed_protected_spy_qqq_position(
             "parent_entry_reservation_id, reservation_kind, strategy_id, symbol, "
             "quantity_scale, price_scale, requested_quantity, granted_quantity, "
             "filled_quantity, remaining_quantity, released_quantity, state, created_at, "
-            "expires_at) "
-            "VALUES (?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, 0, ?, 0, 'RESERVED', ?, ?)",
+            "expires_at, claimed_client_order_id, claimed_at, expected_client_order_id, "
+            "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
+            "identity_source_id) "
+            "VALUES (?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, 0, ?, 0, 'CLAIMED', ?, ?, "
+            "?, ?, ?, 'legacy_migration_v1', 1, 'legacy_migration', ?)",
             (
                 close_reservation_id,
                 trigger_key,
@@ -2323,12 +2598,12 @@ def _seed_protected_spy_qqq_position(
                 scaled(quantity, quantity_scale),
                 now,
                 now,
+                stop_client_order_id,
+                claimed_at_us,
+                stop_client_order_id,
+                close_reservation_id,
             ),
         )
-        # (close_reservations left in 'RESERVED' -- the reservation itself
-        # being active/unfilled is what a still-resting protective stop
-        # order genuinely looks like; only protective_stops' own state
-        # governs whether this resolver treats the position as protected.)
         protective_stop_id = f"ps-{symbol.lower()}-{suffix}"
         conn.execute(
             "INSERT INTO protective_stops "
@@ -2354,6 +2629,27 @@ def _seed_protected_spy_qqq_position(
         conn.commit()
     finally:
         conn.close()
+    return stop_client_order_id
+
+
+def _broker_protective_stop_order(
+    *, symbol: str, client_order_id: str, quantity: Decimal, stop_price: Decimal
+) -> Order:
+    """Independent-review remediation, 7th round, Finding 1: the exact
+    currently-live broker SELL stop order `_seed_protected_spy_qqq_
+    position`'s claimed close-reservation names -- required in
+    `broker_open_orders` for the resolver to ever treat a held SPY/QQQ
+    position as broker-groundedly protected."""
+    return Order(
+        client_order_id=client_order_id,
+        symbol=symbol,
+        side=OrderSide.SELL,
+        quantity=float(quantity),
+        order_type=OrderType.STOP,
+        time_in_force=TimeInForce.GTC,
+        status=OrderStatus.SUBMITTED,
+        stop_price=float(stop_price),
+    )
 
 
 class TestBrokerHeldSpyQqqStopDistanceProvenance:
@@ -2369,7 +2665,7 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         db_path = tmp_path / "j.sqlite3"
         _initialize_anchors(db_path)
         _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
-        _seed_protected_spy_qqq_position(
+        stop_client_order_id = _seed_protected_spy_qqq_position(
             db_path,
             symbol="SPY",
             entry_price=Decimal("450.00"),
@@ -2379,7 +2675,15 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         broker = _FakeBroker(
             positions=[
                 Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0)
-            ]
+            ],
+            open_orders=[
+                _broker_protective_stop_order(
+                    symbol="SPY",
+                    client_order_id=stop_client_order_id,
+                    quantity=Decimal("10"),
+                    stop_price=Decimal("440.00"),
+                )
+            ],
         )
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
@@ -2400,7 +2704,7 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         _initialize_anchors(db_path)
         _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
         _seed_local_filled_position(db_path, symbol="QQQ", quantity=10.0, price=380.0)
-        _seed_protected_spy_qqq_position(
+        spy_stop_client_order_id = _seed_protected_spy_qqq_position(
             db_path,
             symbol="SPY",
             entry_price=Decimal("450.00"),
@@ -2408,7 +2712,7 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
             stop_price=Decimal("440.00"),
             suffix="spy",
         )
-        _seed_protected_spy_qqq_position(
+        qqq_stop_client_order_id = _seed_protected_spy_qqq_position(
             db_path,
             symbol="QQQ",
             entry_price=Decimal("380.00"),
@@ -2420,7 +2724,21 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
             positions=[
                 Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0),
                 Position(symbol="QQQ", quantity=10.0, avg_entry_price=380.0, current_price=381.0),
-            ]
+            ],
+            open_orders=[
+                _broker_protective_stop_order(
+                    symbol="SPY",
+                    client_order_id=spy_stop_client_order_id,
+                    quantity=Decimal("10"),
+                    stop_price=Decimal("440.00"),
+                ),
+                _broker_protective_stop_order(
+                    symbol="QQQ",
+                    client_order_id=qqq_stop_client_order_id,
+                    quantity=Decimal("10"),
+                    stop_price=Decimal("370.00"),
+                ),
+            ],
         )
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
@@ -2447,7 +2765,7 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         # open-risk cap specifically: 10 * $449 == $4,490 open risk,
         # already over the $1,500 combined cap before the (unrelated GLD)
         # candidate is even considered.
-        _seed_protected_spy_qqq_position(
+        stop_client_order_id = _seed_protected_spy_qqq_position(
             db_path,
             symbol="SPY",
             entry_price=Decimal("450.00"),
@@ -2457,7 +2775,15 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         broker = _FakeBroker(
             positions=[
                 Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0)
-            ]
+            ],
+            open_orders=[
+                _broker_protective_stop_order(
+                    symbol="SPY",
+                    client_order_id=stop_client_order_id,
+                    quantity=Decimal("10"),
+                    stop_price=Decimal("1.00"),
+                )
+            ],
         )
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
@@ -2477,7 +2803,7 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         db_path = tmp_path / "j.sqlite3"
         _initialize_anchors(db_path)
         _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
-        _seed_protected_spy_qqq_position(
+        stop_client_order_id = _seed_protected_spy_qqq_position(
             db_path,
             symbol="SPY",
             entry_price=Decimal("450.00"),
@@ -2487,7 +2813,15 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         broker = _FakeBroker(
             positions=[
                 Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0)
-            ]
+            ],
+            open_orders=[
+                _broker_protective_stop_order(
+                    symbol="SPY",
+                    client_order_id=stop_client_order_id,
+                    quantity=Decimal("10"),
+                    stop_price=Decimal("440.00"),
+                )
+            ],
         )
         service = RiskContextService.bootstrap(
             db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()

@@ -1111,7 +1111,7 @@ class RiskContextService:
         evidence: list[PositionStopRiskEvidence] = []
         for position in sorted(held, key=lambda p: p.symbol):
             try:
-                evidence.append(adapter.resolve(position))
+                evidence.append(adapter.resolve(position, portfolio_snapshot.broker_open_orders))
             except BrokerPositionStopProvenanceError as exc:
                 raise MissingStopDistanceProvenanceError(
                     f"broker-held position {position.symbol!r} has no resolvable "
@@ -2077,6 +2077,97 @@ class RiskContextService:
                     f"{verdict.liquidation_batch_id!r} belongs to control_epoch_id "
                     f"{batch_row['control_epoch_id']!r}, disagreeing with the verdict's own "
                     f"{verdict.control_epoch_id!r} -- a conflicting or substituted batch"
+                )
+
+        # (5e): control_epoch_causation_evidence -- independent-review
+        # remediation, 7th round, Finding 3. (5d) above only proves the
+        # named control_epoch_id/liquidation_batch_id exist, agree on
+        # control_type, and are linked to each other -- it never proves
+        # *this* epoch/batch pair was actually caused by *this* verdict's
+        # own evaluation. A forged row can name a real, internally-
+        # consistent, type-matching epoch+batch pair minted for a wholly
+        # unrelated daily-loss/drawdown breach (a different account
+        # snapshot, a different moment) and pass every (5d) check. Neither
+        # `control_epochs` nor `triggers` carries a direct FK back to this
+        # admission_verdicts row, so causation is instead proven via the
+        # deterministic evidence `Phase7DCapitalControlStore._mint_control_
+        # epoch` already binds, atomically, into `control_epoch_causation_
+        # evidence` at mint time: the exact `account_snapshot_identity`/
+        # `exposure_ledger_snapshot_identity`/`evaluated_at` of the
+        # composed evidence bundle that justified the mint (`_prepare_
+        # daily_loss_breach_evidence`/`_prepare_drawdown_breach_evidence`
+        # both embed the same three keys). Requiring these agree exactly
+        # with this same verdict's own persisted values is what makes a
+        # same-type, internally-consistent but causally-unrelated
+        # substitution detectable: an unrelated breach was acquired from a
+        # different broker read (a different account_snapshot_identity)
+        # and, since `control_epochs` enforces `UNIQUE(control_type,
+        # activated_at)` and `activated_at` is always this exact
+        # `evaluated_at`, a genuinely different mint always has a
+        # different `evaluated_at` too.
+        if verdict.control_epoch_id is not None:
+            causation_row = conn.execute(
+                "SELECT evidence_json, evidence_hash FROM control_epoch_causation_evidence "
+                "WHERE control_epoch_id = ?",
+                (verdict.control_epoch_id,),
+            ).fetchone()
+            if causation_row is None:
+                raise RiskContextServicePersistenceInvariantError(
+                    f"admission_verdicts row for trigger_key {trigger_key!r} references "
+                    f"control_epoch_id {verdict.control_epoch_id!r} but no matching "
+                    "control_epoch_causation_evidence row could be read back -- Phase 7D's own "
+                    "atomic co-creation invariant is violated"
+                )
+            try:
+                causation_evidence = json.loads(
+                    causation_row["evidence_json"], object_pairs_hook=_reject_duplicate_keys
+                )
+            except ValueError as exc:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: control_epoch_causation_evidence row for "
+                    f"control_epoch_id {verdict.control_epoch_id!r} does not parse as "
+                    f"duplicate-key-free canonical JSON: {exc}"
+                ) from exc
+            if (
+                not isinstance(causation_evidence, dict)
+                or _canonical_json(causation_evidence) != causation_row["evidence_json"]
+            ):
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: control_epoch_causation_evidence row for "
+                    f"control_epoch_id {verdict.control_epoch_id!r} is not a byte-identical "
+                    "canonical JSON object"
+                )
+            recomputed_evidence_hash = hashlib.sha256(
+                causation_row["evidence_json"].encode("utf-8")
+            ).hexdigest()
+            if recomputed_evidence_hash != causation_row["evidence_hash"]:
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: control_epoch_causation_evidence row for "
+                    f"control_epoch_id {verdict.control_epoch_id!r} recomputed evidence_hash "
+                    f"{recomputed_evidence_hash!r} disagrees with the persisted "
+                    f"{causation_row['evidence_hash']!r}"
+                )
+            causation_account_identity = causation_evidence.get("account_snapshot_identity")
+            causation_exposure_identity = causation_evidence.get(
+                "exposure_ledger_snapshot_identity"
+            )
+            causation_evaluated_at = causation_evidence.get("evaluated_at")
+            if (
+                causation_account_identity != verdict.account_snapshot_identity
+                or causation_exposure_identity != verdict.exposure_ledger_snapshot_identity
+                or causation_evaluated_at != verdict.evaluated_at.isoformat()
+            ):
+                raise AdmissionVerdictConflictError(
+                    f"trigger_key {trigger_key!r}: control_epoch_id "
+                    f"{verdict.control_epoch_id!r}'s own causation evidence "
+                    f"(account_snapshot_identity={causation_account_identity!r}, "
+                    f"exposure_ledger_snapshot_identity={causation_exposure_identity!r}, "
+                    f"evaluated_at={causation_evaluated_at!r}) does not match this verdict's own "
+                    f"(account_snapshot_identity={verdict.account_snapshot_identity!r}, "
+                    "exposure_ledger_snapshot_identity="
+                    f"{verdict.exposure_ledger_snapshot_identity!r}, "
+                    f"evaluated_at={verdict.evaluated_at.isoformat()!r}) -- a same-type but "
+                    "causally-unrelated control epoch can never be a genuine replay's own epoch"
                 )
 
         return verdict

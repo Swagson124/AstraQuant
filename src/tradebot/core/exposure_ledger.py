@@ -152,6 +152,35 @@ def _exact_product(a: Decimal, b: Decimal) -> Decimal:
     return _exact_decimal_from_parts(coeff_a * coeff_b, exp_a + exp_b)
 
 
+def _exact_difference(minuend: Decimal, subtrahend: Decimal) -> Decimal:
+    """Exact ``minuend - subtrahend`` for two finite, non-negative Decimals,
+    independent of the ambient Decimal context: aligns both operands to
+    their shared minimum exponent using exact integer scaling (via
+    ``_exact_decimal_coefficient``, the same helper ``_exact_product``/
+    ``_exact_sum`` already use), then subtracts the resulting integers
+    directly -- the same result an unbounded-precision Decimal subtract
+    would produce, with no possibility of a Rounded/Inexact result
+    (independent-review remediation, 7th round, Finding 4: the ambient-
+    context-consulting ``-`` operator can raise a raw ``decimal.Inexact``,
+    or silently round, under a caller's low-precision context). Raises
+    ``ValueError`` if the exact result would be negative -- callers that
+    require a strictly positive difference (e.g. a stop distance) must
+    check the returned value themselves; this only rejects an impossible
+    (negative) result."""
+    min_coeff, min_exp = _exact_decimal_coefficient(minuend)
+    sub_coeff, sub_exp = _exact_decimal_coefficient(subtrahend)
+    common_exponent = min(min_exp, sub_exp)
+    min_scaled = min_coeff * 10 ** (min_exp - common_exponent)
+    sub_scaled = sub_coeff * 10 ** (sub_exp - common_exponent)
+    difference = min_scaled - sub_scaled
+    if difference < 0:
+        raise ValueError(
+            f"exact difference must be non-negative, got minuend={minuend!r} "
+            f"subtrahend={subtrahend!r}"
+        )
+    return _exact_decimal_from_parts(difference, common_exponent)
+
+
 def _exact_sum(values: Iterable[Decimal]) -> Decimal:
     """Exact sum of finite, non-negative Decimals, independent of the
     ambient Decimal context: aligns every operand to the minimum exponent

@@ -1426,3 +1426,52 @@ def test_broker_position_stop_provenance_adapter_used_only_by_risk_context_servi
         "only execution/admission/risk_context_service.py may import "
         f"broker_position_stop_provenance_adapter; found it imported in: {offenders}"
     )
+
+
+def test_build_existing_spy_qqq_positions_passes_canonical_broker_open_orders_to_resolver():
+    """Independent-review remediation, 7th round, Finding 1: the resolver
+    must be handed the exact canonical `PortfolioSnapshot.broker_open_
+    orders` evidence already composed from the single `BrokerEvidenceAdapter`
+    acquisition -- never an empty tuple, a re-derived value, or anything
+    else -- and `_build_existing_spy_qqq_positions` must never itself open
+    a second broker call or database transaction/read pass to obtain it."""
+    tree = ast.parse(
+        RISK_CONTEXT_SERVICE_PATH.read_text(encoding="utf-8"), filename="risk_context_service.py"
+    )
+    method = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_build_existing_spy_qqq_positions"
+    )
+    resolve_calls = [
+        node
+        for node in ast.walk(method)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "resolve"
+    ]
+    assert len(resolve_calls) == 1, (
+        "_build_existing_spy_qqq_positions must call adapter.resolve(...) exactly once per "
+        "loop iteration"
+    )
+    call = resolve_calls[0]
+    assert len(call.args) == 2, "adapter.resolve(...) must be called with exactly two arguments"
+    broker_open_orders_arg = call.args[1]
+    assert (
+        isinstance(broker_open_orders_arg, ast.Attribute)
+        and broker_open_orders_arg.attr == "broker_open_orders"
+        and isinstance(broker_open_orders_arg.value, ast.Name)
+        and broker_open_orders_arg.value.id == "portfolio_snapshot"
+    ), (
+        "adapter.resolve(...)'s second argument must be exactly "
+        "portfolio_snapshot.broker_open_orders -- the caller-composed canonical broker-open-"
+        "order evidence, never a re-derived or empty value"
+    )
+    method_source = ast.get_source_segment(
+        RISK_CONTEXT_SERVICE_PATH.read_text(encoding="utf-8"), method
+    )
+    for forbidden in ("BEGIN", ".commit(", ".rollback(", ".acquire("):
+        assert forbidden not in method_source, (
+            f"_build_existing_spy_qqq_positions must never open a second broker call or "
+            f"transaction; found {forbidden!r}"
+        )

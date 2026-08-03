@@ -19,6 +19,7 @@ from tradebot.core.exposure_ledger import (
     EntryExposureObligation,
     ExposureLedgerSnapshot,
     SymbolExposure,
+    _exact_difference,
     compute_exposure_ledger_snapshot_identity,
 )
 from tradebot.core.models import (
@@ -353,6 +354,67 @@ def test_symbol_exposure_total_notional_check_is_exact_under_low_ambient_precisi
             total_notional=total_notional,
         )
     assert exposure.total_notional == total_notional
+
+
+# --- Independent-review remediation, 7th round, Finding 4: `_exact_difference`
+# -- a context-independent minuend-subtrahend for two finite, non-negative
+# Decimals, mirroring `_exact_product`/`_exact_sum`'s own exact-coefficient
+# construction (never the ambient-context-consulting `-` operator). ---
+
+
+def test_exact_difference_ordinary_case():
+    assert _exact_difference(Decimal("450.00"), Decimal("440.00")) == Decimal("10.00")
+
+
+def test_exact_difference_is_exact_under_low_precision_and_active_traps():
+    """The exact reproduction from the 7th independent review: under a
+    deliberately low ambient Decimal context precision with Inexact/Rounded
+    traps enabled, plain `entry_price - stop_price` raises a raw
+    `decimal.Inexact`/`decimal.Rounded` instead of returning the true exact
+    difference. `_exact_difference` must be wholly unaffected -- it never
+    performs a context-consulting Decimal arithmetic operation at all."""
+    entry_price = Decimal("1" * 30 + ".11")
+    stop_price = Decimal("0.10")
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.traps[decimal.Inexact] = True
+        ctx.traps[decimal.Rounded] = True
+        with pytest.raises(decimal.Inexact):
+            entry_price - stop_price  # noqa: B018 -- proves the ambient-context exploit
+        difference = _exact_difference(entry_price, stop_price)
+    assert difference == Decimal("1" * 30 + ".01")
+
+
+def test_exact_difference_huge_exponent_and_int64_scale_domain():
+    minuend = Decimal((0, (1,), 500))
+    subtrahend = Decimal((0, (1,), 499))
+    difference = _exact_difference(minuend, subtrahend)
+    assert difference == Decimal("9") * Decimal(10) ** 499
+
+
+def test_exact_difference_rejects_negative_result():
+    with pytest.raises(ValueError):
+        _exact_difference(Decimal("1.00"), Decimal("2.00"))
+
+
+def test_exact_difference_zero_result_is_exact_zero():
+    assert _exact_difference(Decimal("5.00"), Decimal("5.00")) == Decimal("0.00")
+
+
+@pytest.mark.parametrize("value", [Decimal("-1"), Decimal("-0")])
+def test_exact_difference_rejects_negative_or_negative_zero_operands(value):
+    with pytest.raises(ValueError):
+        _exact_difference(value, Decimal("1"))
+    with pytest.raises(ValueError):
+        _exact_difference(Decimal("1"), value)
+
+
+@pytest.mark.parametrize("value", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")])
+def test_exact_difference_rejects_non_finite_operands(value):
+    with pytest.raises(ValueError):
+        _exact_difference(value, Decimal("1"))
+    with pytest.raises(ValueError):
+        _exact_difference(Decimal("1"), value)
 
 
 # --- Task 2: ExposureLedgerSnapshot identity ---
