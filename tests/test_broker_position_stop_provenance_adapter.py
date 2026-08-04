@@ -6,6 +6,7 @@ broker/paper/live action."""
 from __future__ import annotations
 
 import decimal
+import sqlite3
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -158,6 +159,9 @@ def _seed_protected_position(
     sce_consumed_by_close_reservation_id: str | None = "__default__",
     sce_consumed_at: int | None = "__default__",
     skip_consumption_evidence: bool = False,
+    close_order_skip_fill_rows: bool = False,
+    close_order_fill_quantities_override: list[Decimal] | None = None,
+    close_order_add_unrelated_fill: bool = False,
 ) -> dict[str, str]:
     """Seeds a complete, durable local provenance chain: an OPEN
     position_episode; a genuinely FILLED entry_reservations row claimed
@@ -526,6 +530,43 @@ def _seed_protected_position(
                 _NOW,
             ),
         )
+        if close_filled_quantity > 0:
+            close_fill_quantities = (
+                [close_filled_quantity]
+                if close_order_fill_quantities_override is None
+                else close_order_fill_quantities_override
+            )
+            if not close_order_skip_fill_rows:
+                for idx, fill_quantity in enumerate(close_fill_quantities):
+                    conn.execute(
+                        "INSERT INTO fills "
+                        "(fill_id, client_order_id, symbol, side, quantity, price, filled_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            f"fill-{resolved_claimed_client_order_id}-{idx}",
+                            resolved_claimed_client_order_id,
+                            symbol,
+                            "sell",
+                            float(fill_quantity),
+                            1.0,
+                            _NOW,
+                        ),
+                    )
+            if close_order_add_unrelated_fill:
+                conn.execute(
+                    "INSERT INTO fills "
+                    "(fill_id, client_order_id, symbol, side, quantity, price, filled_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        f"fill-{resolved_claimed_client_order_id}-unrelated",
+                        resolved_claimed_client_order_id,
+                        "UNRELATED",
+                        "sell",
+                        1.0,
+                        1.0,
+                        _NOW,
+                    ),
+                )
 
     close_reservation_id = f"cr-{symbol.lower()}-{suffix}"
     resolved_close_parent_entry_reservation_id = (
@@ -885,6 +926,9 @@ def _seed_prior_close_reservation(
     order_broker_order_id: str | None = "__default__",
     order_filled_quantity: Decimal | None = None,
     skip_order: bool = False,
+    skip_fill_rows: bool = False,
+    fill_quantities_override: list[Decimal] | None = None,
+    add_unrelated_fill: bool = False,
 ) -> str:
     """10th-round remediation, Finding 3: seeds a standalone
     close_reservations row against the same episode/parent entry as the
@@ -905,6 +949,20 @@ def _seed_prior_close_reservation(
     test proving the fail-closed rejection of an inauthentic row (bogus
     RESERVED, unclaimed, missing broker_order_id, mismatched identity)
     passes `skip_order=True` and/or its own explicit overrides instead.
+
+    12th-round independent-review remediation, Finding 1: whenever a real
+    `orders` row is seeded with a nonzero `filled_quantity`, this now also
+    seeds real `fills` rows backing it -- by default exactly one, summing
+    to that same `filled_quantity` -- so the default fixture matches
+    production's genuine fill evidence. `skip_fill_rows=True` seeds the
+    order with no backing fills at all (an inauthentic "phantom" fill);
+    `fill_quantities_override` replaces the single default row with
+    exactly the given list of fill quantities (an empty list is the same
+    as `skip_fill_rows=True`; multiple entries prove several genuine
+    partial fills summing to one order); `add_unrelated_fill=True` adds
+    one extra fills row under the same client_order_id but a different
+    symbol -- a tampered/mismatched fill row that must never be silently
+    absorbed into the authenticated sum.
     """
     close_reservation_id = f"cr-{symbol.lower()}-{suffix}"
     trigger_key = f"trigger-{symbol.lower()}-{suffix}"
@@ -963,6 +1021,43 @@ def _seed_prior_close_reservation(
                 _NOW,
             ),
         )
+        if resolved_order_filled_quantity > 0:
+            fill_quantities = (
+                [resolved_order_filled_quantity]
+                if fill_quantities_override is None
+                else fill_quantities_override
+            )
+            if not skip_fill_rows:
+                for idx, fill_quantity in enumerate(fill_quantities):
+                    conn.execute(
+                        "INSERT INTO fills "
+                        "(fill_id, client_order_id, symbol, side, quantity, price, filled_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            f"fill-{resolved_claimed_client_order_id}-{idx}",
+                            resolved_claimed_client_order_id,
+                            resolved_order_symbol,
+                            order_side,
+                            float(fill_quantity),
+                            1.0,
+                            _NOW,
+                        ),
+                    )
+            if add_unrelated_fill:
+                conn.execute(
+                    "INSERT INTO fills "
+                    "(fill_id, client_order_id, symbol, side, quantity, price, filled_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        f"fill-{resolved_claimed_client_order_id}-unrelated",
+                        resolved_claimed_client_order_id,
+                        "UNRELATED",
+                        order_side,
+                        1.0,
+                        1.0,
+                        _NOW,
+                    ),
+                )
 
     conn.execute(
         "INSERT INTO close_reservations "
@@ -3566,3 +3661,273 @@ class TestNonOtoSafetyAuthorizationChainProvenClosesEleventhRoundFinding4:
             _position("SPY", 10.0), (order,)
         )
         assert evidence.stop_distance == Decimal("10.00")
+        assert evidence.symbol == "SPY"
+
+
+# --- Independent-review remediation, 12th round, Finding 1: the exit
+# aggregate authenticated a nonzero close_reservations.filled_quantity
+# only against its own local `orders` row (broker_order_id/status/
+# filled_quantity) -- it never read the `fills` table at all. Storage
+# permits an `orders` row to carry a nonzero `filled_quantity` with zero
+# backing `fills` rows (repro A), and permits two distinct local orders
+# (different client_order_id) to carry the identical broker_order_id, so
+# a single real broker execution reported by two local rows was summed
+# twice (repro B). Every nonzero exit contribution must now be backed by
+# real `fills` rows, scoped to the exact order's own client_order_id,
+# whose quantities sum exactly, with zero extraneous/mismatched rows
+# under that client_order_id, and no broker_order_id may ever be claimed
+# as evidence by two distinct contributing close orders. ---
+
+
+class TestExitAggregationFillAuthenticityClosesTwelfthRoundFinding1:
+    def test_prior_row_with_zero_backing_fills_blocks(self, tmp_path):
+        """Exact accepted repro A: prior FILLED close/order filled 3 with
+        a real broker_order_id, but zero fills rows -- a phantom fill
+        storage alone permits (no CHECK ties orders.filled_quantity to a
+        real fills aggregate)."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            skip_fill_rows=True,
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="fills"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_duplicate_broker_order_id_across_distinct_close_orders_blocks(self, tmp_path):
+        """Exact accepted repro B: two prior closes/orders with distinct
+        client_order_ids but the identical broker_order_id -- the same
+        broker execution reported by two local rows -- each genuinely
+        filled 1 (real, authentic, matching fills each). Counting both
+        would double the real exit quantity against one broker fill."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("8"),
+            close_granted_quantity=Decimal("8"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="dup1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("1"),
+            filled_quantity=Decimal("1"),
+            order_broker_order_id="broker-shared-dup",
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="dup2",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("1"),
+            filled_quantity=Decimal("1"),
+            order_broker_order_id="broker-shared-dup",
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("8"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="broker_order_id"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 8.0), (order,))
+
+    def test_fills_sum_mismatch_blocks(self, tmp_path):
+        """The order's own filled_quantity agrees with the close
+        reservation (passing the pre-existing check), but the real fills
+        backing it only sum to a smaller amount -- the order row's own
+        filled_quantity field cannot be trusted without independent fills
+        evidence."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            fill_quantities_override=[Decimal("2")],
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="fills"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_mismatched_fill_row_under_same_client_order_id_blocks(self, tmp_path):
+        """An extra fills row exists under the same client_order_id but
+        names a different symbol -- a tampered or otherwise mismatched
+        fill that must never be silently ignored just because the
+        matching-side sum happens to still agree."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            add_unrelated_fill=True,
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="fills"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_multiple_legitimate_fills_summing_one_order_counts_exactly_once(self, tmp_path):
+        """Two genuine partial fills against the same order (e.g. a
+        broker execution split across two prints) sum to the order's own
+        filled_quantity -- authentic, and must be accepted, not treated
+        as suspicious multiplicity."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            fill_quantities_override=[Decimal("2"), Decimal("1")],
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 7.0), (order,)
+        )
+        assert evidence.quantity == Decimal("7")
+
+    def test_unrelated_order_fills_never_leak_into_this_episodes_aggregate(self, tmp_path):
+        """A fills row belonging to a completely different, unrelated
+        order (never named by any close_reservations row in this
+        episode) must never contribute to this episode's exit
+        aggregate."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY")
+        conn.execute(
+            "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+            "side, quantity, order_type, time_in_force, status, broker_order_id, "
+            "filled_quantity, created_at) "
+            "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'day', 'filled', ?, ?, ?)",
+            (
+                "co-spy-unrelated",
+                "momentum|SPY|sell|unrelated",
+                "momentum",
+                "SPY",
+                5.0,
+                "broker-co-spy-unrelated",
+                5.0,
+                _NOW,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+            "filled_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("fill-co-spy-unrelated-0", "co-spy-unrelated", "SPY", "sell", 5.0, 1.0, _NOW),
+        )
+        conn.commit()
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 10.0), (order,)
+        )
+        assert evidence.quantity == Decimal("10")
+
+    def test_duplicate_fill_id_is_impossible_at_the_schema_level(self, tmp_path):
+        """fills.fill_id is the real PRIMARY KEY (journal._SCHEMA) -- a
+        duplicate/tampered fill_id can never be inserted at all, so the
+        aggregate can never double-count via a repeated fill_id."""
+        conn = _connect(tmp_path)
+        conn.execute(
+            "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+            "side, quantity, order_type, time_in_force, status, broker_order_id, "
+            "filled_quantity, created_at) "
+            "VALUES ('co-spy-x', 'x', 'momentum', 'SPY', 'sell', 3.0, 'stop', 'day', "
+            "'filled', 'broker-co-spy-x', 3.0, ?)",
+            (_NOW,),
+        )
+        conn.execute(
+            "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+            "filled_at) VALUES ('fill-dup', 'co-spy-x', 'SPY', 'sell', 3.0, 1.0, ?)",
+            (_NOW,),
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+                "filled_at) VALUES ('fill-dup', 'co-spy-x', 'SPY', 'sell', 3.0, 1.0, ?)",
+                (_NOW,),
+            )

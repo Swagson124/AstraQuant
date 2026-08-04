@@ -1087,6 +1087,21 @@ class BrokerPositionStopProvenanceAdapter:
         # filled_quantity all agree -- fail-closed otherwise, never silently
         # excluded (an unauthenticated nonzero fill must block resolution,
         # not merely be dropped from the sum).
+        #
+        # Independent-review remediation, 12th round, Finding 1: even a
+        # genuinely claimed, broker-order-id-bearing, status/filled_
+        # quantity-agreeing `orders` row is still only journal intent --
+        # storage alone permits its `filled_quantity` to be a phantom
+        # number with zero backing `fills` rows, or for the exact same
+        # broker execution to be represented twice by two distinct local
+        # `orders` rows (two different retried/duplicated client_order_
+        # ids sharing one real `broker_order_id`). Each nonzero
+        # contributor is now additionally required to have real `fills`
+        # rows, scoped to its own `client_order_id`, whose symbol/side
+        # match the order and whose quantities sum exactly to it, with no
+        # extraneous/mismatched fills row under that same client_order_id
+        # -- and no `broker_order_id` may ever be claimed as authentic
+        # evidence by two distinct contributing close orders.
         try:
             exit_candidates = json.loads(row["exit_reservation_candidates_json"])
         except (TypeError, ValueError) as exc:
@@ -1101,6 +1116,7 @@ class BrokerPositionStopProvenanceAdapter:
             )
 
         total_exit_filled_quantity = Decimal("0")
+        seen_contributor_broker_order_ids: dict[str, str] = {}
         for candidate in exit_candidates:
             candidate_close_reservation_id = candidate["close_reservation_id"]
             candidate_filled_quantity_scaled = candidate["filled_quantity"]
@@ -1181,6 +1197,62 @@ class BrokerPositionStopProvenanceAdapter:
                     f"{candidate_filled_quantity} disagrees with its own orders row's "
                     f"filled_quantity {order_filled_quantity}"
                 )
+
+            # 12th-round independent-review remediation, Finding 1: the
+            # order row's own filled_quantity is still only journal
+            # intent -- require real fills evidence, scoped to this exact
+            # client_order_id, before trusting it.
+            fills_total_count = candidate["order_fills_total_count"]
+            fills_matching_count = candidate["order_fills_matching_count"]
+            if (
+                isinstance(fills_total_count, bool)
+                or not isinstance(fills_total_count, int)
+                or isinstance(fills_matching_count, bool)
+                or not isinstance(fills_matching_count, int)
+            ):
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    "fills evidence is not a SQLite INTEGER storage-class value"
+                )
+            if fills_matching_count == 0:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r} claims "
+                    f"client_order_id {candidate['claimed_client_order_id']!r} with nonzero "
+                    f"filled_quantity {candidate_filled_quantity} but its orders row has zero "
+                    "matching fills rows -- no authentic broker execution evidence backs this fill"
+                )
+            if fills_total_count != fills_matching_count:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    f"client_order_id {candidate['claimed_client_order_id']!r} has "
+                    f"{fills_total_count} fills rows but only {fills_matching_count} agree with "
+                    "its own symbol/side -- mismatched fills evidence"
+                )
+            fills_quantity_sum_raw = candidate["order_fills_matching_quantity_sum"]
+            if fills_quantity_sum_raw is None:
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    "has no fills quantity evidence"
+                )
+            fills_quantity_sum = Decimal(str(fills_quantity_sum_raw))
+            if fills_quantity_sum != candidate_filled_quantity:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    f"client_order_id {candidate['claimed_client_order_id']!r} has fills summing "
+                    f"to {fills_quantity_sum}, disagreeing with filled_quantity "
+                    f"{candidate_filled_quantity}"
+                )
+
+            broker_order_id = candidate["order_broker_order_id"]
+            claimant_client_order_id = candidate["claimed_client_order_id"]
+            prior_claimant = seen_contributor_broker_order_ids.get(broker_order_id)
+            if prior_claimant is not None and prior_claimant != claimant_client_order_id:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"broker_order_id {broker_order_id!r} is claimed as exit evidence by both "
+                    f"{prior_claimant!r} and {claimant_client_order_id!r} -- the same "
+                    "broker execution can never be counted twice across distinct close orders"
+                )
+            seen_contributor_broker_order_ids[broker_order_id] = claimant_client_order_id
 
             total_exit_filled_quantity += candidate_filled_quantity
 
@@ -1919,7 +1991,15 @@ class BrokerPositionStopProvenanceAdapter:
                 "'order_strategy_id', o2.strategy_id, "
                 "'order_side', o2.side, "
                 "'order_status', o2.status, "
-                "'order_filled_quantity', o2.filled_quantity"
+                "'order_filled_quantity', o2.filled_quantity, "
+                "'order_fills_total_count', (SELECT COUNT(*) FROM fills f2 "
+                "WHERE f2.client_order_id = o2.client_order_id), "
+                "'order_fills_matching_count', (SELECT COUNT(*) FROM fills f2 "
+                "WHERE f2.client_order_id = o2.client_order_id "
+                "AND f2.symbol = o2.symbol AND f2.side = o2.side), "
+                "'order_fills_matching_quantity_sum', (SELECT COALESCE(SUM(f2.quantity), 0) "
+                "FROM fills f2 WHERE f2.client_order_id = o2.client_order_id "
+                "AND f2.symbol = o2.symbol AND f2.side = o2.side)"
                 ")), '[]') "
                 "FROM close_reservations cr2 "
                 "LEFT JOIN orders o2 ON o2.client_order_id = cr2.claimed_client_order_id "

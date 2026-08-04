@@ -762,6 +762,153 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             conn.close()
 
 
+# --- Independent-review remediation, 12th round, Finding 3: RELEASED had
+# no conservation invariant at all — unlike PARTIALLY_ACTIVE/FULLY_ACTIVE/
+# CONVERTED (each explicitly validated against authorized_quantity above),
+# a CLAIMED -> RELEASED transition with activated_quantity=0 and
+# released_quantity=0 (nothing genuinely released, nothing accounted for)
+# passed every generic check and silently succeeded. ---
+
+
+class TestReleasedConservationClosesTwelfthRoundFinding3:
+    def test_released_rejects_all_zero_quantities(self, tmp_path):
+        """Exact accepted repro: CLAIMED -> RELEASED with
+        activated_quantity=0/released_quantity=0 — authorized_quantity
+        stays unaccounted for and nothing was genuinely released."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1", "RELEASED", activated_quantity=0, released_quantity=0
+            )
+
+    def test_released_rejects_incomplete_release(self, tmp_path):
+        """activated_quantity + released_quantity < authorized_quantity —
+        some shares are neither activated nor released, an impossible
+        shape for a terminal RELEASED authorization."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "RELEASED",
+                activated_quantity=0,
+                released_quantity=40_000_000,
+            )
+
+    def test_released_rejects_fully_activated_zero_released(self, tmp_path):
+        """activated_quantity == authorized_quantity with
+        released_quantity=0 conserves the total exactly, but nothing was
+        genuinely released — that shape belongs to FULLY_ACTIVE/CONVERTED,
+        not RELEASED."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "RELEASED",
+                activated_quantity=100_000_000,
+                released_quantity=0,
+            )
+
+    def test_released_rejects_over_release_beyond_authorized(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "RELEASED",
+                activated_quantity=0,
+                released_quantity=110_000_000,
+            )
+
+    def test_released_accepts_full_release_from_claimed(self, tmp_path):
+        """Full release, nothing ever activated — the legitimate "never
+        submitted, fully released" path."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "RELEASED", activated_quantity=0, released_quantity=100_000_000
+        )
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            row = conn.execute(
+                "SELECT state, activated_quantity, released_quantity, converted_quantity "
+                "FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["activated_quantity"] == 0
+            assert row["released_quantity"] == 100_000_000
+            assert row["converted_quantity"] == 0
+        finally:
+            conn.close()
+
+    def test_released_accepts_release_after_partial_activation(self, tmp_path):
+        """A legal PARTIALLY_ACTIVE -> RELEASED transition: some shares
+        were already activated, and the remainder — never activated — is
+        now released, exactly conserving authorized_quantity."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "PARTIALLY_ACTIVE",
+            activated_quantity=30_000_000,
+            released_quantity=0,
+        )
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "RELEASED",
+            activated_quantity=30_000_000,
+            released_quantity=70_000_000,
+        )
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            row = conn.execute(
+                "SELECT state, activated_quantity, released_quantity, converted_quantity "
+                "FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["activated_quantity"] == 30_000_000
+            assert row["released_quantity"] == 70_000_000
+            assert row["converted_quantity"] == 0
+        finally:
+            conn.close()
+
+    def test_released_replay_with_identical_quantities_is_idempotent(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "RELEASED", activated_quantity=0, released_quantity=100_000_000
+        )
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "RELEASED", activated_quantity=0, released_quantity=100_000_000
+        )
+
+    def test_released_replay_with_mismatched_quantities_rejected(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "RELEASED", activated_quantity=0, released_quantity=100_000_000
+        )
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "RELEASED",
+                activated_quantity=10_000_000,
+                released_quantity=90_000_000,
+            )
+
+
 # --- T5 / T7 ---
 
 
@@ -1452,3 +1599,219 @@ def test_t1_strategy_signal_guard_active_under_python_dash_o(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
+
+
+# --- Independent-review remediation, 12th round, Finding 2: a successful
+# real T2a -> T2b never advanced the linked contingent_protective_
+# authorizations row past 'CLAIMED' -- t2b_response_ingestion's first-
+# successful-ingestion branch journaled the child order/oto_children row
+# and advanced entry_reservations to 'SUBMITTED', but never touched the
+# CPA at all, so a real OTO chain could never reach 'CONVERTED' through
+# the actual production call sequence (only the standalone public
+# transition_contingent_authorization API, called directly by a test,
+# ever exercised 'CONVERTED'). Every successful T2b now atomically
+# activates and converts the CPA, in the same transaction as the child
+# journaling/entry_reservations 'SUBMITTED' update, deriving its
+# activated/converted quantity strictly from the CPA's own durably-
+# recorded authorized_quantity/released_quantity (established at T1,
+# long before any T2a/T2b caller runs) -- never from the T2b caller's own
+# ResolvedChildEvidence.quantity, which a caller could otherwise fabricate
+# freely. ---
+
+
+def _cpa_row(tmp_path, contingent_authorization_id="cpa-er-trg-1"):
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        return conn.execute(
+            "SELECT state, authorized_quantity, activated_quantity, released_quantity, "
+            "converted_quantity FROM contingent_protective_authorizations "
+            "WHERE contingent_authorization_id = ?",
+            (contingent_authorization_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def _run_real_t2a_then_t2b(store: AdmissionStore, *, child_quantity: int = 100) -> None:
+    _admit_decision_with_entry_reservation(store)
+    store.t2a_presubmit_admission(
+        entry_reservation_id="er-trg-1",
+        contingent_authorization_id="cpa-er-trg-1",
+        parent_client_order_id="tb-parent-1",
+        canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        quantity=100.0,
+        limit_price=10.00,
+        time_in_force="day",
+        expected_child=EXPECTED_CHILD,
+    )
+    store.t2b_response_ingestion(
+        parent_client_order_id="tb-parent-1",
+        parent_broker_order_id="alpaca-parent-abc",
+        parent_status="accepted",
+        parent_filled_quantity=0.0,
+        children=[
+            ResolvedChildEvidence(
+                child_client_order_id="alpaca-child-xyz",
+                broker_child_order_id="alpaca-child-broker-id",
+                symbol="SPY",
+                side="sell",
+                quantity=child_quantity,
+                quantity_scale=6,
+                stop_price=48500,
+                price_scale=2,
+                order_type="stop",
+                time_in_force="day",
+                status="held",
+                evidence="submit_order() synchronous response, legs[0]",
+            )
+        ],
+    )
+
+
+class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
+    def test_real_t2a_then_t2b_advances_cpa_to_converted(self, tmp_path):
+        """The exact real production call sequence -- no direct call to
+        the standalone public transition_contingent_authorization API --
+        must reach CPA state CONVERTED with activated_quantity/
+        converted_quantity exactly equal to authorized_quantity and
+        released_quantity 0."""
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CONVERTED"
+        assert cpa["authorized_quantity"] == 100_000_000
+        assert cpa["activated_quantity"] == 100_000_000
+        assert cpa["released_quantity"] == 0
+        assert cpa["converted_quantity"] == 100_000_000
+
+    def test_cpa_conversion_quantity_is_bound_to_the_cpa_not_the_caller(self, tmp_path):
+        """EXPECTED_CHILD.max_quantity (100 @ scale 6) never equals the
+        real CPA authorized_quantity (100_000_000 @ scale 6) -- proving
+        the persisted CONVERTED quantities are derived from the CPA's own
+        durable authorized_quantity, not from the T2b caller's evidence or
+        the T2a caller's expected-child spec, either of which could be
+        fabricated to name any number at all."""
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+
+        cpa = _cpa_row(tmp_path)
+        assert cpa["converted_quantity"] == 100_000_000
+        assert cpa["converted_quantity"] != EXPECTED_CHILD.max_quantity
+
+    def test_replayed_t2b_verifies_and_returns_the_same_converted_state(self, tmp_path):
+        """A second, identical T2b call (the real idempotent-replay path)
+        must not re-mutate or double-transition the CPA -- it verifies the
+        already-CONVERTED row and returns the same terminal state."""
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        first = _cpa_row(tmp_path)
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[
+                ResolvedChildEvidence(
+                    child_client_order_id="alpaca-child-xyz",
+                    broker_child_order_id="alpaca-child-broker-id",
+                    symbol="SPY",
+                    side="sell",
+                    quantity=EXPECTED_CHILD.max_quantity,
+                    quantity_scale=6,
+                    stop_price=48500,
+                    price_scale=2,
+                    order_type="stop",
+                    time_in_force="day",
+                    status="held",
+                    evidence="submit_order() synchronous response, legs[0]",
+                )
+            ],
+        )
+        assert result.outcome == T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
+
+        second = _cpa_row(tmp_path)
+        assert second["state"] == "CONVERTED"
+        second_quantities = (
+            second["activated_quantity"],
+            second["released_quantity"],
+            second["converted_quantity"],
+        )
+        assert second_quantities == (
+            first["activated_quantity"],
+            first["released_quantity"],
+            first["converted_quantity"],
+        )
+
+    def test_t2b_fails_closed_when_cpa_was_already_fully_released(self, tmp_path):
+        """A CPA that reached the terminal RELEASED state before T2b's
+        child evidence could ever legitimately convert it is a genuine
+        conflict -- T2b must fail closed (raise, rolling back the whole
+        transaction) rather than silently reviving/converting a released
+        authorization."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=EXPECTED_CHILD,
+        )
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "RELEASED",
+            activated_quantity=0,
+            released_quantity=100_000_000,
+        )
+
+        # A fully-released CPA has nothing left to activate
+        # (authorized_quantity - released_quantity == 0) -- the quantity-
+        # shape guard rejects it before the transition table is even
+        # consulted, which is a more specific fail-closed reason than a
+        # generic invalid-transition error for this exact "already fully
+        # accounted for" case.
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.t2b_response_ingestion(
+                parent_client_order_id="tb-parent-1",
+                parent_broker_order_id="alpaca-parent-abc",
+                parent_status="accepted",
+                parent_filled_quantity=0.0,
+                children=[
+                    ResolvedChildEvidence(
+                        child_client_order_id="alpaca-child-xyz",
+                        broker_child_order_id="alpaca-child-broker-id",
+                        symbol="SPY",
+                        side="sell",
+                        quantity=EXPECTED_CHILD.max_quantity,
+                        quantity_scale=6,
+                        stop_price=48500,
+                        price_scale=2,
+                        order_type="stop",
+                        time_in_force="day",
+                        status="held",
+                        evidence="submit_order() synchronous response, legs[0]",
+                    )
+                ],
+            )
+
+        # The whole transaction rolled back -- no child order/oto_children
+        # row was left half-journaled, and the CPA is still RELEASED.
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child = conn.execute(
+                "SELECT 1 FROM orders WHERE client_order_id = 'alpaca-child-xyz'"
+            ).fetchone()
+            assert child is None
+        finally:
+            conn.close()
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "RELEASED"

@@ -663,6 +663,9 @@ class AdmissionStore:
             ).fetchone()
             if existing_child is not None:
                 if existing_child["child_client_order_id"] == child.child_client_order_id:
+                    self._activate_and_convert_contingent_authorization(
+                        conn, expected_row["contingent_authorization_id"]
+                    )
                     return T2bResult(
                         outcome=T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING,
                         detail="Identical evidence already recorded — safe no-op replay.",
@@ -734,10 +737,73 @@ class AdmissionStore:
                 "WHERE claimed_client_order_id = ?",
                 (parent_client_order_id,),
             )
+            self._activate_and_convert_contingent_authorization(
+                conn, expected_row["contingent_authorization_id"]
+            )
             return T2bResult(
                 outcome=T2bIngestionOutcome.RESOLVED,
                 detail=f"Child {child.child_client_order_id!r} resolved and journaled.",
             )
+
+    def _activate_and_convert_contingent_authorization(
+        self, conn: sqlite3.Connection, contingent_authorization_id: str
+    ) -> None:
+        """12th-round independent-review remediation, Finding 2: a
+        successful T2b (fresh or an idempotent replay of the same
+        already-resolved child) must atomically advance the linked CPA
+        through the real transition table (`CLAIMED`/`PARTIALLY_ACTIVE` ->
+        `FULLY_ACTIVE` -> `CONVERTED`) to its terminal `CONVERTED` state,
+        in this exact transaction — never left at `CLAIMED` forever, and
+        never derived from the T2b caller's own `ResolvedChildEvidence.
+        quantity` (which a caller could fabricate). The activated/
+        converted quantity is instead derived strictly from the CPA row's
+        own durably-recorded `authorized_quantity`/`released_quantity`,
+        set at T1 long before any T2a/T2b caller ever runs — an OTO
+        child's real broker-confirmed quantity is proven equal to the
+        expected spec by `_spec_mismatch` already; this binds the
+        *authorization's* own economic size, not the broker response.
+
+        A CPA already `CONVERTED` (the normal replay case) is left to the
+        idempotent same-state branch inside
+        `_transition_contingent_authorization`, which independently
+        verifies the persisted quantities still agree rather than
+        re-mutating anything. A CPA in any other terminal state (e.g.
+        `RELEASED`, from an out-of-band release that raced ahead of this
+        T2b) has no `FULLY_ACTIVE`/`CONVERTED` transition in
+        `CONTINGENT_AUTHORIZATION_TRANSITIONS` and fails closed — the
+        raised `InvalidStateTransitionError` propagates out of the
+        enclosing unit-of-work and rolls back the whole T2b call, leaving
+        no half-converted state.
+        """
+        cpa_row = conn.execute(
+            "SELECT state, authorized_quantity, released_quantity "
+            "FROM contingent_protective_authorizations "
+            "WHERE contingent_authorization_id = ?",
+            (contingent_authorization_id,),
+        ).fetchone()
+        if cpa_row is None:
+            raise AdmissionRowMissingError(
+                "_activate_and_convert_contingent_authorization: no "
+                f"contingent_protective_authorizations row for "
+                f"{contingent_authorization_id!r} — T2a must run first"
+            )
+        target_activated = cpa_row["authorized_quantity"] - cpa_row["released_quantity"]
+        if cpa_row["state"] != "CONVERTED":
+            self._transition_contingent_authorization(
+                conn,
+                contingent_authorization_id,
+                "FULLY_ACTIVE",
+                activated_quantity=target_activated,
+                released_quantity=cpa_row["released_quantity"],
+            )
+        self._transition_contingent_authorization(
+            conn,
+            contingent_authorization_id,
+            "CONVERTED",
+            activated_quantity=target_activated,
+            released_quantity=cpa_row["released_quantity"],
+            converted_quantity=target_activated,
+        )
 
     @staticmethod
     def _spec_mismatch(expected_row: sqlite3.Row, child: ResolvedChildEvidence) -> str | None:
@@ -938,6 +1004,27 @@ class AdmissionStore:
                         "converted_quantity to exactly equal activated_quantity — a materialized "
                         "OTO child either converts in full or the authorization is not really "
                         "'CONVERTED'"
+                    )
+            elif new_state == "RELEASED":
+                # 12th-round independent-review remediation, Finding 3:
+                # PARTIALLY_ACTIVE/FULLY_ACTIVE/CONVERTED each require
+                # every authorized share to be exactly accounted for —
+                # RELEASED had no such requirement at all, letting
+                # activated_quantity=0/released_quantity=0 (nothing
+                # genuinely released, nothing accounted for) reach a
+                # terminal state that claims the authorization is fully
+                # resolved. released_quantity > 0 is required because a
+                # RELEASED authorization that released nothing is a
+                # contradiction — that shape (activated_quantity ==
+                # authorized_quantity, released_quantity == 0) belongs to
+                # FULLY_ACTIVE/CONVERTED, never RELEASED.
+                if released_quantity <= 0 or activated_quantity + released_quantity != authorized:
+                    raise InvalidContingentAuthorizationQuantityError(
+                        "contingent_protective_authorizations: 'RELEASED' requires "
+                        "released_quantity > 0 and activated_quantity + released_quantity to "
+                        "exactly equal authorized_quantity — every authorized share must "
+                        "already be accounted for, as activated or released, and something must "
+                        "genuinely have been released"
                     )
             final_activated = activated_quantity
             final_released = released_quantity
