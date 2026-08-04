@@ -1262,6 +1262,31 @@ class AdmissionStore:
             )
 
     @staticmethod
+    def _unexpected_broker_order_id_owners(
+        conn: sqlite3.Connection,
+        *,
+        broker_order_id: str,
+        permitted_client_order_id: str,
+    ) -> tuple[str, ...]:
+        """Return every local order improperly claiming a broker identity.
+
+        Broker order IDs are provenance, not descriptive metadata.  A valid
+        parent or child may own its own ID, but no other journal row may claim
+        that same broker-side identity.  The ordered tuple keeps diagnostics
+        deterministic even in a corrupt database containing multiple owners.
+        """
+        rows = conn.execute(
+            "SELECT client_order_id FROM orders WHERE broker_order_id = ? "
+            "ORDER BY client_order_id",
+            (broker_order_id,),
+        ).fetchall()
+        return tuple(
+            row["client_order_id"]
+            for row in rows
+            if row["client_order_id"] != permitted_client_order_id
+        )
+
+    @staticmethod
     def _require_finite_positive_at_scale(label: str, value: float, scale: int) -> None:
         """15th-round independent-review remediation, Finding 3: every
         parent limit/stop price must be a real, finite, strictly positive
@@ -1682,6 +1707,96 @@ class AdmissionStore:
                             "an existing order that is not this expected OTO child"
                         ),
                     )
+
+            # Preserve the established deterministic classification for a
+            # replay naming a different child.  Broker-ID ownership belongs
+            # to first ingestion and to an identity-matching resolved replay;
+            # a different child identity is already an explicit conflicting
+            # replay and must not be reclassified merely because it repeats
+            # the durable child's broker ID.
+            if (
+                existing_child is not None
+                and existing_child["child_client_order_id"] != child.child_client_order_id
+            ):
+                caller_child_already_materialized = conn.execute(
+                    "SELECT client_order_id FROM orders WHERE client_order_id = ?",
+                    (child.child_client_order_id,),
+                ).fetchone()
+                if caller_child_already_materialized is None:
+                    _preserve_parent_evidence()
+                    self._block_trigger(conn, trigger_key, "MANUAL_RESOLUTION_REQUIRED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_REPLAY,
+                    detail=(
+                        f"Existing child {existing_child['child_client_order_id']!r} conflicts "
+                        f"with replayed evidence for {child.child_client_order_id!r} — never "
+                        "overwritten; zero writes made."
+                    ),
+                )
+
+            # Nineteenth-round independent-review remediation (CRITICAL):
+            # broker order IDs must have one unambiguous local owner.  Client
+            # order identity checks alone previously allowed a protective
+            # child to reuse its parent's broker ID or an unrelated order's
+            # broker ID, and also allowed a parent broker ID already owned by
+            # an unrelated order.  Validate both directions before the first
+            # successful-ingestion write.  On a resolved replay, re-prove
+            # ownership as well so later journal corruption cannot pass the
+            # otherwise-exact replay fast path.
+            if parent_broker_order_id == child.broker_child_order_id:
+                outcome = (
+                    T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE
+                    if existing_child is not None
+                    else T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
+                )
+                return T2bResult(
+                    outcome=outcome,
+                    detail=(
+                        f"child broker order ID {child.broker_child_order_id!r} reuses its "
+                        "parent's broker order ID; broker provenance must be unique; zero "
+                        "writes made."
+                    ),
+                )
+
+            unexpected_parent_owners = self._unexpected_broker_order_id_owners(
+                conn,
+                broker_order_id=parent_broker_order_id,
+                permitted_client_order_id=parent_client_order_id,
+            )
+            if unexpected_parent_owners:
+                outcome = (
+                    T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_PARENT_EVIDENCE
+                    if existing_child is not None
+                    else T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE
+                )
+                return T2bResult(
+                    outcome=outcome,
+                    detail=(
+                        f"parent broker order ID {parent_broker_order_id!r} is also owned by "
+                        f"unexpected local order(s) {unexpected_parent_owners!r}; zero writes "
+                        "made."
+                    ),
+                )
+
+            unexpected_child_owners = self._unexpected_broker_order_id_owners(
+                conn,
+                broker_order_id=child.broker_child_order_id,
+                permitted_client_order_id=child.child_client_order_id,
+            )
+            if unexpected_child_owners:
+                outcome = (
+                    T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE
+                    if existing_child is not None
+                    else T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
+                )
+                return T2bResult(
+                    outcome=outcome,
+                    detail=(
+                        f"child broker order ID {child.broker_child_order_id!r} is also owned by "
+                        f"unexpected local order(s) {unexpected_child_owners!r}; zero writes "
+                        "made."
+                    ),
+                )
 
             chain_mismatch = self._full_chain_mismatch(
                 conn,
