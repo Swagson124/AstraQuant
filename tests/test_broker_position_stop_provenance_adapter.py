@@ -3933,6 +3933,207 @@ class TestExitAggregationFillAuthenticityClosesTwelfthRoundFinding1:
             )
 
 
+class TestExactExitFillArithmeticClosesFourteenthRoundFinding2:
+    """14th-round independent-review remediation, Finding 2: both
+    `fills_quantity_sum` (per-order fills aggregation) and
+    `total_exit_filled_quantity` (cross-close-reservation aggregation) were
+    previously accumulated with ordinary `Decimal.__iadd__` (`+=`), which
+    consults the *ambient* Decimal context -- a caller-controllable
+    precision/rounding-mode/trap configuration entirely outside this
+    resolver's control. The exact accepted repro: a close order/reservation
+    with filled_quantity 3, backed by two genuinely positive fills rows 3
+    and 0.04 (summing to 3.04, a real mismatch the default context
+    correctly rejects) -- but a hostile `localcontext(prec=1,
+    rounding=ROUND_DOWN)` silently rounded the running `+=` sum down to 3,
+    matching filled_quantity and falsely accepting the mismatch. Both
+    aggregations now go through `core.exposure_ledger._exact_sum`, which
+    reads each operand's own exact integer coefficient/exponent directly
+    (never through an ambient-context-consulting arithmetic operator), so
+    the result is identical regardless of the caller's context."""
+
+    def test_hostile_low_precision_context_never_masks_fill_sum_mismatch(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            quantity_scale=2,
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            fill_quantities_override=[Decimal("3"), Decimal("0.04")],
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        # Default (ambient) context: the real mismatch (3.04 != 3) is
+        # rejected on its own, with no hostile context involved.
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError, match="disagreeing with filled_quantity"
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+        # A hostile low-precision, round-down context is what the pre-fix
+        # ambient `+=` accumulation was vulnerable to -- must still reject.
+        with decimal.localcontext() as ctx:
+            ctx.prec = 1
+            ctx.rounding = decimal.ROUND_DOWN
+            with pytest.raises(
+                BrokerPositionStopProvenanceUnresolvedError,
+                match="disagreeing with filled_quantity",
+            ):
+                BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+        # Every rounding mode -- not just ROUND_DOWN -- must reject too;
+        # the fix is structurally context-independent, not merely immune
+        # to the one accepted-repro rounding mode.
+        for rounding_mode in (
+            decimal.ROUND_CEILING,
+            decimal.ROUND_FLOOR,
+            decimal.ROUND_HALF_UP,
+            decimal.ROUND_HALF_DOWN,
+            decimal.ROUND_HALF_EVEN,
+            decimal.ROUND_UP,
+            decimal.ROUND_05UP,
+        ):
+            with decimal.localcontext() as ctx:
+                ctx.prec = 1
+                ctx.rounding = rounding_mode
+                with pytest.raises(
+                    BrokerPositionStopProvenanceUnresolvedError,
+                    match="disagreeing with filled_quantity",
+                ):
+                    BrokerPositionStopProvenanceAdapter(conn).resolve(
+                        _position("SPY", 7.0), (order,)
+                    )
+
+    def test_hostile_low_precision_context_never_masks_cross_reservation_sum_mismatch(
+        self, tmp_path
+    ):
+        """Same ambient-context hazard, for `total_exit_filled_quantity`'s
+        cross-close-reservation aggregation rather than one order's own
+        per-fill sum: two distinct, individually-authentic close
+        reservations (each internally consistent) whose *combined* total
+        must disagree with `covered_quantity` under a hostile low-precision
+        context exactly as it does under the default one."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("2"),
+            filled_quantity=Decimal("2"),
+            fill_quantities_override=[Decimal("2")],
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior2",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            quantity_scale=2,
+            granted_quantity=Decimal("1.04"),
+            filled_quantity=Decimal("1.04"),
+            fill_quantities_override=[Decimal("1.04")],
+        )
+        # entry_filled_quantity (10) - total_exit_filled_quantity (2 + 1.04
+        # = 3.04) = 6.96, disagreeing with the seeded covered_quantity (7)
+        # -- the real mismatch a hostile low-precision context must never
+        # round away.
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError, match="disagreeing with covered_quantity"
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+        with decimal.localcontext() as ctx:
+            ctx.prec = 1
+            ctx.rounding = decimal.ROUND_DOWN
+            with pytest.raises(
+                BrokerPositionStopProvenanceUnresolvedError,
+                match="disagreeing with covered_quantity",
+            ):
+                BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_hostile_low_precision_context_still_accepts_legitimate_positive_multi_fill_sum(
+        self, tmp_path
+    ):
+        """The fix must never turn into a blanket rejection -- a genuinely
+        matching multi-fill sum (1 + 2 == 3) is accepted under the default
+        context and every hostile low-precision/rounding-mode context
+        alike."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            fill_quantities_override=[Decimal("1"), Decimal("2")],
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 7.0), (order,)
+        )
+        assert evidence.quantity == Decimal("7")
+
+        for rounding_mode in (decimal.ROUND_DOWN, decimal.ROUND_HALF_EVEN, decimal.ROUND_CEILING):
+            with decimal.localcontext() as ctx:
+                ctx.prec = 1
+                ctx.rounding = rounding_mode
+                evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+                    _position("SPY", 7.0), (order,)
+                )
+            assert evidence.quantity == Decimal("7")
+
+
 class TestExitFillPositivityAndBrokerIdScopeClosesThirteenthRoundFinding1:
     def test_negative_fill_among_positive_fills_summing_correctly_blocks(self, tmp_path):
         """Exact accepted repro A: a prior FILLED close/order with

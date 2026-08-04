@@ -29,6 +29,7 @@ from tradebot.execution.admission.store import (
     InvalidStateTransitionError,
     ReservationConflictError,
     StrategySignalEnvelopePrerequisiteError,
+    T2aBindingViolationError,
 )
 from tradebot.execution.journal import OrderJournal
 
@@ -227,7 +228,7 @@ def test_t2a_retry_with_same_parent_id_is_idempotent(tmp_path):
         entry_reservation_id="er-trg-1",
         contingent_authorization_id="cpa-er-trg-1",
         parent_client_order_id="tb-parent-1",
-        canonical_identity="x",
+        canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
         strategy_id="spy_mean_reversion",
         symbol="SPY",
         quantity=100.0,
@@ -239,7 +240,7 @@ def test_t2a_retry_with_same_parent_id_is_idempotent(tmp_path):
         entry_reservation_id="er-trg-1",
         contingent_authorization_id="cpa-er-trg-1",
         parent_client_order_id="tb-parent-1",
-        canonical_identity="x",
+        canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
         strategy_id="spy_mean_reversion",
         symbol="SPY",
         quantity=100.0,
@@ -264,7 +265,7 @@ def test_t2a_rejects_claiming_an_already_claimed_reservation_with_a_different_pa
         entry_reservation_id="er-trg-1",
         contingent_authorization_id="cpa-er-trg-1",
         parent_client_order_id="tb-parent-1",
-        canonical_identity="x",
+        canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
         strategy_id="spy_mean_reversion",
         symbol="SPY",
         quantity=100.0,
@@ -277,7 +278,7 @@ def test_t2a_rejects_claiming_an_already_claimed_reservation_with_a_different_pa
             entry_reservation_id="er-trg-1",
             contingent_authorization_id="cpa-er-trg-1",
             parent_client_order_id="tb-parent-DIFFERENT",
-            canonical_identity="x",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
             strategy_id="spy_mean_reversion",
             symbol="SPY",
             quantity=100.0,
@@ -317,7 +318,7 @@ def _admitted_and_t2a(store: AdmissionStore) -> None:
         entry_reservation_id="er-trg-1",
         contingent_authorization_id="cpa-er-trg-1",
         parent_client_order_id="tb-parent-1",
-        canonical_identity="x",
+        canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
         strategy_id="spy_mean_reversion",
         symbol="SPY",
         quantity=100.0,
@@ -728,7 +729,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             entry_reservation_id="er-trg-1",
             contingent_authorization_id="cpa-er-trg-1",
             parent_client_order_id="tb-parent-1",
-            canonical_identity="x",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
             strategy_id="spy_mean_reversion",
             symbol="SPY",
             quantity=100.0,
@@ -1023,7 +1024,7 @@ def test_unit_of_work_rolls_back_entirely_on_failure(tmp_path, monkeypatch):
             entry_reservation_id="er-trg-1",
             contingent_authorization_id="cpa-er-trg-1",
             parent_client_order_id="tb-parent-1",
-            canonical_identity="x",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
             strategy_id="spy_mean_reversion",
             symbol="SPY",
             quantity=100.0,
@@ -1090,10 +1091,10 @@ def test_t2b_journals_resolved_child_quantity_and_stop_price_in_real_units(tmp_p
         entry_reservation_id="er-trg-1",
         contingent_authorization_id="cpa-er-trg-1",
         parent_client_order_id="tb-parent-1",
-        canonical_identity="x",
+        canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
         strategy_id="spy_mean_reversion",
         symbol="SPY",
-        quantity=100.0,
+        quantity=5.0,
         limit_price=10.00,
         time_in_force="day",
         expected_child=EXPECTED_CHILD.model_copy(
@@ -1118,7 +1119,7 @@ def test_t2b_journals_resolved_child_quantity_and_stop_price_in_real_units(tmp_p
 
     parent_order = journal.get_order("tb-parent-1")
     assert parent_order is not None
-    assert parent_order.quantity == 100.0
+    assert parent_order.quantity == 5.0
     assert parent_order.limit_price == 10.00
 
 
@@ -1918,6 +1919,34 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
             expected_child=expected_child,
         )
 
+    def _admit_t2a_then_corrupt_expected_child(
+        self, store: AdmissionStore, tmp_path, *, max_quantity: int, quantity_scale: int
+    ) -> None:
+        """14th-round independent-review remediation, Finding 1: T2a now
+        itself binds `expected_child.max_quantity`/`quantity_scale` to the
+        CPA's own protectable quantity before ever persisting
+        `oto_expected_children` (`_require_expected_child_binds_to_cpa`),
+        so a genuinely mismatched spec can no longer reach T2b through
+        `t2a_presubmit_admission` at all. This helper instead admits a
+        legitimate, T2a-accepted expected child, then directly corrupts
+        the already-persisted `oto_expected_children` row via raw SQL --
+        simulating data tampered with (or corrupted) strictly between a
+        legitimate T2a and T2b, which is exactly the scenario `_authorization_
+        quantity_mismatch`'s own independent, freshly-re-fetched-CPA check
+        exists to catch regardless of what T2a already verified."""
+        legitimate_expected_child = EXPECTED_CHILD.model_copy(update={"max_quantity": 100_000_000})
+        self._admit_and_t2a(store, legitimate_expected_child)
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            conn.execute(
+                "UPDATE oto_expected_children SET max_quantity = ?, quantity_scale = ? "
+                "WHERE parent_client_order_id = 'tb-parent-1'",
+                (max_quantity, quantity_scale),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def test_legitimate_100_share_expected_and_materialized_child_converts(self, tmp_path):
         """The expected child's own max_quantity/quantity_scale genuinely
         equals the CPA's real 100.0-share protectable quantity (100,000,000
@@ -1952,14 +1981,20 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
             conn.close()
 
     def test_undersized_expected_child_blocks_conversion(self, tmp_path):
-        """Exact accepted repro: the expected child (and the broker-
-        confirmed child that matches it) is sized at 100 @ scale 6 --
-        0.0001 real shares -- while the CPA it is meant to protect
-        authorizes the full 100.0 real shares. T2b must block, never
-        convert the CPA or journal the undersized child."""
+        """Exact accepted repro: the persisted expected child (and the
+        broker-confirmed child that matches it) is sized at 100 @ scale 6
+        -- 0.0001 real shares -- while the CPA it is meant to protect
+        authorizes the full 100.0 real shares. T2a itself now rejects a
+        genuinely undersized expected_child up front
+        (`_require_expected_child_binds_to_cpa`); this proves T2b's own
+        independent, freshly-re-fetched-CPA check also fails closed if the
+        persisted row is undersized for any other reason (tampering,
+        corruption) -- never converting the CPA or journaling the
+        undersized child."""
         store = _store(tmp_path)
-        undersized_expected_child = EXPECTED_CHILD.model_copy(update={"max_quantity": 100})
-        self._admit_and_t2a(store, undersized_expected_child)
+        self._admit_t2a_then_corrupt_expected_child(
+            store, tmp_path, max_quantity=100, quantity_scale=6
+        )
 
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -1989,12 +2024,16 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
             conn.close()
 
     def test_oversized_expected_child_blocks_conversion(self, tmp_path):
-        """The expected child (200.0 real shares) exceeds the CPA's own
-        100.0-real-share authorization -- never converted, whichever
-        direction the mismatch runs."""
+        """The persisted expected child (200.0 real shares) exceeds the
+        CPA's own 100.0-real-share authorization -- T2a itself now
+        rejects a genuinely oversized expected_child up front, so this
+        proves T2b's own independent check also fails closed if the
+        persisted row is oversized for any other reason -- never
+        converted, whichever direction the mismatch runs."""
         store = _store(tmp_path)
-        oversized_expected_child = EXPECTED_CHILD.model_copy(update={"max_quantity": 200_000_000})
-        self._admit_and_t2a(store, oversized_expected_child)
+        self._admit_t2a_then_corrupt_expected_child(
+            store, tmp_path, max_quantity=200_000_000, quantity_scale=6
+        )
 
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -2008,17 +2047,19 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
         assert cpa["state"] == "CLAIMED"
 
     def test_quantity_scale_spoof_with_coincidentally_equal_economic_value_blocks(self, tmp_path):
-        """The expected child's raw max_quantity (100) at quantity_scale 0
-        is economically 100.0 -- numerically equal to the CPA's real
-        100.0-share protectable quantity -- but the CPA's own
-        quantity_scale is 6, not 0. Scale metadata identity is required
-        wherever the contract demands it; a same-economic-value spoof
-        through a different scale must never be silently accepted."""
+        """The persisted expected child's raw max_quantity (100) at
+        quantity_scale 0 is economically 100.0 -- numerically equal to the
+        CPA's real 100.0-share protectable quantity -- but the CPA's own
+        quantity_scale is 6, not 0. T2a itself now rejects this scale
+        spoof up front; this proves T2b's own independent check also
+        fails closed if the persisted row carries this same spoof for any
+        other reason. Scale metadata identity is required wherever the
+        contract demands it; a same-economic-value spoof through a
+        different scale must never be silently accepted."""
         store = _store(tmp_path)
-        scale_spoofed_expected_child = EXPECTED_CHILD.model_copy(
-            update={"max_quantity": 100, "quantity_scale": 0}
+        self._admit_t2a_then_corrupt_expected_child(
+            store, tmp_path, max_quantity=100, quantity_scale=0
         )
-        self._admit_and_t2a(store, scale_spoofed_expected_child)
 
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -2064,3 +2105,200 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
         assert cpa["state"] == "PARTIALLY_ACTIVE"
         assert cpa["released_quantity"] == 40_000_000
         assert cpa["converted_quantity"] == 0
+
+
+class TestT2aBindingViolationClosesFourteenthRoundFinding1:
+    """14th-round independent-review remediation, Finding 1 (CRITICAL):
+    t2a_presubmit_admission previously read only the reservation's own
+    state/claimed_client_order_id and the caller's claimed contingent_
+    authorization_id, then inserted the caller's raw strategy_id/symbol/
+    quantity/limit_price/time_in_force/canonical_identity and the
+    caller's raw expected_child, with nothing proving any of it belonged
+    to the reservation being claimed. The exact accepted repro: two real
+    reservations er-trg-1 (er1) and er-trg-2 (er2), each 100 shares with
+    their own contingent_protective_authorizations row created atomically
+    by T1 (cpa-er-trg-1 / cpa-er-trg-2); a T2a call claims er-trg-1 while
+    naming cpa-er-trg-2 (a real, PENDING_ENTRY authorization -- just not
+    er-trg-1's own) with an oversized parent quantity (1000 vs the
+    reservation's real 100) -- previously this succeeded outright, CLAIMED
+    er-trg-1 and cpa-er-trg-2 together, and left cpa-er-trg-1 (er-trg-1's
+    own real authorization) stranded at PENDING_ENTRY forever."""
+
+    def _valid_kwargs(self) -> dict:
+        return dict(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=EXPECTED_CHILD,
+        )
+
+    def test_valid_exact_t1_then_t2a_then_t2b_resolves(self, tmp_path):
+        """Positive control: the exact real call sequence, with every
+        value genuinely bound to the reservation/CPA it claims, must
+        still resolve normally -- this remediation must never turn into a
+        blanket rejection."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
+        store.t2a_presubmit_admission(**self._valid_kwargs())
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child()],
+        )
+        assert result.outcome == T2bIngestionOutcome.RESOLVED
+
+    def test_replay_with_identical_valid_values_is_still_idempotent(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
+        first = store.t2a_presubmit_admission(**self._valid_kwargs())
+        second = store.t2a_presubmit_admission(**self._valid_kwargs())
+        assert first == second
+
+    def test_cross_reservation_cpa_blocks_and_rolls_back_with_no_partial_mutation(self, tmp_path):
+        """The exact accepted repro: claim er-trg-1 while naming
+        cpa-er-trg-2 (er-trg-2's own real, PENDING_ENTRY authorization).
+        Must raise before any mutation, and er-trg-2's own CPA must never
+        be touched -- the accepted repro's "cpa-er-trg-2 becomes CONVERTED
+        for parent1" must be structurally impossible."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
+        _admit_decision_with_entry_reservation(store, trigger_key="trg-2")
+        kwargs = self._valid_kwargs()
+        kwargs["contingent_authorization_id"] = "cpa-er-trg-2"
+        with pytest.raises(T2aBindingViolationError):
+            store.t2a_presubmit_admission(**kwargs)
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            assert conn.execute("SELECT COUNT(*) AS c FROM orders").fetchone()["c"] == 0
+            er1 = conn.execute(
+                "SELECT state, claimed_client_order_id FROM entry_reservations "
+                "WHERE entry_reservation_id = 'er-trg-1'"
+            ).fetchone()
+            assert er1["state"] == "RESERVED"
+            assert er1["claimed_client_order_id"] is None
+            er2 = conn.execute(
+                "SELECT state FROM entry_reservations WHERE entry_reservation_id = 'er-trg-2'"
+            ).fetchone()
+            assert er2["state"] == "RESERVED"
+            cpa1 = conn.execute(
+                "SELECT state, parent_client_order_id FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert cpa1["state"] == "PENDING_ENTRY"
+            assert cpa1["parent_client_order_id"] is None
+            cpa2 = conn.execute(
+                "SELECT state, parent_client_order_id FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-2'"
+            ).fetchone()
+            assert cpa2["state"] == "PENDING_ENTRY"  # never CONVERTED for parent1
+            assert cpa2["parent_client_order_id"] is None
+        finally:
+            conn.close()
+
+    def test_missing_cpa_row_raises(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            conn.execute(
+                "DELETE FROM contingent_protective_authorizations "
+                "WHERE entry_reservation_id = 'er-trg-1'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with pytest.raises(AdmissionRowMissingError):
+            store.t2a_presubmit_admission(**self._valid_kwargs())
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"strategy_id": "different_strategy"},
+            {"symbol": "QQQ"},
+            {"quantity": 1000.0},  # oversized
+            {"quantity": 50.0},  # undersized
+            {"limit_price": 999.0},  # exceeds the reservation's max_limit_price ceiling
+            {"time_in_force": "gtc"},
+            {"canonical_identity": "different_strategy|SPY|buy|2026-07-19T13:45:00+00:00"},
+            {"canonical_identity": "spy_mean_reversion|QQQ|buy|2026-07-19T13:45:00+00:00"},
+            {"canonical_identity": "spy_mean_reversion|SPY|sell|2026-07-19T13:45:00+00:00"},
+        ],
+        ids=[
+            "wrong_strategy_id",
+            "wrong_symbol",
+            "oversized_quantity",
+            "undersized_quantity",
+            "limit_price_exceeds_ceiling",
+            "wrong_time_in_force",
+            "canonical_identity_wrong_strategy",
+            "canonical_identity_wrong_symbol",
+            "canonical_identity_wrong_side",
+        ],
+    )
+    def test_parent_order_term_mismatch_blocks(self, tmp_path, override):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
+        kwargs = self._valid_kwargs()
+        kwargs.update(override)
+        with pytest.raises(T2aBindingViolationError):
+            store.t2a_presubmit_admission(**kwargs)
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            assert conn.execute("SELECT COUNT(*) AS c FROM orders").fetchone()["c"] == 0
+            reservation = conn.execute(
+                "SELECT state FROM entry_reservations WHERE entry_reservation_id = 'er-trg-1'"
+            ).fetchone()
+            assert reservation["state"] == "RESERVED"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "child_override",
+        [
+            {"symbol": "QQQ"},
+            {"quantity_scale": 0},
+            {"max_quantity": 1},
+            {"order_type": "stop_limit"},
+            {"time_in_force": "gtc"},
+        ],
+        ids=[
+            "wrong_symbol",
+            "wrong_quantity_scale",
+            "wrong_max_quantity",
+            "wrong_order_type",
+            "wrong_time_in_force",
+        ],
+    )
+    def test_expected_child_binding_mismatch_blocks_before_broker_submission(
+        self, tmp_path, child_override
+    ):
+        """`expected_child`'s own economics are bound to the CPA before
+        T2a ever persists `oto_expected_children` -- catching a mismatch
+        here, before the parent is even journaled, rather than only at
+        T2b (after a broker RPC would already have been attempted in the
+        real OtoSubmitter orchestration)."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
+        kwargs = self._valid_kwargs()
+        kwargs["expected_child"] = EXPECTED_CHILD.model_copy(update=child_override)
+        with pytest.raises(T2aBindingViolationError):
+            store.t2a_presubmit_admission(**kwargs)
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            assert conn.execute("SELECT COUNT(*) AS c FROM orders").fetchone()["c"] == 0
+            assert (
+                conn.execute("SELECT COUNT(*) AS c FROM oto_expected_children").fetchone()["c"] == 0
+            )
+        finally:
+            conn.close()

@@ -43,6 +43,17 @@ from tradebot.execution.admission.schema import init_schema
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[4] / "data" / "journal.sqlite3"
 
+_EQUITY_OTO_TIME_IN_FORCE = "day"
+"""Sole production time_in_force value t2a_presubmit_admission's equity-only
+OTO entry path (and the stop-loss child it presubmits) ever uses --
+matching order_type="limit" (already hardcoded in t2a_presubmit_admission)
+and phase7b_entry_reservation_store._MARKET_TYPE_EXECUTION_TERMS's own
+("limit", "day") equity mapping. Not imported from that module directly:
+phase7b_entry_reservation_store imports CONTINGENT_AUTHORIZATION_TRANSITIONS
+from this one, so the reverse import would be circular. This is the same
+literal value, not a second, independently-drifting source of truth
+(14th-round independent-review remediation, Finding 1)."""
+
 # --- contingent_protective_authorizations exact transition table
 # (architecture review, this implementation round, item 4). Public (no
 # leading underscore): Phase 7B Slice 3's admission-reconciliation store
@@ -138,6 +149,24 @@ class AdmissionRowMissingError(Exception):
     means a row that Phase 7A's own prior steps should have durably
     created is missing, which is an invariant violation, not a bad
     argument (Phase 7A audit amendment, items 2 and 4)."""
+
+
+class T2aBindingViolationError(Exception):
+    """14th-round independent-review remediation, Finding 1 (CRITICAL):
+    raised when a T2a caller's own asserted values -- the contingent
+    authorization it names, or the parent order's strategy_id/symbol/
+    quantity/limit_price/time_in_force/canonical_identity/expected-child
+    economics -- disagree with the entry_reservation's (and its exactly
+    one linked contingent_protective_authorizations row's) own durably
+    persisted truth. Previously, T2a proved only the reservation's own
+    state/claimed_client_order_id and blindly trusted every other caller
+    value: a caller could claim entry_reservation er1 while naming
+    cpa-er2 (a different, unrelated reservation's own contingent
+    authorization) and an oversized parent quantity, and T2a would
+    insert/transition against whatever it was told, with no proof any of
+    it belonged to er1 at all. Raised before any mutation in the same
+    transaction, so the whole T2a call rolls back with no partial
+    order/reservation/CPA write."""
 
 
 class StrategySignalEnvelopePrerequisiteError(AdmissionRowMissingError):
@@ -503,8 +532,9 @@ class AdmissionStore:
                 return existing_expected["expected_child_spec_id"]
 
             reservation = conn.execute(
-                "SELECT state, claimed_client_order_id FROM entry_reservations "
-                "WHERE entry_reservation_id = ?",
+                "SELECT state, claimed_client_order_id, strategy_id, symbol, quantity_scale, "
+                "price_scale, original_quantity, max_limit_price, position_episode_id "
+                "FROM entry_reservations WHERE entry_reservation_id = ?",
                 (entry_reservation_id,),
             ).fetchone()
             if reservation is None:
@@ -522,6 +552,46 @@ class AdmissionStore:
                     f"entry_reservation {entry_reservation_id!r} is already claimed by "
                     f"{reservation['claimed_client_order_id']!r}, not {parent_client_order_id!r}"
                 )
+
+            # 14th-round independent-review remediation, Finding 1
+            # (CRITICAL): the exact accepted repro claimed entry_
+            # reservation er1 while naming cpa-er2 -- a real, PENDING_
+            # ENTRY contingent_protective_authorizations row, just not
+            # er1's own. contingent_protective_authorizations.
+            # entry_reservation_id is UNIQUE (schema.py), so the CPA
+            # this reservation actually owns is looked up here by that
+            # column -- never by trusting the caller's own contingent_
+            # authorization_id as a bare primary-key lookup -- and the
+            # caller's id is then required to name that exact row.
+            cpa_row = conn.execute(
+                "SELECT contingent_authorization_id, strategy_id, symbol, quantity_scale, "
+                "authorized_quantity, released_quantity, position_episode_id "
+                "FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
+                (entry_reservation_id,),
+            ).fetchone()
+            if cpa_row is None:
+                raise AdmissionRowMissingError(
+                    "t2a_presubmit_admission: no contingent_protective_authorizations row "
+                    f"for entry_reservation {entry_reservation_id!r} — T1 must run first"
+                )
+            if cpa_row["contingent_authorization_id"] != contingent_authorization_id:
+                raise T2aBindingViolationError(
+                    f"contingent_authorization_id {contingent_authorization_id!r} does not "
+                    f"belong to entry_reservation {entry_reservation_id!r} — its own "
+                    f"contingent_protective_authorizations row is "
+                    f"{cpa_row['contingent_authorization_id']!r}"
+                )
+            self._require_cpa_matches_reservation(entry_reservation_id, reservation, cpa_row)
+            self._require_parent_order_terms_agree(
+                reservation,
+                strategy_id=strategy_id,
+                symbol=symbol,
+                quantity=quantity,
+                limit_price=limit_price,
+                time_in_force=time_in_force,
+                canonical_identity=canonical_identity,
+            )
+            self._require_expected_child_binds_to_cpa(cpa_row, expected_child)
 
             # The parent order row must exist BEFORE anything that
             # FOREIGN KEY-references orders(client_order_id) — both
@@ -581,6 +651,165 @@ class AdmissionStore:
                 ),
             )
             return expected_child_spec_id
+
+    @staticmethod
+    def _require_cpa_matches_reservation(
+        entry_reservation_id: str, reservation: sqlite3.Row, cpa_row: sqlite3.Row
+    ) -> None:
+        """14th-round independent-review remediation, Finding 1: defense-in-
+        depth proof that the CPA now proven to belong to this exact
+        entry_reservation (by entry_reservation_id, just above) also agrees
+        with it on the protective basis T1 atomically created them both
+        with — mirrors phase7b_entry_reservation_store._validate_
+        authorization_basis's own field set (that module cannot be
+        imported here without a circular import, since it itself imports
+        from this one)."""
+        mismatches: dict[str, tuple[object, object]] = {}
+        if cpa_row["strategy_id"] != reservation["strategy_id"]:
+            mismatches["strategy_id"] = (cpa_row["strategy_id"], reservation["strategy_id"])
+        if cpa_row["symbol"] != reservation["symbol"]:
+            mismatches["symbol"] = (cpa_row["symbol"], reservation["symbol"])
+        if cpa_row["quantity_scale"] != reservation["quantity_scale"]:
+            mismatches["quantity_scale"] = (
+                cpa_row["quantity_scale"],
+                reservation["quantity_scale"],
+            )
+        if cpa_row["authorized_quantity"] != reservation["original_quantity"]:
+            mismatches["authorized_quantity_vs_original_quantity"] = (
+                cpa_row["authorized_quantity"],
+                reservation["original_quantity"],
+            )
+        if (
+            cpa_row["position_episode_id"] is not None
+            and reservation["position_episode_id"] is not None
+            and cpa_row["position_episode_id"] != reservation["position_episode_id"]
+        ):
+            mismatches["position_episode_id"] = (
+                cpa_row["position_episode_id"],
+                reservation["position_episode_id"],
+            )
+        if mismatches:
+            raise T2aBindingViolationError(
+                f"contingent_protective_authorizations "
+                f"{cpa_row['contingent_authorization_id']!r} linked to entry_reservation "
+                f"{entry_reservation_id!r} disagrees with it on its protective basis: "
+                f"{mismatches!r}"
+            )
+
+    @staticmethod
+    def _require_parent_order_terms_agree(
+        reservation: sqlite3.Row,
+        *,
+        strategy_id: str,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        time_in_force: str,
+        canonical_identity: str,
+    ) -> None:
+        """14th-round independent-review remediation, Finding 1: the
+        parent order's own strategy_id/symbol/quantity/time_in_force/
+        canonical_identity are proven against the entry_reservation's own
+        persisted truth here, before any mutation — never journaled from
+        raw caller trust. quantity is required to exactly equal the
+        reservation's own original_quantity (the one quantity T2a ever
+        claims a reservation for — entry_reservations.remaining_quantity
+        always equals original_quantity at T2a's own pre-fill claim time,
+        since T2a only ever runs against a RESERVED/still-unfilled
+        reservation); limit_price is bounded at (never above) the
+        reservation's own max_limit_price ceiling, matching that column's
+        name. canonical_identity is proven by its strategy_id|symbol|side
+        prefix — the fourth segment (decision_time) is not asserted on
+        here: unlike Phase 7B's fully envelope-derived entry-admission
+        path, an entry_reservation claimed via this OTO path is not
+        required to trace back to a strategy_signal trigger (T1's own
+        _guard_strategy_signal_envelope_prerequisite only applies when
+        trigger_type is or was 'strategy_signal'), so a trigger_signal_
+        envelopes join is not a sound universal precondition here."""
+        if strategy_id != reservation["strategy_id"]:
+            raise T2aBindingViolationError(
+                f"strategy_id {strategy_id!r} disagrees with entry_reservation's own "
+                f"strategy_id {reservation['strategy_id']!r}"
+            )
+        if symbol != reservation["symbol"]:
+            raise T2aBindingViolationError(
+                f"symbol {symbol!r} disagrees with entry_reservation's own symbol "
+                f"{reservation['symbol']!r}"
+            )
+        expected_quantity = float(
+            from_scaled_int(reservation["original_quantity"], reservation["quantity_scale"])
+        )
+        if quantity != expected_quantity:
+            raise T2aBindingViolationError(
+                f"quantity {quantity!r} disagrees with entry_reservation's own "
+                f"original_quantity {expected_quantity!r} (scale "
+                f"{reservation['quantity_scale']!r})"
+            )
+        max_limit_price = float(
+            from_scaled_int(reservation["max_limit_price"], reservation["price_scale"])
+        )
+        if limit_price > max_limit_price:
+            raise T2aBindingViolationError(
+                f"limit_price {limit_price!r} exceeds entry_reservation's own max_limit_price "
+                f"ceiling {max_limit_price!r} (scale {reservation['price_scale']!r})"
+            )
+        if time_in_force != _EQUITY_OTO_TIME_IN_FORCE:
+            raise T2aBindingViolationError(
+                f"time_in_force {time_in_force!r} disagrees with the one production "
+                f"time_in_force this equity-only OTO entry path ever uses, "
+                f"{_EQUITY_OTO_TIME_IN_FORCE!r}"
+            )
+        expected_prefix = f"{reservation['strategy_id']}|{reservation['symbol']}|buy|"
+        if not canonical_identity.startswith(expected_prefix):
+            raise T2aBindingViolationError(
+                f"canonical_identity {canonical_identity!r} does not start with the expected "
+                f"strategy_id|symbol|side prefix {expected_prefix!r}"
+            )
+
+    @staticmethod
+    def _require_expected_child_binds_to_cpa(
+        cpa_row: sqlite3.Row, expected_child: ExpectedChildSpec
+    ) -> None:
+        """14th-round independent-review remediation, Finding 1: binds the
+        persisted oto_expected_children row's own symbol/quantity_scale/
+        max_quantity to the CPA's own (now proven-to-belong) protective
+        basis and protectable quantity, before any mutation — narrowing
+        the window t2b_response_ingestion's own pre-existing
+        _authorization_quantity_mismatch check (13th round) already
+        closes at T2b time, so a mismatch is caught here too, before the
+        parent is ever journaled or a broker RPC is even attempted.
+        order_type/time_in_force are bound to the one values
+        OtoSubmitter.submit ever constructs."""
+        if expected_child.symbol != cpa_row["symbol"]:
+            raise T2aBindingViolationError(
+                f"expected_child symbol {expected_child.symbol!r} disagrees with its "
+                f"contingent_protective_authorizations row's own symbol {cpa_row['symbol']!r}"
+            )
+        if expected_child.quantity_scale != cpa_row["quantity_scale"]:
+            raise T2aBindingViolationError(
+                f"expected_child quantity_scale {expected_child.quantity_scale!r} disagrees "
+                "with its contingent_protective_authorizations row's own quantity_scale "
+                f"{cpa_row['quantity_scale']!r}"
+            )
+        protectable_quantity = cpa_row["authorized_quantity"] - cpa_row["released_quantity"]
+        if expected_child.max_quantity != protectable_quantity:
+            raise T2aBindingViolationError(
+                f"expected_child max_quantity {expected_child.max_quantity!r} disagrees with "
+                "its contingent_protective_authorizations row's own protectable quantity "
+                f"{protectable_quantity!r} (authorized {cpa_row['authorized_quantity']!r} minus "
+                f"released {cpa_row['released_quantity']!r})"
+            )
+        if expected_child.order_type != "stop":
+            raise T2aBindingViolationError(
+                f"expected_child order_type {expected_child.order_type!r} disagrees with the "
+                "one order_type OtoSubmitter.submit ever constructs, 'stop'"
+            )
+        if expected_child.time_in_force != _EQUITY_OTO_TIME_IN_FORCE:
+            raise T2aBindingViolationError(
+                f"expected_child time_in_force {expected_child.time_in_force!r} disagrees with "
+                f"the one production time_in_force this equity-only OTO path ever uses, "
+                f"{_EQUITY_OTO_TIME_IN_FORCE!r}"
+            )
 
     # --- T2b: oto_response_ingestion ---
 

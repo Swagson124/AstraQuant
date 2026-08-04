@@ -125,7 +125,7 @@ from decimal import Decimal
 
 from pydantic import ValidationError
 
-from tradebot.core.exposure_ledger import _exact_difference, _exact_product
+from tradebot.core.exposure_ledger import _exact_difference, _exact_product, _exact_sum
 from tradebot.core.identity import build_expected_child_spec_id
 from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, Position
 from tradebot.core.scaled_decimal import from_scaled_int
@@ -1141,7 +1141,15 @@ class BrokerPositionStopProvenanceAdapter:
                 "JSON array"
             )
 
-        total_exit_filled_quantity = Decimal("0")
+        # 14th-round independent-review remediation, Finding 2: this
+        # running total was previously accumulated with ordinary
+        # `+=`, which consults the ambient (caller-controllable)
+        # Decimal context -- a hostile low-precision/rounding-mode
+        # context could silently round 3 + 0.04 to 3, masking a real
+        # discrepancy. Every contribution is instead collected here and
+        # summed once via `_exact_sum`, which is fully independent of
+        # the ambient context (core.exposure_ledger).
+        exit_candidate_filled_quantities: list[Decimal] = []
         seen_contributor_broker_order_ids: dict[str, str] = {}
         for candidate in exit_candidates:
             candidate_close_reservation_id = candidate["close_reservation_id"]
@@ -1284,7 +1292,11 @@ class BrokerPositionStopProvenanceAdapter:
                     f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
                     "fills quantity evidence disagrees with its own matching fills count"
                 )
-            fills_quantity_sum = Decimal("0")
+            # 14th-round independent-review remediation, Finding 2: same
+            # ambient-context hazard as `exit_candidate_filled_quantities`
+            # below -- collected and summed once via `_exact_sum`, never
+            # accumulated with ordinary `+=`.
+            matching_fill_quantities: list[Decimal] = []
             for raw_fill_quantity in fills_matching_quantities:
                 if isinstance(raw_fill_quantity, bool) or not isinstance(
                     raw_fill_quantity, (int, float)
@@ -1307,7 +1319,8 @@ class BrokerPositionStopProvenanceAdapter:
                         "positive -- no authentic broker execution ever reports a "
                         "non-positive fill"
                     )
-                fills_quantity_sum += fill_quantity
+                matching_fill_quantities.append(fill_quantity)
+            fills_quantity_sum = _exact_sum(matching_fill_quantities)
             if fills_quantity_sum != candidate_filled_quantity:
                 raise BrokerPositionStopProvenanceUnresolvedError(
                     f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
@@ -1316,7 +1329,9 @@ class BrokerPositionStopProvenanceAdapter:
                     f"{candidate_filled_quantity}"
                 )
 
-            total_exit_filled_quantity += candidate_filled_quantity
+            exit_candidate_filled_quantities.append(candidate_filled_quantity)
+
+        total_exit_filled_quantity = _exact_sum(exit_candidate_filled_quantities)
 
         # Independent-review remediation, 9th round, Finding 3: replaces
         # the prior (8th round, Finding 1) `entry filled_quantity ==
