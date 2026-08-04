@@ -9,8 +9,12 @@ this project's existing convention for OrderManager/Reconciler tests.
 import pytest
 
 from tradebot.core.sqlite_util import open_connection
-from tradebot.execution.admission.models import ResolvedChildEvidence, T2bIngestionOutcome
-from tradebot.execution.admission.store import AdmissionStore
+from tradebot.execution.admission.models import (
+    ExpectedChildSpec,
+    ResolvedChildEvidence,
+    T2bIngestionOutcome,
+)
+from tradebot.execution.admission.store import AdmissionStore, T2aBindingViolationError
 from tradebot.execution.oto_submitter import OtoParentSubmissionResult, OtoSubmitter
 
 
@@ -245,3 +249,103 @@ def test_submit_is_idempotent_on_retry_after_full_success(tmp_path):
     )
     assert first.outcome == T2bIngestionOutcome.RESOLVED
     assert second.outcome == T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
+
+
+class TestLostAfterT2aBeforeRpcReplayClosesFifteenthRoundFinding1:
+    """15th-round independent-review remediation, Finding 1 (CRITICAL):
+    the exact accepted repro. A durable T2a anchor exists (simulating a
+    crash after T2a's own commit but before the broker RPC was ever
+    made -- the real AdmissionStore.t2a_presubmit_admission call is used
+    directly, exactly as OtoSubmitter.submit's own first step would have
+    left it). An exact retry through the real OtoSubmitter.submit must
+    complete normally, calling the port exactly once with the correct,
+    original values -- the one intended port behavior. A conflicting
+    retry (a different quantity for the same parent_client_order_id)
+    must be rejected by T2a's own replay revalidation before
+    OtoSubmitter.submit's one broker RPC is ever attempted -- zero port
+    calls, no state mutation."""
+
+    def _durable_t2a_anchor(self, store: AdmissionStore) -> None:
+        _admit(store)
+        store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=ExpectedChildSpec(
+                parent_client_order_id="tb-parent-1",
+                symbol="SPY",
+                max_quantity=100_000_000,
+                quantity_scale=6,
+                stop_price=500,
+                price_scale=2,
+                order_type="stop",
+                time_in_force="day",
+            ),
+        )
+
+    def test_exact_retry_after_lost_response_completes_via_one_port_call(self, tmp_path):
+        store = _store(tmp_path)
+        self._durable_t2a_anchor(store)
+        port = _FakeOtoPort()
+        submitter = OtoSubmitter(port=port, store=store)
+
+        result = submitter.submit(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100_000_000,
+            limit_price=1000,
+            stop_price=500,
+            time_in_force="day",
+            quantity_scale=6,
+            price_scale=2,
+        )
+        assert result.outcome == T2bIngestionOutcome.RESOLVED
+        assert len(port.submit_calls) == 1
+
+    def test_conflicting_quantity_retry_blocks_before_any_port_call(self, tmp_path):
+        store = _store(tmp_path)
+        self._durable_t2a_anchor(store)
+        port = _FakeOtoPort()
+        submitter = OtoSubmitter(port=port, store=store)
+
+        with pytest.raises(T2aBindingViolationError):
+            submitter.submit(
+                entry_reservation_id="er-trg-1",
+                contingent_authorization_id="cpa-er-trg-1",
+                parent_client_order_id="tb-parent-1",
+                canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                # 1000 shares -- conflicts with the durable 100-share anchor.
+                quantity=1_000_000_000,
+                limit_price=1000,
+                stop_price=500,
+                time_in_force="day",
+                quantity_scale=6,
+                price_scale=2,
+            )
+
+        assert port.submit_calls == []  # the broker RPC was never attempted
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            order = conn.execute(
+                "SELECT quantity FROM orders WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+            assert order["quantity"] == 100.0  # never overwritten by the conflicting retry
+            reservation = conn.execute(
+                "SELECT state FROM entry_reservations WHERE entry_reservation_id = 'er-trg-1'"
+            ).fetchone()
+            assert reservation["state"] == "CLAIMED"  # unchanged from the durable T2a anchor
+        finally:
+            conn.close()
