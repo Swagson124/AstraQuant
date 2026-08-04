@@ -82,6 +82,35 @@ class T2bIngestionOutcome(StrEnum):
     persisted on the parent orders row — never silently accepted as a
     matching replay; zero writes are made and the already-resolved state
     is preserved untouched."""
+    INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE = "integrity_blocked_malformed_parent_evidence"
+    """17th-round independent-review remediation, Finding 2 (CRITICAL): the
+    caller-supplied parent_broker_order_id/parent_status/
+    parent_filled_quantity failed domain validation (blank/non-canonical
+    broker order id, a status outside the allowed terminal/fill semantics
+    for a synchronous OTO submit response, or a non-finite/negative/
+    wrong-scale/overfilled filled_quantity) — checked before any parent
+    UPDATE, child insert, or CPA transition, on both first ingestion and
+    an already-resolved replay's own asserted evidence. Zero writes are
+    made; the parent's own already-persisted evidence (if any) is left
+    untouched."""
+    INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE = "integrity_blocked_malformed_child_evidence"
+    """17th-round independent-review remediation, Finding 3: the caller-
+    supplied child broker_child_order_id/status/evidence failed domain
+    validation (blank broker child id, a status outside the one shape a
+    freshly-submitted OTO stop-loss child can legitimately report, or
+    blank evidence) — checked before the child is ever journaled (first
+    ingestion) or trusted as a matching replay (already-resolved fast
+    path). Zero writes are made."""
+    MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE = (
+        "manual_resolution_required_conflicting_child_evidence"
+    )
+    """17th-round independent-review remediation, Finding 3: the replayed
+    child identity matches the already-resolved oto_children row exactly,
+    and this replay's own evidence is domain-valid, but its
+    broker_child_order_id/status/evidence disagrees with what the
+    original resolution actually persisted — never silently accepted as
+    a matching replay; zero writes are made and the already-resolved
+    state is preserved untouched."""
 
 
 class T2bResult(BaseModel):

@@ -45,6 +45,26 @@ from tradebot.execution.admission.schema import init_schema
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[4] / "data" / "journal.sqlite3"
 
+_LEGITIMATE_PARENT_OTO_SUBMIT_STATUSES: frozenset[str] = frozenset(
+    {"accepted", "submitted", "partially_filled", "filled"}
+)
+"""17th-round independent-review remediation, Finding 2 (CRITICAL): the only
+statuses a synchronous OTO submit response (or a crash-recovery lookup) can
+legitimately report for the parent BUY entry order — the shapes covered by
+every existing production/test caller of t2b_response_ingestion. Anything
+else (e.g. a broker-side rejection code passed through unchecked, or an
+outright hostile value) is never legitimate parent evidence at this stage."""
+
+_LEGITIMATE_CHILD_BROKER_STATUSES: frozenset[str] = frozenset({"held"})
+"""17th-round independent-review remediation, Finding 3 (IMPORTANT): the one
+status a freshly-submitted OTO stop-loss child can legitimately report --
+core.models.OrderStatus.HELD's own documented meaning ("accepted by the
+broker but not yet live/workable because its parent hasn't reached the fill
+condition that activates it"). Mirrors this module's existing single-
+legitimate-value pattern for order_type ("stop") and time_in_force
+(_EQUITY_OTO_TIME_IN_FORCE below) — no production call site ever constructs
+anything else for a child at this stage."""
+
 _EQUITY_OTO_TIME_IN_FORCE = "day"
 """Sole production time_in_force value t2a_presubmit_admission's equity-only
 OTO entry path (and the stop-loss child it presubmits) ever uses --
@@ -567,8 +587,8 @@ class AdmissionStore:
             # argument is bound too (15th-round remediation, Finding 1).
             cpa_row = conn.execute(
                 "SELECT contingent_authorization_id, strategy_id, symbol, quantity_scale, "
-                "authorized_quantity, released_quantity, position_episode_id, "
-                "parent_client_order_id "
+                "authorized_quantity, activated_quantity, released_quantity, "
+                "converted_quantity, state, position_episode_id, parent_client_order_id "
                 "FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
                 (entry_reservation_id,),
             ).fetchone()
@@ -613,6 +633,30 @@ class AdmissionStore:
                     cpa_row,
                     contingent_authorization_id=contingent_authorization_id,
                     expected_parent_client_order_id=parent_client_order_id,
+                )
+                # 17th-round independent-review remediation, Finding 1
+                # (CRITICAL): a durable T2a anchor's own CPA must still
+                # be in one of the states a legitimate T2a replay can
+                # ever observe -- CLAIMED (a crash before T2b ever ran,
+                # or before it ever succeeded), or PARTIALLY_ACTIVE/
+                # FULLY_ACTIVE/CONVERTED (a replay of the whole
+                # OtoSubmitter.submit call *after* T2b already
+                # succeeded, e.g. a supervisor retrying blindly --
+                # test_submit_is_idempotent_on_retry_after_full_success's
+                # own exact shape) -- never PENDING_ENTRY (impossible
+                # once this row exists at all), RELEASED, or TERMINAL
+                # (both genuine abandonment). A schema-valid mutation of
+                # contingent_protective_authorizations.state alone (e.g.
+                # to TERMINAL) previously passed this replay path
+                # entirely unchecked, since no code path here ever read
+                # cpa_row['state'] at all. Same allowed-state set as
+                # _full_chain_mismatch's own defense-in-depth call below.
+                self._require_cpa_lifecycle_valid(
+                    cpa_row,
+                    contingent_authorization_id=contingent_authorization_id,
+                    allowed_states=frozenset(
+                        {"CLAIMED", "PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED"}
+                    ),
                 )
                 # 15th-round independent-review remediation, Finding 1: a
                 # replay is never trusted on the strength of a prior row's
@@ -665,6 +709,23 @@ class AdmissionStore:
                 contingent_authorization_id=contingent_authorization_id,
                 expected_parent_client_order_id=(
                     parent_client_order_id if reservation["state"] == "CLAIMED" else None
+                ),
+            )
+            # 17th-round independent-review remediation, Finding 1
+            # (CRITICAL): the fresh-admission path's own preclaim CPA
+            # state must agree with the reservation's own state proven
+            # above -- CLAIMED (a legitimate retry of an already-claimed
+            # reservation, not yet a replay of a completed T2a) or
+            # PENDING_ENTRY (a genuinely new claim), each with every
+            # lifecycle quantity still zero. A CPA corrupted to any other
+            # state before T2a ever runs is caught here, before the
+            # CLAIMED transition below (and therefore before the parent
+            # order is ever journaled or the broker is ever called).
+            self._require_cpa_lifecycle_valid(
+                cpa_row,
+                contingent_authorization_id=contingent_authorization_id,
+                allowed_states=frozenset(
+                    {"CLAIMED"} if reservation["state"] == "CLAIMED" else {"PENDING_ENTRY"}
                 ),
             )
 
@@ -896,6 +957,253 @@ class AdmissionStore:
                 f"contingent_protective_authorizations {contingent_authorization_id!r}'s own "
                 f"parent_client_order_id {cpa_row['parent_client_order_id']!r} disagrees with "
                 f"the expected {expected_parent_client_order_id!r}"
+            )
+
+    @staticmethod
+    def _require_cpa_lifecycle_valid(
+        cpa_row: sqlite3.Row,
+        *,
+        contingent_authorization_id: str,
+        allowed_states: frozenset[str],
+    ) -> None:
+        """17th-round independent-review remediation, Finding 1 (CRITICAL):
+        a CPA's own persisted state/activated_quantity/released_quantity/
+        converted_quantity are proven here before T2a lets any pre-submit
+        admission (fresh or replay) proceed to OtoSubmitter.submit's one
+        broker RPC -- _require_cpa_matches_reservation and
+        _require_cpa_bound_to_parent together prove the CPA's protective
+        *basis* and its parent binding, but neither ever read its own
+        lifecycle state at all. `allowed_states` is always one of the
+        pre-activation states T2a itself can legitimately see before its
+        own CLAIMED transition/replay return ('PENDING_ENTRY' for a
+        genuinely new claim, 'CLAIMED' for a legitimate retry or replay
+        of an already-admitted parent) or, for T2b's own
+        _full_chain_mismatch defense-in-depth, the wider set of states a
+        CPA can legitimately be in by T2b time. Any state in
+        CONTINGENT_AUTHORIZATION_TRANSITIONS that is NOT one of
+        PARTIALLY_ACTIVE/FULLY_ACTIVE/CONVERTED/RELEASED (this module's
+        own _QUANTITY_REQUIRED_STATES) has never had anything activated,
+        released, or converted -- its own quantity columns must still all
+        read exactly zero, a schema-valid-but-impossible shape (e.g. a
+        CLAIMED row with a directly-tampered nonzero activated_quantity)
+        that no state-machine transition through this module's own API
+        could ever produce. The exact accepted repro this closes: a valid
+        durable T2a anchor (CPA CLAIMED, zero quantities), then only
+        contingent_protective_authorizations.state mutated directly to
+        TERMINAL -- an exact retry previously passed T2a's replay path
+        entirely unchecked, reached the broker, and only failed
+        afterward inside T2b's own _activate_and_convert_contingent_
+        authorization call."""
+        state = cpa_row["state"]
+        if state not in allowed_states:
+            raise T2aBindingViolationError(
+                f"contingent_protective_authorizations {contingent_authorization_id!r} is in "
+                f"state {state!r}, not one of the states valid at this stage: "
+                f"{sorted(allowed_states)}"
+            )
+        if state not in AdmissionStore._QUANTITY_REQUIRED_STATES:
+            for field in ("activated_quantity", "released_quantity", "converted_quantity"):
+                if cpa_row[field] != 0:
+                    raise T2aBindingViolationError(
+                        f"contingent_protective_authorizations {contingent_authorization_id!r} "
+                        f"in state {state!r} must have {field} == 0 (nothing activated/"
+                        f"released/converted yet), got {cpa_row[field]!r}"
+                    )
+        else:
+            # 17th-round independent-review remediation, Finding 1: a
+            # replay reaching a legitimate post-activation state (e.g.
+            # CONVERTED, after T2b already succeeded) must still have an
+            # internally coherent quantity shape for that state — the
+            # same rule _transition_contingent_authorization enforces at
+            # write time, reused here read-only so a row corrupted to
+            # (say) state='CONVERTED' with activated_quantity still 0
+            # cannot pass merely because CONVERTED is an allowed state.
+            try:
+                AdmissionStore._require_cpa_quantity_shape_valid(
+                    state=state,
+                    authorized_quantity=cpa_row["authorized_quantity"],
+                    activated_quantity=cpa_row["activated_quantity"],
+                    released_quantity=cpa_row["released_quantity"],
+                    converted_quantity=cpa_row["converted_quantity"],
+                )
+            except InvalidContingentAuthorizationQuantityError as exc:
+                raise T2aBindingViolationError(
+                    f"contingent_protective_authorizations {contingent_authorization_id!r} in "
+                    f"state {state!r} has an internally incoherent quantity shape: {exc}"
+                ) from exc
+
+    @staticmethod
+    def _require_cpa_quantity_shape_valid(
+        *,
+        state: str,
+        authorized_quantity: int,
+        activated_quantity: int,
+        released_quantity: int,
+        converted_quantity: int,
+    ) -> None:
+        """Shared per-state contingent-authorization quantity-lifecycle
+        shape check. Originally inline in _transition_contingent_
+        authorization (11th/12th-round independent-review remediation);
+        extracted here (17th round, Finding 1) so _require_cpa_lifecycle_
+        valid can reuse the exact same coherence rules, read-only,
+        against an already-persisted row — never a second,
+        independently-drifting copy of the same state-shape logic."""
+        if (
+            activated_quantity > authorized_quantity
+            or released_quantity > authorized_quantity
+            or activated_quantity + released_quantity > authorized_quantity
+            or converted_quantity > activated_quantity
+        ):
+            raise InvalidContingentAuthorizationQuantityError(
+                f"activated_quantity {activated_quantity}/released_quantity "
+                f"{released_quantity}/converted_quantity {converted_quantity} disagree with "
+                f"authorized_quantity {authorized_quantity}"
+            )
+        fully_accounted_for = activated_quantity + released_quantity == authorized_quantity
+        under_accounted_for = activated_quantity + released_quantity < authorized_quantity
+        if state == "PARTIALLY_ACTIVE":
+            if activated_quantity <= 0 or not under_accounted_for:
+                raise InvalidContingentAuthorizationQuantityError(
+                    "'PARTIALLY_ACTIVE' requires activated_quantity > 0 and activated_quantity + "
+                    "released_quantity to remain strictly below authorized_quantity — a "
+                    "fully-accounted-for authorization is 'FULLY_ACTIVE', not 'PARTIALLY_ACTIVE'"
+                )
+        elif state == "FULLY_ACTIVE":
+            if activated_quantity <= 0 or not fully_accounted_for:
+                raise InvalidContingentAuthorizationQuantityError(
+                    "'FULLY_ACTIVE' requires activated_quantity > 0 and activated_quantity + "
+                    "released_quantity to exactly equal authorized_quantity"
+                )
+        elif state == "CONVERTED":
+            if activated_quantity <= 0 or not fully_accounted_for:
+                raise InvalidContingentAuthorizationQuantityError(
+                    "'CONVERTED' requires activated_quantity > 0 and activated_quantity + "
+                    "released_quantity to exactly equal authorized_quantity — every authorized "
+                    "share must already be accounted for, as activated or released, before "
+                    "conversion"
+                )
+            if converted_quantity != activated_quantity:
+                raise InvalidContingentAuthorizationQuantityError(
+                    "'CONVERTED' requires converted_quantity to exactly equal "
+                    "activated_quantity — a materialized OTO child either converts in full or "
+                    "the authorization is not really 'CONVERTED'"
+                )
+        elif state == "RELEASED":
+            # 12th-round independent-review remediation, Finding 3:
+            # PARTIALLY_ACTIVE/FULLY_ACTIVE/CONVERTED each require every
+            # authorized share to be exactly accounted for — RELEASED
+            # had no such requirement at all, letting activated_
+            # quantity=0/released_quantity=0 (nothing genuinely
+            # released, nothing accounted for) reach a terminal state
+            # that claims the authorization is fully resolved.
+            # released_quantity > 0 is required because a RELEASED
+            # authorization that released nothing is a contradiction —
+            # that shape (activated_quantity == authorized_quantity,
+            # released_quantity == 0) belongs to FULLY_ACTIVE/CONVERTED,
+            # never RELEASED.
+            if released_quantity <= 0 or not fully_accounted_for:
+                raise InvalidContingentAuthorizationQuantityError(
+                    "'RELEASED' requires released_quantity > 0 and activated_quantity + "
+                    "released_quantity to exactly equal authorized_quantity — every authorized "
+                    "share must already be accounted for, as activated or released, and "
+                    "something must genuinely have been released"
+                )
+
+    @staticmethod
+    def _require_valid_parent_broker_evidence(
+        *,
+        parent_broker_order_id: object,
+        parent_status: object,
+        parent_filled_quantity: object,
+        parent_quantity: float,
+        quantity_scale: int,
+    ) -> None:
+        """17th-round independent-review remediation, Finding 2 (CRITICAL):
+        parent_broker_order_id must be a non-empty canonical string;
+        parent_status must be one of the statuses a synchronous OTO
+        submit response (or crash-recovery lookup) can legitimately
+        report; parent_filled_quantity must be a real, finite,
+        non-negative number, exactly representable at its own quantity
+        scale (round-tripped through the same FLOOR scaled-integer
+        conversion _require_finite_positive_at_scale uses), and never an
+        overfill (never exceeding the parent order's own persisted
+        quantity). Deliberately does not require filled_quantity/status
+        coherence beyond the overfill bound — a status of 'filled' with
+        filled_quantity below the parent's own quantity, or 'accepted'
+        with a nonzero-but-bounded filled_quantity, is not asserted on
+        here; those are legitimate-shaped values that a persisted-
+        evidence comparison (the already-resolved replay's own
+        conflicting-evidence check) is responsible for catching against
+        the durable original, not this domain check."""
+        if not isinstance(parent_broker_order_id, str) or not parent_broker_order_id.strip():
+            raise T2aBindingViolationError(
+                f"parent_broker_order_id {parent_broker_order_id!r} must be a non-empty string"
+            )
+        if (
+            not isinstance(parent_status, str)
+            or parent_status not in _LEGITIMATE_PARENT_OTO_SUBMIT_STATUSES
+        ):
+            raise T2aBindingViolationError(
+                f"parent_status {parent_status!r} is not one of the statuses a synchronous OTO "
+                "submit response/crash-recovery lookup can legitimately report: "
+                f"{sorted(_LEGITIMATE_PARENT_OTO_SUBMIT_STATUSES)}"
+            )
+        if type(parent_filled_quantity) is bool or not isinstance(
+            parent_filled_quantity, (int, float)
+        ):
+            raise T2aBindingViolationError(
+                f"parent_filled_quantity {parent_filled_quantity!r} must be a real finite number"
+            )
+        if not math.isfinite(parent_filled_quantity):
+            raise T2aBindingViolationError(
+                f"parent_filled_quantity {parent_filled_quantity!r} must be finite"
+            )
+        if parent_filled_quantity < 0:
+            raise T2aBindingViolationError(
+                f"parent_filled_quantity {parent_filled_quantity!r} must be non-negative"
+            )
+        scaled = to_scaled_int(
+            Decimal(str(parent_filled_quantity)), quantity_scale, RoundingDirection.FLOOR
+        )
+        if float(from_scaled_int(scaled, quantity_scale)) != parent_filled_quantity:
+            raise T2aBindingViolationError(
+                f"parent_filled_quantity {parent_filled_quantity!r} carries precision beyond "
+                f"its own quantity scale {quantity_scale!r}"
+            )
+        if parent_filled_quantity > parent_quantity:
+            raise T2aBindingViolationError(
+                f"parent_filled_quantity {parent_filled_quantity!r} exceeds the parent order's "
+                f"own quantity {parent_quantity!r} — an overfill is never legitimate evidence"
+            )
+
+    @staticmethod
+    def _require_valid_child_broker_evidence(
+        *,
+        broker_child_order_id: object,
+        status: object,
+        evidence: object,
+    ) -> None:
+        """17th-round independent-review remediation, Finding 3
+        (IMPORTANT): broker_child_order_id must be a non-empty string;
+        status must be the one shape a freshly-submitted OTO stop-loss
+        child can legitimately report; evidence must be a non-empty
+        string. Run before a child's evidence is ever anchored as the
+        durable original (first ingestion) and before an already-
+        resolved replay's own evidence is trusted for comparison against
+        that original."""
+        if not isinstance(broker_child_order_id, str) or not broker_child_order_id.strip():
+            raise T2aBindingViolationError(
+                f"broker_child_order_id {broker_child_order_id!r} must be a non-empty string"
+            )
+        if not isinstance(status, str) or status not in _LEGITIMATE_CHILD_BROKER_STATUSES:
+            raise T2aBindingViolationError(
+                f"child status {status!r} is not one of the statuses a freshly-submitted OTO "
+                f"stop-loss child can legitimately report: "
+                f"{sorted(_LEGITIMATE_CHILD_BROKER_STATUSES)}"
+            )
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise T2aBindingViolationError(
+                f"child evidence {evidence!r} must be a non-empty string"
             )
 
     @staticmethod
@@ -1153,6 +1461,44 @@ class AdmissionStore:
 
             trigger_key = self._trigger_key_for_parent(conn, parent_client_order_id)
 
+            # 17th-round independent-review remediation, Finding 2
+            # (CRITICAL): the caller-supplied parent_broker_order_id/
+            # parent_status/parent_filled_quantity were previously never
+            # validated at all before being trusted -- the exact accepted
+            # repro: parent_broker_order_id='', parent_status=
+            # 'NOT_A_STATUS', parent_filled_quantity=-1.0 alongside an
+            # otherwise-valid matching child returned RESOLVED, persisted
+            # exactly those values, and CONVERTED the CPA. This runs
+            # unconditionally, before any parent UPDATE, child insert,
+            # expected resolution, or CPA transition -- including every
+            # blocked path below (each of which calls
+            # _preserve_parent_evidence) and the already-resolved
+            # replay's own equality comparison, so a bad replay is never
+            # merely treated as trustworthy on the strength of an
+            # already-resolved match.
+            parent_order_row = conn.execute(
+                "SELECT quantity FROM orders WHERE client_order_id = ?", (parent_client_order_id,)
+            ).fetchone()
+            if parent_order_row is None:
+                raise AdmissionRowMissingError(
+                    f"t2b_response_ingestion: no orders row for parent "
+                    f"{parent_client_order_id!r} — T2a must run first"
+                )
+            try:
+                self._require_valid_parent_broker_evidence(
+                    parent_broker_order_id=parent_broker_order_id,
+                    parent_status=parent_status,
+                    parent_filled_quantity=parent_filled_quantity,
+                    parent_quantity=parent_order_row["quantity"],
+                    quantity_scale=expected_row["quantity_scale"],
+                )
+            except T2aBindingViolationError as exc:
+                self._block_trigger(conn, trigger_key, "INTEGRITY_BLOCKED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE,
+                    detail=str(exc),
+                )
+
             # Blocked-path parent-evidence preservation (Phase 7A audit
             # amendment, item 6): the parent's own broker evidence
             # (broker_order_id/status/filled_quantity) came from the same
@@ -1331,6 +1677,76 @@ class AdmissionStore:
                                 "zero writes made."
                             ),
                         )
+
+                    # 17th-round independent-review remediation, Finding 3
+                    # (IMPORTANT): the existing-child query above loads
+                    # only child_client_order_id -- this replay's own
+                    # broker_child_order_id/status/evidence were never
+                    # validated or compared against the durable original.
+                    # The exact accepted repro: an ordinary resolved T2b,
+                    # then a replay with the same child_client_order_id
+                    # and economics but broker_child_order_id=
+                    # 'DIFFERENT-BROKER-CHILD'/status='canceled'/evidence=
+                    # 'contradictory replay' previously still returned
+                    # ALREADY_RESOLVED_MATCHING. First, this replay's own
+                    # evidence is validated through the same domain check
+                    # first ingestion uses (never trusted merely because
+                    # the child identity matches); then it is compared
+                    # field by field against the durable original.
+                    try:
+                        self._require_valid_child_broker_evidence(
+                            broker_child_order_id=child.broker_child_order_id,
+                            status=child.status,
+                            evidence=child.evidence,
+                        )
+                    except T2aBindingViolationError as exc:
+                        return T2bResult(
+                            outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
+                            detail=str(exc),
+                        )
+                    persisted_child = conn.execute(
+                        "SELECT o.broker_order_id AS broker_child_order_id, o.status AS status, "
+                        "oc.reconciliation_evidence_json AS evidence "
+                        "FROM oto_children oc JOIN orders o "
+                        "ON o.client_order_id = oc.child_client_order_id "
+                        "WHERE oc.child_client_order_id = ?",
+                        (child.child_client_order_id,),
+                    ).fetchone()
+                    if persisted_child is None:
+                        raise AdmissionRowMissingError(
+                            "t2b_response_ingestion: already-resolved replay for "
+                            f"{child.child_client_order_id!r} but its own orders/oto_children "
+                            "rows are missing"
+                        )
+                    child_evidence_mismatches: dict[str, tuple[object, object]] = {}
+                    if persisted_child["broker_child_order_id"] != child.broker_child_order_id:
+                        child_evidence_mismatches["broker_child_order_id"] = (
+                            persisted_child["broker_child_order_id"],
+                            child.broker_child_order_id,
+                        )
+                    if persisted_child["status"] != child.status:
+                        child_evidence_mismatches["status"] = (
+                            persisted_child["status"],
+                            child.status,
+                        )
+                    if persisted_child["evidence"] != child.evidence:
+                        child_evidence_mismatches["evidence"] = (
+                            persisted_child["evidence"],
+                            child.evidence,
+                        )
+                    if child_evidence_mismatches:
+                        conflicting_child_evidence_outcome = (
+                            T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE
+                        )
+                        return T2bResult(
+                            outcome=conflicting_child_evidence_outcome,
+                            detail=(
+                                f"Already-resolved replay for {child.child_client_order_id!r} "
+                                "disagrees with its own persisted broker evidence: "
+                                f"{child_evidence_mismatches!r} — never silently accepted; "
+                                "zero writes made."
+                            ),
+                        )
                     self._activate_and_convert_contingent_authorization(
                         conn, expected_row["contingent_authorization_id"]
                     )
@@ -1347,6 +1763,24 @@ class AdmissionStore:
                         f"with replayed evidence for {child.child_client_order_id!r} — never "
                         "overwritten."
                     ),
+                )
+
+            # 17th-round independent-review remediation, Finding 3: the
+            # child's own broker_child_order_id/status/evidence must be
+            # domain-valid before this evidence is ever anchored as the
+            # durable original — never journaled unchecked.
+            try:
+                self._require_valid_child_broker_evidence(
+                    broker_child_order_id=child.broker_child_order_id,
+                    status=child.status,
+                    evidence=child.evidence,
+                )
+            except T2aBindingViolationError as exc:
+                _preserve_parent_evidence()
+                self._block_trigger(conn, trigger_key, "INTEGRITY_BLOCKED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
+                    detail=str(exc),
                 )
 
             # First successful ingestion.
@@ -1595,8 +2029,8 @@ class AdmissionStore:
             )
         cpa_row = conn.execute(
             "SELECT contingent_authorization_id, strategy_id, symbol, quantity_scale, "
-            "authorized_quantity, released_quantity, position_episode_id, "
-            "parent_client_order_id "
+            "authorized_quantity, activated_quantity, released_quantity, "
+            "converted_quantity, state, position_episode_id, parent_client_order_id "
             "FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
             (entry_reservation_id,),
         ).fetchone()
@@ -1632,6 +2066,24 @@ class AdmissionStore:
                 cpa_row,
                 contingent_authorization_id=contingent_authorization_id,
                 expected_parent_client_order_id=parent_client_order_id,
+            )
+            # 17th-round independent-review remediation, Finding 1:
+            # defense-in-depth reuse of the same shared validator T2a's
+            # own fresh/replay paths call -- by T2b time the CPA can
+            # legitimately be CLAIMED (first ingestion, nothing yet
+            # activated), PARTIALLY_ACTIVE/FULLY_ACTIVE (an in-progress
+            # activation from some other process), or CONVERTED (an
+            # already-resolved replay of a prior successful T2b) --
+            # never PENDING_ENTRY (impossible once T2a's own CLAIMED
+            # transition has run), RELEASED, or TERMINAL (both genuine
+            # abandonment, incompatible with any legitimate T2b
+            # resolution).
+            self._require_cpa_lifecycle_valid(
+                cpa_row,
+                contingent_authorization_id=contingent_authorization_id,
+                allowed_states=frozenset(
+                    {"CLAIMED", "PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED"}
+                ),
             )
             if reservation["claimed_client_order_id"] != parent_client_order_id:
                 raise T2aBindingViolationError(
@@ -1785,71 +2237,20 @@ class AdmissionStore:
             # Defense-in-depth re-validation of this table's own CHECK-
             # constrained quantity lifecycle (never trusted as a
             # write-time-only guarantee — mirrors the adapter's own
-            # re-validation elsewhere in this codebase).
-            if (
-                activated_quantity > authorized
-                or released_quantity > authorized
-                or activated_quantity + released_quantity > authorized
-                or final_converted > activated_quantity
-            ):
-                raise InvalidContingentAuthorizationQuantityError(
-                    f"contingent_protective_authorizations {contingent_authorization_id!r}: "
-                    f"activated_quantity {activated_quantity}/released_quantity "
-                    f"{released_quantity}/converted_quantity {final_converted} disagree with "
-                    f"authorized_quantity {authorized}"
-                )
-
-            if new_state == "PARTIALLY_ACTIVE":
-                if activated_quantity <= 0 or activated_quantity + released_quantity >= authorized:
-                    raise InvalidContingentAuthorizationQuantityError(
-                        "contingent_protective_authorizations: 'PARTIALLY_ACTIVE' requires "
-                        "activated_quantity > 0 and activated_quantity + released_quantity to "
-                        "remain strictly below authorized_quantity — a fully-accounted-for "
-                        "authorization is 'FULLY_ACTIVE', not 'PARTIALLY_ACTIVE'"
-                    )
-            elif new_state == "FULLY_ACTIVE":
-                if activated_quantity <= 0 or activated_quantity + released_quantity != authorized:
-                    raise InvalidContingentAuthorizationQuantityError(
-                        "contingent_protective_authorizations: 'FULLY_ACTIVE' requires "
-                        "activated_quantity > 0 and activated_quantity + released_quantity to "
-                        "exactly equal authorized_quantity"
-                    )
-            elif new_state == "CONVERTED":
-                if activated_quantity <= 0 or activated_quantity + released_quantity != authorized:
-                    raise InvalidContingentAuthorizationQuantityError(
-                        "contingent_protective_authorizations: 'CONVERTED' requires "
-                        "activated_quantity > 0 and activated_quantity + released_quantity to "
-                        "exactly equal authorized_quantity — every authorized share must already "
-                        "be accounted for, as activated or released, before conversion"
-                    )
-                if final_converted != activated_quantity:
-                    raise InvalidContingentAuthorizationQuantityError(
-                        "contingent_protective_authorizations: 'CONVERTED' requires "
-                        "converted_quantity to exactly equal activated_quantity — a materialized "
-                        "OTO child either converts in full or the authorization is not really "
-                        "'CONVERTED'"
-                    )
-            elif new_state == "RELEASED":
-                # 12th-round independent-review remediation, Finding 3:
-                # PARTIALLY_ACTIVE/FULLY_ACTIVE/CONVERTED each require
-                # every authorized share to be exactly accounted for —
-                # RELEASED had no such requirement at all, letting
-                # activated_quantity=0/released_quantity=0 (nothing
-                # genuinely released, nothing accounted for) reach a
-                # terminal state that claims the authorization is fully
-                # resolved. released_quantity > 0 is required because a
-                # RELEASED authorization that released nothing is a
-                # contradiction — that shape (activated_quantity ==
-                # authorized_quantity, released_quantity == 0) belongs to
-                # FULLY_ACTIVE/CONVERTED, never RELEASED.
-                if released_quantity <= 0 or activated_quantity + released_quantity != authorized:
-                    raise InvalidContingentAuthorizationQuantityError(
-                        "contingent_protective_authorizations: 'RELEASED' requires "
-                        "released_quantity > 0 and activated_quantity + released_quantity to "
-                        "exactly equal authorized_quantity — every authorized share must "
-                        "already be accounted for, as activated or released, and something must "
-                        "genuinely have been released"
-                    )
+            # re-validation elsewhere in this codebase). 17th-round
+            # independent-review remediation, Finding 1: extracted into
+            # the shared _require_cpa_quantity_shape_valid, reused
+            # read-only by _require_cpa_lifecycle_valid to prove an
+            # ALREADY-persisted row's own quantities are still coherent
+            # with its own state — one set of rules, never two
+            # independently-drifting copies.
+            self._require_cpa_quantity_shape_valid(
+                state=new_state,
+                authorized_quantity=authorized,
+                activated_quantity=activated_quantity,
+                released_quantity=released_quantity,
+                converted_quantity=final_converted,
+            )
             final_activated = activated_quantity
             final_released = released_quantity
 

@@ -3089,3 +3089,592 @@ class TestT2bAlreadyResolvedReplayRevalidatesParentEvidenceClosesSixteenthRoundF
         finally:
             conn.close()
         assert order_after == order_before  # zero writes on the blocked replay
+
+
+# --- 17th-round independent-review remediation ---
+
+
+def _mutate_cpa(tmp_path, contingent_authorization_id="cpa-er-trg-1", **columns) -> None:
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        set_clause = ", ".join(f"{col} = ?" for col in columns)
+        conn.execute(
+            f"UPDATE contingent_protective_authorizations SET {set_clause} "
+            "WHERE contingent_authorization_id = ?",
+            (*columns.values(), contingent_authorization_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
+    """17th-round independent-review remediation, Finding 1 (CRITICAL): a
+    CPA's own persisted state/activated_quantity/released_quantity/
+    converted_quantity were never proven by T2a (fresh or replay) before
+    letting admission proceed to OtoSubmitter.submit's one broker RPC —
+    _require_cpa_matches_reservation proves the CPA's protective *basis*
+    (strategy_id/symbol/quantity_scale/authorized_quantity/
+    position_episode_id), never its own lifecycle shape. The exact
+    accepted repro: a valid durable T2a anchor (CPA CLAIMED, all
+    quantities 0), then only contingent_protective_authorizations.state
+    mutated directly to TERMINAL (schema-valid, no other column
+    touched) — an exact retry previously passed T2a's replay path
+    entirely unchecked, reached the broker, and only failed afterward
+    inside T2b's own _activate_and_convert_contingent_authorization call."""
+
+    def _durable_anchor(self, store: AdmissionStore) -> None:
+        _admit_decision_with_entry_reservation(store)
+        store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=EXPECTED_CHILD,
+        )
+
+    def _replay_kwargs(self) -> dict:
+        return dict(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=EXPECTED_CHILD,
+        )
+
+    @pytest.mark.parametrize(
+        "state",
+        ["PENDING_ENTRY", "PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED", "RELEASED", "TERMINAL"],
+    )
+    def test_replay_with_cpa_state_corrupted_away_from_claimed_blocks(self, tmp_path, state):
+        store = _store(tmp_path)
+        self._durable_anchor(store)
+        _mutate_cpa(tmp_path, state=state)
+
+        with pytest.raises(T2aBindingViolationError):
+            store.t2a_presubmit_admission(**self._replay_kwargs())
+
+        order = None
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            order = conn.execute(
+                "SELECT quantity FROM orders WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert order["quantity"] == 100.0  # never re-mutated by the blocked retry
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == state  # the corruption is never silently healed
+
+    @pytest.mark.parametrize(
+        "quantities",
+        [
+            {"activated_quantity": 50_000_000},
+            {"released_quantity": 50_000_000},
+            {"activated_quantity": 50_000_000, "converted_quantity": 50_000_000},
+        ],
+        ids=["activated", "released", "converted"],
+    )
+    def test_replay_with_claimed_cpa_but_nonzero_quantities_blocks(self, tmp_path, quantities):
+        """CLAIMED means freshly claimed, nothing yet activated — a CPA
+        whose state column still reads CLAIMED but whose quantity columns
+        have been corrupted to nonzero (schema-valid; CLAIMED never took
+        a quantity-lifecycle argument through this module's own state-
+        machine API, so this can only be direct row tampering) is exactly
+        as impossible a pre-submit shape as a wrong state, and must be
+        rejected the same way."""
+        store = _store(tmp_path)
+        self._durable_anchor(store)
+        _mutate_cpa(tmp_path, **quantities)
+
+        with pytest.raises(T2aBindingViolationError):
+            store.t2a_presubmit_admission(**self._replay_kwargs())
+
+    def test_fresh_claim_with_cpa_state_corrupted_to_claimed_blocks(self, tmp_path):
+        """A brand-new reservation (never claimed) must have its own CPA
+        still at PENDING_ENTRY — a CPA whose state was corrupted to
+        CLAIMED before T2a ever ran (simulating storage corruption) is
+        never a legitimate "someone already claimed it" shape, since the
+        reservation itself is still RESERVED, not CLAIMED."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        _mutate_cpa(tmp_path, state="CLAIMED")
+
+        with pytest.raises(T2aBindingViolationError):
+            store.t2a_presubmit_admission(
+                entry_reservation_id="er-trg-1",
+                contingent_authorization_id="cpa-er-trg-1",
+                parent_client_order_id="tb-parent-1",
+                canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                quantity=100.0,
+                limit_price=10.00,
+                time_in_force="day",
+                expected_child=EXPECTED_CHILD,
+            )
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            order_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM orders WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        assert order_count == 0  # the parent order was never journaled
+
+    def test_positive_control_untampered_replay_still_succeeds(self, tmp_path):
+        store = _store(tmp_path)
+        self._durable_anchor(store)
+        expected_id = store.t2a_presubmit_admission(**self._replay_kwargs())
+        assert expected_id == build_expected_child_spec_id("tb-parent-1", "stop_child")
+
+    def test_positive_control_untampered_fresh_claim_still_succeeds(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        expected_id = store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=EXPECTED_CHILD,
+        )
+        assert expected_id == build_expected_child_spec_id("tb-parent-1", "stop_child")
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CLAIMED"
+
+    def test_t2b_full_chain_defense_in_depth_still_blocks_terminal_cpa(self, tmp_path):
+        """T2b's own _full_chain_mismatch reuses the same shared
+        validator — a CPA corrupted to TERMINAL strictly between T2a and
+        T2b (never observed by a T2a replay in this scenario) must still
+        be caught before any child insert or CPA transition."""
+        store = _store(tmp_path)
+        self._durable_anchor(store)
+        _mutate_cpa(tmp_path, state="TERMINAL")
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child()],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child_count = conn.execute("SELECT COUNT(*) AS c FROM oto_children").fetchone()["c"]
+        finally:
+            conn.close()
+        assert child_count == 0
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "TERMINAL"  # never silently healed
+
+
+class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
+    """17th-round independent-review remediation, Finding 2 (CRITICAL):
+    t2b_response_ingestion accepted malformed parent broker evidence and
+    made it durable. The exact accepted repro: first T2b call with
+    parent_broker_order_id='', parent_status='NOT_A_STATUS',
+    parent_filled_quantity=-1.0 (alongside an otherwise-valid, matching
+    child) previously returned RESOLVED, persisted exactly those values,
+    and CONVERTED the CPA. Fixed by validating parent_broker_order_id/
+    parent_status/parent_filled_quantity before any parent UPDATE, child
+    insert, or CPA transition — on every call path, including the
+    already-resolved replay's own asserted evidence."""
+
+    def test_exact_repro_blocks_before_any_write(self, tmp_path):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="",
+            parent_status="NOT_A_STATUS",
+            parent_filled_quantity=-1.0,
+            children=[_resolved_child()],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            parent = conn.execute(
+                "SELECT status, broker_order_id, filled_quantity FROM orders "
+                "WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+            child_count = conn.execute("SELECT COUNT(*) AS c FROM oto_children").fetchone()["c"]
+        finally:
+            conn.close()
+        assert parent["status"] == "pending_submit"  # unchanged from T2a — never overwritten
+        assert parent["broker_order_id"] is None
+        assert parent["filled_quantity"] == 0.0
+        assert child_count == 0
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CLAIMED"
+        assert cpa["converted_quantity"] == 0
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"parent_broker_order_id": ""},
+            {"parent_broker_order_id": "   "},
+            {"parent_broker_order_id": None},
+            {"parent_broker_order_id": True},
+            {"parent_status": "NOT_A_STATUS"},
+            {"parent_status": ""},
+            {"parent_status": None},
+            {"parent_status": 12345},
+            {"parent_filled_quantity": True},
+            {"parent_filled_quantity": float("nan")},
+            {"parent_filled_quantity": float("inf")},
+            {"parent_filled_quantity": float("-inf")},
+            {"parent_filled_quantity": -1.0},
+            {"parent_filled_quantity": 100.0000001},  # overfill beyond the parent's own 100.0
+            {"parent_filled_quantity": "0.0"},
+            {"parent_filled_quantity": 1.0000001},  # finer than the quantity_scale=6 domain
+        ],
+        ids=[
+            "blank_broker_id",
+            "whitespace_broker_id",
+            "none_broker_id",
+            "bool_broker_id",
+            "unsupported_status",
+            "blank_status",
+            "none_status",
+            "numeric_status",
+            "bool_filled_quantity",
+            "nan_filled_quantity",
+            "inf_filled_quantity",
+            "neg_inf_filled_quantity",
+            "negative_filled_quantity",
+            "overfill_filled_quantity",
+            "str_filled_quantity",
+            "wrong_scale_filled_quantity",
+        ],
+    )
+    def test_hostile_parent_evidence_values_block_with_zero_writes(self, tmp_path, override):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        kwargs = dict(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child()],
+        )
+        kwargs.update(override)
+        result = store.t2b_response_ingestion(**kwargs)
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            parent = conn.execute(
+                "SELECT broker_order_id FROM orders WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert parent["broker_order_id"] is None
+
+    def test_already_resolved_replay_with_malformed_parent_evidence_blocks_before_comparison(
+        self, tmp_path
+    ):
+        """Finding 2's second half: the already-resolved fast path must
+        validate the replay's own evidence before ever comparing it to
+        the persisted original — a malformed replay is never treated as
+        trustworthy just because the child identity matches."""
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="NOT_A_STATUS",
+            parent_filled_quantity=0.0,
+            children=[
+                ResolvedChildEvidence(
+                    child_client_order_id="alpaca-child-xyz",
+                    broker_child_order_id="alpaca-child-broker-id",
+                    symbol="SPY",
+                    side="sell",
+                    quantity=EXPECTED_CHILD.max_quantity,
+                    quantity_scale=6,
+                    stop_price=500,
+                    price_scale=2,
+                    order_type="stop",
+                    time_in_force="day",
+                    status="held",
+                    evidence="submit_order() synchronous response, legs[0]",
+                )
+            ],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            parent = conn.execute(
+                "SELECT status FROM orders WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert parent["status"] == "accepted"  # the original resolution, untouched
+
+    def test_positive_control_legitimate_accepted_evidence_still_resolves(self, tmp_path):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child()],
+        )
+        assert result.outcome == T2bIngestionOutcome.RESOLVED
+
+    def test_positive_control_legitimate_filled_evidence_still_resolves(self, tmp_path):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="filled",
+            parent_filled_quantity=100.0,
+            children=[_resolved_child()],
+        )
+        assert result.outcome == T2bIngestionOutcome.RESOLVED
+
+
+class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
+    """17th-round independent-review remediation, Finding 3 (IMPORTANT):
+    t2b_response_ingestion's already-resolved fast path never loaded or
+    compared the persisted child's own broker_child_order_id/status/
+    evidence — only child_client_order_id. The exact accepted repro: an
+    ordinary resolved T2b with child_client_order_id='alpaca-child-xyz',
+    broker_child_order_id='alpaca-child-broker-id', status='held',
+    normal evidence; replay with the same child_client_order_id and
+    economics, unchanged parent evidence, but
+    broker_child_order_id='DIFFERENT-BROKER-CHILD', status='canceled',
+    evidence='contradictory replay' previously still returned
+    ALREADY_RESOLVED_MATCHING. Fixed by validating the replay's own
+    child evidence domain and comparing every returned child field
+    against the durable original."""
+
+    def test_exact_repro_blocks_with_zero_writes(self, tmp_path):
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[
+                ResolvedChildEvidence(
+                    child_client_order_id="alpaca-child-xyz",
+                    broker_child_order_id="DIFFERENT-BROKER-CHILD",
+                    symbol="SPY",
+                    side="sell",
+                    quantity=EXPECTED_CHILD.max_quantity,
+                    quantity_scale=6,
+                    stop_price=500,
+                    price_scale=2,
+                    order_type="stop",
+                    time_in_force="day",
+                    status="canceled",
+                    evidence="contradictory replay",
+                )
+            ],
+        )
+        assert result.outcome in (
+            T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE,
+            T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
+        )
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child = conn.execute(
+                "SELECT broker_order_id, status FROM orders WHERE client_order_id = "
+                "'alpaca-child-xyz'"
+            ).fetchone()
+            child_count = conn.execute("SELECT COUNT(*) AS c FROM oto_children").fetchone()["c"]
+        finally:
+            conn.close()
+        assert child["broker_order_id"] == "alpaca-child-broker-id"  # original, untouched
+        assert child["status"] == "held"
+        assert child_count == 1  # no second child row
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"broker_child_order_id": "DIFFERENT-BROKER-CHILD"},
+            {"evidence": "a different, contradictory evidence string"},
+        ],
+        ids=["broker_child_order_id", "evidence"],
+    )
+    def test_independent_field_mutation_blocks_as_conflicting(self, tmp_path, override):
+        """broker_child_order_id and evidence are both domain-valid
+        (non-blank string) regardless of value, so an independent
+        mutation of either must be caught by the persisted-comparison
+        check specifically, not merely by domain validation."""
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        kwargs = dict(
+            child_client_order_id="alpaca-child-xyz",
+            broker_child_order_id="alpaca-child-broker-id",
+            symbol="SPY",
+            side="sell",
+            quantity=EXPECTED_CHILD.max_quantity,
+            quantity_scale=6,
+            stop_price=500,
+            price_scale=2,
+            order_type="stop",
+            time_in_force="day",
+            status="held",
+            evidence="submit_order() synchronous response, legs[0]",
+        )
+        kwargs.update(override)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[ResolvedChildEvidence(**kwargs)],
+        )
+        assert (
+            result.outcome
+            == T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE
+        )
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child = conn.execute(
+                "SELECT broker_order_id FROM orders WHERE client_order_id = 'alpaca-child-xyz'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert child["broker_order_id"] == "alpaca-child-broker-id"  # never overwritten
+
+    def test_status_mutation_on_replay_blocks(self, tmp_path):
+        """A status changed to a value outside the one legitimate
+        freshly-submitted-child shape is rejected — whether as a domain
+        violation or a persisted-mismatch, either is an acceptable
+        integrity/manual-conflict outcome (never silently accepted)."""
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[
+                ResolvedChildEvidence(
+                    child_client_order_id="alpaca-child-xyz",
+                    broker_child_order_id="alpaca-child-broker-id",
+                    symbol="SPY",
+                    side="sell",
+                    quantity=EXPECTED_CHILD.max_quantity,
+                    quantity_scale=6,
+                    stop_price=500,
+                    price_scale=2,
+                    order_type="stop",
+                    time_in_force="day",
+                    status="canceled",
+                    evidence="submit_order() synchronous response, legs[0]",
+                )
+            ],
+        )
+        assert result.outcome in (
+            T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE,
+            T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
+        )
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child = conn.execute(
+                "SELECT status FROM orders WHERE client_order_id = 'alpaca-child-xyz'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert child["status"] == "held"  # original, untouched
+
+    def test_first_ingestion_with_blank_broker_child_order_id_blocks(self, tmp_path):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(broker_child_order_id="")],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child_count = conn.execute("SELECT COUNT(*) AS c FROM oto_children").fetchone()["c"]
+        finally:
+            conn.close()
+        assert child_count == 0
+
+    def test_first_ingestion_with_hostile_status_blocks(self, tmp_path):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(status="canceled")],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CLAIMED"
+        assert cpa["converted_quantity"] == 0
+
+    def test_first_ingestion_with_blank_evidence_blocks(self, tmp_path):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(evidence="   ")],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
+
+    def test_positive_control_exact_replay_still_matches(self, tmp_path):
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[
+                ResolvedChildEvidence(
+                    child_client_order_id="alpaca-child-xyz",
+                    broker_child_order_id="alpaca-child-broker-id",
+                    symbol="SPY",
+                    side="sell",
+                    quantity=EXPECTED_CHILD.max_quantity,
+                    quantity_scale=6,
+                    stop_price=500,
+                    price_scale=2,
+                    order_type="stop",
+                    time_in_force="day",
+                    status="held",
+                    evidence="submit_order() synchronous response, legs[0]",
+                )
+            ],
+        )
+        assert result.outcome == T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
