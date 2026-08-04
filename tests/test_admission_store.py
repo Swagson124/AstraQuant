@@ -35,7 +35,14 @@ from tradebot.execution.journal import OrderJournal
 EXPECTED_CHILD = ExpectedChildSpec(
     parent_client_order_id="tb-parent-1",
     symbol="SPY",
-    max_quantity=100,
+    # 13th-round independent-review remediation, Finding 2: must equal
+    # _admit_decision_with_entry_reservation's CPA authorized_quantity
+    # (100_000_000 @ scale 6 -- 100.0 real shares), the same scale, or
+    # t2b_response_ingestion's new CPA-vs-expected-child equality check
+    # blocks every T2a/T2b test that (like this shared fixture always
+    # implicitly assumed) expects the OTO child to protect the whole
+    # entry.
+    max_quantity=100_000_000,
     quantity_scale=6,
     stop_price=48500,
     price_scale=2,
@@ -175,7 +182,7 @@ def test_t2a_then_t2b_full_resolution(tmp_path):
                 broker_child_order_id="alpaca-child-broker-id",
                 symbol="SPY",
                 side="sell",
-                quantity=100,
+                quantity=100_000_000,
                 quantity_scale=6,
                 stop_price=48500,
                 price_scale=2,
@@ -291,7 +298,7 @@ def _resolved_child(**overrides) -> ResolvedChildEvidence:
         broker_child_order_id="alpaca-child-broker-id",
         symbol="SPY",
         side="sell",
-        quantity=100,
+        quantity=100_000_000,
         quantity_scale=6,
         stop_price=48500,
         price_scale=2,
@@ -1053,9 +1060,32 @@ def test_unit_of_work_rolls_back_entirely_on_failure(tmp_path, monkeypatch):
 def test_t2b_journals_resolved_child_quantity_and_stop_price_in_real_units(tmp_path):
     """Reproduces the exact audit-probe example: a child meant to be 5.0
     shares with an $182.00 stop must be journaled as 5.0 / 182.0, never as
-    the raw scaled integers 5,000,000 / 18,200."""
+    the raw scaled integers 5,000,000 / 18,200. The entry/CPA is sized to
+    genuinely authorize those same 5.0 shares (13th-round independent-
+    review remediation, Finding 2: t2b_response_ingestion now requires the
+    expected child to economically equal the CPA's own protectable
+    quantity, so this probe's own entry must actually match its 5-share
+    child, not the shared 100-share `_admit_decision_with_entry_reservation`
+    fixture)."""
     store = _store(tmp_path)
-    _admit_decision_with_entry_reservation(store)
+    store.t1_decision_and_initial_reservation(
+        trigger_key="trg-1",
+        trigger_type="startup_protection_sweep",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": "er-trg-1",
+            "strategy_id": "spy_mean_reversion",
+            "symbol": "SPY",
+            "quantity_scale": 6,
+            "price_scale": 2,
+            "money_scale": 4,
+            "original_quantity": 5_000_000,  # 5 shares @ scale 6
+            "max_limit_price": 25000,
+            "original_notional": 250_000_0000,
+            "original_risk_amount": 20_000_0000,
+            "expires_at": "2026-07-20T20:00:00+00:00",
+        },
+    )
     store.t2a_presubmit_admission(
         entry_reservation_id="er-trg-1",
         contingent_authorization_id="cpa-er-trg-1",
@@ -1632,7 +1662,7 @@ def _cpa_row(tmp_path, contingent_authorization_id="cpa-er-trg-1"):
         conn.close()
 
 
-def _run_real_t2a_then_t2b(store: AdmissionStore, *, child_quantity: int = 100) -> None:
+def _run_real_t2a_then_t2b(store: AdmissionStore, *, child_quantity: int = 100_000_000) -> None:
     _admit_decision_with_entry_reservation(store)
     store.t2a_presubmit_admission(
         entry_reservation_id="er-trg-1",
@@ -1687,19 +1717,49 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
         assert cpa["released_quantity"] == 0
         assert cpa["converted_quantity"] == 100_000_000
 
-    def test_cpa_conversion_quantity_is_bound_to_the_cpa_not_the_caller(self, tmp_path):
-        """EXPECTED_CHILD.max_quantity (100 @ scale 6) never equals the
-        real CPA authorized_quantity (100_000_000 @ scale 6) -- proving
-        the persisted CONVERTED quantities are derived from the CPA's own
-        durable authorized_quantity, not from the T2b caller's evidence or
-        the T2a caller's expected-child spec, either of which could be
-        fabricated to name any number at all."""
+    def test_undersized_child_quantity_is_never_silently_converted(self, tmp_path):
+        """13th-round independent-review remediation, Finding 2: this test
+        formerly asserted the opposite of what is now required -- that a
+        broker-confirmed child sized at the pre-fix EXPECTED_CHILD.
+        max_quantity's old, undersized raw value (100 @ scale 6 -- 0.0001
+        real shares, disagreeing with both the now-corrected EXPECTED_CHILD
+        and the real CPA authorized_quantity of 100_000_000 @ scale 6 --
+        100.0 real shares) still converted the CPA to CONVERTED at its
+        full real quantity. That was the exact accepted repro this
+        remediation closes: it must now block instead, converting
+        nothing. (child_quantity=100 disagrees with the now-corrected
+        EXPECTED_CHILD.max_quantity itself, so this is rejected at the
+        pre-existing `_spec_mismatch` (child vs expected) layer --
+        TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2
+        separately proves the deeper CPA-vs-expected_child binding with a
+        child that *does* match its own, differently-wrong,
+        expected_child.)"""
         store = _store(tmp_path)
-        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        _admit_decision_with_entry_reservation(store)
+        store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=EXPECTED_CHILD,
+        )
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(quantity=100)],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
 
         cpa = _cpa_row(tmp_path)
-        assert cpa["converted_quantity"] == 100_000_000
-        assert cpa["converted_quantity"] != EXPECTED_CHILD.max_quantity
+        assert cpa["state"] == "CLAIMED"
+        assert cpa["converted_quantity"] == 0
 
     def test_replayed_t2b_verifies_and_returns_the_same_converted_state(self, tmp_path):
         """A second, identical T2b call (the real idempotent-replay path)
@@ -1773,45 +1833,234 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
             released_quantity=100_000_000,
         )
 
-        # A fully-released CPA has nothing left to activate
-        # (authorized_quantity - released_quantity == 0) -- the quantity-
-        # shape guard rejects it before the transition table is even
-        # consulted, which is a more specific fail-closed reason than a
-        # generic invalid-transition error for this exact "already fully
-        # accounted for" case.
-        with pytest.raises(InvalidContingentAuthorizationQuantityError):
-            store.t2b_response_ingestion(
-                parent_client_order_id="tb-parent-1",
-                parent_broker_order_id="alpaca-parent-abc",
-                parent_status="accepted",
-                parent_filled_quantity=0.0,
-                children=[
-                    ResolvedChildEvidence(
-                        child_client_order_id="alpaca-child-xyz",
-                        broker_child_order_id="alpaca-child-broker-id",
-                        symbol="SPY",
-                        side="sell",
-                        quantity=EXPECTED_CHILD.max_quantity,
-                        quantity_scale=6,
-                        stop_price=48500,
-                        price_scale=2,
-                        order_type="stop",
-                        time_in_force="day",
-                        status="held",
-                        evidence="submit_order() synchronous response, legs[0]",
-                    )
-                ],
-            )
+        # 13th-round independent-review remediation, Finding 2: a fully-
+        # released CPA has nothing left to activate (authorized_quantity -
+        # released_quantity == 0), which now disagrees with the expected
+        # child's own max_quantity (still the full, pre-release
+        # 100_000_000, since the release happened after T2a) before
+        # `_activate_and_convert_contingent_authorization` is ever reached
+        # -- caught by the new CPA-vs-expected_child equality check, which
+        # fails closed via the same soft INTEGRITY_BLOCKED_SPEC_MISMATCH
+        # path as every other spec mismatch (preserving the parent's own
+        # broker evidence), rather than an uncaught
+        # InvalidContingentAuthorizationQuantityError propagating out of
+        # the deeper state-transition guard.
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[
+                ResolvedChildEvidence(
+                    child_client_order_id="alpaca-child-xyz",
+                    broker_child_order_id="alpaca-child-broker-id",
+                    symbol="SPY",
+                    side="sell",
+                    quantity=EXPECTED_CHILD.max_quantity,
+                    quantity_scale=6,
+                    stop_price=48500,
+                    price_scale=2,
+                    order_type="stop",
+                    time_in_force="day",
+                    status="held",
+                    evidence="submit_order() synchronous response, legs[0]",
+                )
+            ],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
 
-        # The whole transaction rolled back -- no child order/oto_children
-        # row was left half-journaled, and the CPA is still RELEASED.
+        # No child order/oto_children row was left half-journaled, and the
+        # CPA is still RELEASED -- but the parent's own broker evidence
+        # (unrelated to the withheld child) was preserved.
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
             child = conn.execute(
                 "SELECT 1 FROM orders WHERE client_order_id = 'alpaca-child-xyz'"
             ).fetchone()
             assert child is None
+            parent = conn.execute(
+                "SELECT broker_order_id FROM orders WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+            assert parent["broker_order_id"] == "alpaca-parent-abc"
         finally:
             conn.close()
         cpa = _cpa_row(tmp_path)
         assert cpa["state"] == "RELEASED"
+
+
+class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
+    """13th-round independent-review remediation, Finding 2: `_spec_mismatch`
+    only ever bound the broker-returned child to the caller-persisted
+    `oto_expected_children` row -- never to the *authorization's own*
+    economically-protectable quantity
+    (`contingent_protective_authorizations.authorized_quantity -
+    released_quantity`, in the CPA's own `quantity_scale`). The exact
+    accepted repro: an entry/CPA authorizing 100.0 real shares
+    (100,000,000 @ scale 6) converts to CONVERTED while the persisted
+    expected child (and the broker-confirmed, materialized local order)
+    covers only 0.0001 shares (100 @ scale 6) -- a massive, silent
+    under-protection. Every one of these tests re-fetches the CPA's own
+    row fresh at T2b time (never assumed from T2a), so a release that
+    races in between T2a and T2b is caught too."""
+
+    def _admit_and_t2a(self, store: AdmissionStore, expected_child: ExpectedChildSpec) -> None:
+        _admit_decision_with_entry_reservation(store)
+        store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=expected_child,
+        )
+
+    def test_legitimate_100_share_expected_and_materialized_child_converts(self, tmp_path):
+        """The expected child's own max_quantity/quantity_scale genuinely
+        equals the CPA's real 100.0-share protectable quantity (100,000,000
+        @ scale 6, not the undersized 100 @ scale 6 from the accepted
+        repro) -- T2b must resolve normally, convert the CPA, and journal
+        a materialized local order for the real 100.0 shares."""
+        store = _store(tmp_path)
+        legitimate_expected_child = EXPECTED_CHILD.model_copy(update={"max_quantity": 100_000_000})
+        self._admit_and_t2a(store, legitimate_expected_child)
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(quantity=100_000_000)],
+        )
+        assert result.outcome == T2bIngestionOutcome.RESOLVED
+
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CONVERTED"
+        assert cpa["activated_quantity"] == 100_000_000
+        assert cpa["converted_quantity"] == 100_000_000
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child_order = conn.execute(
+                "SELECT quantity FROM orders WHERE client_order_id = 'alpaca-child-xyz'"
+            ).fetchone()
+            assert child_order["quantity"] == 100.0
+        finally:
+            conn.close()
+
+    def test_undersized_expected_child_blocks_conversion(self, tmp_path):
+        """Exact accepted repro: the expected child (and the broker-
+        confirmed child that matches it) is sized at 100 @ scale 6 --
+        0.0001 real shares -- while the CPA it is meant to protect
+        authorizes the full 100.0 real shares. T2b must block, never
+        convert the CPA or journal the undersized child."""
+        store = _store(tmp_path)
+        undersized_expected_child = EXPECTED_CHILD.model_copy(update={"max_quantity": 100})
+        self._admit_and_t2a(store, undersized_expected_child)
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(quantity=100)],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CLAIMED"
+        assert cpa["activated_quantity"] == 0
+        assert cpa["converted_quantity"] == 0
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child = conn.execute(
+                "SELECT 1 FROM orders WHERE client_order_id = 'alpaca-child-xyz'"
+            ).fetchone()
+            assert child is None
+            reservation = conn.execute(
+                "SELECT state FROM entry_reservations WHERE entry_reservation_id = 'er-trg-1'"
+            ).fetchone()
+            assert reservation["state"] == "CLAIMED"
+        finally:
+            conn.close()
+
+    def test_oversized_expected_child_blocks_conversion(self, tmp_path):
+        """The expected child (200.0 real shares) exceeds the CPA's own
+        100.0-real-share authorization -- never converted, whichever
+        direction the mismatch runs."""
+        store = _store(tmp_path)
+        oversized_expected_child = EXPECTED_CHILD.model_copy(update={"max_quantity": 200_000_000})
+        self._admit_and_t2a(store, oversized_expected_child)
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(quantity=200_000_000)],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CLAIMED"
+
+    def test_quantity_scale_spoof_with_coincidentally_equal_economic_value_blocks(self, tmp_path):
+        """The expected child's raw max_quantity (100) at quantity_scale 0
+        is economically 100.0 -- numerically equal to the CPA's real
+        100.0-share protectable quantity -- but the CPA's own
+        quantity_scale is 6, not 0. Scale metadata identity is required
+        wherever the contract demands it; a same-economic-value spoof
+        through a different scale must never be silently accepted."""
+        store = _store(tmp_path)
+        scale_spoofed_expected_child = EXPECTED_CHILD.model_copy(
+            update={"max_quantity": 100, "quantity_scale": 0}
+        )
+        self._admit_and_t2a(store, scale_spoofed_expected_child)
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(quantity=100, quantity_scale=0)],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "CLAIMED"
+
+    def test_partial_release_between_t2a_and_t2b_blocks_stale_expected_child(self, tmp_path):
+        """T2a persists an expected child that genuinely matched the CPA's
+        full 100.0-share authorization at the time -- but a legitimate
+        partial release then reduces the CPA's protectable quantity to
+        50.0 shares *before* T2b ever runs. The now-stale expected child
+        must never convert the CPA at its old, larger quantity -- T2b
+        re-checks the CPA's own row fresh, not whatever was true at T2a
+        time."""
+        store = _store(tmp_path)
+        expected_child_at_full_authorization = EXPECTED_CHILD.model_copy(
+            update={"max_quantity": 100_000_000}
+        )
+        self._admit_and_t2a(store, expected_child_at_full_authorization)
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "PARTIALLY_ACTIVE",
+            activated_quantity=10_000_000,
+            released_quantity=40_000_000,
+        )
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(quantity=100_000_000)],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+
+        cpa = _cpa_row(tmp_path)
+        assert cpa["state"] == "PARTIALLY_ACTIVE"
+        assert cpa["released_quantity"] == 40_000_000
+        assert cpa["converted_quantity"] == 0

@@ -3931,3 +3931,250 @@ class TestExitAggregationFillAuthenticityClosesTwelfthRoundFinding1:
                 "filled_at) VALUES ('fill-dup', 'co-spy-x', 'SPY', 'sell', 3.0, 1.0, ?)",
                 (_NOW,),
             )
+
+
+class TestExitFillPositivityAndBrokerIdScopeClosesThirteenthRoundFinding1:
+    def test_negative_fill_among_positive_fills_summing_correctly_blocks(self, tmp_path):
+        """Exact accepted repro A: a prior FILLED close/order with
+        filled_quantity 3, backed by two matching fills rows +4 and -1 --
+        the matching-side SUM still agrees with filled_quantity (3), but
+        no authentic broker execution ever reports a negative fill
+        quantity. Trusting the SQL SUM alone accepted this; each
+        individual fill's own quantity must be positive before it may
+        contribute at all."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            fill_quantities_override=[Decimal("4"), Decimal("-1")],
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="positive"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_zero_quantity_fill_row_blocks(self, tmp_path):
+        """A fills row with quantity exactly 0 -- no real broker execution
+        ever reports a zero-quantity fill -- must never be silently
+        absorbed into the authenticated sum, even alongside a genuine
+        positive fill that alone would already explain filled_quantity."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            fill_quantities_override=[Decimal("3"), Decimal("0")],
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="positive"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_active_zero_filled_order_and_prior_exit_share_broker_order_id_blocks(self, tmp_path):
+        """Exact accepted repro B: the currently-ACTIVE protective close
+        order (still resting, zero filled_quantity) and an already-FILLED
+        prior strategy-exit close order use distinct client_order_ids but
+        report the identical broker_order_id -- the same real broker
+        execution cannot simultaneously be a still-live stop and a
+        completed historical exit. The zero-filled active row must never
+        skip broker_order_id dedup registration just because it
+        contributes no quantity."""
+        conn = _connect(tmp_path)
+        shared_broker_order_id = "broker-shared-active-prior"
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+            close_order_broker_order_id=shared_broker_order_id,
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_broker_order_id=shared_broker_order_id,
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+            broker_order_id=shared_broker_order_id,
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="broker_order_id"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_two_zero_filled_close_rows_share_broker_order_id_blocks(self, tmp_path):
+        """Two zero-filled close_reservations rows (neither contributing
+        any quantity) reporting the identical broker_order_id under
+        distinct client_order_ids -- still an impossible identity reuse,
+        even though neither row's own filled_quantity is nonzero."""
+        conn = _connect(tmp_path)
+        shared_broker_order_id = "broker-shared-zero-zero"
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("3"),
+            covered_quantity=Decimal("3"),
+            close_granted_quantity=Decimal("3"),
+            close_filled_quantity=Decimal("0"),
+            close_order_broker_order_id=shared_broker_order_id,
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="RELEASED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("0"),
+            released_quantity=Decimal("3"),
+            claimed_client_order_id="co-spy-prior1",
+            order_broker_order_id=shared_broker_order_id,
+            order_filled_quantity=Decimal("0"),
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("3"),
+            filled_quantity=Decimal("0"),
+            broker_order_id=shared_broker_order_id,
+        )
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="broker_order_id"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 3.0), (order,))
+
+    def test_unrelated_episodes_sharing_broker_order_id_never_conflict(self, tmp_path):
+        """A completely different position episode's close order happens
+        to (re)use the identical broker_order_id string -- this resolver's
+        dedup scope is strictly this episode/parent, per the query's own
+        WHERE clause, so an unrelated episode's row must never be visible
+        to, or conflict with, this resolution at all."""
+        conn = _connect(tmp_path)
+        shared_broker_order_id = "broker-shared-cross-episode"
+        _seed_protected_position(
+            conn,
+            symbol="QQQ",
+            suffix="unrelated",
+            quantity=Decimal("5"),
+            covered_quantity=Decimal("5"),
+            close_granted_quantity=Decimal("5"),
+            close_filled_quantity=Decimal("0"),
+            close_order_broker_order_id=shared_broker_order_id,
+        )
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            suffix="main",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_broker_order_id=shared_broker_order_id,
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 7.0), (order,)
+        )
+        assert evidence.quantity == Decimal("7")
+
+    def test_distinct_broker_order_ids_for_active_and_prior_accepted(self, tmp_path):
+        """The active zero-filled order and a genuinely FILLED prior exit
+        each carry their own distinct, non-conflicting broker_order_id --
+        the ordinary, legitimate case -- and must resolve exactly as
+        before, never blocked by the new dedup-scope check."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+            close_order_broker_order_id="broker-active-only",
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_broker_order_id="broker-prior-only",
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+            broker_order_id="broker-active-only",
+        )
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 7.0), (order,)
+        )
+        assert evidence.quantity == Decimal("7")

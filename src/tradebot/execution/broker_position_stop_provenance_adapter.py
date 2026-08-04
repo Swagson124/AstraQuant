@@ -118,6 +118,7 @@ database transaction/read pass is ever opened by this module.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Sequence
 from decimal import Decimal
@@ -1102,6 +1103,31 @@ class BrokerPositionStopProvenanceAdapter:
         # extraneous/mismatched fills row under that same client_order_id
         # -- and no `broker_order_id` may ever be claimed as authentic
         # evidence by two distinct contributing close orders.
+        #
+        # Independent-review remediation, 13th round, Finding 1: the prior
+        # `broker_order_id` dedup check ran only after the zero-fill
+        # `continue` below, so a zero-`filled_quantity` candidate -- most
+        # importantly the currently-ACTIVE, still-resting protective close
+        # order itself, which is always a member of this same scanned set
+        # -- never registered its own `broker_order_id` at all. That let
+        # the exact same real broker execution be claimed twice: once by
+        # the active row (contributing nothing, so never checked) and once
+        # by a distinct historical close order (contributing its full
+        # filled_quantity), simultaneously representing one broker order as
+        # both a still-live stop and a completed exit. Registration and
+        # conflict-checking now happen unconditionally for every candidate
+        # that has a `broker_order_id` at all, before the zero-fill
+        # `continue` -- a zero-filled candidate still occupies its
+        # broker_order_id's identity within this scope even though it
+        # contributes no quantity. Also, 13th round, Finding 1: the prior
+        # matching-side `SUM(f2.quantity)` trusted the aggregate alone --
+        # a hostile pair of fills (e.g. +4 and -1) can sum to the same
+        # total a single genuine fill would, while one of them is not a
+        # real, positive broker execution at all. The SQL SUM is no longer
+        # consulted; every individual matching fill's own quantity is
+        # independently authenticated (storage class, finiteness, strict
+        # positivity) below, and the aggregate is computed here in Python
+        # from only those validated values.
         try:
             exit_candidates = json.loads(row["exit_reservation_candidates_json"])
         except (TypeError, ValueError) as exc:
@@ -1144,6 +1170,27 @@ class BrokerPositionStopProvenanceAdapter:
                     f"close_reservations row {candidate_close_reservation_id!r} filled_quantity "
                     "is not a valid canonical scaled integer"
                 ) from exc
+
+            candidate_order_broker_order_id = candidate["order_broker_order_id"]
+            candidate_claimed_client_order_id = candidate["claimed_client_order_id"]
+            if candidate_order_broker_order_id is not None:
+                prior_claimant = seen_contributor_broker_order_ids.get(
+                    candidate_order_broker_order_id
+                )
+                if (
+                    prior_claimant is not None
+                    and prior_claimant != candidate_claimed_client_order_id
+                ):
+                    raise BrokerPositionStopProvenanceUnresolvedError(
+                        f"broker_order_id {candidate_order_broker_order_id!r} is claimed as "
+                        f"exit evidence by both {prior_claimant!r} and "
+                        f"{candidate_claimed_client_order_id!r} -- the same broker execution "
+                        "can never be counted twice, or simultaneously represent both a live "
+                        "and a historical close order, across distinct close orders"
+                    )
+                seen_contributor_broker_order_ids[candidate_order_broker_order_id] = (
+                    candidate_claimed_client_order_id
+                )
 
             if candidate_filled_quantity == 0:
                 continue
@@ -1228,13 +1275,39 @@ class BrokerPositionStopProvenanceAdapter:
                     f"{fills_total_count} fills rows but only {fills_matching_count} agree with "
                     "its own symbol/side -- mismatched fills evidence"
                 )
-            fills_quantity_sum_raw = candidate["order_fills_matching_quantity_sum"]
-            if fills_quantity_sum_raw is None:
+            fills_matching_quantities = candidate["order_fills_matching_quantities"]
+            if (
+                not isinstance(fills_matching_quantities, list)
+                or len(fills_matching_quantities) != fills_matching_count
+            ):
                 raise BrokerPositionStopProvenanceIntegrityError(
                     f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
-                    "has no fills quantity evidence"
+                    "fills quantity evidence disagrees with its own matching fills count"
                 )
-            fills_quantity_sum = Decimal(str(fills_quantity_sum_raw))
+            fills_quantity_sum = Decimal("0")
+            for raw_fill_quantity in fills_matching_quantities:
+                if isinstance(raw_fill_quantity, bool) or not isinstance(
+                    raw_fill_quantity, (int, float)
+                ):
+                    raise BrokerPositionStopProvenanceIntegrityError(
+                        f"close_reservations row {candidate_close_reservation_id!r}'s orders "
+                        "row has a fills row whose quantity is not a SQLite numeric "
+                        "storage-class value"
+                    )
+                if isinstance(raw_fill_quantity, float) and not math.isfinite(raw_fill_quantity):
+                    raise BrokerPositionStopProvenanceIntegrityError(
+                        f"close_reservations row {candidate_close_reservation_id!r}'s orders "
+                        "row has a fills row whose quantity is not a finite number"
+                    )
+                fill_quantity = Decimal(str(raw_fill_quantity))
+                if fill_quantity <= 0:
+                    raise BrokerPositionStopProvenanceUnresolvedError(
+                        f"close_reservations row {candidate_close_reservation_id!r}'s orders "
+                        f"row has a fills row with quantity {fill_quantity}, not strictly "
+                        "positive -- no authentic broker execution ever reports a "
+                        "non-positive fill"
+                    )
+                fills_quantity_sum += fill_quantity
             if fills_quantity_sum != candidate_filled_quantity:
                 raise BrokerPositionStopProvenanceUnresolvedError(
                     f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
@@ -1242,17 +1315,6 @@ class BrokerPositionStopProvenanceAdapter:
                     f"to {fills_quantity_sum}, disagreeing with filled_quantity "
                     f"{candidate_filled_quantity}"
                 )
-
-            broker_order_id = candidate["order_broker_order_id"]
-            claimant_client_order_id = candidate["claimed_client_order_id"]
-            prior_claimant = seen_contributor_broker_order_ids.get(broker_order_id)
-            if prior_claimant is not None and prior_claimant != claimant_client_order_id:
-                raise BrokerPositionStopProvenanceUnresolvedError(
-                    f"broker_order_id {broker_order_id!r} is claimed as exit evidence by both "
-                    f"{prior_claimant!r} and {claimant_client_order_id!r} -- the same "
-                    "broker execution can never be counted twice across distinct close orders"
-                )
-            seen_contributor_broker_order_ids[broker_order_id] = claimant_client_order_id
 
             total_exit_filled_quantity += candidate_filled_quantity
 
@@ -1997,7 +2059,8 @@ class BrokerPositionStopProvenanceAdapter:
                 "'order_fills_matching_count', (SELECT COUNT(*) FROM fills f2 "
                 "WHERE f2.client_order_id = o2.client_order_id "
                 "AND f2.symbol = o2.symbol AND f2.side = o2.side), "
-                "'order_fills_matching_quantity_sum', (SELECT COALESCE(SUM(f2.quantity), 0) "
+                "'order_fills_matching_quantities', "
+                "(SELECT COALESCE(json_group_array(f2.quantity), '[]') "
                 "FROM fills f2 WHERE f2.client_order_id = o2.client_order_id "
                 "AND f2.symbol = o2.symbol AND f2.side = o2.side)"
                 ")), '[]') "

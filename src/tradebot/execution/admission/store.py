@@ -657,6 +657,46 @@ class AdmissionStore:
                     detail=mismatch,
                 )
 
+            # 13th-round independent-review remediation, Finding 2:
+            # `_spec_mismatch` only ever binds `child` to the caller-
+            # persisted `oto_expected_children` row -- it never ties either
+            # of those back to the *authorization's own* economically-
+            # protectable quantity. Without this, a caller could persist
+            # (at T2a) an `expected_child` sized nothing like what the CPA
+            # actually authorizes, and a broker-confirmed child matching
+            # that wrong spec would still convert the CPA at its full real
+            # quantity -- the exact accepted repro: a CPA authorizing 100.0
+            # real shares converts to CONVERTED while the real protective
+            # child covers only 0.0001 shares. The CPA row is re-fetched
+            # fresh here (never assumed from whatever T2a saw) so a
+            # legitimate release that races in between T2a and T2b is
+            # caught too, not just a spec that was already wrong at T2a
+            # time. Every comparison is by economic quantity
+            # (`from_scaled_int`), and quantity_scale identity is required
+            # even when two different scales would coincidentally produce
+            # the same economic value -- a same-value spoof through a
+            # different scale is never silently accepted.
+            cpa_row_for_quantity_check = conn.execute(
+                "SELECT quantity_scale, authorized_quantity, released_quantity "
+                "FROM contingent_protective_authorizations WHERE contingent_authorization_id = ?",
+                (expected_row["contingent_authorization_id"],),
+            ).fetchone()
+            if cpa_row_for_quantity_check is None:
+                raise AdmissionRowMissingError(
+                    "t2b_response_ingestion: no contingent_protective_authorizations row for "
+                    f"{expected_row['contingent_authorization_id']!r} — T1 must run first"
+                )
+            authorization_mismatch = self._authorization_quantity_mismatch(
+                cpa_row_for_quantity_check, expected_row
+            )
+            if authorization_mismatch is not None:
+                _preserve_parent_evidence()
+                self._block_trigger(conn, trigger_key, "INTEGRITY_BLOCKED")
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH,
+                    detail=authorization_mismatch,
+                )
+
             existing_child = conn.execute(
                 "SELECT child_client_order_id FROM oto_children WHERE expected_child_spec_id = ?",
                 (expected_row["expected_child_spec_id"],),
@@ -820,6 +860,41 @@ class AdmissionStore:
         for field, expected, actual in checks:
             if expected != actual:
                 return f"{field} mismatch: expected {expected!r}, got {actual!r}"
+        return None
+
+    @staticmethod
+    def _authorization_quantity_mismatch(
+        cpa_row: sqlite3.Row, expected_row: sqlite3.Row
+    ) -> str | None:
+        """13th-round independent-review remediation, Finding 2: the
+        `oto_expected_children` row this parent's child was checked
+        against by `_spec_mismatch` must itself economically equal the
+        CPA's own currently-protectable quantity
+        (`authorized_quantity - released_quantity`, in the CPA's own
+        `quantity_scale`) -- never merely internally self-consistent with
+        whatever a caller happened to persist at T2a. `child` is not
+        re-checked here directly: `_spec_mismatch` (run immediately before
+        this, in the same T2b call) already proved `child` and
+        `expected_row` economically identical, so binding `expected_row`
+        to the CPA transitively binds `child` to it too."""
+        cpa_scale = cpa_row["quantity_scale"]
+        expected_scale = expected_row["quantity_scale"]
+        if expected_scale != cpa_scale:
+            return (
+                f"expected_child quantity_scale {expected_scale!r} disagrees with its "
+                f"contingent authorization's own quantity_scale {cpa_scale!r}"
+            )
+        cpa_protectable_quantity = from_scaled_int(
+            cpa_row["authorized_quantity"] - cpa_row["released_quantity"], cpa_scale
+        )
+        expected_quantity = from_scaled_int(expected_row["max_quantity"], expected_scale)
+        if expected_quantity != cpa_protectable_quantity:
+            return (
+                f"expected_child max_quantity {expected_quantity} disagrees with its "
+                f"contingent authorization's protectable quantity {cpa_protectable_quantity} "
+                f"(authorized {from_scaled_int(cpa_row['authorized_quantity'], cpa_scale)} minus "
+                f"released {from_scaled_int(cpa_row['released_quantity'], cpa_scale)})"
+            )
         return None
 
     @staticmethod
