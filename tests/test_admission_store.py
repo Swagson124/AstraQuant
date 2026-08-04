@@ -25,6 +25,7 @@ from tradebot.execution.admission.store import (
     CONTINGENT_AUTHORIZATION_TRANSITIONS,
     AdmissionRowMissingError,
     AdmissionStore,
+    InvalidContingentAuthorizationQuantityError,
     InvalidStateTransitionError,
     ReservationConflictError,
     StrategySignalEnvelopePrerequisiteError,
@@ -461,9 +462,53 @@ def test_valid_contingent_authorization_transitions(tmp_path):
     store = _store(tmp_path)
     _admit_decision_with_entry_reservation(store)
     store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
-    store.transition_contingent_authorization("cpa-er-trg-1", "PARTIALLY_ACTIVE")
-    store.transition_contingent_authorization("cpa-er-trg-1", "FULLY_ACTIVE")
-    store.transition_contingent_authorization("cpa-er-trg-1", "CONVERTED")
+    store.transition_contingent_authorization(
+        "cpa-er-trg-1", "PARTIALLY_ACTIVE", activated_quantity=40_000_000, released_quantity=0
+    )
+    store.transition_contingent_authorization(
+        "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=100_000_000, released_quantity=0
+    )
+    store.transition_contingent_authorization(
+        "cpa-er-trg-1",
+        "CONVERTED",
+        activated_quantity=100_000_000,
+        released_quantity=0,
+        converted_quantity=100_000_000,
+    )
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        row = conn.execute(
+            "SELECT state, authorized_quantity, activated_quantity, released_quantity, "
+            "converted_quantity FROM contingent_protective_authorizations "
+            "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+        ).fetchone()
+        assert row["state"] == "CONVERTED"
+        assert row["authorized_quantity"] == 100_000_000
+        assert row["activated_quantity"] == 100_000_000
+        assert row["released_quantity"] == 0
+        assert row["converted_quantity"] == 100_000_000
+    finally:
+        conn.close()
+
+
+# Priming kwargs for each transition step exercised by
+# test_invalid_contingent_authorization_transitions_are_rejected below —
+# 11th-round independent-review remediation, Finding 2: every quantity-
+# affecting target state now requires explicit, schema-consistent
+# quantities (authorized_quantity is 100_000_000 @ scale 6 for
+# cpa-er-trg-1, from _admit_decision_with_entry_reservation).
+_STEP_KWARGS: dict[str, dict] = {
+    "CLAIMED": {},
+    "PARTIALLY_ACTIVE": {"activated_quantity": 40_000_000, "released_quantity": 0},
+    "FULLY_ACTIVE": {"activated_quantity": 100_000_000, "released_quantity": 0},
+    "CONVERTED": {
+        "activated_quantity": 100_000_000,
+        "released_quantity": 0,
+        "converted_quantity": 100_000_000,
+    },
+    "RELEASED": {"activated_quantity": 0, "released_quantity": 100_000_000},
+    "TERMINAL": {},
+}
 
 
 @pytest.mark.parametrize(
@@ -491,10 +536,230 @@ def test_invalid_contingent_authorization_transitions_are_rejected(tmp_path, fro
         "TERMINAL": ["CLAIMED", "FULLY_ACTIVE", "TERMINAL"],
     }[from_state]
     for step in path:
-        store.transition_contingent_authorization("cpa-er-trg-1", step)
+        store.transition_contingent_authorization("cpa-er-trg-1", step, **_STEP_KWARGS[step])
 
     with pytest.raises(InvalidStateTransitionError):
-        store.transition_contingent_authorization("cpa-er-trg-1", to_state)
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", to_state, **_STEP_KWARGS[to_state]
+        )
+
+
+# --- 11th-round independent-review remediation, Finding 2: CONVERTED
+# quantity-lifecycle binding. The prior state-only transition API let a
+# CONVERTED contingent_protective_authorizations row keep its default
+# all-zero activated_quantity/released_quantity/converted_quantity
+# forever — an impossible shape for a materialized, executed OTO child,
+# since nothing in the store atomically maintained these columns. ---
+
+
+class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
+    def test_converted_requires_explicit_quantities(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=100_000_000, released_quantity=0
+        )
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization("cpa-er-trg-1", "CONVERTED")
+
+    def test_converted_rejects_zero_activated_quantity(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=100_000_000, released_quantity=0
+        )
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "CONVERTED",
+                activated_quantity=0,
+                released_quantity=0,
+                converted_quantity=0,
+            )
+
+    def test_converted_rejects_converted_quantity_below_activated(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=100_000_000, released_quantity=0
+        )
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "CONVERTED",
+                activated_quantity=100_000_000,
+                released_quantity=0,
+                converted_quantity=60_000_000,
+            )
+
+    def test_converted_rejects_unaccounted_remainder(self, tmp_path):
+        """authorized=100_000_000 but activated(60M)+released(0) leaves 40M
+        unaccounted -- CONVERTED requires every authorized share to already
+        be activated or released."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "PARTIALLY_ACTIVE",
+            activated_quantity=60_000_000,
+            released_quantity=0,
+        )
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "CONVERTED",
+                activated_quantity=60_000_000,
+                released_quantity=0,
+                converted_quantity=60_000_000,
+            )
+
+    def test_converted_from_partially_active_accounting_for_full_remainder(self, tmp_path):
+        """CONVERTED is directly reachable from PARTIALLY_ACTIVE (never
+        through FULLY_ACTIVE) when the conversion itself releases the
+        never-activated remainder in the same transition."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "PARTIALLY_ACTIVE",
+            activated_quantity=60_000_000,
+            released_quantity=0,
+        )
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "CONVERTED",
+            activated_quantity=60_000_000,
+            released_quantity=40_000_000,
+            converted_quantity=60_000_000,
+        )
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            row = conn.execute(
+                "SELECT activated_quantity, released_quantity, converted_quantity "
+                "FROM contingent_protective_authorizations WHERE contingent_authorization_id = "
+                "'cpa-er-trg-1'"
+            ).fetchone()
+            assert row["activated_quantity"] == 60_000_000
+            assert row["released_quantity"] == 40_000_000
+            assert row["converted_quantity"] == 60_000_000
+        finally:
+            conn.close()
+
+    def test_quantities_can_never_decrease(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "PARTIALLY_ACTIVE",
+            activated_quantity=60_000_000,
+            released_quantity=0,
+        )
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "FULLY_ACTIVE",
+                activated_quantity=30_000_000,
+                released_quantity=0,
+            )
+
+    def test_claimed_rejects_quantity_kwargs(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1", "CLAIMED", activated_quantity=0, released_quantity=0
+            )
+
+    def test_identical_replay_is_idempotent_no_op(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=100_000_000, released_quantity=0
+        )
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=100_000_000, released_quantity=0
+        )
+
+    def test_conflicting_replay_rejected(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=100_000_000, released_quantity=0
+        )
+        with pytest.raises(InvalidContingentAuthorizationQuantityError):
+            store.transition_contingent_authorization(
+                "cpa-er-trg-1",
+                "FULLY_ACTIVE",
+                activated_quantity=90_000_000,
+                released_quantity=10_000_000,
+            )
+
+    def test_released_permits_fully_unactivated_release(self, tmp_path):
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "RELEASED", activated_quantity=0, released_quantity=100_000_000
+        )
+
+    def test_real_t2a_wired_authorization_transitions_and_binds_quantities(self, tmp_path):
+        """Uses the real T1/T2a store methods (not a hand-shaped fixture)
+        to claim the contingent authorization, then drives it through the
+        real transition API to CONVERTED, proving the quantities this
+        module persists agree with the real authorized_quantity T1 set."""
+        store = _store(tmp_path)
+        _admit_decision_with_entry_reservation(store)
+        store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="x",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=EXPECTED_CHILD,
+        )
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            claimed = conn.execute(
+                "SELECT state, authorized_quantity FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert claimed["state"] == "CLAIMED"
+            authorized = claimed["authorized_quantity"]
+        finally:
+            conn.close()
+
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1", "FULLY_ACTIVE", activated_quantity=authorized, released_quantity=0
+        )
+        store.transition_contingent_authorization(
+            "cpa-er-trg-1",
+            "CONVERTED",
+            activated_quantity=authorized,
+            released_quantity=0,
+            converted_quantity=authorized,
+        )
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            final = conn.execute(
+                "SELECT state, converted_quantity FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert final["state"] == "CONVERTED"
+            assert final["converted_quantity"] == authorized
+        finally:
+            conn.close()
 
 
 # --- T5 / T7 ---

@@ -6,6 +6,7 @@ broker/paper/live action."""
 from __future__ import annotations
 
 import decimal
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -38,6 +39,11 @@ _EQUITY_TIME_IN_FORCE = "day"
 
 def _scaled(value: Decimal, scale: int) -> int:
     return to_scaled_int(value, scale, RoundingDirection.FLOOR)
+
+
+def _epoch_us(iso: str = _NOW) -> int:
+    delta = datetime.fromisoformat(iso) - datetime(1970, 1, 1, tzinfo=UTC)
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
 
 
 def _canonical_identity(strategy_id: str, symbol: str, side: str) -> str:
@@ -130,6 +136,28 @@ def _seed_protected_position(
     cpa_converted_quantity: Decimal = Decimal("0"),
     include_trigger_envelope: bool = True,
     entry_trigger_decision_time: str | None = None,
+    hsa_state: str = "CONSUMED",
+    hsa_position_episode_id: str | None = "__default__",
+    hsa_strategy_id: str | None = "__default__",
+    hsa_symbol: str | None = "__default__",
+    hsa_side: str = "sell",
+    hsa_order_type: str | None = "__default__",
+    hsa_purpose: str = "protective_stop_restoration",
+    hsa_quantity_scale: int | None = "__default__",
+    hsa_max_authorized_quantity: Decimal | None = "__default__",
+    hsa_trigger_key: str | None = "__default__",
+    hsa_expected_client_order_id: str | None = "__default__",
+    hsa_consumed_close_reservation_id: str | None = "__default__",
+    hsa_consumed_client_order_id: str | None = "__default__",
+    hsa_consumed_at: int | None = "__default__",
+    skip_hold_safety_authorization: bool = False,
+    sce_verifier_status: str = "VERIFIED",
+    sce_final_quantized_quantity: Decimal | None = "__default__",
+    sce_safety_authorization_id: str | None = "__default__",
+    sce_linked_close_reservation_id: str | None = "__default__",
+    sce_consumed_by_close_reservation_id: str | None = "__default__",
+    sce_consumed_at: int | None = "__default__",
+    skip_consumption_evidence: bool = False,
 ) -> dict[str, str]:
     """Seeds a complete, durable local provenance chain: an OPEN
     position_episode; a genuinely FILLED entry_reservations row claimed
@@ -521,14 +549,32 @@ def _seed_protected_position(
         if close_reservation_originating_contingent_authorization_id == "__default__"
         else close_reservation_originating_contingent_authorization_id
     )
+    # 11th-round independent-review remediation, Finding 4: claimed_at is
+    # only ever non-NULL once a reservation has genuinely been claimed
+    # (mirrors close_reservations' own real state-shape contract) --
+    # this resolver now binds hold_safety_authorizations.consumed_at
+    # against this exact value for a non-OTO safety close.
+    resolved_close_reservation_claimed_at = (
+        _epoch_us() if resolved_claimed_client_order_id is not None else None
+    )
+    is_non_oto_safety_close = (
+        protection_mode == "post_fill_best_effort_broker_stop"
+        and resolved_close_reservation_safety_authorization_id is not None
+    )
+    resolved_close_reservation_consumption_evidence_id = (
+        f"sce-{symbol.lower()}-{suffix}"
+        if is_non_oto_safety_close and not skip_consumption_evidence
+        else None
+    )
     conn.execute(
         "INSERT INTO close_reservations "
         "(close_reservation_id, trigger_key, position_episode_id, parent_entry_reservation_id, "
         "originating_contingent_authorization_id, safety_authorization_id, "
         "reservation_kind, strategy_id, symbol, quantity_scale, price_scale, "
         "requested_quantity, granted_quantity, filled_quantity, remaining_quantity, "
-        "released_quantity, state, claimed_client_order_id, created_at, expires_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "released_quantity, state, claimed_client_order_id, claimed_at, "
+        "consumption_evidence_id, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             close_reservation_id,
             trigger_key,
@@ -552,10 +598,176 @@ def _seed_protected_position(
             _scaled(close_released_quantity, quantity_scale),
             close_reservation_state,
             resolved_claimed_client_order_id,
+            resolved_close_reservation_claimed_at,
+            resolved_close_reservation_consumption_evidence_id,
             _NOW,
             _NOW,
         ),
     )
+
+    # 11th-round independent-review remediation, Finding 4: a non-OTO
+    # (post_fill_best_effort_broker_stop) close with a real
+    # safety_authorization_id gets a fully valid, reciprocally-linked
+    # hold_safety_authorizations/safety_consumption_evidence chain seeded
+    # by default (mirroring what production's own
+    # trg_close_reservation_claim_consumes_safety_authorization/
+    # _admit_safety_reserved atomically guarantee) -- unless the caller
+    # opts out via skip_hold_safety_authorization/skip_consumption_evidence
+    # or overrides individual fields to break exactly one link.
+    if is_non_oto_safety_close and not skip_hold_safety_authorization:
+        resolved_hsa_position_episode_id = (
+            position_episode_id
+            if hsa_position_episode_id == "__default__"
+            else hsa_position_episode_id
+        )
+        resolved_hsa_strategy_id = (
+            close_order_strategy_id if hsa_strategy_id == "__default__" else hsa_strategy_id
+        )
+        resolved_hsa_symbol = symbol if hsa_symbol == "__default__" else hsa_symbol
+        resolved_hsa_order_type = (
+            close_order_order_type if hsa_order_type == "__default__" else hsa_order_type
+        )
+        resolved_hsa_quantity_scale = (
+            quantity_scale if hsa_quantity_scale == "__default__" else hsa_quantity_scale
+        )
+        resolved_hsa_max_authorized_quantity = (
+            close_granted_quantity
+            if hsa_max_authorized_quantity == "__default__"
+            else hsa_max_authorized_quantity
+        )
+        resolved_hsa_trigger_key = (
+            trigger_key if hsa_trigger_key == "__default__" else hsa_trigger_key
+        )
+        resolved_hsa_expected_client_order_id = (
+            resolved_claimed_client_order_id
+            if hsa_expected_client_order_id == "__default__"
+            else hsa_expected_client_order_id
+        )
+        resolved_hsa_consumed_close_reservation_id = (
+            close_reservation_id
+            if hsa_consumed_close_reservation_id == "__default__"
+            else hsa_consumed_close_reservation_id
+        )
+        resolved_hsa_consumed_client_order_id = (
+            resolved_claimed_client_order_id
+            if hsa_consumed_client_order_id == "__default__"
+            else hsa_consumed_client_order_id
+        )
+        resolved_hsa_consumed_at = (
+            resolved_close_reservation_claimed_at
+            if hsa_consumed_at == "__default__"
+            else hsa_consumed_at
+        )
+
+        hold_id = f"hold-{symbol.lower()}-{suffix}"
+        conn.execute(
+            "INSERT INTO trigger_integrity_holds "
+            "(hold_id, hold_type, trigger_key, reason, detail_json, created_at, state) "
+            "VALUES (?, 'MIGRATION_ANOMALY', ?, 'episode_relationship_mismatch', '{}', ?, "
+            "'ACTIVE')",
+            (hold_id, resolved_hsa_trigger_key, _epoch_us()),
+        )
+        conn.execute(
+            "INSERT INTO hold_safety_authorizations "
+            "(safety_authorization_id, hold_id, trigger_key, position_episode_id, strategy_id, "
+            "symbol, side, order_type, purpose, quantity_scale, quantity_increment_scaled, "
+            "instrument_policy_hash, initial_unprotected_quantity, max_authorized_quantity, "
+            "creation_evidence_json, creation_evidence_hash, expected_client_order_id, "
+            "client_order_id_scheme, client_order_id_scheme_version, authorized_at, "
+            "linked_close_reservation_id, consumed_close_reservation_id, "
+            "consumed_client_order_id, consumed_at, state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'safety_authorization_v1', "
+            "1, ?, ?, ?, ?, ?, ?)",
+            (
+                resolved_close_reservation_safety_authorization_id,
+                hold_id,
+                resolved_hsa_trigger_key,
+                resolved_hsa_position_episode_id,
+                resolved_hsa_strategy_id,
+                resolved_hsa_symbol,
+                hsa_side,
+                resolved_hsa_order_type,
+                hsa_purpose,
+                resolved_hsa_quantity_scale,
+                1,
+                f"policy-{symbol.lower()}",
+                _scaled(close_granted_quantity, quantity_scale) or 1,
+                _scaled(resolved_hsa_max_authorized_quantity, resolved_hsa_quantity_scale),
+                "{}",
+                f"hash-{close_reservation_id}",
+                resolved_hsa_expected_client_order_id,
+                _epoch_us(),
+                resolved_hsa_consumed_close_reservation_id,
+                resolved_hsa_consumed_close_reservation_id,
+                resolved_hsa_consumed_client_order_id,
+                resolved_hsa_consumed_at,
+                hsa_state,
+            ),
+        )
+
+        if not skip_consumption_evidence:
+            resolved_sce_final_quantized_quantity = (
+                close_granted_quantity
+                if sce_final_quantized_quantity == "__default__"
+                else sce_final_quantized_quantity
+            )
+            resolved_sce_safety_authorization_id = (
+                resolved_close_reservation_safety_authorization_id
+                if sce_safety_authorization_id == "__default__"
+                else sce_safety_authorization_id
+            )
+            resolved_sce_linked_close_reservation_id = (
+                close_reservation_id
+                if sce_linked_close_reservation_id == "__default__"
+                else sce_linked_close_reservation_id
+            )
+            resolved_sce_consumed_by_close_reservation_id = (
+                close_reservation_id
+                if sce_consumed_by_close_reservation_id == "__default__"
+                else sce_consumed_by_close_reservation_id
+            )
+            resolved_sce_consumed_at = (
+                resolved_close_reservation_claimed_at
+                if sce_consumed_at == "__default__"
+                else sce_consumed_at
+            )
+            conn.execute(
+                "INSERT INTO safety_consumption_evidence "
+                "(consumption_evidence_id, safety_authorization_id, "
+                "linked_close_reservation_id, attempt_number, account_snapshot_identity, "
+                "exposure_ledger_snapshot_identity, current_open_long_quantity, "
+                "competing_obligations_json, protective_coverage_json, "
+                "cancellation_ambiguity_json, instrument_policy_hash, authorization_maximum, "
+                "computed_safely_closable_quantity, final_quantized_quantity, quantity_scale, "
+                "quantity_increment_scaled, computed_at, valid_until_at, "
+                "canonical_evidence_json, canonical_evidence_hash, verifier_version, "
+                "verifier_status, consumed_by_close_reservation_id, consumed_at) "
+                "VALUES (?, ?, ?, 1, ?, ?, ?, '{}', '{}', '{}', ?, ?, ?, ?, ?, 1, ?, ?, '{}', ?, "
+                "'v1', ?, ?, ?)",
+                (
+                    resolved_close_reservation_consumption_evidence_id,
+                    resolved_sce_safety_authorization_id,
+                    resolved_sce_linked_close_reservation_id,
+                    f"acct-{close_reservation_id}",
+                    f"ledger-{close_reservation_id}",
+                    _scaled(close_granted_quantity, quantity_scale),
+                    f"policy-{symbol.lower()}",
+                    _scaled(resolved_hsa_max_authorized_quantity, resolved_hsa_quantity_scale),
+                    _scaled(close_granted_quantity, quantity_scale),
+                    (
+                        None
+                        if resolved_sce_final_quantized_quantity is None
+                        else _scaled(resolved_sce_final_quantized_quantity, quantity_scale)
+                    ),
+                    quantity_scale,
+                    _epoch_us(),
+                    _epoch_us("2026-08-04T00:00:00+00:00"),
+                    f"hash-sce-{close_reservation_id}",
+                    sce_verifier_status,
+                    resolved_sce_consumed_by_close_reservation_id,
+                    resolved_sce_consumed_at,
+                ),
+            )
 
     protective_stop_id = f"ps-{symbol.lower()}-{suffix}"
     conn.execute(
@@ -665,6 +877,14 @@ def _seed_prior_close_reservation(
     granted_quantity: Decimal,
     filled_quantity: Decimal,
     released_quantity: Decimal = Decimal("0"),
+    claimed_client_order_id: str | None = "__default__",
+    order_symbol: str | None = None,
+    order_strategy_id: str | None = None,
+    order_side: str = "sell",
+    order_status: str | None = None,
+    order_broker_order_id: str | None = "__default__",
+    order_filled_quantity: Decimal | None = None,
+    skip_order: bool = False,
 ) -> str:
     """10th-round remediation, Finding 3: seeds a standalone
     close_reservations row against the same episode/parent entry as the
@@ -674,7 +894,18 @@ def _seed_prior_close_reservation(
     superseded protective close, both of which genuinely reduced the
     position and must count toward "already sold" even though neither is
     the currently-ACTIVE close reservation this resolver's other checks
-    otherwise verify end-to-end."""
+    otherwise verify end-to-end.
+
+    11th-round independent-review remediation, Finding 1: a nonzero
+    `filled_quantity` is only ever authentic when the row is genuinely
+    claimed and that claim resolves to a real, broker-confirmed local
+    `orders` row -- so, by default (whenever `filled_quantity > 0` and the
+    caller has not opted out via `skip_order`/an explicit `claimed_client_
+    order_id=None`), this now also seeds that matching `orders` row. A
+    test proving the fail-closed rejection of an inauthentic row (bogus
+    RESERVED, unclaimed, missing broker_order_id, mismatched identity)
+    passes `skip_order=True` and/or its own explicit overrides instead.
+    """
     close_reservation_id = f"cr-{symbol.lower()}-{suffix}"
     trigger_key = f"trigger-{symbol.lower()}-{suffix}"
     conn.execute(
@@ -683,13 +914,63 @@ def _seed_prior_close_reservation(
         (f"trg-{symbol.lower()}-{suffix}", trigger_key, _NOW),
     )
     remaining_quantity = granted_quantity - filled_quantity - released_quantity
+
+    resolved_claimed_client_order_id = (
+        (f"co-{symbol.lower()}-{suffix}" if filled_quantity > 0 and not skip_order else None)
+        if claimed_client_order_id == "__default__"
+        else claimed_client_order_id
+    )
+    if resolved_claimed_client_order_id is not None and not skip_order:
+        resolved_order_symbol = symbol if order_symbol is None else order_symbol
+        resolved_order_strategy_id = strategy_id if order_strategy_id is None else order_strategy_id
+        if order_status is None:
+            resolved_order_status = {
+                "FILLED": "filled",
+                "PARTIALLY_FILLED": "partially_filled",
+                "SUBMITTED": "submitted",
+                "CANCELLATION_PENDING": "partially_filled",
+                "RELEASED": "filled",
+            }.get(state, "filled")
+        else:
+            resolved_order_status = order_status
+        resolved_order_broker_order_id = (
+            f"broker-{resolved_claimed_client_order_id}"
+            if order_broker_order_id == "__default__"
+            else order_broker_order_id
+        )
+        resolved_order_filled_quantity = (
+            filled_quantity if order_filled_quantity is None else order_filled_quantity
+        )
+        canonical_identity = (
+            f"{resolved_order_strategy_id}|{symbol}|sell|safety_authorization|{suffix}"
+        )
+        conn.execute(
+            "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+            "side, quantity, order_type, time_in_force, status, stop_price, "
+            "broker_order_id, filled_quantity, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'stop', 'day', ?, ?, ?, ?, ?)",
+            (
+                resolved_claimed_client_order_id,
+                canonical_identity,
+                resolved_order_strategy_id,
+                resolved_order_symbol,
+                order_side,
+                float(granted_quantity),
+                resolved_order_status,
+                0.0,
+                resolved_order_broker_order_id,
+                float(resolved_order_filled_quantity),
+                _NOW,
+            ),
+        )
+
     conn.execute(
         "INSERT INTO close_reservations "
         "(close_reservation_id, trigger_key, position_episode_id, parent_entry_reservation_id, "
         "reservation_kind, strategy_id, symbol, quantity_scale, price_scale, "
         "requested_quantity, granted_quantity, filled_quantity, remaining_quantity, "
-        "released_quantity, state, created_at, expires_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "released_quantity, state, claimed_client_order_id, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             close_reservation_id,
             trigger_key,
@@ -706,6 +987,7 @@ def _seed_prior_close_reservation(
             _scaled(remaining_quantity, quantity_scale),
             _scaled(released_quantity, quantity_scale),
             state,
+            resolved_claimed_client_order_id,
             _NOW,
             _NOW,
         ),
@@ -727,14 +1009,36 @@ def _connect(tmp_path):
     # the one additive column this resolver's SELECT now reads is applied
     # here, not the full migration.
     conn.execute("ALTER TABLE close_reservations ADD COLUMN safety_authorization_id TEXT")
+    # 11th-round independent-review remediation, Finding 4: claimed_at/
+    # consumption_evidence_id are real Phase 7B additive columns
+    # (FINAL_CLOSE_RESERVATIONS_DDL) this resolver's SELECT now reads to
+    # bind the real hold_safety_authorizations/safety_consumption_evidence
+    # chain -- only these two exact additive columns, not the full v528
+    # migration's rewrite of the whole table.
+    conn.execute("ALTER TABLE close_reservations ADD COLUMN claimed_at INTEGER")
+    conn.execute("ALTER TABLE close_reservations ADD COLUMN consumption_evidence_id TEXT")
     # 10th-round remediation, reviewer addendum: risk_policy_snapshots/
     # trigger_signal_envelopes are real Phase 7B additive tables
     # (phase7b_schema.NEW_TABLE_DDL) this resolver's SELECT now reads (via
     # entry_reservations.trigger_key) to reconstruct the entry order's own
     # decision_time authority -- only these two exact CREATE TABLE
     # statements are borrowed, not the full migration.
+    # 11th-round independent-review remediation, Finding 4:
+    # trigger_integrity_holds/hold_safety_authorizations/
+    # safety_consumption_evidence are real Phase 7B additive tables this
+    # resolver's SELECT now joins to prove the real non-OTO safety chain --
+    # borrowed the same narrow way (exact CREATE TABLE/INDEX statements,
+    # not the full migration or its TRIGGER_DDL).
+    _BORROWED_TABLE_MARKERS = (
+        "trigger_signal_envelopes",
+        "risk_policy_snapshots",
+        "risk_evaluation_attempts",
+        "trigger_integrity_holds",
+        "hold_safety_authorizations",
+        "safety_consumption_evidence",
+    )
     for statement in NEW_TABLE_DDL:
-        if "trigger_signal_envelopes" in statement or "risk_policy_snapshots" in statement:
+        if any(marker in statement for marker in _BORROWED_TABLE_MARKERS):
             conn.execute(statement)
     conn.commit()
     return conn
@@ -2635,3 +2939,630 @@ class TestEntryDecisionTimeReconstructionClosesTenthRoundAddendum:
             _position("SPY", 10.0), (order,)
         )
         assert evidence.quantity == Decimal("10")
+
+
+# --- Independent-review remediation, 11th round, Finding 3: OTO expected
+# side unread, and expected quantity_scale/price_scale identity unbound. ---
+
+
+class TestOtoExpectedChildSideAndScaleIdentityClosesEleventhRoundFinding3:
+    def test_forged_expected_child_side_bypassing_storage_check_blocks(self, tmp_path):
+        """oto_expected_children.side has a real `CHECK (side = 'sell')`,
+        but this resolver's own SELECT never read the column at all -- a
+        row corrupted to 'buy' via a path that bypasses that storage-level
+        check (simulated here with PRAGMA ignore_check_constraints, the
+        exact repro the independent review used) was previously accepted
+        at face value."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY")
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        conn.execute(
+            "UPDATE oto_expected_children SET side = 'buy' WHERE parent_client_order_id = ?",
+            (seeded["entry_client_order_id"],),
+        )
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
+        conn.commit()
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="side"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_forged_expected_quantity_scale_with_matching_normalized_value_blocks(self, tmp_path):
+        """oto_expected_children.quantity_scale is forged from 0 to 6, and
+        max_quantity is rescaled in lockstep so the *normalized* Decimal
+        quantity is unchanged (10) -- a resolver that only compares
+        post-normalization Decimals would silently accept this forged
+        scale metadata."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY", quantity_scale=0)
+        conn.execute(
+            "UPDATE oto_expected_children SET quantity_scale = 6, max_quantity = 10000000 "
+            "WHERE parent_client_order_id = ?",
+            (seeded["entry_client_order_id"],),
+        )
+        conn.commit()
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="quantity_scale"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_forged_expected_price_scale_with_matching_normalized_value_blocks(self, tmp_path):
+        """oto_expected_children.price_scale is forged from 2 to 4, and
+        stop_price is rescaled in lockstep so the normalized Decimal stop
+        price is unchanged (440.00)."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY", price_scale=2)
+        conn.execute(
+            "UPDATE oto_expected_children SET price_scale = 4, stop_price = 4400000 "
+            "WHERE parent_client_order_id = ?",
+            (seeded["entry_client_order_id"],),
+        )
+        conn.commit()
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(BrokerPositionStopProvenanceUnresolvedError, match="price_scale"):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+
+# --- Independent-review remediation, 11th round, Finding 1: counterfeit
+# exit aggregation -- the net-exit-quantity subquery previously summed
+# close_reservations.filled_quantity across every row for the episode/
+# parent entry with no authentication at all, so a bogus row (RESERVED,
+# unclaimed, no real order) with a nonzero filled_quantity was silently
+# trusted. ---
+
+
+class TestExitAggregationAuthenticityClosesEleventhRoundFinding1:
+    def test_bogus_reserved_row_with_nonzero_filled_quantity_blocks(self, tmp_path):
+        """Exact accepted repro: entry FILLED 10; active post-fill safety
+        stop resting/covered 7; a second same episode/parent
+        close_reservations row in state RESERVED, claimed_client_order_id
+        NULL, filled_quantity 3. Storage alone permits this shape (no
+        CHECK binds filled_quantity to state) -- the resolver must
+        independently refuse to count it."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="bogus1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="RESERVED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            skip_order=True,
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="no claimed_client_order_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_claimed_row_with_no_matching_order_blocks(self, tmp_path):
+        """claimed_client_order_id is non-NULL but names no real orders
+        row at all -- never confirmed by the broker, only a dangling
+        reference."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        # claimed_client_order_id carries a real FOREIGN KEY against
+        # orders(client_order_id) -- a genuinely dangling reference cannot
+        # be inserted under normal FK enforcement, so this simulates a
+        # legacy/migrated row (or a database briefly opened with FK
+        # enforcement off) rather than a reachable-via-the-API state.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="dangling",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            claimed_client_order_id="co-spy-dangling",
+            skip_order=True,
+        )
+        conn.execute("PRAGMA foreign_keys = ON")
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="no broker_order_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_prior_row_order_missing_broker_order_id_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_broker_order_id=None,
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="no broker_order_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_prior_row_order_filled_quantity_mismatch_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_filled_quantity=Decimal("2"),
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="disagrees with its own orders row's filled_quantity",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_prior_row_order_side_mismatch_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_side="buy",
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="not 'sell'",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_prior_row_order_status_unfillable_blocks(self, tmp_path):
+        """An orders row with status 'pending_submit' can never
+        legitimately have a nonzero filled_quantity -- a claimed-but-
+        never-actually-submitted close is not authentic exit evidence."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_status="pending_submit",
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="not a status that can ever explain a nonzero fill",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_prior_row_order_strategy_id_mismatch_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("10"),
+            covered_quantity=Decimal("7"),
+            close_granted_quantity=Decimal("7"),
+            close_filled_quantity=Decimal("0"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("3"),
+            order_strategy_id="unrelated_strategy",
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("7"),
+            filled_quantity=Decimal("0"),
+        )
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="disagrees with its own symbol/strategy_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 7.0), (order,))
+
+    def test_zero_filled_quantity_row_needs_no_authentication(self, tmp_path):
+        """A row that never sold anything (filled_quantity == 0) -- e.g. a
+        genuinely RESERVED, never-claimed close intent -- contributes
+        nothing and needs no order evidence at all."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(conn, symbol="SPY")
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="untouched",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="RESERVED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("0"),
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 10.0), (order,)
+        )
+        assert evidence.quantity == Decimal("10")
+
+    def test_authentic_two_prior_exits_both_count(self, tmp_path):
+        """Two separate, independently-authenticated prior exits (a
+        finalized strategy exit and a superseded, partially-filled
+        protective close) both contribute -- distinct evidence summed
+        exactly once each, never inflated by a row-multiplying join."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            quantity=Decimal("13"),
+            covered_quantity=Decimal("8"),
+            reservation_state="PARTIALLY_FILLED",
+            close_reservation_state="PARTIALLY_FILLED",
+            close_granted_quantity=Decimal("9"),
+            close_filled_quantity=Decimal("1"),
+            close_order_status="partially_filled",
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior1",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="strategy_exit",
+            state="FILLED",
+            granted_quantity=Decimal("2"),
+            filled_quantity=Decimal("2"),
+        )
+        _seed_prior_close_reservation(
+            conn,
+            symbol="SPY",
+            suffix="prior2",
+            position_episode_id=seeded["position_episode_id"],
+            parent_entry_reservation_id=seeded["entry_reservation_id"],
+            reservation_kind="protective_stop",
+            state="RELEASED",
+            granted_quantity=Decimal("3"),
+            filled_quantity=Decimal("2"),
+            released_quantity=Decimal("1"),
+        )
+        order = _broker_stop_order(
+            symbol="SPY",
+            client_order_id=seeded["claimed_client_order_id"],
+            quantity=Decimal("9"),
+            filled_quantity=Decimal("1"),
+            status=OrderStatus.PARTIALLY_FILLED,
+        )
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 8.0), (order,)
+        )
+        assert evidence.quantity == Decimal("8")
+
+
+# --- Independent-review remediation, 11th round, Finding 4: non-OTO
+# safety authorization unverified -- the prior validation only trusted a
+# non-NULL close_reservations.safety_authorization_id column and
+# recomputed the canonical identity string from it; it never joined/
+# proved the real hold_safety_authorizations row. Unit fixtures (this
+# file's own default `close_reservation_safety_authorization_id="hsa-
+# spy-1"` on every non-OTO test, pre-fixture-update) previously accepted
+# a made-up id with no backing row at all. ---
+
+
+class TestNonOtoSafetyAuthorizationChainProvenClosesEleventhRoundFinding4:
+    def test_missing_hold_safety_authorization_row_blocks(self, tmp_path):
+        """The exact prior gap: safety_authorization_id names no real
+        hold_safety_authorizations row at all."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-ghost",
+            skip_hold_safety_authorization=True,
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="no hold_safety_authorizations row exists",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_hold_safety_authorization_not_consumed_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            hsa_state="AUTHORIZED",
+            hsa_consumed_close_reservation_id=None,
+            hsa_consumed_client_order_id=None,
+            hsa_consumed_at=None,
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="not 'CONSUMED'",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_hold_safety_authorization_position_episode_mismatch_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        # hold_safety_authorizations.position_episode_id carries a real
+        # FOREIGN KEY -- a genuinely unrelated value must still name a
+        # real position_episodes row, so a second, real, unrelated
+        # position is seeded first.
+        unrelated = _seed_protected_position(
+            conn, symbol="QQQ", suffix="unrelated", include_oto_chain=False
+        )
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            hsa_position_episode_id=unrelated["position_episode_id"],
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="position_episode_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_hold_safety_authorization_purpose_mismatch_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            hsa_purpose="emergency_exit",
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="purpose",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_hold_safety_authorization_reciprocal_linkage_mismatch_blocks(self, tmp_path):
+        """hsa.consumed_close_reservation_id names a different (but real)
+        close reservation than the one actually resolving -- FK existence
+        alone never proves reciprocal semantics."""
+        conn = _connect(tmp_path)
+        # A plain oto_stop_attached position (no hsa auto-seeded) supplies
+        # a real close_reservation_id/claimed_client_order_id that no
+        # hold_safety_authorizations row has claimed yet -- avoids the
+        # real UNIQUE constraints on consumed_close_reservation_id/
+        # consumed_client_order_id that a second safety-authorized
+        # position's own hsa row would already occupy.
+        unrelated = _seed_protected_position(conn, symbol="QQQ", suffix="unrelated")
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            hsa_consumed_close_reservation_id=unrelated["close_reservation_id"],
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="reciprocally|consumed_close_reservation_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_hold_safety_authorization_consumed_client_order_id_mismatch_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        # A plain oto_stop_attached position (no hsa auto-seeded) supplies
+        # a real close_reservation_id/claimed_client_order_id that no
+        # hold_safety_authorizations row has claimed yet -- avoids the
+        # real UNIQUE constraints on consumed_close_reservation_id/
+        # consumed_client_order_id that a second safety-authorized
+        # position's own hsa row would already occupy.
+        unrelated = _seed_protected_position(conn, symbol="QQQ", suffix="unrelated")
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            hsa_consumed_client_order_id=unrelated["claimed_client_order_id"],
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="consumed_client_order_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_hold_safety_authorization_max_quantity_below_granted_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            close_granted_quantity=Decimal("10"),
+            hsa_max_authorized_quantity=Decimal("5"),
+            sce_final_quantized_quantity=Decimal("5"),
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="max_authorized_quantity",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_missing_consumption_evidence_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            skip_consumption_evidence=True,
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="consumption_evidence_id",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_consumption_evidence_final_quantity_mismatch_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            close_granted_quantity=Decimal("10"),
+            sce_final_quantized_quantity=Decimal("7"),
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="final_quantized_quantity",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_consumption_evidence_not_verified_blocks(self, tmp_path):
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+            sce_verifier_status="STALE",
+            sce_final_quantized_quantity=None,
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        with pytest.raises(
+            BrokerPositionStopProvenanceUnresolvedError,
+            match="VERIFIED",
+        ):
+            BrokerPositionStopProvenanceAdapter(conn).resolve(_position("SPY", 10.0), (order,))
+
+    def test_fully_valid_non_oto_safety_chain_resolves(self, tmp_path):
+        """The default, fully valid, real-store-shaped chain this fixture
+        now seeds by default must still resolve -- proving the added
+        proof is not merely rejecting everything."""
+        conn = _connect(tmp_path)
+        seeded = _seed_protected_position(
+            conn,
+            symbol="SPY",
+            protection_mode="post_fill_best_effort_broker_stop",
+            close_reservation_safety_authorization_id="hsa-spy-1",
+        )
+        order = _broker_stop_order(symbol="SPY", client_order_id=seeded["claimed_client_order_id"])
+        evidence = BrokerPositionStopProvenanceAdapter(conn).resolve(
+            _position("SPY", 10.0), (order,)
+        )
+        assert evidence.stop_distance == Decimal("10.00")

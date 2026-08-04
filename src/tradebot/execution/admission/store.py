@@ -108,6 +108,20 @@ class InvalidStateTransitionError(Exception):
     reviewed transition table — never silently allowed."""
 
 
+class InvalidContingentAuthorizationQuantityError(Exception):
+    """Raised when a contingent-authorization state transition's caller-
+    supplied `activated_quantity`/`released_quantity`/`converted_quantity`
+    are missing where the target state requires them, supplied where the
+    target state forbids them, of the wrong type, non-monotonic (would
+    decrease an already-durably-recorded quantity), or violate this
+    table's own quantity-lifecycle shape for the target state (11th-round
+    independent-review remediation, Finding 2: the prior `state`-only
+    transition let a `CONVERTED` row keep its default
+    `activated_quantity=0`/`released_quantity=0`/`converted_quantity=0`
+    forever, an impossible shape for a materialized, executed OTO child).
+    Never silently defaults a missing quantity to zero."""
+
+
 class ReservationConflictError(Exception):
     """Raised when T2a is asked to claim a reservation that is already
     claimed by a *different* client_order_id — a real conflict, not a safe
@@ -782,13 +796,33 @@ class AdmissionStore:
                 f"trigger_key {trigger_key!r}, affected {cursor.rowcount}"
             )
 
-    # --- contingent_protective_authorizations transitions (item 4) ---
+    # --- contingent_protective_authorizations transitions (item 4;
+    # quantity-lifecycle binding, 11th-round independent-review
+    # remediation, Finding 2) ---
+
+    # Target states whose real-world meaning requires an explicit
+    # activated_quantity/released_quantity (and, for CONVERTED,
+    # converted_quantity) — never silently defaulted to zero. CLAIMED
+    # (freshly claimed, nothing yet activated) and TERMINAL (abandonment
+    # from whatever quantities already stand) both leave the existing
+    # quantities untouched instead.
+    _QUANTITY_REQUIRED_STATES = frozenset(
+        {"PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED", "RELEASED"}
+    )
 
     def _transition_contingent_authorization(
-        self, conn: sqlite3.Connection, contingent_authorization_id: str, new_state: str
+        self,
+        conn: sqlite3.Connection,
+        contingent_authorization_id: str,
+        new_state: str,
+        *,
+        activated_quantity: int | None = None,
+        released_quantity: int | None = None,
+        converted_quantity: int | None = None,
     ) -> None:
         row = conn.execute(
-            "SELECT state FROM contingent_protective_authorizations "
+            "SELECT state, authorized_quantity, activated_quantity, released_quantity, "
+            "converted_quantity FROM contingent_protective_authorizations "
             "WHERE contingent_authorization_id = ?",
             (contingent_authorization_id,),
         ).fetchone()
@@ -797,28 +831,196 @@ class AdmissionStore:
                 f"No contingent_protective_authorization {contingent_authorization_id!r}"
             )
         current = row["state"]
+        authorized = row["authorized_quantity"]
+        stored_activated = row["activated_quantity"]
+        stored_released = row["released_quantity"]
+        stored_converted = row["converted_quantity"]
+
+        # Every shape/CHECK-lifecycle validation below derives the exact
+        # activated_quantity/released_quantity/converted_quantity this call
+        # would persist for `new_state`, regardless of whether this is a
+        # fresh transition or an idempotent replay of the already-current
+        # state -- so a replay is judged by the exact same rules a fresh
+        # transition would be, and the two code paths can never drift.
+        if new_state not in self._QUANTITY_REQUIRED_STATES:
+            if (
+                activated_quantity is not None
+                or released_quantity is not None
+                or converted_quantity is not None
+            ):
+                raise InvalidContingentAuthorizationQuantityError(
+                    f"contingent_protective_authorizations: {current!r} -> {new_state!r} never "
+                    "takes an activated_quantity/released_quantity/converted_quantity — this "
+                    "transition leaves the existing quantities untouched"
+                )
+            final_activated = 0 if new_state == "CLAIMED" else stored_activated
+            final_released = 0 if new_state == "CLAIMED" else stored_released
+            final_converted = 0 if new_state == "CLAIMED" else stored_converted
+        else:
+            if activated_quantity is None or released_quantity is None:
+                raise InvalidContingentAuthorizationQuantityError(
+                    f"contingent_protective_authorizations: {current!r} -> {new_state!r} "
+                    "requires an explicit activated_quantity and released_quantity — never "
+                    "silently defaulted to zero"
+                )
+            if new_state == "CONVERTED" and converted_quantity is None:
+                raise InvalidContingentAuthorizationQuantityError(
+                    "contingent_protective_authorizations: ... -> 'CONVERTED' requires an "
+                    "explicit converted_quantity — never silently defaulted to zero"
+                )
+            if new_state != "CONVERTED" and converted_quantity is not None:
+                raise InvalidContingentAuthorizationQuantityError(
+                    f"contingent_protective_authorizations: {current!r} -> {new_state!r} never "
+                    "takes a converted_quantity — conversion only ever happens exactly at the "
+                    "'CONVERTED' transition itself"
+                )
+            final_converted = converted_quantity if new_state == "CONVERTED" else 0
+
+            for name, value in (
+                ("activated_quantity", activated_quantity),
+                ("released_quantity", released_quantity),
+                ("converted_quantity", final_converted),
+            ):
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise InvalidContingentAuthorizationQuantityError(
+                        f"{name} must be a non-negative int, got {value!r}"
+                    )
+            if activated_quantity < stored_activated or released_quantity < stored_released:
+                raise InvalidContingentAuthorizationQuantityError(
+                    f"contingent_protective_authorizations {contingent_authorization_id!r}: "
+                    f"activated_quantity/released_quantity can never decrease (currently "
+                    f"{stored_activated}/{stored_released}, requested "
+                    f"{activated_quantity}/{released_quantity})"
+                )
+            # Defense-in-depth re-validation of this table's own CHECK-
+            # constrained quantity lifecycle (never trusted as a
+            # write-time-only guarantee — mirrors the adapter's own
+            # re-validation elsewhere in this codebase).
+            if (
+                activated_quantity > authorized
+                or released_quantity > authorized
+                or activated_quantity + released_quantity > authorized
+                or final_converted > activated_quantity
+            ):
+                raise InvalidContingentAuthorizationQuantityError(
+                    f"contingent_protective_authorizations {contingent_authorization_id!r}: "
+                    f"activated_quantity {activated_quantity}/released_quantity "
+                    f"{released_quantity}/converted_quantity {final_converted} disagree with "
+                    f"authorized_quantity {authorized}"
+                )
+
+            if new_state == "PARTIALLY_ACTIVE":
+                if activated_quantity <= 0 or activated_quantity + released_quantity >= authorized:
+                    raise InvalidContingentAuthorizationQuantityError(
+                        "contingent_protective_authorizations: 'PARTIALLY_ACTIVE' requires "
+                        "activated_quantity > 0 and activated_quantity + released_quantity to "
+                        "remain strictly below authorized_quantity — a fully-accounted-for "
+                        "authorization is 'FULLY_ACTIVE', not 'PARTIALLY_ACTIVE'"
+                    )
+            elif new_state == "FULLY_ACTIVE":
+                if activated_quantity <= 0 or activated_quantity + released_quantity != authorized:
+                    raise InvalidContingentAuthorizationQuantityError(
+                        "contingent_protective_authorizations: 'FULLY_ACTIVE' requires "
+                        "activated_quantity > 0 and activated_quantity + released_quantity to "
+                        "exactly equal authorized_quantity"
+                    )
+            elif new_state == "CONVERTED":
+                if activated_quantity <= 0 or activated_quantity + released_quantity != authorized:
+                    raise InvalidContingentAuthorizationQuantityError(
+                        "contingent_protective_authorizations: 'CONVERTED' requires "
+                        "activated_quantity > 0 and activated_quantity + released_quantity to "
+                        "exactly equal authorized_quantity — every authorized share must already "
+                        "be accounted for, as activated or released, before conversion"
+                    )
+                if final_converted != activated_quantity:
+                    raise InvalidContingentAuthorizationQuantityError(
+                        "contingent_protective_authorizations: 'CONVERTED' requires "
+                        "converted_quantity to exactly equal activated_quantity — a materialized "
+                        "OTO child either converts in full or the authorization is not really "
+                        "'CONVERTED'"
+                    )
+            final_activated = activated_quantity
+            final_released = released_quantity
+
+        # Idempotent replay: an identical state whose derived final
+        # quantities exactly match what is already durably persisted is a
+        # safe no-op — never re-raise InvalidStateTransitionError merely
+        # because CONTINGENT_AUTHORIZATION_TRANSITIONS has no same-state
+        # self-edge. A replay whose derived quantities disagree with the
+        # already-persisted row is a real conflict, never silently
+        # overwritten.
+        if current == new_state:
+            if (final_activated, final_released, final_converted) == (
+                stored_activated,
+                stored_released,
+                stored_converted,
+            ):
+                return
+            raise InvalidContingentAuthorizationQuantityError(
+                f"contingent_protective_authorizations {contingent_authorization_id!r} is "
+                f"already in state {current!r} with quantities "
+                f"{(stored_activated, stored_released, stored_converted)!r}, disagreeing with "
+                f"this replay's own {(final_activated, final_released, final_converted)!r} — "
+                "never silently overwritten"
+            )
+
         allowed = CONTINGENT_AUTHORIZATION_TRANSITIONS.get(current, frozenset())
         if new_state not in allowed:
             raise InvalidStateTransitionError(
                 f"contingent_protective_authorizations: {current!r} -> {new_state!r} is not a "
                 f"permitted transition (allowed from {current!r}: {sorted(allowed)})"
             )
+
         conn.execute(
-            "UPDATE contingent_protective_authorizations SET state = ?, updated_at = ? "
+            "UPDATE contingent_protective_authorizations SET state = ?, updated_at = ?, "
+            "activated_quantity = ?, released_quantity = ?, converted_quantity = ? "
             "WHERE contingent_authorization_id = ?",
-            (new_state, _now_iso(), contingent_authorization_id),
+            (
+                new_state,
+                _now_iso(),
+                final_activated,
+                final_released,
+                final_converted,
+                contingent_authorization_id,
+            ),
         )
 
     def transition_contingent_authorization(
-        self, contingent_authorization_id: str, new_state: str
+        self,
+        contingent_authorization_id: str,
+        new_state: str,
+        *,
+        activated_quantity: int | None = None,
+        released_quantity: int | None = None,
+        converted_quantity: int | None = None,
     ) -> None:
         """Public entry point for transitioning a contingent protective
         authorization outside the T2a flow (e.g. later phases converting
         PARTIALLY_ACTIVE -> CONVERTED as fills accrue). Validated against
         the exact transition table above; an invalid transition raises
-        rather than silently applying."""
+        rather than silently applying.
+
+        `activated_quantity`/`released_quantity`/`converted_quantity` are
+        exact scaled integers (`contingent_protective_authorizations.
+        quantity_scale`, the same scale as `authorized_quantity`) —
+        required exactly for the transitions whose target state's real
+        meaning depends on them (`PARTIALLY_ACTIVE`/`FULLY_ACTIVE`/
+        `CONVERTED`/`RELEASED`), forbidden for the others (`CLAIMED`/
+        `TERMINAL`, which never change the existing quantities). 11th-round
+        independent-review remediation, Finding 2: the prior state-only
+        API let a `CONVERTED` row keep its default all-zero quantities
+        forever, an impossible shape for a materialized, executed OTO
+        child — this call now atomically validates and persists them
+        together with the state, fail-closed on any impossible input."""
         with self._unit_of_work() as conn:
-            self._transition_contingent_authorization(conn, contingent_authorization_id, new_state)
+            self._transition_contingent_authorization(
+                conn,
+                contingent_authorization_id,
+                new_state,
+                activated_quantity=activated_quantity,
+                released_quantity=released_quantity,
+                converted_quantity=converted_quantity,
+            )
 
     # --- T5: cancellation_intent ---
 

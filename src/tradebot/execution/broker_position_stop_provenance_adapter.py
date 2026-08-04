@@ -117,6 +117,7 @@ database transaction/read pass is ever opened by this module.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Sequence
 from decimal import Decimal
@@ -204,6 +205,24 @@ _OTO_CHILD_CANONICAL_IDENTITY_SUFFIX = "|stop_child"
 stop child's real canonical_identity scheme, entirely distinct from the
 ordinary entry ``strategy_id|symbol|side|decision_time`` scheme
 (independent-review remediation, 10th round, Finding 2)."""
+
+_EXIT_EVIDENCE_ORDER_STATUSES = frozenset({"partially_filled", "filled"})
+"""The only local `orders.status` values that can ever legitimately
+explain a nonzero `close_reservations.filled_quantity` for a *prior*
+(non-active) exit evidence row -- independent-review remediation, 11th
+round, Finding 1. `pending_submit`/`submitted`/any other status has never
+actually executed a fill at the broker."""
+
+_SAFETY_AUTHORIZATION_PROTECTIVE_STOP_PURPOSE = "protective_stop_restoration"
+"""The one `hold_safety_authorizations.purpose` value that ever legitimately
+backs a `protective_stop` close reservation --
+`phase7b_close_reservation_store._PURPOSE_TO_KINDS` maps
+`'protective_stop_restoration'` to exactly `{'protective_stop'}`
+(`'emergency_exit'` backs only `daily_loss_liquidation`/
+`drawdown_liquidation`, never a protective stop). Independent-review
+remediation, 11th round, Finding 4."""
+
+_SAFETY_CONSUMPTION_EVIDENCE_VERIFIED_STATUS = "VERIFIED"
 
 _NON_OTO_EQUITY_TIME_IN_FORCE = "day"
 """The one time_in_force value SPY/QQQ (the only symbols this resolver
@@ -828,7 +847,45 @@ class BrokerPositionStopProvenanceAdapter:
         # one order_type production ever submits, and the resolved close
         # order's own time_in_force.
         if is_oto_stop_attached:
+            # Independent-review remediation, 11th round, Finding 3: the
+            # SELECT never read oto_expected_children.side at all -- a real
+            # `CHECK (side = 'sell')` exists on that column, but a row
+            # reaching this schema via any path that bypasses storage-level
+            # CHECK enforcement (e.g. legacy/migrated data) was previously
+            # accepted regardless of its actual side. Independently proven
+            # here against both the one real value ('sell') and the
+            # already-proven materialized close order's own side, never
+            # trusted merely because the column's CHECK constraint exists.
+            if row["oto_expected_child_side"] != _SELL_ORDER_SIDE:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row side "
+                    f"{row['oto_expected_child_side']!r} disagrees with the one side an OTO "
+                    f"stop child is ever expected with, {_SELL_ORDER_SIDE!r}"
+                )
+            if row["oto_expected_child_side"] != row["close_order_side"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row side "
+                    f"{row['oto_expected_child_side']!r} disagrees with the materialized close "
+                    f"order's own side {row['close_order_side']!r}"
+                )
+
             oto_expected_quantity_scale = _require_storage_int(row, "oto_expected_quantity_scale")
+            # Independent-review remediation, 11th round, Finding 3: scale
+            # metadata is itself part of this row's expected identity, not
+            # merely an input to Decimal normalization -- T2a always mints
+            # oto_expected_children.quantity_scale/price_scale from the
+            # exact same quantity_scale/price_scale used for the entry
+            # reservation/protective stop it belongs to
+            # (OtoSubmitter.submit's single quantity_scale/price_scale
+            # argument feeds both). A forged scale whose rescaled value
+            # still normalizes to the same Decimal would otherwise pass the
+            # value-only comparison below undetected.
+            if oto_expected_quantity_scale != entry_reservation_quantity_scale:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row quantity_scale "
+                    f"{oto_expected_quantity_scale} disagrees with its parent entry_reservations "
+                    f"row's own quantity_scale {entry_reservation_quantity_scale}"
+                )
             oto_expected_max_quantity_scaled = _require_storage_int(
                 row, "oto_expected_max_quantity"
             )
@@ -849,6 +906,18 @@ class BrokerPositionStopProvenanceAdapter:
                 )
 
             oto_expected_price_scale = _require_storage_int(row, "oto_expected_price_scale")
+            # Independent-review remediation, 11th round, Finding 3: same
+            # scale-identity binding as quantity_scale above, but against
+            # the protective stop's own price_scale -- OtoSubmitter.submit's
+            # single price_scale argument feeds both the expected child's
+            # stop_price and the (later, separately journaled) protective
+            # stop's own price_scale.
+            if oto_expected_price_scale != stop_price_scale:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s oto_expected_children row price_scale "
+                    f"{oto_expected_price_scale} disagrees with its protective_stops row's own "
+                    f"price_scale {stop_price_scale}"
+                )
             oto_expected_stop_price_scaled = _require_storage_int(row, "oto_expected_stop_price")
             try:
                 oto_expected_stop_price = from_scaled_int(
@@ -1002,16 +1071,118 @@ class BrokerPositionStopProvenanceAdapter:
         # episodes/entries are excluded and the active row is counted
         # exactly once (it is itself a member of that same summed set,
         # not added on top of it).
-        total_exit_filled_quantity_scaled = _require_storage_int(row, "total_exit_filled_quantity")
+        # Independent-review remediation, 11th round, Finding 1: the prior
+        # scalar SUM(cr2.filled_quantity) trusted every close_reservations
+        # row against this episode/parent entry at face value -- storage
+        # alone permits a RESERVED, unclaimed row (or any other unsubmitted/
+        # released/cancellation-only shape) to carry a nonzero
+        # filled_quantity (no CHECK constraint binds filled_quantity to
+        # state), so a bogus row could inflate/deflate the net-exit total
+        # with no execution ever having happened. Each candidate row's own
+        # filled_quantity is now independently authenticated: a zero
+        # filled_quantity needs no proof (it changes nothing), but any
+        # nonzero filled_quantity is accepted only when the row is genuinely
+        # claimed and that claim resolves to a real, broker-confirmed local
+        # `orders` row whose own symbol/strategy_id/side/status/
+        # filled_quantity all agree -- fail-closed otherwise, never silently
+        # excluded (an unauthenticated nonzero fill must block resolution,
+        # not merely be dropped from the sum).
         try:
-            total_exit_filled_quantity = from_scaled_int(
-                total_exit_filled_quantity_scaled, close_reservation_quantity_scale
-            )
-        except ValueError as exc:
+            exit_candidates = json.loads(row["exit_reservation_candidates_json"])
+        except (TypeError, ValueError) as exc:
             raise BrokerPositionStopProvenanceIntegrityError(
-                f"{canonical_position.symbol!r}'s summed close_reservations filled_quantity is "
-                "not a valid canonical scaled integer"
+                f"{canonical_position.symbol!r}'s exit-reservation candidate evidence is not "
+                "valid JSON"
             ) from exc
+        if not isinstance(exit_candidates, list):
+            raise BrokerPositionStopProvenanceIntegrityError(
+                f"{canonical_position.symbol!r}'s exit-reservation candidate evidence is not a "
+                "JSON array"
+            )
+
+        total_exit_filled_quantity = Decimal("0")
+        for candidate in exit_candidates:
+            candidate_close_reservation_id = candidate["close_reservation_id"]
+            candidate_filled_quantity_scaled = candidate["filled_quantity"]
+            candidate_quantity_scale = candidate["quantity_scale"]
+            if isinstance(candidate_filled_quantity_scaled, bool) or not isinstance(
+                candidate_filled_quantity_scaled, int
+            ):
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"close_reservations row {candidate_close_reservation_id!r} filled_quantity "
+                    "is not a SQLite INTEGER storage-class value"
+                )
+            if isinstance(candidate_quantity_scale, bool) or not isinstance(
+                candidate_quantity_scale, int
+            ):
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"close_reservations row {candidate_close_reservation_id!r} quantity_scale "
+                    "is not a SQLite INTEGER storage-class value"
+                )
+            try:
+                candidate_filled_quantity = from_scaled_int(
+                    candidate_filled_quantity_scaled, candidate_quantity_scale
+                )
+            except ValueError as exc:
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"close_reservations row {candidate_close_reservation_id!r} filled_quantity "
+                    "is not a valid canonical scaled integer"
+                ) from exc
+
+            if candidate_filled_quantity == 0:
+                continue
+
+            if candidate["claimed_client_order_id"] is None:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r} has nonzero "
+                    f"filled_quantity {candidate_filled_quantity} but no claimed_client_order_id "
+                    "-- an unclaimed/unsubmitted/RESERVED close reservation can never have "
+                    "genuinely executed a fill"
+                )
+            if candidate["order_broker_order_id"] is None:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r} claims "
+                    f"client_order_id {candidate['claimed_client_order_id']!r} with nonzero "
+                    f"filled_quantity {candidate_filled_quantity} but its orders row has no "
+                    "broker_order_id -- never confirmed by the broker, only a local journal "
+                    "intent"
+                )
+            if (
+                candidate["order_symbol"] != candidate["symbol"]
+                or candidate["order_strategy_id"] != candidate["strategy_id"]
+            ):
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    f"symbol {candidate['order_symbol']!r}/strategy_id "
+                    f"{candidate['order_strategy_id']!r} disagrees with its own symbol/"
+                    f"strategy_id {candidate['symbol']!r}/{candidate['strategy_id']!r}"
+                )
+            if candidate["order_side"] != _SELL_ORDER_SIDE:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    f"has side {candidate['order_side']!r}, not {_SELL_ORDER_SIDE!r}"
+                )
+            if candidate["order_status"] not in _EXIT_EVIDENCE_ORDER_STATUSES:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    f"has status {candidate['order_status']!r}, not a status that can ever "
+                    "explain a nonzero fill"
+                )
+            order_filled_quantity_raw = candidate["order_filled_quantity"]
+            if order_filled_quantity_raw is None:
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"close_reservations row {candidate_close_reservation_id!r}'s orders row "
+                    "has no filled_quantity"
+                )
+            order_filled_quantity = Decimal(str(order_filled_quantity_raw))
+            if order_filled_quantity != candidate_filled_quantity:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"close_reservations row {candidate_close_reservation_id!r} filled_quantity "
+                    f"{candidate_filled_quantity} disagrees with its own orders row's "
+                    f"filled_quantity {order_filled_quantity}"
+                )
+
+            total_exit_filled_quantity += candidate_filled_quantity
 
         # Independent-review remediation, 9th round, Finding 3: replaces
         # the prior (8th round, Finding 1) `entry filled_quantity ==
@@ -1204,10 +1375,9 @@ class BrokerPositionStopProvenanceAdapter:
             # identity's strategy_id|symbol|sell|safety_authorization|
             # safety_authorization_id -- reconstructed here from the
             # already-proven strategy_id/symbol and this row's own
-            # safety_authorization_id column (never independently
-            # reconstructed from hold_safety_authorizations, out of this
-            # narrow adapter's scope; a NULL safety_authorization_id fails
-            # closed below rather than being passed into the real builder).
+            # safety_authorization_id column; a NULL safety_authorization_id
+            # fails closed below rather than being passed into the real
+            # builder.
             if row["close_reservation_safety_authorization_id"] is None:
                 raise BrokerPositionStopProvenanceUnresolvedError(
                     f"{canonical_position.symbol!r}'s close_reservations row has no "
@@ -1225,6 +1395,205 @@ class BrokerPositionStopProvenanceAdapter:
                     f"{row['close_order_canonical_identity']!r} disagrees with the real "
                     "safety-authorization scheme recomputed from its own proven strategy_id/"
                     f"symbol/safety_authorization_id, {expected_close_order_canonical_identity!r}"
+                )
+
+            # Independent-review remediation, 11th round, Finding 4: a
+            # non-NULL safety_authorization_id column alone (an FK
+            # existence check) was never proof that the real hold_safety_
+            # authorizations row it names actually authorized and
+            # reciprocally consumed *this* close -- mirrors the exact
+            # invariants phase7b_close_reservation_store.
+            # _validate_authorization_basis/_verify_safety_replay/
+            # trg_close_reservation_claim_consumes_safety_authorization
+            # prove at claim time, independently re-proven here.
+            safety_authorization_id = row["close_reservation_safety_authorization_id"]
+            if row["hsa_state"] is None:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s close_reservations row names "
+                    f"safety_authorization_id {safety_authorization_id!r} but no hold_safety_"
+                    "authorizations row exists for it"
+                )
+            if row["hsa_state"] != "CONSUMED":
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} is in state "
+                    f"{row['hsa_state']!r}, not 'CONSUMED' -- a materialized safety close "
+                    "requires its authorization to have already been consumed"
+                )
+            if row["hsa_position_episode_id"] != row["position_episode_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} position_episode_id "
+                    f"{row['hsa_position_episode_id']!r} disagrees with the protective stop's own "
+                    f"{row['position_episode_id']!r}"
+                )
+            if row["hsa_strategy_id"] != row["episode_strategy_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} strategy_id "
+                    f"{row['hsa_strategy_id']!r} disagrees with its own position_episodes row's "
+                    f"strategy_id {row['episode_strategy_id']!r}"
+                )
+            if row["hsa_symbol"] != canonical_position.symbol:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} symbol "
+                    f"{row['hsa_symbol']!r} disagrees with the broker-reported symbol "
+                    f"{canonical_position.symbol!r}"
+                )
+            if row["hsa_side"] != _SELL_ORDER_SIDE:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} has side "
+                    f"{row['hsa_side']!r}, not {_SELL_ORDER_SIDE!r}"
+                )
+            if row["hsa_order_type"] != row["close_order_order_type"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} order_type "
+                    f"{row['hsa_order_type']!r} disagrees with the materialized close order's own "
+                    f"order_type {row['close_order_order_type']!r}"
+                )
+            if row["hsa_purpose"] != _SAFETY_AUTHORIZATION_PROTECTIVE_STOP_PURPOSE:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} purpose "
+                    f"{row['hsa_purpose']!r} disagrees with the one purpose that ever backs a "
+                    f"protective_stop close, {_SAFETY_AUTHORIZATION_PROTECTIVE_STOP_PURPOSE!r}"
+                )
+            if row["hsa_trigger_key"] != row["close_reservation_trigger_key"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} trigger_key "
+                    f"{row['hsa_trigger_key']!r} disagrees with its close_reservations row's own "
+                    f"trigger_key {row['close_reservation_trigger_key']!r}"
+                )
+            if row["hsa_quantity_scale"] != close_reservation_quantity_scale:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} quantity_scale "
+                    f"{row['hsa_quantity_scale']!r} disagrees with its close_reservations row's "
+                    f"own quantity_scale {close_reservation_quantity_scale!r}"
+                )
+            hsa_max_authorized_quantity_scaled = _require_storage_int(
+                row, "hsa_max_authorized_quantity"
+            )
+            try:
+                hsa_max_authorized_quantity = from_scaled_int(
+                    hsa_max_authorized_quantity_scaled, row["hsa_quantity_scale"]
+                )
+            except ValueError as exc:
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} "
+                    "max_authorized_quantity is not a valid canonical scaled integer"
+                ) from exc
+            if hsa_max_authorized_quantity < close_granted_quantity:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} "
+                    f"max_authorized_quantity {hsa_max_authorized_quantity} is less than the "
+                    f"close reservation's own granted_quantity {close_granted_quantity}"
+                )
+            if row["hsa_expected_client_order_id"] != row["claimed_client_order_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} "
+                    f"expected_client_order_id {row['hsa_expected_client_order_id']!r} disagrees "
+                    "with the close_reservations row's own claimed_client_order_id "
+                    f"{row['claimed_client_order_id']!r}"
+                )
+            if row["hsa_consumed_close_reservation_id"] != row["close_reservation_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} "
+                    f"consumed_close_reservation_id {row['hsa_consumed_close_reservation_id']!r} "
+                    "does not reciprocally show it was consumed by the resolving close_"
+                    f"reservations row {row['close_reservation_id']!r}"
+                )
+            if row["hsa_consumed_client_order_id"] != row["claimed_client_order_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} "
+                    f"consumed_client_order_id {row['hsa_consumed_client_order_id']!r} disagrees "
+                    f"with the close_reservations row's own claimed_client_order_id "
+                    f"{row['claimed_client_order_id']!r}"
+                )
+            if row["hsa_consumed_at"] != row["close_reservation_claimed_at"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"hold_safety_authorizations {safety_authorization_id!r} consumed_at "
+                    f"{row['hsa_consumed_at']!r} disagrees with the close_reservations row's own "
+                    f"claimed_at {row['close_reservation_claimed_at']!r}"
+                )
+
+            # Independent-review remediation, 11th round, Finding 4:
+            # phase7b_close_reservation_store treats safety_consumption_
+            # evidence as the actual consumption authority -- claim-time
+            # admission requires an eligible, VERIFIED evidence row before
+            # a safety close can ever be claimed
+            # (_find_eligible_evidence/_admit_safety_reserved), and the
+            # database's own trg_close_reservation_claim_consumes_safety_
+            # authorization atomically links it. Never independently
+            # re-derived here, only proven to exist and reciprocally agree.
+            close_reservation_consumption_evidence_id = row[
+                "close_reservation_consumption_evidence_id"
+            ]
+            if close_reservation_consumption_evidence_id is None:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s close_reservations row has no "
+                    "consumption_evidence_id -- a materialized safety close must be traceable to "
+                    "the real consumption evidence that authorized it"
+                )
+            if row["sce_consumption_evidence_id"] is None:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"{canonical_position.symbol!r}'s close_reservations row names "
+                    f"consumption_evidence_id {close_reservation_consumption_evidence_id!r} but "
+                    "no safety_consumption_evidence row exists for it"
+                )
+            if (
+                row["sce_safety_authorization_id"]
+                != row["close_reservation_safety_authorization_id"]
+            ):
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    f"safety_authorization_id {row['sce_safety_authorization_id']!r} disagrees "
+                    "with the close_reservations row's own safety_authorization_id "
+                    f"{row['close_reservation_safety_authorization_id']!r}"
+                )
+            if row["sce_linked_close_reservation_id"] != row["close_reservation_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    f"linked_close_reservation_id {row['sce_linked_close_reservation_id']!r} "
+                    f"disagrees with the resolving close_reservations row "
+                    f"{row['close_reservation_id']!r}"
+                )
+            if row["sce_consumed_by_close_reservation_id"] != row["close_reservation_id"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    "consumed_by_close_reservation_id "
+                    f"{row['sce_consumed_by_close_reservation_id']!r} disagrees with the "
+                    f"resolving close_reservations row {row['close_reservation_id']!r}"
+                )
+            if row["sce_consumed_at"] != row["close_reservation_claimed_at"]:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    f"consumed_at {row['sce_consumed_at']!r} disagrees with the close_"
+                    f"reservations row's own claimed_at {row['close_reservation_claimed_at']!r}"
+                )
+            if row["sce_verifier_status"] != _SAFETY_CONSUMPTION_EVIDENCE_VERIFIED_STATUS:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    f"verifier_status {row['sce_verifier_status']!r} is not "
+                    f"{_SAFETY_CONSUMPTION_EVIDENCE_VERIFIED_STATUS!r}"
+                )
+            if row["sce_final_quantized_quantity"] is None:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    "has no final_quantized_quantity"
+                )
+            sce_final_quantized_quantity_scaled = _require_storage_int(
+                row, "sce_final_quantized_quantity"
+            )
+            try:
+                sce_final_quantized_quantity = from_scaled_int(
+                    sce_final_quantized_quantity_scaled, close_reservation_quantity_scale
+                )
+            except ValueError as exc:
+                raise BrokerPositionStopProvenanceIntegrityError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    "final_quantized_quantity is not a valid canonical scaled integer"
+                ) from exc
+            if sce_final_quantized_quantity != close_granted_quantity:
+                raise BrokerPositionStopProvenanceUnresolvedError(
+                    f"safety_consumption_evidence {close_reservation_consumption_evidence_id!r} "
+                    f"final_quantized_quantity {sce_final_quantized_quantity} disagrees with the "
+                    f"close_reservations row's own granted_quantity {close_granted_quantity}"
                 )
 
         # Independent-review remediation, 10th round, Finding 1: bind
@@ -1518,6 +1887,9 @@ class BrokerPositionStopProvenanceAdapter:
                 "cr.state AS close_reservation_state, "
                 "cr.strategy_id AS close_reservation_strategy_id, "
                 "cr.claimed_client_order_id AS claimed_client_order_id, "
+                "cr.trigger_key AS close_reservation_trigger_key, "
+                "cr.claimed_at AS close_reservation_claimed_at, "
+                "cr.consumption_evidence_id AS close_reservation_consumption_evidence_id, "
                 "cr.quantity_scale AS close_reservation_quantity_scale, "
                 "cr.granted_quantity AS close_reservation_granted_quantity, "
                 "cr.filled_quantity AS close_reservation_filled_quantity, "
@@ -1534,12 +1906,29 @@ class BrokerPositionStopProvenanceAdapter:
                 "co.filled_quantity AS close_order_filled_quantity, "
                 "co.stop_price AS close_order_stop_price, "
                 "co.limit_price AS close_order_limit_price, "
-                "(SELECT COALESCE(SUM(cr2.filled_quantity), 0) FROM close_reservations cr2 "
+                "(SELECT COALESCE(json_group_array(json_object("
+                "'close_reservation_id', cr2.close_reservation_id, "
+                "'state', cr2.state, "
+                "'claimed_client_order_id', cr2.claimed_client_order_id, "
+                "'strategy_id', cr2.strategy_id, "
+                "'symbol', cr2.symbol, "
+                "'quantity_scale', cr2.quantity_scale, "
+                "'filled_quantity', cr2.filled_quantity, "
+                "'order_broker_order_id', o2.broker_order_id, "
+                "'order_symbol', o2.symbol, "
+                "'order_strategy_id', o2.strategy_id, "
+                "'order_side', o2.side, "
+                "'order_status', o2.status, "
+                "'order_filled_quantity', o2.filled_quantity"
+                ")), '[]') "
+                "FROM close_reservations cr2 "
+                "LEFT JOIN orders o2 ON o2.client_order_id = cr2.claimed_client_order_id "
                 "WHERE cr2.position_episode_id = ps.position_episode_id "
                 "AND cr2.parent_entry_reservation_id = ps.parent_entry_reservation_id) "
-                "AS total_exit_filled_quantity, "
+                "AS exit_reservation_candidates_json, "
                 "oec.expected_child_spec_id AS oto_expected_child_spec_id, "
                 "oec.symbol AS oto_expected_child_symbol, "
+                "oec.side AS oto_expected_child_side, "
                 "oec.contingent_authorization_id AS oto_expected_contingent_authorization_id, "
                 "oec.max_quantity AS oto_expected_max_quantity, "
                 "oec.quantity_scale AS oto_expected_quantity_scale, "
@@ -1558,7 +1947,28 @@ class BrokerPositionStopProvenanceAdapter:
                 "cpa.activated_quantity AS cpa_activated_quantity, "
                 "cpa.released_quantity AS cpa_released_quantity, "
                 "cpa.converted_quantity AS cpa_converted_quantity, "
-                "oc.child_client_order_id AS oto_child_client_order_id "
+                "oc.child_client_order_id AS oto_child_client_order_id, "
+                "hsa.state AS hsa_state, "
+                "hsa.position_episode_id AS hsa_position_episode_id, "
+                "hsa.strategy_id AS hsa_strategy_id, "
+                "hsa.symbol AS hsa_symbol, "
+                "hsa.side AS hsa_side, "
+                "hsa.order_type AS hsa_order_type, "
+                "hsa.purpose AS hsa_purpose, "
+                "hsa.trigger_key AS hsa_trigger_key, "
+                "hsa.quantity_scale AS hsa_quantity_scale, "
+                "hsa.max_authorized_quantity AS hsa_max_authorized_quantity, "
+                "hsa.expected_client_order_id AS hsa_expected_client_order_id, "
+                "hsa.consumed_close_reservation_id AS hsa_consumed_close_reservation_id, "
+                "hsa.consumed_client_order_id AS hsa_consumed_client_order_id, "
+                "hsa.consumed_at AS hsa_consumed_at, "
+                "sce.consumption_evidence_id AS sce_consumption_evidence_id, "
+                "sce.safety_authorization_id AS sce_safety_authorization_id, "
+                "sce.linked_close_reservation_id AS sce_linked_close_reservation_id, "
+                "sce.consumed_by_close_reservation_id AS sce_consumed_by_close_reservation_id, "
+                "sce.consumed_at AS sce_consumed_at, "
+                "sce.verifier_status AS sce_verifier_status, "
+                "sce.final_quantized_quantity AS sce_final_quantized_quantity "
                 "FROM position_episodes pe "
                 "LEFT JOIN protective_stops ps "
                 "ON ps.position_episode_id = pe.position_episode_id "
@@ -1580,6 +1990,10 @@ class BrokerPositionStopProvenanceAdapter:
                 "ON cpa.contingent_authorization_id = oec.contingent_authorization_id "
                 "LEFT JOIN oto_children oc "
                 "ON oc.expected_child_spec_id = oec.expected_child_spec_id "
+                "LEFT JOIN hold_safety_authorizations hsa "
+                "ON hsa.safety_authorization_id = cr.safety_authorization_id "
+                "LEFT JOIN safety_consumption_evidence sce "
+                "ON sce.consumption_evidence_id = cr.consumption_evidence_id "
                 "WHERE pe.symbol = ? AND pe.state = ? "
                 "ORDER BY pe.position_episode_id, ps.protective_stop_id",
                 (_ACTIVE_PROTECTIVE_STOP_STATE, symbol, _OPEN_EPISODE_STATE),
