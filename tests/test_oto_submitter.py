@@ -349,3 +349,94 @@ class TestLostAfterT2aBeforeRpcReplayClosesFifteenthRoundFinding1:
             assert reservation["state"] == "CLAIMED"  # unchanged from the durable T2a anchor
         finally:
             conn.close()
+
+
+class TestCpaParentBindingRevalidatedClosesSixteenthRoundFinding1:
+    """16th-round independent-review remediation, Finding 1 (CRITICAL):
+    the exact accepted repro. A durable T2a anchor exists (the real
+    AdmissionStore.t2a_presubmit_admission call, exactly as
+    OtoSubmitter.submit's own first step would have left it after a
+    crash before the broker RPC). The persisted contingent_protective_
+    authorizations row's own parent_client_order_id is then corrupted
+    (to NULL, simulating storage corruption or a partial out-of-band
+    write) and the exact original request is retried through the real
+    OtoSubmitter.submit with a fake OtoOrderPort. T2a must catch this
+    before the port is ever called: zero broker calls, no state
+    mutation -- previously this succeeded with an
+    integrity_blocked_spec_mismatch outcome only reached by T2b, after
+    the fake port had already recorded one broker call."""
+
+    def _durable_t2a_anchor(self, store: AdmissionStore) -> None:
+        _admit(store)
+        store.t2a_presubmit_admission(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100.0,
+            limit_price=10.00,
+            time_in_force="day",
+            expected_child=ExpectedChildSpec(
+                parent_client_order_id="tb-parent-1",
+                symbol="SPY",
+                max_quantity=100_000_000,
+                quantity_scale=6,
+                stop_price=500,
+                price_scale=2,
+                order_type="stop",
+                time_in_force="day",
+            ),
+        )
+
+    def test_retry_after_cpa_parent_binding_corrupted_to_null_blocks_before_any_port_call(
+        self, tmp_path
+    ):
+        store = _store(tmp_path)
+        self._durable_t2a_anchor(store)
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            conn.execute(
+                "UPDATE contingent_protective_authorizations SET parent_client_order_id = NULL "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        port = _FakeOtoPort()
+        submitter = OtoSubmitter(port=port, store=store)
+
+        with pytest.raises(T2aBindingViolationError):
+            submitter.submit(
+                entry_reservation_id="er-trg-1",
+                contingent_authorization_id="cpa-er-trg-1",
+                parent_client_order_id="tb-parent-1",
+                canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                quantity=100_000_000,
+                limit_price=1000,
+                stop_price=500,
+                time_in_force="day",
+                quantity_scale=6,
+                price_scale=2,
+            )
+
+        assert port.submit_calls == []  # zero broker RPCs
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            order = conn.execute(
+                "SELECT quantity FROM orders WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+            assert order["quantity"] == 100.0  # never re-mutated by the blocked retry
+            cpa = conn.execute(
+                "SELECT parent_client_order_id FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert cpa["parent_client_order_id"] is None  # the corruption is never silently healed
+        finally:
+            conn.close()

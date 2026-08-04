@@ -590,7 +590,30 @@ class AdmissionStore:
                 "SELECT * FROM oto_expected_children WHERE parent_client_order_id = ?",
                 (parent_client_order_id,),
             ).fetchone()
+
             if existing_expected is not None:
+                # 16th-round independent-review remediation, Finding 1
+                # (CRITICAL): _require_cpa_matches_reservation proves the
+                # CPA's protective basis agrees with the reservation, but
+                # never checked the CPA's own parent_client_order_id
+                # column at all -- a durable T2a anchor whose persisted
+                # CPA row was then corrupted (e.g. parent_client_order_id
+                # set to NULL or to some other real order) still passed
+                # every other replay check, letting this method return
+                # successfully and OtoSubmitter.submit proceed to its one
+                # broker RPC before only T2b's own _full_chain_mismatch
+                # ever caught the corruption -- after the broker had
+                # already been called. A replay's own persisted CPA must
+                # still be bound to exactly this parent_client_order_id,
+                # never NULL and never a different one. The same shared
+                # validator is reused by _full_chain_mismatch (T2b's
+                # defense-in-depth), so the two call sites can never
+                # independently drift.
+                self._require_cpa_bound_to_parent(
+                    cpa_row,
+                    contingent_authorization_id=contingent_authorization_id,
+                    expected_parent_client_order_id=parent_client_order_id,
+                )
                 # 15th-round independent-review remediation, Finding 1: a
                 # replay is never trusted on the strength of a prior row's
                 # mere existence -- every argument this exact call asserts
@@ -625,6 +648,26 @@ class AdmissionStore:
                     f"{reservation['claimed_client_order_id']!r}, not {parent_client_order_id!r}"
                 )
 
+            # 16th-round independent-review remediation, Finding 1
+            # (CRITICAL): the reservation-state checks above already prove
+            # this fresh-admission path is either a genuinely new claim
+            # (state RESERVED) or a legitimate retry of a CLAIMED
+            # reservation naming its own exact parent (state CLAIMED,
+            # claimed_client_order_id == parent_client_order_id) -- the
+            # CPA's own parent_client_order_id, which T1 and this method
+            # always set in lockstep with the reservation's own claim,
+            # must agree: None in the RESERVED case, this exact
+            # parent_client_order_id in the CLAIMED case. Disagreement
+            # here is persisted corruption, never a legitimate double-
+            # claim (that is ReservationConflictError's job, above).
+            self._require_cpa_bound_to_parent(
+                cpa_row,
+                contingent_authorization_id=contingent_authorization_id,
+                expected_parent_client_order_id=(
+                    parent_client_order_id if reservation["state"] == "CLAIMED" else None
+                ),
+            )
+
             self._require_parent_order_terms_agree(
                 reservation,
                 strategy_id=strategy_id,
@@ -639,6 +682,7 @@ class AdmissionStore:
                 cpa_row,
                 expected_child.model_dump(),
                 parent_client_order_id=parent_client_order_id,
+                parent_limit_price=limit_price,
             )
 
             # The parent order row must exist BEFORE anything that
@@ -830,6 +874,31 @@ class AdmissionStore:
             )
 
     @staticmethod
+    def _require_cpa_bound_to_parent(
+        cpa_row: sqlite3.Row,
+        *,
+        contingent_authorization_id: str,
+        expected_parent_client_order_id: str | None,
+    ) -> None:
+        """16th-round independent-review remediation, Finding 1 (CRITICAL):
+        the CPA's own persisted parent_client_order_id column is proven
+        here against exactly what the caller expects it to be --
+        `None` on a fresh admission (the CPA must not already be bound to
+        any parent) or the real parent_client_order_id on a replay (the
+        CPA must still be bound to exactly the parent this replay names,
+        never NULL and never a different one). Reused unchanged by T2a's
+        own t2a_presubmit_admission (both its fresh and replay paths) and
+        by T2b's _full_chain_mismatch defense-in-depth, so persisted CPA-
+        to-parent corruption is caught before OtoSubmitter.submit's one
+        broker RPC is ever attempted, not only after it."""
+        if cpa_row["parent_client_order_id"] != expected_parent_client_order_id:
+            raise T2aBindingViolationError(
+                f"contingent_protective_authorizations {contingent_authorization_id!r}'s own "
+                f"parent_client_order_id {cpa_row['parent_client_order_id']!r} disagrees with "
+                f"the expected {expected_parent_client_order_id!r}"
+            )
+
+    @staticmethod
     def _require_finite_positive_at_scale(label: str, value: float, scale: int) -> None:
         """15th-round independent-review remediation, Finding 3: every
         parent limit/stop price must be a real, finite, strictly positive
@@ -943,6 +1012,7 @@ class AdmissionStore:
         expected_child: dict,
         *,
         parent_client_order_id: str,
+        parent_limit_price: float,
     ) -> None:
         """14th-round independent-review remediation, Finding 1: binds the
         persisted oto_expected_children row's own symbol/quantity_scale/
@@ -965,7 +1035,25 @@ class AdmissionStore:
         run unchanged against a freshly-constructed T2a call, a T2b
         persisted `oto_expected_children` row read back as a `dict`, or
         any other future caller — one pure function, never two
-        independently-drifting copies."""
+        independently-drifting copies.
+
+        16th-round independent-review remediation, Finding 2: the stop-
+        price economic-sanity check below previously compared against
+        the entry_reservation's own max_limit_price CEILING -- an upper
+        authority over what the parent's own limit_price is ever allowed
+        to be, never a proxy for what it actually IS. The exact accepted
+        repro: a BUY parent admitted with a real limit_price of $10.00
+        (a reservation authorizing up to $250.00) together with a
+        protective SELL stop of $200.00 — below the $250.00 ceiling, but
+        far above the $10.00 the parent could actually pay to enter,
+        an economically backwards "protective" stop that still RESOLVED
+        and CONVERTED. `parent_limit_price` is now the caller's own
+        validated argument at T2a's fresh-admission call, or the
+        persisted parent `orders` row's own limit_price at T2b's
+        `_full_chain_mismatch` — never the reservation's ceiling, which
+        remains authority only over the parent's own limit_price via
+        `_require_parent_order_terms_agree`, not over this stop/limit
+        relationship."""
         if expected_child["parent_client_order_id"] != parent_client_order_id:
             raise T2aBindingViolationError(
                 "expected_child parent_client_order_id "
@@ -1021,18 +1109,15 @@ class AdmissionStore:
             float(from_scaled_int(expected_child["stop_price"], expected_child["price_scale"])),
             expected_child["price_scale"],
         )
-        max_limit_price = float(
-            from_scaled_int(reservation["max_limit_price"], reservation["price_scale"])
-        )
         real_stop_price = float(
             from_scaled_int(expected_child["stop_price"], expected_child["price_scale"])
         )
-        if real_stop_price >= max_limit_price:
+        if real_stop_price >= parent_limit_price:
             raise T2aBindingViolationError(
                 f"expected_child stop_price {real_stop_price!r} must be strictly below the "
-                f"entry_reservation's own max_limit_price authority {max_limit_price!r} — a "
-                "protective sell-stop on a long position can never sit at or above the most it "
-                "was ever authorized to pay to enter"
+                f"actual parent entry limit_price {parent_limit_price!r} — a protective "
+                "sell-stop on a long position can never sit at or above what the parent is "
+                "actually entering at"
             )
 
     # --- T2b: oto_response_ingestion ---
@@ -1187,6 +1272,65 @@ class AdmissionStore:
             ).fetchone()
             if existing_child is not None:
                 if existing_child["child_client_order_id"] == child.child_client_order_id:
+                    # 16th-round independent-review remediation, Finding 3:
+                    # a matching child identity alone was previously
+                    # sufficient to return ALREADY_RESOLVED_MATCHING --
+                    # this replay's own parent_broker_order_id/
+                    # parent_status/parent_filled_quantity were never
+                    # checked against what the ORIGINAL resolution
+                    # actually persisted on the parent orders row. The
+                    # exact accepted repro: an exact child replay but
+                    # parent_broker_order_id='DIFFERENT'/parent_status=
+                    # 'filled'/parent_filled_quantity=99.0 previously still
+                    # returned a deterministic "matching" replay, silently
+                    # discarding disagreeing parent broker evidence. The
+                    # persisted parent orders row is reloaded and compared
+                    # field by field before this fast path is trusted; any
+                    # disagreement returns the new MANUAL_RESOLUTION_
+                    # REQUIRED_CONFLICTING_PARENT_EVIDENCE outcome with
+                    # zero writes, preserving the already-resolved state
+                    # exactly as it was -- never _preserve_parent_evidence
+                    # (which would itself write the very evidence just
+                    # proven untrustworthy).
+                    persisted_parent = conn.execute(
+                        "SELECT broker_order_id, status, filled_quantity FROM orders "
+                        "WHERE client_order_id = ?",
+                        (parent_client_order_id,),
+                    ).fetchone()
+                    if persisted_parent is None:
+                        raise AdmissionRowMissingError(
+                            "t2b_response_ingestion: already-resolved replay for "
+                            f"{parent_client_order_id!r} but its own orders row is missing"
+                        )
+                    parent_evidence_mismatches: dict[str, tuple[object, object]] = {}
+                    if persisted_parent["broker_order_id"] != parent_broker_order_id:
+                        parent_evidence_mismatches["parent_broker_order_id"] = (
+                            persisted_parent["broker_order_id"],
+                            parent_broker_order_id,
+                        )
+                    if persisted_parent["status"] != parent_status:
+                        parent_evidence_mismatches["parent_status"] = (
+                            persisted_parent["status"],
+                            parent_status,
+                        )
+                    if persisted_parent["filled_quantity"] != parent_filled_quantity:
+                        parent_evidence_mismatches["parent_filled_quantity"] = (
+                            persisted_parent["filled_quantity"],
+                            parent_filled_quantity,
+                        )
+                    if parent_evidence_mismatches:
+                        conflicting_parent_evidence_outcome = (
+                            T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_PARENT_EVIDENCE
+                        )
+                        return T2bResult(
+                            outcome=conflicting_parent_evidence_outcome,
+                            detail=(
+                                f"Already-resolved replay for {parent_client_order_id!r} "
+                                "disagrees with its own persisted parent broker evidence: "
+                                f"{parent_evidence_mismatches!r} — never silently accepted; "
+                                "zero writes made."
+                            ),
+                        )
                     self._activate_and_convert_contingent_authorization(
                         conn, expected_row["contingent_authorization_id"]
                     )
@@ -1479,12 +1623,16 @@ class AdmissionStore:
                     f"contingent_protective_authorizations row is "
                     f"{cpa_row['contingent_authorization_id']!r}"
                 )
-            if cpa_row["parent_client_order_id"] != parent_client_order_id:
-                raise T2aBindingViolationError(
-                    f"contingent_protective_authorizations {contingent_authorization_id!r}'s "
-                    f"own parent_client_order_id {cpa_row['parent_client_order_id']!r} "
-                    f"disagrees with {parent_client_order_id!r}"
-                )
+            # 16th-round independent-review remediation, Finding 1: this
+            # was previously an inline duplicate of the same check --
+            # now delegated to the one shared validator T2a's own
+            # t2a_presubmit_admission also calls, so the two call sites
+            # can never independently drift.
+            self._require_cpa_bound_to_parent(
+                cpa_row,
+                contingent_authorization_id=contingent_authorization_id,
+                expected_parent_client_order_id=parent_client_order_id,
+            )
             if reservation["claimed_client_order_id"] != parent_client_order_id:
                 raise T2aBindingViolationError(
                     f"entry_reservation {entry_reservation_id!r}'s own "
@@ -1512,6 +1660,7 @@ class AdmissionStore:
                 cpa_row,
                 dict(expected_row),
                 parent_client_order_id=parent_client_order_id,
+                parent_limit_price=order_row["limit_price"],
             )
         except T2aBindingViolationError as exc:
             return str(exc)

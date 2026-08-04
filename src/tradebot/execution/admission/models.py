@@ -72,6 +72,16 @@ class T2bIngestionOutcome(StrEnum):
     """A row already existed and this replay's evidence *disagrees* with
     it (different child identity for the same expected spec) — never
     silently overwritten."""
+    MANUAL_RESOLUTION_REQUIRED_CONFLICTING_PARENT_EVIDENCE = (
+        "manual_resolution_required_conflicting_parent_evidence"
+    )
+    """16th-round independent-review remediation, Finding 3: the replayed
+    child identity matches the already-resolved oto_children row exactly,
+    but this replay's own parent_broker_order_id/parent_status/
+    parent_filled_quantity disagrees with what the original resolution
+    persisted on the parent orders row — never silently accepted as a
+    matching replay; zero writes are made and the already-resolved state
+    is preserved untouched."""
 
 
 class T2bResult(BaseModel):
