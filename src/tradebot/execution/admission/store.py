@@ -32,7 +32,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from tradebot.core.identity import build_expected_child_spec_id
-from tradebot.core.models import SignalAction
+from tradebot.core.models import OrderStatus, SignalAction
 from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.models import (
@@ -45,9 +45,12 @@ from tradebot.execution.admission.schema import init_schema
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[4] / "data" / "journal.sqlite3"
 
-_LEGITIMATE_PARENT_OTO_SUBMIT_STATUSES: frozenset[str] = frozenset(
-    {"accepted", "submitted", "partially_filled", "filled"}
-)
+_PARENT_OTO_STATUS_TO_CANONICAL: dict[str, str] = {
+    "accepted": OrderStatus.SUBMITTED.value,
+    OrderStatus.SUBMITTED.value: OrderStatus.SUBMITTED.value,
+    OrderStatus.PARTIALLY_FILLED.value: OrderStatus.PARTIALLY_FILLED.value,
+    OrderStatus.FILLED.value: OrderStatus.FILLED.value,
+}
 """17th-round independent-review remediation, Finding 2 (CRITICAL): the only
 statuses a synchronous OTO submit response (or a crash-recovery lookup) can
 legitimately report for the parent BUY entry order — the shapes covered by
@@ -654,9 +657,7 @@ class AdmissionStore:
                 self._require_cpa_lifecycle_valid(
                     cpa_row,
                     contingent_authorization_id=contingent_authorization_id,
-                    allowed_states=frozenset(
-                        {"CLAIMED", "PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED"}
-                    ),
+                    allowed_states=frozenset({"CLAIMED"}),
                 )
                 # 15th-round independent-review remediation, Finding 1: a
                 # replay is never trusted on the strength of a prior row's
@@ -1062,17 +1063,19 @@ class AdmissionStore:
         fully_accounted_for = activated_quantity + released_quantity == authorized_quantity
         under_accounted_for = activated_quantity + released_quantity < authorized_quantity
         if state == "PARTIALLY_ACTIVE":
-            if activated_quantity <= 0 or not under_accounted_for:
+            if activated_quantity <= 0 or converted_quantity != 0 or not under_accounted_for:
                 raise InvalidContingentAuthorizationQuantityError(
                     "'PARTIALLY_ACTIVE' requires activated_quantity > 0 and activated_quantity + "
-                    "released_quantity to remain strictly below authorized_quantity — a "
+                    "released_quantity to remain strictly below authorized_quantity, with "
+                    "converted_quantity == 0 — a "
                     "fully-accounted-for authorization is 'FULLY_ACTIVE', not 'PARTIALLY_ACTIVE'"
                 )
         elif state == "FULLY_ACTIVE":
-            if activated_quantity <= 0 or not fully_accounted_for:
+            if activated_quantity <= 0 or converted_quantity != 0 or not fully_accounted_for:
                 raise InvalidContingentAuthorizationQuantityError(
                     "'FULLY_ACTIVE' requires activated_quantity > 0 and activated_quantity + "
-                    "released_quantity to exactly equal authorized_quantity"
+                    "released_quantity to exactly equal authorized_quantity, with "
+                    "converted_quantity == 0"
                 )
         elif state == "CONVERTED":
             if activated_quantity <= 0 or not fully_accounted_for:
@@ -1110,6 +1113,21 @@ class AdmissionStore:
                 )
 
     @staticmethod
+    def _require_canonical_order_identifier(label: str, value: object) -> str:
+        if (
+            type(value) is not str
+            or not value
+            or value.strip() != value
+            or len(value) > 128
+            or any(character.isspace() or not character.isprintable() for character in value)
+        ):
+            raise T2aBindingViolationError(
+                f"{label} {value!r} must be a canonical, non-empty identifier of at most "
+                "128 printable non-whitespace characters"
+            )
+        return value
+
+    @staticmethod
     def _require_valid_parent_broker_evidence(
         *,
         parent_broker_order_id: object,
@@ -1117,7 +1135,7 @@ class AdmissionStore:
         parent_filled_quantity: object,
         parent_quantity: float,
         quantity_scale: int,
-    ) -> None:
+    ) -> str:
         """17th-round independent-review remediation, Finding 2 (CRITICAL):
         parent_broker_order_id must be a non-empty canonical string;
         parent_status must be one of the statuses a synchronous OTO
@@ -1135,19 +1153,16 @@ class AdmissionStore:
         evidence comparison (the already-resolved replay's own
         conflicting-evidence check) is responsible for catching against
         the durable original, not this domain check."""
-        if not isinstance(parent_broker_order_id, str) or not parent_broker_order_id.strip():
-            raise T2aBindingViolationError(
-                f"parent_broker_order_id {parent_broker_order_id!r} must be a non-empty string"
-            )
-        if (
-            not isinstance(parent_status, str)
-            or parent_status not in _LEGITIMATE_PARENT_OTO_SUBMIT_STATUSES
-        ):
+        AdmissionStore._require_canonical_order_identifier(
+            "parent_broker_order_id", parent_broker_order_id
+        )
+        if type(parent_status) is not str or parent_status not in _PARENT_OTO_STATUS_TO_CANONICAL:
             raise T2aBindingViolationError(
                 f"parent_status {parent_status!r} is not one of the statuses a synchronous OTO "
                 "submit response/crash-recovery lookup can legitimately report: "
-                f"{sorted(_LEGITIMATE_PARENT_OTO_SUBMIT_STATUSES)}"
+                f"{sorted(_PARENT_OTO_STATUS_TO_CANONICAL)}"
             )
+        canonical_status = _PARENT_OTO_STATUS_TO_CANONICAL[parent_status]
         if type(parent_filled_quantity) is bool or not isinstance(
             parent_filled_quantity, (int, float)
         ):
@@ -1162,6 +1177,11 @@ class AdmissionStore:
             raise T2aBindingViolationError(
                 f"parent_filled_quantity {parent_filled_quantity!r} must be non-negative"
             )
+        if parent_filled_quantity == 0 and math.copysign(1.0, float(parent_filled_quantity)) < 0:
+            raise T2aBindingViolationError(
+                "parent_filled_quantity must use canonical positive zero, never signed "
+                "negative zero"
+            )
         scaled = to_scaled_int(
             Decimal(str(parent_filled_quantity)), quantity_scale, RoundingDirection.FLOOR
         )
@@ -1174,6 +1194,35 @@ class AdmissionStore:
             raise T2aBindingViolationError(
                 f"parent_filled_quantity {parent_filled_quantity!r} exceeds the parent order's "
                 f"own quantity {parent_quantity!r} — an overfill is never legitimate evidence"
+            )
+        if canonical_status == OrderStatus.FILLED.value:
+            if parent_filled_quantity != parent_quantity:
+                raise T2aBindingViolationError(
+                    "parent_status 'filled' requires parent_filled_quantity to exactly equal "
+                    f"the parent quantity {parent_quantity!r}"
+                )
+        elif canonical_status == OrderStatus.PARTIALLY_FILLED.value:
+            if not 0 < parent_filled_quantity < parent_quantity:
+                raise T2aBindingViolationError(
+                    "parent_status 'partially_filled' requires 0 < parent_filled_quantity < "
+                    f"parent quantity {parent_quantity!r}"
+                )
+        elif parent_filled_quantity != 0:
+            raise T2aBindingViolationError(
+                f"parent_status {canonical_status!r} requires parent_filled_quantity == 0"
+            )
+        return canonical_status
+
+    @staticmethod
+    def _require_valid_child_identity(
+        *, child_client_order_id: object, parent_client_order_id: str
+    ) -> None:
+        AdmissionStore._require_canonical_order_identifier(
+            "child_client_order_id", child_client_order_id
+        )
+        if child_client_order_id == parent_client_order_id:
+            raise T2aBindingViolationError(
+                "child_client_order_id must differ from its parent_client_order_id"
             )
 
     @staticmethod
@@ -1191,19 +1240,25 @@ class AdmissionStore:
         durable original (first ingestion) and before an already-
         resolved replay's own evidence is trusted for comparison against
         that original."""
-        if not isinstance(broker_child_order_id, str) or not broker_child_order_id.strip():
-            raise T2aBindingViolationError(
-                f"broker_child_order_id {broker_child_order_id!r} must be a non-empty string"
-            )
+        AdmissionStore._require_canonical_order_identifier(
+            "broker_child_order_id", broker_child_order_id
+        )
         if not isinstance(status, str) or status not in _LEGITIMATE_CHILD_BROKER_STATUSES:
             raise T2aBindingViolationError(
                 f"child status {status!r} is not one of the statuses a freshly-submitted OTO "
                 f"stop-loss child can legitimately report: "
                 f"{sorted(_LEGITIMATE_CHILD_BROKER_STATUSES)}"
             )
-        if not isinstance(evidence, str) or not evidence.strip():
+        if (
+            type(evidence) is not str
+            or not evidence
+            or evidence.strip() != evidence
+            or len(evidence) > 4096
+            or any(not character.isprintable() for character in evidence)
+        ):
             raise T2aBindingViolationError(
-                f"child evidence {evidence!r} must be a non-empty string"
+                f"child evidence {evidence!r} must be canonical non-empty printable text "
+                "of at most 4096 characters"
             )
 
     @staticmethod
@@ -1485,7 +1540,7 @@ class AdmissionStore:
                     f"{parent_client_order_id!r} — T2a must run first"
                 )
             try:
-                self._require_valid_parent_broker_evidence(
+                canonical_parent_status = self._require_valid_parent_broker_evidence(
                     parent_broker_order_id=parent_broker_order_id,
                     parent_status=parent_status,
                     parent_filled_quantity=parent_filled_quantity,
@@ -1511,7 +1566,7 @@ class AdmissionStore:
                 self._update_order_row(
                     conn,
                     client_order_id=parent_client_order_id,
-                    status=parent_status,
+                    status=canonical_parent_status,
                     broker_order_id=parent_broker_order_id,
                     filled_quantity=parent_filled_quantity,
                 )
@@ -1532,6 +1587,21 @@ class AdmissionStore:
                 )
 
             child = children[0]
+            try:
+                self._require_valid_child_identity(
+                    child_client_order_id=child.child_client_order_id,
+                    parent_client_order_id=parent_client_order_id,
+                )
+                self._require_valid_child_broker_evidence(
+                    broker_child_order_id=child.broker_child_order_id,
+                    status=child.status,
+                    evidence=child.evidence,
+                )
+            except T2aBindingViolationError as exc:
+                return T2bResult(
+                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
+                    detail=str(exc),
+                )
             mismatch = self._spec_mismatch(expected_row, child)
             if mismatch is not None:
                 _preserve_parent_evidence()
@@ -1595,6 +1665,24 @@ class AdmissionStore:
             # reusing the exact same pure validators T2a's own fresh-
             # admission path already enforces, so the two call sites can
             # never independently drift.
+            existing_child = conn.execute(
+                "SELECT child_client_order_id FROM oto_children WHERE expected_child_spec_id = ?",
+                (expected_row["expected_child_spec_id"],),
+            ).fetchone()
+            if existing_child is None:
+                colliding_order = conn.execute(
+                    "SELECT client_order_id FROM orders WHERE client_order_id = ?",
+                    (child.child_client_order_id,),
+                ).fetchone()
+                if colliding_order is not None:
+                    return T2bResult(
+                        outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
+                        detail=(
+                            f"child_client_order_id {child.child_client_order_id!r} collides with "
+                            "an existing order that is not this expected OTO child"
+                        ),
+                    )
+
             chain_mismatch = self._full_chain_mismatch(
                 conn,
                 entry_reservation_id=self._entry_reservation_id_for_parent(
@@ -1603,6 +1691,9 @@ class AdmissionStore:
                 contingent_authorization_id=expected_row["contingent_authorization_id"],
                 parent_client_order_id=parent_client_order_id,
                 expected_row=expected_row,
+                allowed_cpa_states=frozenset(
+                    {"CONVERTED"} if existing_child is not None else {"CLAIMED"}
+                ),
             )
             if chain_mismatch is not None:
                 _preserve_parent_evidence()
@@ -1612,10 +1703,6 @@ class AdmissionStore:
                     detail=chain_mismatch,
                 )
 
-            existing_child = conn.execute(
-                "SELECT child_client_order_id FROM oto_children WHERE expected_child_spec_id = ?",
-                (expected_row["expected_child_spec_id"],),
-            ).fetchone()
             if existing_child is not None:
                 if existing_child["child_client_order_id"] == child.child_client_order_id:
                     # 16th-round independent-review remediation, Finding 3:
@@ -1654,10 +1741,10 @@ class AdmissionStore:
                             persisted_parent["broker_order_id"],
                             parent_broker_order_id,
                         )
-                    if persisted_parent["status"] != parent_status:
+                    if persisted_parent["status"] != canonical_parent_status:
                         parent_evidence_mismatches["parent_status"] = (
                             persisted_parent["status"],
-                            parent_status,
+                            canonical_parent_status,
                         )
                     if persisted_parent["filled_quantity"] != parent_filled_quantity:
                         parent_evidence_mismatches["parent_filled_quantity"] = (
@@ -1693,48 +1780,13 @@ class AdmissionStore:
                     # first ingestion uses (never trusted merely because
                     # the child identity matches); then it is compared
                     # field by field against the durable original.
-                    try:
-                        self._require_valid_child_broker_evidence(
-                            broker_child_order_id=child.broker_child_order_id,
-                            status=child.status,
-                            evidence=child.evidence,
-                        )
-                    except T2aBindingViolationError as exc:
-                        return T2bResult(
-                            outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
-                            detail=str(exc),
-                        )
-                    persisted_child = conn.execute(
-                        "SELECT o.broker_order_id AS broker_child_order_id, o.status AS status, "
-                        "oc.reconciliation_evidence_json AS evidence "
-                        "FROM oto_children oc JOIN orders o "
-                        "ON o.client_order_id = oc.child_client_order_id "
-                        "WHERE oc.child_client_order_id = ?",
-                        (child.child_client_order_id,),
-                    ).fetchone()
-                    if persisted_child is None:
-                        raise AdmissionRowMissingError(
-                            "t2b_response_ingestion: already-resolved replay for "
-                            f"{child.child_client_order_id!r} but its own orders/oto_children "
-                            "rows are missing"
-                        )
-                    child_evidence_mismatches: dict[str, tuple[object, object]] = {}
-                    if persisted_child["broker_child_order_id"] != child.broker_child_order_id:
-                        child_evidence_mismatches["broker_child_order_id"] = (
-                            persisted_child["broker_child_order_id"],
-                            child.broker_child_order_id,
-                        )
-                    if persisted_child["status"] != child.status:
-                        child_evidence_mismatches["status"] = (
-                            persisted_child["status"],
-                            child.status,
-                        )
-                    if persisted_child["evidence"] != child.evidence:
-                        child_evidence_mismatches["evidence"] = (
-                            persisted_child["evidence"],
-                            child.evidence,
-                        )
-                    if child_evidence_mismatches:
+                    child_chain_mismatch = self._materialized_child_mismatch(
+                        conn,
+                        expected_row=expected_row,
+                        parent_client_order_id=parent_client_order_id,
+                        child=child,
+                    )
+                    if child_chain_mismatch is not None:
                         conflicting_child_evidence_outcome = (
                             T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE
                         )
@@ -1742,8 +1794,8 @@ class AdmissionStore:
                             outcome=conflicting_child_evidence_outcome,
                             detail=(
                                 f"Already-resolved replay for {child.child_client_order_id!r} "
-                                "disagrees with its own persisted broker evidence: "
-                                f"{child_evidence_mismatches!r} — never silently accepted; "
+                                "disagrees with its complete persisted child chain: "
+                                f"{child_chain_mismatch} — never silently accepted; "
                                 "zero writes made."
                             ),
                         )
@@ -1754,40 +1806,27 @@ class AdmissionStore:
                         outcome=T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING,
                         detail="Identical evidence already recorded — safe no-op replay.",
                     )
-                _preserve_parent_evidence()
-                self._block_trigger(conn, trigger_key, "MANUAL_RESOLUTION_REQUIRED")
+                caller_child_already_materialized = conn.execute(
+                    "SELECT client_order_id FROM orders WHERE client_order_id = ?",
+                    (child.child_client_order_id,),
+                ).fetchone()
+                if caller_child_already_materialized is None:
+                    _preserve_parent_evidence()
+                    self._block_trigger(conn, trigger_key, "MANUAL_RESOLUTION_REQUIRED")
                 return T2bResult(
                     outcome=T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_REPLAY,
                     detail=(
                         f"Existing child {existing_child['child_client_order_id']!r} conflicts "
                         f"with replayed evidence for {child.child_client_order_id!r} — never "
-                        "overwritten."
+                        "overwritten; zero writes made."
                     ),
-                )
-
-            # 17th-round independent-review remediation, Finding 3: the
-            # child's own broker_child_order_id/status/evidence must be
-            # domain-valid before this evidence is ever anchored as the
-            # durable original — never journaled unchecked.
-            try:
-                self._require_valid_child_broker_evidence(
-                    broker_child_order_id=child.broker_child_order_id,
-                    status=child.status,
-                    evidence=child.evidence,
-                )
-            except T2aBindingViolationError as exc:
-                _preserve_parent_evidence()
-                self._block_trigger(conn, trigger_key, "INTEGRITY_BLOCKED")
-                return T2bResult(
-                    outcome=T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE,
-                    detail=str(exc),
                 )
 
             # First successful ingestion.
             self._update_order_row(
                 conn,
                 client_order_id=parent_client_order_id,
-                status=parent_status,
+                status=canonical_parent_status,
                 broker_order_id=parent_broker_order_id,
                 filled_quantity=parent_filled_quantity,
             )
@@ -1924,6 +1963,63 @@ class AdmissionStore:
                 return f"{field} mismatch: expected {expected!r}, got {actual!r}"
         return None
 
+    def _materialized_child_mismatch(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        expected_row: sqlite3.Row,
+        parent_client_order_id: str,
+        child: ResolvedChildEvidence,
+    ) -> str | None:
+        """Re-prove the complete durable child on every resolved replay."""
+        persisted = conn.execute(
+            "SELECT oc.expected_child_spec_id, oc.child_client_order_id, "
+            "oc.reconciliation_evidence_json AS evidence, o.canonical_identity, "
+            "o.strategy_id, o.symbol, o.side, o.quantity, o.order_type, o.time_in_force, "
+            "o.status, o.limit_price, o.stop_price, o.broker_order_id, o.filled_quantity "
+            "FROM oto_children oc JOIN orders o "
+            "ON o.client_order_id = oc.child_client_order_id "
+            "WHERE oc.child_client_order_id = ?",
+            (child.child_client_order_id,),
+        ).fetchone()
+        if persisted is None:
+            return "materialized orders/oto_children row is missing"
+        try:
+            self._require_valid_child_identity(
+                child_client_order_id=persisted["child_client_order_id"],
+                parent_client_order_id=parent_client_order_id,
+            )
+            self._require_valid_child_broker_evidence(
+                broker_child_order_id=persisted["broker_order_id"],
+                status=persisted["status"],
+                evidence=persisted["evidence"],
+            )
+        except T2aBindingViolationError as exc:
+            return f"persisted child evidence is malformed: {exc}"
+
+        expected_values = {
+            "expected_child_spec_id": expected_row["expected_child_spec_id"],
+            "child_client_order_id": child.child_client_order_id,
+            "canonical_identity": f"{parent_client_order_id}|stop_child",
+            "strategy_id": self._strategy_id_for_parent(conn, parent_client_order_id),
+            "symbol": child.symbol,
+            "side": child.side,
+            "quantity": float(from_scaled_int(child.quantity, child.quantity_scale)),
+            "order_type": child.order_type,
+            "time_in_force": child.time_in_force,
+            "status": child.status,
+            "limit_price": None,
+            "stop_price": float(from_scaled_int(child.stop_price, child.price_scale)),
+            "broker_order_id": child.broker_child_order_id,
+            "filled_quantity": 0.0,
+            "evidence": child.evidence,
+        }
+        mismatches: dict[str, tuple[object, object]] = {}
+        for field, expected_value in expected_values.items():
+            if persisted[field] != expected_value:
+                mismatches[field] = (persisted[field], expected_value)
+        return repr(mismatches) if mismatches else None
+
     @staticmethod
     def _authorization_quantity_mismatch(
         cpa_row: sqlite3.Row, expected_row: sqlite3.Row
@@ -1999,6 +2095,7 @@ class AdmissionStore:
         contingent_authorization_id: str,
         parent_client_order_id: str,
         expected_row: sqlite3.Row,
+        allowed_cpa_states: frozenset[str],
     ) -> str | None:
         """15th-round independent-review remediation, Finding 2: T2b
         defense-in-depth. Reloads and revalidates the complete admission
@@ -2081,9 +2178,7 @@ class AdmissionStore:
             self._require_cpa_lifecycle_valid(
                 cpa_row,
                 contingent_authorization_id=contingent_authorization_id,
-                allowed_states=frozenset(
-                    {"CLAIMED", "PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED"}
-                ),
+                allowed_states=allowed_cpa_states,
             )
             if reservation["claimed_client_order_id"] != parent_client_order_id:
                 raise T2aBindingViolationError(

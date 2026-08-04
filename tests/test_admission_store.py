@@ -1212,7 +1212,10 @@ def test_valid_parent_evidence_preserved_when_t2b_blocks_on_zero_children(tmp_pa
             "SELECT status, broker_order_id, filled_quantity FROM orders "
             "WHERE client_order_id = 'tb-parent-1'"
         ).fetchone()
-        assert parent["status"] == "accepted"
+        # 18th-round independent-review remediation, Finding 2: 'accepted'
+        # is canonicalized to OrderStatus.SUBMITTED.value ("submitted")
+        # before persistence — never the raw external string.
+        assert parent["status"] == "submitted"
         assert parent["broker_order_id"] == "alpaca-parent-abc"
         assert parent["filled_quantity"] == 0.0
 
@@ -3021,15 +3024,26 @@ class TestT2bAlreadyResolvedReplayRevalidatesParentEvidenceClosesSixteenthRoundF
         assert result.outcome == T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
 
     @pytest.mark.parametrize(
-        "override",
+        ("override", "expected_outcome"),
         [
-            {"parent_broker_order_id": "DIFFERENT"},
-            {"parent_status": "filled"},
-            {"parent_filled_quantity": 99.0},
+            (
+                {"parent_broker_order_id": "DIFFERENT"},
+                T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_PARENT_EVIDENCE,
+            ),
+            (
+                {"parent_status": "filled"},
+                T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE,
+            ),
+            (
+                {"parent_filled_quantity": 99.0},
+                T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_PARENT_EVIDENCE,
+            ),
         ],
         ids=["broker_order_id", "status", "filled_quantity"],
     )
-    def test_replay_with_changed_parent_evidence_blocks_with_zero_writes(self, tmp_path, override):
+    def test_replay_with_changed_parent_evidence_blocks_with_zero_writes(
+        self, tmp_path, override, expected_outcome
+    ):
         store = _store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         cpa_before = _cpa_row(tmp_path)
@@ -3069,10 +3083,7 @@ class TestT2bAlreadyResolvedReplayRevalidatesParentEvidenceClosesSixteenthRoundF
         kwargs.update(override)
 
         result = store.t2b_response_ingestion(**kwargs)
-        assert (
-            result.outcome
-            == T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_PARENT_EVIDENCE
-        )
+        assert result.outcome == expected_outcome
 
         cpa_after = _cpa_row(tmp_path)
         assert cpa_after["state"] == cpa_before["state"] == "CONVERTED"
@@ -3102,6 +3113,23 @@ def _mutate_cpa(tmp_path, contingent_authorization_id="cpa-er-trg-1", **columns)
             f"UPDATE contingent_protective_authorizations SET {set_clause} "
             "WHERE contingent_authorization_id = ?",
             (*columns.values(), contingent_authorization_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _mutate_child_order(tmp_path, client_order_id="alpaca-child-xyz", **columns) -> None:
+    """18th-round independent-review remediation, Finding 5: directly
+    tampers with the persisted child `orders` row's own columns —
+    simulating storage corruption or an out-of-band write, never going
+    through this module's own AdmissionStore API."""
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        set_clause = ", ".join(f"{col} = ?" for col in columns)
+        conn.execute(
+            f"UPDATE orders SET {set_clause} WHERE client_order_id = ?",
+            (*columns.values(), client_order_id),
         )
         conn.commit()
     finally:
@@ -3332,6 +3360,10 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
         [
             {"parent_broker_order_id": ""},
             {"parent_broker_order_id": "   "},
+            {"parent_broker_order_id": "  broker-parent  "},
+            {"parent_broker_order_id": "broker parent"},
+            {"parent_broker_order_id": "broker\nparent"},
+            {"parent_broker_order_id": "x" * 129},
             {"parent_broker_order_id": None},
             {"parent_broker_order_id": True},
             {"parent_status": "NOT_A_STATUS"},
@@ -3343,13 +3375,23 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
             {"parent_filled_quantity": float("inf")},
             {"parent_filled_quantity": float("-inf")},
             {"parent_filled_quantity": -1.0},
+            {"parent_filled_quantity": -0.0},
             {"parent_filled_quantity": 100.0000001},  # overfill beyond the parent's own 100.0
             {"parent_filled_quantity": "0.0"},
             {"parent_filled_quantity": 1.0000001},  # finer than the quantity_scale=6 domain
+            {"parent_status": "accepted", "parent_filled_quantity": 1.0},
+            {"parent_status": "submitted", "parent_filled_quantity": 1.0},
+            {"parent_status": "filled", "parent_filled_quantity": 0.0},
+            {"parent_status": "partially_filled", "parent_filled_quantity": 0.0},
+            {"parent_status": "partially_filled", "parent_filled_quantity": 100.0},
         ],
         ids=[
             "blank_broker_id",
             "whitespace_broker_id",
+            "padded_broker_id",
+            "embedded_space_broker_id",
+            "control_broker_id",
+            "overlong_broker_id",
             "none_broker_id",
             "bool_broker_id",
             "unsupported_status",
@@ -3361,9 +3403,15 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
             "inf_filled_quantity",
             "neg_inf_filled_quantity",
             "negative_filled_quantity",
+            "signed_zero_filled_quantity",
             "overfill_filled_quantity",
             "str_filled_quantity",
             "wrong_scale_filled_quantity",
+            "accepted_nonzero_incoherent",
+            "submitted_nonzero_incoherent",
+            "filled_zero_incoherent",
+            "partial_zero_incoherent",
+            "partial_full_incoherent",
         ],
     )
     def test_hostile_parent_evidence_values_block_with_zero_writes(self, tmp_path, override):
@@ -3429,7 +3477,10 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
             ).fetchone()
         finally:
             conn.close()
-        assert parent["status"] == "accepted"  # the original resolution, untouched
+        # 18th-round independent-review remediation, Finding 2: the original
+        # resolution's raw 'accepted' evidence was canonicalized to
+        # "submitted" at persistence time — untouched by the blocked replay.
+        assert parent["status"] == "submitted"  # the original resolution, untouched
 
     def test_positive_control_legitimate_accepted_evidence_still_resolves(self, tmp_path):
         store = _store(tmp_path)
@@ -3442,6 +3493,9 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
             children=[_resolved_child()],
         )
         assert result.outcome == T2bIngestionOutcome.RESOLVED
+        parent = OrderJournal(db_path=tmp_path / "journal.sqlite3").get_order("tb-parent-1")
+        assert parent is not None
+        assert parent.status == OrderStatus.SUBMITTED
 
     def test_positive_control_legitimate_filled_evidence_still_resolves(self, tmp_path):
         store = _store(tmp_path)
@@ -3625,6 +3679,59 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
             conn.close()
         assert child_count == 0
 
+    @pytest.mark.parametrize(
+        "child_client_order_id",
+        ["", "   ", " child-id ", "child id", "child\nid", "x" * 129, "tb-parent-1"],
+        ids=["blank", "whitespace", "padded", "embedded-space", "control", "overlong", "parent"],
+    )
+    def test_first_ingestion_with_noncanonical_child_client_id_blocks_zero_writes(
+        self, tmp_path, child_client_order_id
+    ):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(child_client_order_id=child_client_order_id)],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            assert conn.execute("SELECT COUNT(*) AS c FROM oto_children").fetchone()["c"] == 0
+        finally:
+            conn.close()
+        assert _cpa_row(tmp_path)["state"] == "CLAIMED"
+
+    def test_first_ingestion_child_id_collision_with_unrelated_order_blocks(self, tmp_path):
+        store = _store(tmp_path)
+        _admitted_and_t2a(store)
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            parent = conn.execute(
+                "SELECT canonical_identity, strategy_id, symbol, side, quantity, order_type, "
+                "time_in_force, status, limit_price, stop_price, broker_order_id, filled_quantity, "
+                "filled_avg_price, submitted_at, updated_at, created_at FROM orders "
+                "WHERE client_order_id = 'tb-parent-1'"
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("existing-child", *tuple(parent)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child(child_client_order_id="existing-child")],
+        )
+        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
+        assert _cpa_row(tmp_path)["state"] == "CLAIMED"
+
     def test_first_ingestion_with_hostile_status_blocks(self, tmp_path):
         store = _store(tmp_path)
         _admitted_and_t2a(store)
@@ -3678,3 +3785,138 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
             ],
         )
         assert result.outcome == T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
+
+    @pytest.mark.parametrize(
+        "mutation",
+        [
+            {"canonical_identity": "wrong|identity"},
+            {"strategy_id": "other_strategy"},
+            {"symbol": "QQQ"},
+            {"side": "buy"},
+            {"quantity": 999.0},
+            {"order_type": "market"},
+            {"time_in_force": "gtc"},
+            {"status": "canceled"},
+            {"limit_price": 1.0},
+            {"stop_price": 999.0},
+            {"broker_order_id": "different-broker-child"},
+            {"filled_quantity": 1.0},
+        ],
+        ids=[
+            "canonical_identity",
+            "strategy_id",
+            "symbol",
+            "side",
+            "quantity",
+            "order_type",
+            "time_in_force",
+            "status",
+            "limit_price",
+            "stop_price",
+            "broker_order_id",
+            "filled_quantity",
+        ],
+    )
+    def test_resolved_replay_revalidates_every_materialized_child_order_field(
+        self, tmp_path, mutation
+    ):
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        _mutate_child_order(tmp_path, **mutation)
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child()],
+        )
+        assert (
+            result.outcome
+            == T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE
+        )
+        for field, value in mutation.items():
+            conn = open_connection(tmp_path / "journal.sqlite3")
+            try:
+                persisted = conn.execute(
+                    f"SELECT {field} FROM orders WHERE client_order_id = 'alpaca-child-xyz'"
+                ).fetchone()[field]
+            finally:
+                conn.close()
+            assert persisted == value
+
+    def test_resolved_replay_revalidates_persisted_child_provenance(self, tmp_path):
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            conn.execute(
+                "UPDATE oto_children SET reconciliation_evidence_json = 'tampered provenance' "
+                "WHERE child_client_order_id = 'alpaca-child-xyz'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child()],
+        )
+        assert (
+            result.outcome
+            == T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_CHILD_EVIDENCE
+        )
+
+    def test_resolved_replay_detects_tampered_oto_child_link_with_zero_writes(self, tmp_path):
+        store = _store(tmp_path)
+        _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            child_row = conn.execute(
+                "SELECT canonical_identity, strategy_id, symbol, side, quantity, order_type, "
+                "time_in_force, status, limit_price, stop_price, broker_order_id, filled_quantity, "
+                "filled_avg_price, submitted_at, updated_at, created_at FROM orders "
+                "WHERE client_order_id = 'alpaca-child-xyz'"
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("other-existing-child", *tuple(child_row)),
+            )
+            conn.execute(
+                "UPDATE oto_children SET child_client_order_id = 'other-existing-child' "
+                "WHERE expected_child_spec_id = ?",
+                (build_expected_child_spec_id("tb-parent-1", "stop_child"),),
+            )
+            before = tuple(
+                conn.execute(
+                    "SELECT state FROM risk_decisions WHERE trigger_key = 'trg-1'"
+                ).fetchone()
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = store.t2b_response_ingestion(
+            parent_client_order_id="tb-parent-1",
+            parent_broker_order_id="alpaca-parent-abc",
+            parent_status="accepted",
+            parent_filled_quantity=0.0,
+            children=[_resolved_child()],
+        )
+        assert result.outcome == T2bIngestionOutcome.MANUAL_RESOLUTION_REQUIRED_CONFLICTING_REPLAY
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            after = tuple(
+                conn.execute(
+                    "SELECT state FROM risk_decisions WHERE trigger_key = 'trg-1'"
+                ).fetchone()
+            )
+            linked = conn.execute(
+                "SELECT child_client_order_id FROM oto_children WHERE expected_child_spec_id = ?",
+                (build_expected_child_spec_id("tb-parent-1", "stop_child"),),
+            ).fetchone()["child_client_order_id"]
+        finally:
+            conn.close()
+        assert after == before
+        assert linked == "other-existing-child"

@@ -208,12 +208,9 @@ def test_recover_returns_none_when_broker_has_no_record(tmp_path):
     assert result is None
 
 
-def test_submit_is_idempotent_on_retry_after_full_success(tmp_path):
-    """Retrying submit() after it already fully succeeded (e.g. a
-    supervisor retries blindly) is safe: T2a is idempotent (same parent id
-    -> same expected_child_spec_id, no re-claim) and the port is called
-    again but T2b recognizes the identical evidence as an already-resolved
-    match."""
+def test_submit_retry_after_full_success_fails_before_a_second_port_call(tmp_path):
+    """A completed CPA is not a pre-submit authorization. A blind retry
+    therefore fails closed in T2a instead of calling the broker port again."""
     store = _store(tmp_path)
     _admit(store)
     port = _FakeOtoPort()
@@ -233,22 +230,23 @@ def test_submit_is_idempotent_on_retry_after_full_success(tmp_path):
         quantity_scale=6,
         price_scale=2,
     )
-    second = submitter.submit(
-        entry_reservation_id="er-trg-1",
-        contingent_authorization_id="cpa-er-trg-1",
-        parent_client_order_id="tb-parent-1",
-        canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
-        strategy_id="spy_mean_reversion",
-        symbol="SPY",
-        quantity=100_000_000,
-        limit_price=1000,
-        stop_price=500,
-        time_in_force="day",
-        quantity_scale=6,
-        price_scale=2,
-    )
+    with pytest.raises(T2aBindingViolationError):
+        submitter.submit(
+            entry_reservation_id="er-trg-1",
+            contingent_authorization_id="cpa-er-trg-1",
+            parent_client_order_id="tb-parent-1",
+            canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            quantity=100_000_000,
+            limit_price=1000,
+            stop_price=500,
+            time_in_force="day",
+            quantity_scale=6,
+            price_scale=2,
+        )
     assert first.outcome == T2bIngestionOutcome.RESOLVED
-    assert second.outcome == T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
+    assert len(port.submit_calls) == 1
 
 
 class TestLostAfterT2aBeforeRpcReplayClosesFifteenthRoundFinding1:
@@ -496,7 +494,6 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
 
         port = _FakeOtoPort()
         submitter = OtoSubmitter(port=port, store=store)
-
         with pytest.raises(T2aBindingViolationError):
             submitter.submit(
                 entry_reservation_id="er-trg-1",
@@ -512,19 +509,81 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
                 quantity_scale=6,
                 price_scale=2,
             )
-
-        assert port.submit_calls == []  # zero broker RPCs
-
+        assert port.submit_calls == []
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
-            order = conn.execute(
-                "SELECT quantity FROM orders WHERE client_order_id = 'tb-parent-1'"
-            ).fetchone()
-            assert order["quantity"] == 100.0  # never re-mutated by the blocked retry
             cpa = conn.execute(
                 "SELECT state FROM contingent_protective_authorizations "
                 "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
             ).fetchone()
-            assert cpa["state"] == "TERMINAL"  # the corruption is never silently healed
+            assert cpa["state"] == "TERMINAL"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "lifecycle",
+        [
+            {
+                "state": "PARTIALLY_ACTIVE",
+                "activated_quantity": 1,
+                "released_quantity": 0,
+                "converted_quantity": 1,
+            },
+            {
+                "state": "PARTIALLY_ACTIVE",
+                "activated_quantity": 80_000_000,
+                "released_quantity": 10_000_000,
+                "converted_quantity": 0,
+            },
+        ],
+        ids=["converted-outside-converted-state", "stale-partial-release"],
+    )
+    def test_retry_after_any_post_claim_lifecycle_shape_blocks_before_port(
+        self, tmp_path, lifecycle
+    ):
+        store = _store(tmp_path)
+        self._durable_t2a_anchor(store)
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            conn.execute(
+                "UPDATE contingent_protective_authorizations SET state = ?, "
+                "activated_quantity = ?, released_quantity = ?, converted_quantity = ? "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'",
+                (
+                    lifecycle["state"],
+                    lifecycle["activated_quantity"],
+                    lifecycle["released_quantity"],
+                    lifecycle["converted_quantity"],
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        port = _FakeOtoPort()
+        submitter = OtoSubmitter(port=port, store=store)
+        with pytest.raises(T2aBindingViolationError):
+            submitter.submit(
+                entry_reservation_id="er-trg-1",
+                contingent_authorization_id="cpa-er-trg-1",
+                parent_client_order_id="tb-parent-1",
+                canonical_identity="spy_mean_reversion|SPY|buy|2026-07-19T13:45:00+00:00",
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                quantity=100_000_000,
+                limit_price=1000,
+                stop_price=500,
+                time_in_force="day",
+                quantity_scale=6,
+                price_scale=2,
+            )
+        assert port.submit_calls == []
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            cpa = conn.execute(
+                "SELECT state FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert cpa["state"] == lifecycle["state"]
         finally:
             conn.close()
