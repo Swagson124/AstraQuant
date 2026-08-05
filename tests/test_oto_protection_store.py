@@ -72,10 +72,11 @@ class OtoRuntimeCase:
     opening_fill_id: str
     strategy_id: str
     expires_at: datetime
+    _t2a_prepared: bool = False
     _prepared: bool = False
 
-    def run_signal_t1_entry_t2a_t2b(self) -> None:
-        if self._prepared:
+    def run_signal_t1_entry_t2a(self) -> None:
+        if self._t2a_prepared:
             return
         signal = Signal(
             strategy_id=self.strategy_id,
@@ -149,6 +150,13 @@ class OtoRuntimeCase:
             ),
         )
         assert actual_expected_id == self.expected_child_spec_id
+        self._t2a_prepared = True
+
+    def run_signal_t1_entry_t2a_t2b(self) -> None:
+        if self._prepared:
+            return
+        self.run_signal_t1_entry_t2a()
+        admission = AdmissionStore(db_path=self.db_path)
         outcome = admission.t2b_response_ingestion(
             parent_client_order_id=self.parent_client_order_id,
             parent_broker_order_id="broker-parent-1",
@@ -361,6 +369,30 @@ def test_parent_canonical_identity_mismatch_is_rejected_before_every_write(
     )
 
     with pytest.raises(OtoProtectionEvidenceError):
+        case.materialize()
+
+    assert writes == []
+
+
+def test_claimed_entry_before_t2b_is_rejected_before_every_write(oto_runtime_case):
+    case = oto_runtime_case
+    case.run_signal_t1_entry_t2a()
+    case.journal.record_order(
+        case.filled_parent_order(),
+        build_canonical_identity(case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+        case.strategy_id,
+    )
+    case.journal.record_fill(case.opening_fill())
+    writes: list[str] = []
+    case.conn.set_trace_callback(
+        lambda sql: (
+            writes.append(sql)
+            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+            else None
+        )
+    )
+
+    with pytest.raises(OtoProtectionStateError):
         case.materialize()
 
     assert writes == []

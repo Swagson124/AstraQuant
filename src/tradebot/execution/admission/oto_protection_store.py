@@ -212,7 +212,7 @@ def _load_and_validate_parent(
         raise OtoProtectionNotFoundError(f"parent order {parent_client_order_id!r} is absent")
     if entry["expected_client_order_id"] != parent_client_order_id:
         raise OtoProtectionEvidenceError("entry expected/claimed parent identity disagrees")
-    if entry["state"] not in {"CLAIMED", "SUBMITTED", "PARTIALLY_FILLED", "FILLED"}:
+    if entry["state"] not in {"SUBMITTED", "PARTIALLY_FILLED", "FILLED"}:
         raise OtoProtectionStateError(f"entry reservation state {entry['state']!r} is not fillable")
     if _require_db_int("entry_reservations.released_quantity", entry["released_quantity"]) != 0:
         raise OtoProtectionStateError("entry reservation has released quantity")
