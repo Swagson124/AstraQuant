@@ -38,6 +38,30 @@ def test_broker_agnostic_packages_never_import_alpaca():
     assert offenders == [], f"Alpaca imported outside brokers/: {offenders}"
 
 
+def test_oto_protection_store_has_no_broker_adapter_or_implementation_imports():
+    path = SRC_ROOT / "execution" / "admission" / "oto_protection_store.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+    offenders = [
+        module
+        for module in imported_modules
+        if module.startswith("tradebot.brokers") or module.startswith("tradebot.execution.broker_")
+    ]
+    assert offenders == []
+
+
+def test_oto_protection_store_has_no_optimized_away_runtime_guards():
+    path = SRC_ROOT / "execution" / "admission" / "oto_protection_store.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    assert_nodes = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_nodes == [], f"capital-sensitive asserts found at lines {assert_nodes}"
+
+
 def test_brokers_base_is_itself_broker_agnostic():
     """brokers/base.py defines the abstraction — it must not depend on any
     concrete broker itself; only brokers/alpaca/ (and future brokers/<x>/)
