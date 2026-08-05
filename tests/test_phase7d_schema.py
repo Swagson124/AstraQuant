@@ -123,6 +123,29 @@ def conn_v5_only(tmp_path) -> sqlite3.Connection:
     c.close()
 
 
+@pytest.fixture
+def conn_v6_only(tmp_path) -> sqlite3.Connection:
+    """A database migrated through v6, before the additive v7 hold repair."""
+    c = open_connection(tmp_path / "phase7d_v6_only.sqlite3")
+    init_schema(c)
+    c.commit()
+    migrate_phase7b_schema(c)
+    assert p.migrate_phase7d_schema(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v2(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v3(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v4(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v5(c) == "APPLIED"
+    assert p.migrate_phase7d_schema_v6(c) == "APPLIED"
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def conn_v7(conn_v6_only) -> sqlite3.Connection:
+    assert p.migrate_phase7d_schema_v7(conn_v6_only) == "APPLIED"
+    return conn_v6_only
+
+
 # ---------------------------------------------------------------------------
 # v1: prerequisite ordering (unchanged behavior)
 # ---------------------------------------------------------------------------
@@ -2344,3 +2367,218 @@ def test_v6_failure_rolls_back_trigger_and_ledger(conn_v5_only, fail_at):
         ).fetchone()
         is None
     )
+
+
+# ---------------------------------------------------------------------------
+# v7: additive restoration of the six Phase 7B hold invariants lost when
+# v1 rebuilt trigger_integrity_holds.
+# ---------------------------------------------------------------------------
+
+_RESTORED_HOLD_TRIGGERS = {
+    "trg_hold_insert_shape",
+    "trg_hold_core_fields_immutable",
+    "trg_hold_state_transition",
+    "trg_hold_resolved_immutable",
+    "trg_hold_cannot_resolve_with_active_targets",
+    "trg_hold_resolution_expires_orphaned_safety_authorizations",
+}
+
+
+def _insert_active_migration_hold(conn: sqlite3.Connection, hold_id: str = "hold-v7") -> None:
+    conn.execute(
+        "INSERT INTO trigger_integrity_holds "
+        "(hold_id, hold_type, reason, detail_json, created_at, state) "
+        "VALUES (?, 'MIGRATION_ANOMALY', 'trigger_relationship_unresolvable', "
+        "'{}', 1700000000000000, 'ACTIVE')",
+        (hold_id,),
+    )
+
+
+def test_v1_to_v6_state_is_missing_all_six_hold_triggers(conn_v6_only):
+    assert _RESTORED_HOLD_TRIGGERS.isdisjoint(_trigger_names(conn_v6_only))
+
+
+def test_v7_requires_exact_v6_prerequisite(conn_v5_only):
+    with pytest.raises(p.Phase7DSchemaPrerequisiteError):
+        p.migrate_phase7d_schema_v7(conn_v5_only)
+
+
+def test_v7_applies_sequentially_and_replays_with_exact_live_fingerprint(conn_v6_only):
+    assert p.migrate_phase7d_schema_v7(conn_v6_only) == "APPLIED"
+    assert p.MIGRATION_VERSION_V7 == "phase_7d_v7"
+    assert (
+        p.MIGRATION_CHECKSUM_V7
+        == "46644844560d3ee712d6bb8227bcf82397f647d381de09028e4584e3b2393650"
+    )
+    assert p.EXPECTED_ACTIVE_TRIGGERS_V7 == _RESTORED_HOLD_TRIGGERS
+    assert _RESTORED_HOLD_TRIGGERS <= _trigger_names(conn_v6_only)
+    row = conn_v6_only.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version = ?",
+        (p.MIGRATION_VERSION_V7,),
+    ).fetchone()
+    assert row["migration_checksum"] == p.MIGRATION_CHECKSUM_V7
+    assert (
+        row["schema_fingerprint"]
+        == p.compute_owned_schema_fingerprint_v7(conn_v6_only)
+        == "8f06f07bf52285a336bff699f516304392430ffc64ce7f2746e0eea702c39110"
+    )
+    assert p.migrate_phase7d_schema_v7(conn_v6_only) == "NOOP"
+
+
+def test_v7_preserves_pinned_v1_to_v6_checksums():
+    assert (
+        p.MIGRATION_CHECKSUM,
+        p.MIGRATION_CHECKSUM_V2,
+        p.MIGRATION_CHECKSUM_V3,
+        p.MIGRATION_CHECKSUM_V4,
+        p.MIGRATION_CHECKSUM_V5,
+        p.MIGRATION_CHECKSUM_V6,
+    ) == (
+        "d1b3469f6257a39def27b9775ae67d900384ced350aa6e9fd98780fe4c461a4a",
+        "8f70116a8dc0c82c6193ac18339dc81300f6c40fdc0c78f141f37d4b4ddc9c58",
+        "272515a06a466765a43c6fda143512c9dd5ce1d04d4d7ed0f4b1d47631dc4170",
+        "98131d34fe44bfc21f7b441729e599118aa89919eea84378ca913b5fc7bfe8c7",
+        "6b5de5591b2bac67ee2a0f995a94ee6871f6c9e9090b12fd04f49eb104e8bb20",
+        "64e2eeffb3b87914d6bfab9128344a9252ce0d0a2a9027248d1fc330fa711de8",
+    )
+
+
+def test_v7_rejects_wrong_v6_checksum(conn_v6_only):
+    conn_v6_only.execute(
+        "UPDATE schema_migrations SET migration_checksum='forged' " "WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    )
+    conn_v6_only.commit()
+
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v7(conn_v6_only)
+
+
+def test_v7_rejects_v6_live_fingerprint_drift(conn_v6_only):
+    conn_v6_only.execute("DROP TRIGGER trg_control_epochs_deactivation_calendar_valid")
+    conn_v6_only.commit()
+
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v7(conn_v6_only)
+
+
+def test_v7_replay_rejects_checksum_drift(conn_v7):
+    conn_v7.execute(
+        "UPDATE schema_migrations SET migration_checksum='forged' " "WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V7,),
+    )
+    conn_v7.commit()
+
+    with pytest.raises(p.Phase7DMigrationDriftError):
+        p.migrate_phase7d_schema_v7(conn_v7)
+
+
+def test_v7_replay_rejects_owned_trigger_drift(conn_v7):
+    conn_v7.execute("DROP TRIGGER trg_hold_insert_shape")
+    conn_v7.commit()
+
+    with pytest.raises(p.Phase7DSchemaFingerprintDriftError):
+        p.migrate_phase7d_schema_v7(conn_v7)
+
+
+@pytest.mark.parametrize("fail_at", ("triggers", "ledger_row"))
+def test_v7_failure_rolls_back_all_triggers_and_ledger(conn_v6_only, fail_at):
+    with pytest.raises(p.InjectedPhase7DMigrationFailure):
+        p.migrate_phase7d_schema_v7(conn_v6_only, fail_at=fail_at)
+
+    assert _RESTORED_HOLD_TRIGGERS.isdisjoint(_trigger_names(conn_v6_only))
+    assert (
+        conn_v6_only.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+            (p.MIGRATION_VERSION_V7,),
+        ).fetchone()
+        is None
+    )
+
+
+def test_v7_hold_insert_shape_requires_active_without_resolution_metadata(conn_v7):
+    with pytest.raises(sqlite3.IntegrityError, match="holds must be inserted as ACTIVE"):
+        conn_v7.execute(
+            "INSERT INTO trigger_integrity_holds "
+            "(hold_id, hold_type, reason, detail_json, created_at, state, resolved_at, "
+            "resolved_by, resolution_detail_json) VALUES "
+            "('hold-v7-resolved', 'MIGRATION_ANOMALY', "
+            "'trigger_relationship_unresolvable', '{}', 1700000000000000, "
+            "'RESOLVED', 1700000000000001, 'operator', '{}')"
+        )
+
+
+def test_v7_hold_core_fields_are_immutable(conn_v7):
+    _insert_active_migration_hold(conn_v7)
+
+    with pytest.raises(sqlite3.IntegrityError, match="identity and creation fields"):
+        conn_v7.execute(
+            "UPDATE trigger_integrity_holds SET detail_json='{"
+            "changed"
+            ":true}' "
+            "WHERE hold_id='hold-v7'"
+        )
+
+
+def test_v7_hold_state_transition_rejects_every_non_lifecycle_state(conn_v7):
+    _insert_active_migration_hold(conn_v7)
+
+    with pytest.raises(sqlite3.IntegrityError, match="illegal hold state transition"):
+        conn_v7.execute(
+            "UPDATE trigger_integrity_holds SET state='INVALID' WHERE hold_id='hold-v7'"
+        )
+
+
+def test_v7_resolved_hold_resolution_fields_are_immutable(conn_v7):
+    _insert_active_migration_hold(conn_v7)
+    conn_v7.execute(
+        "UPDATE trigger_integrity_holds SET state='RESOLVED', resolved_at=1700000000000001, "
+        "resolved_by='operator', resolution_detail_json='{}' WHERE hold_id='hold-v7'"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="resolved hold is fully immutable"):
+        conn_v7.execute(
+            "UPDATE trigger_integrity_holds SET resolved_by='other' WHERE hold_id='hold-v7'"
+        )
+
+
+def test_v7_hold_cannot_resolve_with_active_targets(conn_v7):
+    _insert_active_migration_hold(conn_v7)
+    conn_v7.execute(
+        "INSERT INTO integrity_hold_targets "
+        "(target_id, hold_id, target_table, target_row_id, reason, detail_json, created_at, "
+        "state) VALUES ('target-v7', 'hold-v7', 'migration_anomaly_archive', 'row-v7', "
+        "'trigger_relationship_unresolvable', '{}', 1700000000000000, 'ACTIVE')"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="unresolved targets remain"):
+        conn_v7.execute(
+            "UPDATE trigger_integrity_holds SET state='RESOLVED', "
+            "resolved_at=1700000000000001, resolved_by='operator', "
+            "resolution_detail_json='{}' WHERE hold_id='hold-v7'"
+        )
+
+
+def test_v7_hold_resolution_expires_orphaned_safety_authorizations(conn_v7):
+    _seed_authorization(
+        conn_v7,
+        safety_authorization_id="v7-expire",
+        instrument_policy_hash="real-policy-hash",
+    )
+
+    conn_v7.execute(
+        "UPDATE trigger_integrity_holds SET state='RESOLVED', resolved_at=1700000000000001, "
+        "resolved_by='operator', resolution_detail_json='{}' "
+        "WHERE hold_id='h-v7-expire'"
+    )
+
+    row = conn_v7.execute(
+        "SELECT state, expired_at, expiration_reason FROM hold_safety_authorizations "
+        "WHERE safety_authorization_id='v7-expire'"
+    ).fetchone()
+    assert dict(row) == {
+        "state": "EXPIRED",
+        "expired_at": 1700000000000001,
+        "expiration_reason": "parent_hold_resolved",
+    }

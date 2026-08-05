@@ -1753,13 +1753,25 @@ def test_v5_repeat_invocation_is_verified_noop(conn):
     p.verify_complete_manifest(conn)
 
 
-def _migrate_complete_phase7d(conn: sqlite3.Connection) -> None:
+def _migrate_phase7d_through_v6(conn: sqlite3.Connection) -> None:
     assert phase7d.migrate_phase7d_schema(conn) == "APPLIED"
     assert phase7d.migrate_phase7d_schema_v2(conn) == "APPLIED"
     assert phase7d.migrate_phase7d_schema_v3(conn) == "APPLIED"
     assert phase7d.migrate_phase7d_schema_v4(conn) == "APPLIED"
     assert phase7d.migrate_phase7d_schema_v5(conn) == "APPLIED"
     assert phase7d.migrate_phase7d_schema_v6(conn) == "APPLIED"
+
+
+def _migrate_complete_phase7d(conn: sqlite3.Connection) -> None:
+    _migrate_phase7d_through_v6(conn)
+    assert phase7d.migrate_phase7d_schema_v7(conn) == "APPLIED"
+
+
+def test_v5_repeat_rejects_weakened_phase7d_v1_to_v6_successor(conn):
+    _migrate_phase7d_through_v6(conn)
+
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
 
 
 def test_v5_repeat_after_complete_phase7d_is_verified_noop(conn):
@@ -1785,11 +1797,34 @@ def test_v5_repeat_after_phase7d_rejects_post_successor_schema_drift(conn):
         "UPDATE schema_migrations SET schema_fingerprint = 'forged' "
         "WHERE migration_version = 'phase_7d_v1'",
         "DELETE FROM schema_migrations WHERE migration_version = 'phase_7d_v1'",
+        "UPDATE schema_migrations SET migration_checksum = 'forged' "
+        "WHERE migration_version = 'phase_7d_v7'",
+        "UPDATE schema_migrations SET schema_fingerprint = 'forged' "
+        "WHERE migration_version = 'phase_7d_v7'",
+        "DELETE FROM schema_migrations WHERE migration_version = 'phase_7d_v7'",
     ],
 )
 def test_v5_repeat_after_phase7d_rejects_forged_successor_ledger(conn, tamper_sql):
     _migrate_complete_phase7d(conn)
     conn.execute(tamper_sql)
+    conn.commit()
+
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
+
+
+def test_v5_repeat_rejects_coordinated_phase7d_schema_and_ledger_forgery(conn):
+    _migrate_complete_phase7d(conn)
+    conn.execute("DROP TRIGGER trg_daily_baseline_events_sequential")
+    conn.execute(
+        "CREATE TRIGGER trg_daily_baseline_events_sequential "
+        "BEFORE INSERT ON daily_baseline_events BEGIN SELECT 1; END"
+    )
+    forged_live_fingerprint = phase7d.compute_owned_schema_fingerprint(conn)
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged_live_fingerprint, phase7d.MIGRATION_VERSION),
+    )
     conn.commit()
 
     with pytest.raises(p.MigrationDriftError):

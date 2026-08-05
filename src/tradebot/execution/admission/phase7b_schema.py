@@ -1462,16 +1462,24 @@ def _migrate_v4(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
 MIGRATION_VERSION_V5 = "phase_7b_v5"
 
 # Phase 7D v1 deliberately takes ownership of widening
-# `trigger_integrity_holds`.  That sanctioned rebuild changes the table DDL
-# and drops the six Phase-7B hold triggers, so v5's historical aggregate
-# fingerprint cannot remain live afterward.  These pins describe the one
-# exact successor state that may replace that historical fingerprint; they
-# are verification metadata only and are not inputs to any v1-v5 migration
-# checksum.
+# `trigger_integrity_holds`, but its rebuild also drops six Phase-7B hold
+# triggers. Phase 7D v7 restores those invariants additively. These pins
+# describe the one exact repaired successor state that may replace v5's
+# historical aggregate fingerprint; the weakened v1-v6 state is never
+# accepted. They are verification metadata only and are not inputs to any
+# v1-v5 migration checksum.
 _PHASE7D_V1_TRANSFER_VERSION = "phase_7d_v1"
 _PHASE7D_V1_TRANSFER_CHECKSUM = "d1b3469f6257a39def27b9775ae67d900384ced350aa6e9fd98780fe4c461a4a"
-_PHASE7D_V1_SUCCESSOR_PHASE7B_FINGERPRINT = (
-    "5de7122a79e07642c05d1dbd479656b55a0b1c1a97d6973c9950bfa81648780d"
+_PHASE7D_V1_OWNED_SCHEMA_FINGERPRINT = (
+    "a495ad0f39dfb354258dad81a19bae4738354034955bae174ad59d5fee4d7d65"
+)
+_PHASE7D_V7_TRANSFER_VERSION = "phase_7d_v7"
+_PHASE7D_V7_TRANSFER_CHECKSUM = "46644844560d3ee712d6bb8227bcf82397f647d381de09028e4584e3b2393650"
+_PHASE7D_V7_OWNED_SCHEMA_FINGERPRINT = (
+    "8f06f07bf52285a336bff699f516304392430ffc64ce7f2746e0eea702c39110"
+)
+_PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT = (
+    "d01e13ee07cda71381f7944cb0a7c82f096bcfe1f00e1c2e8adc7fab9a8d145b"
 )
 
 V5_CLOSE_RESERVATIONS_REBUILD_TABLE = "close_reservations_v5next"
@@ -2086,22 +2094,21 @@ def _replace_v5_triggers(conn: sqlite3.Connection, *, fail_at: str | None = None
         raise InjectedMigrationFailure("v5_after_identity_assignment_trigger_installed")
 
 
-def _verify_phase7d_v1_ownership_transfer(
+def _verify_phase7d_v7_ownership_transfer(
     conn: sqlite3.Connection, current_phase7b_fingerprint: str
 ) -> None:
-    """Verify the exact Phase 7D v1 successor before accepting v5 drift.
+    """Verify the exact repaired Phase 7D v7 successor for v5 replay.
 
-    Phase 7D v1 legitimately rebuilds a Phase-7B-owned table.  Acceptance
-    therefore requires all three independent facts: the exact successor
-    Phase 7B fingerprint, the pinned Phase 7D v1 source checksum, and a live
-    Phase 7D-owned fingerprint matching its immutable ledger row.  The
-    historical Phase 7B v5 ledger is intentionally read-only.
+    Acceptance requires the exact repaired Phase 7B fingerprint plus pinned
+    source, ledger, and freshly recomputed fingerprints for both the v1 table
+    ownership transfer and v7 invariant restoration. The historical Phase 7B
+    v5 ledger is intentionally read-only.
     """
-    if current_phase7b_fingerprint != _PHASE7D_V1_SUCCESSOR_PHASE7B_FINGERPRINT:
+    if current_phase7b_fingerprint != _PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT:
         raise MigrationDriftError(
             f"{MIGRATION_VERSION_V5} owned-schema fingerprint has unsanctioned drift: "
-            f"currently {current_phase7b_fingerprint!r}, expected exact Phase 7D v1 "
-            f"successor {_PHASE7D_V1_SUCCESSOR_PHASE7B_FINGERPRINT!r}"
+            f"currently {current_phase7b_fingerprint!r}, expected exact repaired "
+            f"Phase 7D v7 successor {_PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT!r}"
         )
 
     # Local import keeps the predecessor module load independent while making
@@ -2112,32 +2119,65 @@ def _verify_phase7d_v1_ownership_transfer(
     if (
         phase7d_schema.MIGRATION_VERSION != _PHASE7D_V1_TRANSFER_VERSION
         or phase7d_schema.MIGRATION_CHECKSUM != _PHASE7D_V1_TRANSFER_CHECKSUM
+        or phase7d_schema.MIGRATION_VERSION_V7 != _PHASE7D_V7_TRANSFER_VERSION
+        or phase7d_schema.MIGRATION_CHECKSUM_V7 != _PHASE7D_V7_TRANSFER_CHECKSUM
     ):
-        raise MigrationDriftError("the sanctioned Phase 7D v1 migration source has drifted")
+        raise MigrationDriftError("the sanctioned Phase 7D ownership-transfer source has drifted")
 
-    phase7d_row = conn.execute(
+    phase7d_v1_row = conn.execute(
         "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
         "WHERE migration_version=?",
         (_PHASE7D_V1_TRANSFER_VERSION,),
     ).fetchone()
-    if phase7d_row is None:
+    if phase7d_v1_row is None:
         raise MigrationDriftError(
-            "Phase 7B schema matches the Phase 7D v1 successor but its migration ledger "
-            "row is missing"
+            "repaired Phase 7B schema is missing its Phase 7D v1 migration ledger row"
         )
-    if phase7d_row["migration_checksum"] != _PHASE7D_V1_TRANSFER_CHECKSUM:
+    if phase7d_v1_row["migration_checksum"] != _PHASE7D_V1_TRANSFER_CHECKSUM:
         raise MigrationDriftError(
             f"schema_migrations row for {_PHASE7D_V1_TRANSFER_VERSION} has checksum "
-            f"{phase7d_row['migration_checksum']!r}, expected "
+            f"{phase7d_v1_row['migration_checksum']!r}, expected "
             f"{_PHASE7D_V1_TRANSFER_CHECKSUM!r}"
         )
-
-    live_phase7d_fingerprint = phase7d_schema.compute_owned_schema_fingerprint(conn)
-    if phase7d_row["schema_fingerprint"] != live_phase7d_fingerprint:
+    live_phase7d_v1_fingerprint = phase7d_schema.compute_owned_schema_fingerprint(conn)
+    if not (
+        phase7d_v1_row["schema_fingerprint"]
+        == live_phase7d_v1_fingerprint
+        == _PHASE7D_V1_OWNED_SCHEMA_FINGERPRINT
+    ):
         raise MigrationDriftError(
             f"{_PHASE7D_V1_TRANSFER_VERSION} ledger fingerprint "
-            f"{phase7d_row['schema_fingerprint']!r} disagrees with live Phase 7D-owned "
-            f"schema fingerprint {live_phase7d_fingerprint!r}"
+            f"{phase7d_v1_row['schema_fingerprint']!r}, live fingerprint "
+            f"{live_phase7d_v1_fingerprint!r}, and pinned fingerprint "
+            f"{_PHASE7D_V1_OWNED_SCHEMA_FINGERPRINT!r} must agree"
+        )
+
+    phase7d_v7_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (_PHASE7D_V7_TRANSFER_VERSION,),
+    ).fetchone()
+    if phase7d_v7_row is None:
+        raise MigrationDriftError(
+            "repaired Phase 7B schema is missing its Phase 7D v7 migration ledger row"
+        )
+    if phase7d_v7_row["migration_checksum"] != _PHASE7D_V7_TRANSFER_CHECKSUM:
+        raise MigrationDriftError(
+            f"schema_migrations row for {_PHASE7D_V7_TRANSFER_VERSION} has checksum "
+            f"{phase7d_v7_row['migration_checksum']!r}, expected "
+            f"{_PHASE7D_V7_TRANSFER_CHECKSUM!r}"
+        )
+    live_phase7d_v7_fingerprint = phase7d_schema.compute_owned_schema_fingerprint_v7(conn)
+    if not (
+        phase7d_v7_row["schema_fingerprint"]
+        == live_phase7d_v7_fingerprint
+        == _PHASE7D_V7_OWNED_SCHEMA_FINGERPRINT
+    ):
+        raise MigrationDriftError(
+            f"{_PHASE7D_V7_TRANSFER_VERSION} ledger fingerprint "
+            f"{phase7d_v7_row['schema_fingerprint']!r}, live fingerprint "
+            f"{live_phase7d_v7_fingerprint!r}, and pinned fingerprint "
+            f"{_PHASE7D_V7_OWNED_SCHEMA_FINGERPRINT!r} must agree"
         )
 
 
@@ -2151,7 +2191,7 @@ def _verify_v5_noop(conn: sqlite3.Connection, ledger_row: sqlite3.Row) -> None:
         )
     current_fingerprint = compute_owned_schema_fingerprint(conn)
     if ledger_row["schema_fingerprint"] != current_fingerprint:
-        _verify_phase7d_v1_ownership_transfer(conn, current_fingerprint)
+        _verify_phase7d_v7_ownership_transfer(conn, current_fingerprint)
 
 
 def _write_v5_ledger(conn: sqlite3.Connection, fingerprint: str) -> None:

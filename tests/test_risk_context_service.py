@@ -230,6 +230,7 @@ def _initialize_anchors(
             migrate_phase7d_schema_v4,
             migrate_phase7d_schema_v5,
             migrate_phase7d_schema_v6,
+            migrate_phase7d_schema_v7,
         )
         from tradebot.execution.admission.phase7e_admission_verdict_schema import (
             migrate_phase7e_schema,
@@ -245,6 +246,7 @@ def _initialize_anchors(
         migrate_phase7d_schema_v4(conn)
         migrate_phase7d_schema_v5(conn)
         migrate_phase7d_schema_v6(conn)
+        migrate_phase7d_schema_v7(conn)
         migrate_phase7e_schema(conn)
         store = Phase7DCapitalControlStore(conn)
         if not skip_daily_baseline:
@@ -429,6 +431,53 @@ class TestEvaluateAndAdmitEntry:
                 evaluated_at=datetime.now(UTC),
                 ownership_token="owner-1",
             )
+
+    def test_upgrades_phase7d_v1_to_v6_before_replaying_phase7b(self, tmp_path):
+        from tradebot.execution.admission import phase7d_schema
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.schema import init_schema
+
+        db_path = tmp_path / "phase7d-v6-upgrade.sqlite3"
+        conn = open_connection(db_path)
+        try:
+            init_schema(conn)
+            conn.commit()
+            migrate_phase7b_schema(conn)
+            phase7d_schema.migrate_phase7d_schema(conn)
+            phase7d_schema.migrate_phase7d_schema_v2(conn)
+            phase7d_schema.migrate_phase7d_schema_v3(conn)
+            phase7d_schema.migrate_phase7d_schema_v4(conn)
+            phase7d_schema.migrate_phase7d_schema_v5(conn)
+            phase7d_schema.migrate_phase7d_schema_v6(conn)
+        finally:
+            conn.close()
+
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(RiskContextServiceInputError, match="high-water mark"):
+            service.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (phase7d_schema.MIGRATION_VERSION_V7,),
+            ).fetchone()
+            assert row["migration_checksum"] == phase7d_schema.MIGRATION_CHECKSUM_V7
+            assert row["schema_fingerprint"] == phase7d_schema.compute_owned_schema_fingerprint_v7(
+                conn
+            )
+        finally:
+            conn.close()
 
     def test_happy_path_admits_a_real_gld_entry(self, tmp_path):
         db_path = tmp_path / "j.sqlite3"
@@ -2675,18 +2724,38 @@ def _seed_protected_spy_qqq_position(
     phase7b_trigger_names = sorted(EXPECTED_ACTIVE_TRIGGERS)
 
     conn = open_connection(db_path)
+    installed_phase7b_trigger_sql: dict[str, str] = {}
+    trigger_snapshot_verified = False
     try:
         placeholders = ",".join("?" * len(phase7b_trigger_names))
-        installed_phase7b_trigger_ddl = [
-            row["sql"]
+        installed_phase7b_trigger_sql = {
+            row["name"]: row["sql"]
             for row in conn.execute(
-                f"SELECT sql FROM sqlite_master WHERE type='trigger' "
+                f"SELECT name, sql FROM sqlite_master WHERE type='trigger' "
                 f"AND name IN ({placeholders}) ORDER BY name",
                 phase7b_trigger_names,
             ).fetchall()
-        ]
+        }
+        if set(installed_phase7b_trigger_sql) != EXPECTED_ACTIVE_TRIGGERS:
+            raise AssertionError(
+                "exact Phase 7B trigger inventory is required before the test seed drops "
+                f"anything: expected {len(EXPECTED_ACTIVE_TRIGGERS)}, found "
+                f"{len(installed_phase7b_trigger_sql)}; missing "
+                f"{sorted(EXPECTED_ACTIVE_TRIGGERS - set(installed_phase7b_trigger_sql))}"
+            )
+        invalid_sql_names = sorted(
+            name
+            for name, sql in installed_phase7b_trigger_sql.items()
+            if type(sql) is not str or not sql.strip()
+        )
+        if invalid_sql_names:
+            raise AssertionError(
+                "exact Phase 7B trigger inventory contains NULL or blank SQL for "
+                f"{invalid_sql_names}"
+            )
+        trigger_snapshot_verified = True
         for name in phase7b_trigger_names:
-            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute(f"DROP TRIGGER {name}")
 
         trigger_key = f"trigger-{symbol.lower()}-{suffix}"
         conn.execute(
@@ -2959,11 +3028,32 @@ def _seed_protected_spy_qqq_position(
             (expected_child_spec_id, stop_client_order_id, now),
         )
 
-        for stmt in installed_phase7b_trigger_ddl:
-            conn.execute(stmt)
-        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
-        conn.close()
+        try:
+            if trigger_snapshot_verified:
+                for name in phase7b_trigger_names:
+                    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                for name in phase7b_trigger_names:
+                    conn.execute(installed_phase7b_trigger_sql[name])
+                restored_phase7b_trigger_sql = {
+                    row["name"]: row["sql"]
+                    for row in conn.execute(
+                        f"SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+                        f"AND name IN ({placeholders}) ORDER BY name",
+                        phase7b_trigger_names,
+                    ).fetchall()
+                }
+                if restored_phase7b_trigger_sql != installed_phase7b_trigger_sql:
+                    raise AssertionError(
+                        "test seed failed to restore the exact Phase 7B trigger name-to-SQL "
+                        "snapshot"
+                    )
+                conn.commit()
+        finally:
+            conn.close()
     return stop_client_order_id
 
 
@@ -2988,6 +3078,62 @@ def _broker_protective_stop_order(
         stop_price=float(stop_price),
         broker_order_id=f"broker-{client_order_id}",
     )
+
+
+def _installed_phase7b_trigger_snapshot(db_path: Path) -> dict[str, str]:
+    from tradebot.execution.admission.phase7b_schema import EXPECTED_ACTIVE_TRIGGERS
+
+    names = sorted(EXPECTED_ACTIVE_TRIGGERS)
+    placeholders = ",".join("?" * len(names))
+    conn = open_connection(db_path)
+    try:
+        return {
+            row["name"]: row["sql"]
+            for row in conn.execute(
+                f"SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+                f"AND name IN ({placeholders}) ORDER BY name",
+                names,
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+
+
+def test_spy_qqq_seed_rejects_incomplete_phase7b_trigger_inventory_before_drop(tmp_path):
+    db_path = tmp_path / "incomplete-trigger-inventory.sqlite3"
+    _initialize_anchors(db_path)
+    conn = open_connection(db_path)
+    try:
+        conn.execute("DROP TRIGGER trg_attempt_insert_shape")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(AssertionError, match="exact Phase 7B trigger inventory"):
+        _seed_protected_spy_qqq_position(
+            db_path,
+            symbol="SPY",
+            entry_price=Decimal("450.00"),
+            quantity=Decimal("10"),
+            stop_price=Decimal("440.00"),
+        )
+
+
+def test_spy_qqq_seed_restores_exact_installed_phase7b_trigger_sql(tmp_path):
+    db_path = tmp_path / "exact-trigger-restore.sqlite3"
+    _initialize_anchors(db_path)
+    _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
+    before = _installed_phase7b_trigger_snapshot(db_path)
+
+    _seed_protected_spy_qqq_position(
+        db_path,
+        symbol="SPY",
+        entry_price=Decimal("450.00"),
+        quantity=Decimal("10"),
+        stop_price=Decimal("440.00"),
+    )
+
+    assert _installed_phase7b_trigger_snapshot(db_path) == before
 
 
 class TestBrokerHeldSpyQqqStopDistanceProvenance:

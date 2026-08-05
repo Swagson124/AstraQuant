@@ -1069,13 +1069,30 @@ class RiskContextService:
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         init_schema(conn)
         conn.commit()
-        migrate_phase7b_schema(conn)
+        migration_ledger_exists = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone()
+            is not None
+        )
+        phase7d_started = migration_ledger_exists and (
+            conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                (phase7d_schema.MIGRATION_VERSION,),
+            ).fetchone()
+            is not None
+        )
+        if not phase7d_started:
+            migrate_phase7b_schema(conn)
         phase7d_schema.migrate_phase7d_schema(conn)
         phase7d_schema.migrate_phase7d_schema_v2(conn)
         phase7d_schema.migrate_phase7d_schema_v3(conn)
         phase7d_schema.migrate_phase7d_schema_v4(conn)
         phase7d_schema.migrate_phase7d_schema_v5(conn)
         phase7d_schema.migrate_phase7d_schema_v6(conn)
+        phase7d_schema.migrate_phase7d_schema_v7(conn)
+        if phase7d_started:
+            migrate_phase7b_schema(conn)
         migrate_phase7e_schema(conn)
         migrate_phase7e_schema_v2(conn)
         migrate_phase7e_schema_v3(conn)

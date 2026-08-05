@@ -1984,3 +1984,168 @@ def migrate_phase7d_schema_v6(
     else:
         conn.commit()
     return "APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# Phase 7D v7: restore the six Phase 7B hold invariants lost when v1 rebuilt
+# trigger_integrity_holds.  V1-v6 remain byte-for-byte frozen; this repair is
+# a separate migration, ledger row, checksum, and live fingerprint.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V7 = "phase_7d_v7"
+
+HOLD_INVARIANT_TRIGGER_DDL_V7: list[str] = [
+    """
+    CREATE TRIGGER trg_hold_insert_shape
+    BEFORE INSERT ON trigger_integrity_holds
+    WHEN NOT (NEW.state = 'ACTIVE' AND NEW.resolved_at IS NULL AND NEW.resolved_by IS NULL AND NEW.resolution_detail_json IS NULL)
+    BEGIN SELECT RAISE(ABORT, 'holds must be inserted as ACTIVE with no resolution metadata'); END
+    """,  # noqa: E501
+    """
+    CREATE TRIGGER trg_hold_core_fields_immutable
+    BEFORE UPDATE ON trigger_integrity_holds
+    WHEN NEW.hold_id IS NOT OLD.hold_id OR NEW.hold_type IS NOT OLD.hold_type OR NEW.trigger_key IS NOT OLD.trigger_key
+      OR NEW.observing_attempt_id IS NOT OLD.observing_attempt_id OR NEW.observed_terminal_evaluation_id IS NOT OLD.observed_terminal_evaluation_id
+      OR NEW.reason IS NOT OLD.reason OR NEW.detail_json IS NOT OLD.detail_json OR NEW.created_at IS NOT OLD.created_at
+    BEGIN SELECT RAISE(ABORT, 'hold identity and creation fields are immutable'); END
+    """,  # noqa: E501
+    """
+    CREATE TRIGGER trg_hold_state_transition
+    BEFORE UPDATE OF state ON trigger_integrity_holds
+    WHEN NOT (NEW.state = OLD.state OR (OLD.state = 'ACTIVE' AND NEW.state = 'RESOLVED'))
+    BEGIN SELECT RAISE(ABORT, 'illegal hold state transition'); END
+    """,
+    """
+    CREATE TRIGGER trg_hold_resolved_immutable
+    BEFORE UPDATE ON trigger_integrity_holds
+    WHEN OLD.state = 'RESOLVED'
+      AND (NEW.state IS NOT OLD.state OR NEW.resolved_at IS NOT OLD.resolved_at OR NEW.resolved_by IS NOT OLD.resolved_by OR NEW.resolution_detail_json IS NOT OLD.resolution_detail_json)
+    BEGIN SELECT RAISE(ABORT, 'resolved hold is fully immutable'); END
+    """,  # noqa: E501
+    """
+    CREATE TRIGGER trg_hold_cannot_resolve_with_active_targets
+    BEFORE UPDATE OF state ON trigger_integrity_holds
+    WHEN NEW.state = 'RESOLVED' AND OLD.state = 'ACTIVE'
+      AND EXISTS (SELECT 1 FROM integrity_hold_targets WHERE hold_id = NEW.hold_id AND state = 'ACTIVE')
+    BEGIN SELECT RAISE(ABORT, 'cannot resolve hold while unresolved targets remain'); END
+    """,  # noqa: E501
+    """
+    CREATE TRIGGER trg_hold_resolution_expires_orphaned_safety_authorizations
+    AFTER UPDATE OF state ON trigger_integrity_holds
+    WHEN NEW.state = 'RESOLVED' AND OLD.state = 'ACTIVE'
+    BEGIN
+        UPDATE hold_safety_authorizations SET state = 'EXPIRED', expired_at = NEW.resolved_at, expiration_reason = 'parent_hold_resolved'
+        WHERE hold_id = NEW.hold_id AND state = 'AUTHORIZED';
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V7: str = hashlib.sha256(
+    "\n".join(HOLD_INVARIANT_TRIGGER_DDL_V7).encode("utf-8")
+).hexdigest()
+
+EXPECTED_ACTIVE_TRIGGERS_V7: set[str] = owned_trigger_names(HOLD_INVARIANT_TRIGGER_DDL_V7)
+
+
+def compute_owned_schema_fingerprint_v7(conn: sqlite3.Connection) -> str:
+    """Return the fingerprint of the six additive v7 hold triggers."""
+    owned = sorted(EXPECTED_ACTIVE_TRIGGERS_V7)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase7d_schema_v7(
+    conn: sqlite3.Connection,
+    *,
+    fail_at: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Restore all six hold invariants after an intact Phase 7D v6.
+
+    The exact v6 prerequisite, all trigger DDL, and the v7 ledger write are
+    verified or applied under one retained `BEGIN IMMEDIATE`.  Unexpected
+    pre-existing trigger names fail closed instead of being normalized.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not _table_exists(conn, "schema_migrations"):
+            raise Phase7DSchemaPrerequisiteError(
+                "schema.init_schema(conn) must run before migrate_phase7d_schema_v7(conn) "
+                "on this connection"
+            )
+        v6_row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V6,),
+        ).fetchone()
+        if v6_row is None:
+            raise Phase7DSchemaPrerequisiteError(
+                f"migrate_phase7d_schema_v6(conn) ({MIGRATION_VERSION_V6!r}) must run before "
+                "migrate_phase7d_schema_v7(conn) on this connection"
+            )
+        if v6_row["migration_checksum"] != MIGRATION_CHECKSUM_V6:
+            raise Phase7DMigrationDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION_V6!r} has checksum "
+                f"{v6_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V6!r}"
+            )
+        live_v6_fingerprint = compute_owned_schema_fingerprint_v6(conn)
+        if live_v6_fingerprint != v6_row["schema_fingerprint"]:
+            raise Phase7DSchemaFingerprintDriftError(
+                f"live Phase-7D-v6-owned schema fingerprint {live_v6_fingerprint!r} "
+                f"disagrees with the fingerprint {v6_row['schema_fingerprint']!r} recorded "
+                f"when {MIGRATION_VERSION_V6!r} was applied; refusing to apply v7"
+            )
+
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V7,),
+        ).fetchone()
+        if existing is not None:
+            if existing["migration_checksum"] != MIGRATION_CHECKSUM_V7:
+                raise Phase7DMigrationDriftError(
+                    f"schema_migrations row for {MIGRATION_VERSION_V7!r} has checksum "
+                    f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V7!r}"
+                )
+            live_fingerprint = compute_owned_schema_fingerprint_v7(conn)
+            if live_fingerprint != existing["schema_fingerprint"]:
+                raise Phase7DSchemaFingerprintDriftError(
+                    f"live Phase-7D-v7-owned schema fingerprint {live_fingerprint!r} "
+                    f"disagrees with the fingerprint {existing['schema_fingerprint']!r} "
+                    f"recorded when {MIGRATION_VERSION_V7!r} was applied"
+                )
+            conn.commit()
+            return "NOOP"
+
+        for stmt in HOLD_INVARIANT_TRIGGER_DDL_V7:
+            conn.execute(stmt)
+        if fail_at == "triggers":
+            raise InjectedPhase7DMigrationFailure("triggers")
+
+        now_us = _exact_epoch_microseconds(now if now is not None else datetime.now(UTC))
+        conn.execute(
+            "INSERT INTO schema_migrations "
+            "(migration_version, migration_checksum, schema_fingerprint, applied_at, "
+            "application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V7,
+                MIGRATION_CHECKSUM_V7,
+                compute_owned_schema_fingerprint_v7(conn),
+                now_us,
+                MIGRATION_VERSION_V7,
+            ),
+        )
+        if fail_at == "ledger_row":
+            raise InjectedPhase7DMigrationFailure("ledger_row")
+    except Exception:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+    return "APPLIED"
