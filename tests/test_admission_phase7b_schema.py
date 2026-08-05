@@ -1724,7 +1724,7 @@ def test_migration_checksum_v5_matches_pinned_value():
     """
     assert (
         p.MIGRATION_CHECKSUM_V5
-        == "a4fc0ad2bac8ae0d96daf43ac54903466f5aa73a37ca3405b26f11158c51d1bd"
+        == "e5d9d381c26b8cae6a96214214fb0c9359412a69a12cea89ee64a34f2e4745a3"
     )
 
 
@@ -2341,7 +2341,7 @@ def seeded_converted_oto(conn) -> _SeededConvertedOto:
     )
 
 
-def test_v5_oto_child_close_reservation_insert_is_accepted(conn, seeded_converted_oto):
+def test_v5_oto_child_insert_accepts_canonical_full_cpa_shape(conn, seeded_converted_oto):
     close_id = seeded_converted_oto.insert_reserved_close()
     row = conn.execute(
         "SELECT reservation_kind, safety_authorization_id FROM close_reservations "
@@ -2396,7 +2396,7 @@ def test_v5_oto_child_insert_rejected_when_child_order_terms_do_not_match(
         seeded_converted_oto.insert_reserved_close()
 
 
-def test_v5_oto_child_identity_assignment_is_accepted(conn, seeded_converted_oto):
+def test_v5_oto_child_identity_accepts_canonical_full_cpa_shape(conn, seeded_converted_oto):
     close_id = seeded_converted_oto.insert_reserved_close()
     conn.execute(
         "UPDATE close_reservations SET expected_client_order_id=?, "
@@ -2713,6 +2713,20 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
         ),
     ),
     (
+        "parent_broker_id_utf8_multibyte",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk-é", s.parent_client_order_id),
+        ),
+    ),
+    (
+        "parent_broker_id_raw_utf8_bytes",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            (sqlite3.Binary(b"brk-\xc3\xa9"), s.parent_client_order_id),
+        ),
+    ),
+    (
         "parent_quantity_mismatch",
         lambda conn, s: conn.execute(
             "UPDATE orders SET quantity=quantity + 1 WHERE client_order_id=?",
@@ -2828,6 +2842,20 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
             ("brk-child\x00", s.child_client_order_id),
         ),
     ),
+    (
+        "child_broker_id_utf8_multibyte",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk-é", s.child_client_order_id),
+        ),
+    ),
+    (
+        "child_broker_id_raw_utf8_bytes",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            (sqlite3.Binary(b"brk-\xc3\xa9"), s.child_client_order_id),
+        ),
+    ),
     # `child_status_submitted_with_nonzero_fill` and `child_status_
     # partially_filled_at_full_quantity` are intentionally not covered here:
     # any nonzero child fill necessarily also breaks the pre-existing
@@ -2846,17 +2874,22 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
 ]
 
 
-def _mutate_to_partial_chain_with_noncanonical_cpa(
-    conn: sqlite3.Connection, seeded: _SeededConvertedOto, *, close_id: str | None = None
+def _mutate_to_partial_chain_with_cpa_release(
+    conn: sqlite3.Connection,
+    seeded: _SeededConvertedOto,
+    *,
+    cpa_released_quantity: int,
+    close_id: str | None = None,
 ) -> None:
-    """Build a coherent 100/40/0/40 CPA shape for defense-in-depth tests.
+    """Build a coherent partial-fill chain with deliberate CPA accounting.
 
     The entry transition trigger correctly prevents a live FILLED reservation
     from moving backwards to PARTIALLY_FILLED.  This raw-SQL adversary removes
     only that independent history guard, then keeps the current entry, parent
     order/fill, episode, expected child, child order, and (when present) close
-    reservation evidence mutually exact.  It isolates the CPA accounting
-    invariant: 40 activated + 0 released must not authorize a 100 allocation.
+    reservation evidence mutually exact.  For an over-released CPA it also
+    disables only the table CHECK during corruption setup, leaving the v5
+    admission trigger to prove its own defense-in-depth accounting invariant.
     """
     partial_quantity = 40_000_000
     real_partial_quantity = partial_quantity / (10**seeded.quantity_scale)
@@ -2879,11 +2912,14 @@ def _mutate_to_partial_chain_with_noncanonical_cpa(
         "WHERE position_episode_id=?",
         (partial_quantity, seeded.episode_id),
     )
+    if partial_quantity + cpa_released_quantity > seeded.max_quantity:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
     conn.execute(
         "UPDATE contingent_protective_authorizations SET activated_quantity=?, "
-        "released_quantity=0, converted_quantity=? WHERE contingent_authorization_id=?",
-        (partial_quantity, partial_quantity, seeded.cpa_id),
+        "released_quantity=?, converted_quantity=? WHERE contingent_authorization_id=?",
+        (partial_quantity, cpa_released_quantity, partial_quantity, seeded.cpa_id),
     )
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
     conn.execute(
         "UPDATE oto_expected_children SET max_quantity=? WHERE expected_child_spec_id=?",
         (partial_quantity, seeded.expected_child_spec_id),
@@ -2898,6 +2934,17 @@ def _mutate_to_partial_chain_with_noncanonical_cpa(
             "remaining_quantity=? WHERE close_reservation_id=?",
             (partial_quantity, partial_quantity, partial_quantity, close_id),
         )
+
+
+def _mutate_to_partial_chain_with_noncanonical_cpa(
+    conn: sqlite3.Connection, seeded: _SeededConvertedOto, *, close_id: str | None = None
+) -> None:
+    _mutate_to_partial_chain_with_cpa_release(
+        conn,
+        seeded,
+        cpa_released_quantity=0,
+        close_id=close_id,
+    )
 
 
 def _assign_oto_child_identity(seeded: _SeededConvertedOto, close_id: str) -> None:
@@ -2925,6 +2972,117 @@ def test_v5_oto_child_identity_rejects_noncanonical_partial_cpa_shape(conn, seed
 
     with pytest.raises(sqlite3.IntegrityError):
         _assign_oto_child_identity(seeded_converted_oto, close_id)
+
+
+def test_v5_oto_child_insert_accepts_canonical_partial_cpa_shape(conn, seeded_converted_oto):
+    _mutate_to_partial_chain_with_cpa_release(
+        conn,
+        seeded_converted_oto,
+        cpa_released_quantity=60_000_000,
+    )
+    conn.commit()
+
+    seeded_converted_oto.insert_reserved_close(granted_quantity=40_000_000)
+
+
+def test_v5_oto_child_identity_accepts_canonical_partial_cpa_shape(conn, seeded_converted_oto):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    _mutate_to_partial_chain_with_cpa_release(
+        conn,
+        seeded_converted_oto,
+        cpa_released_quantity=60_000_000,
+        close_id=close_id,
+    )
+    conn.commit()
+
+    _assign_oto_child_identity(seeded_converted_oto, close_id)
+
+
+@pytest.mark.parametrize(
+    "name,cpa_released_quantity",
+    [("under_released", 50_000_000), ("over_released", 70_000_000)],
+)
+def test_v5_oto_child_insert_rejects_noncanonical_partial_cpa_accounting(
+    conn, seeded_converted_oto, name, cpa_released_quantity
+):
+    _mutate_to_partial_chain_with_cpa_release(
+        conn,
+        seeded_converted_oto,
+        cpa_released_quantity=cpa_released_quantity,
+    )
+    conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close(granted_quantity=40_000_000)
+
+
+@pytest.mark.parametrize(
+    "name,cpa_released_quantity",
+    [("under_released", 50_000_000), ("over_released", 70_000_000)],
+)
+def test_v5_oto_child_identity_rejects_noncanonical_partial_cpa_accounting(
+    conn, seeded_converted_oto, name, cpa_released_quantity
+):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    _mutate_to_partial_chain_with_cpa_release(
+        conn,
+        seeded_converted_oto,
+        cpa_released_quantity=cpa_released_quantity,
+        close_id=close_id,
+    )
+    conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        _assign_oto_child_identity(seeded_converted_oto, close_id)
+
+
+BROKER_ID_VALID_BOUNDARIES: list[tuple[str, str, str]] = [
+    ("parent_one_byte", "parent_client_order_id", "!"),
+    ("parent_128_bytes", "parent_client_order_id", "A" * 128),
+    ("child_one_byte", "child_client_order_id", "!"),
+    ("child_128_bytes", "child_client_order_id", "A" * 128),
+]
+
+
+def _set_seeded_broker_id(
+    conn: sqlite3.Connection,
+    seeded: _SeededConvertedOto,
+    order_id_attribute: str,
+    broker_order_id: str,
+) -> None:
+    conn.execute(
+        "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+        (broker_order_id, getattr(seeded, order_id_attribute)),
+    )
+
+
+@pytest.mark.parametrize(
+    "name,order_id_attribute,broker_order_id",
+    BROKER_ID_VALID_BOUNDARIES,
+    ids=[case[0] for case in BROKER_ID_VALID_BOUNDARIES],
+)
+def test_v5_oto_child_insert_accepts_printable_ascii_broker_id_boundaries(
+    conn, seeded_converted_oto, name, order_id_attribute, broker_order_id
+):
+    _set_seeded_broker_id(conn, seeded_converted_oto, order_id_attribute, broker_order_id)
+    conn.commit()
+
+    seeded_converted_oto.insert_reserved_close()
+
+
+@pytest.mark.parametrize(
+    "name,order_id_attribute,broker_order_id",
+    BROKER_ID_VALID_BOUNDARIES,
+    ids=[case[0] for case in BROKER_ID_VALID_BOUNDARIES],
+)
+def test_v5_oto_child_identity_accepts_printable_ascii_broker_id_boundaries(
+    conn, seeded_converted_oto, name, order_id_attribute, broker_order_id
+):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    _set_seeded_broker_id(conn, seeded_converted_oto, order_id_attribute, broker_order_id)
+    conn.commit()
+
+    _assign_oto_child_identity(seeded_converted_oto, close_id)
 
 
 @pytest.mark.parametrize(
