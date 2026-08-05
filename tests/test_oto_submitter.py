@@ -78,11 +78,8 @@ class _FakeOtoPort:
 
 
 def legacy_pre_phase7b_store(tmp_path) -> AdmissionStore:
-    """Builds the deliberately pre-Phase-7B store for legacy compatibility tests."""
+    """Builds the pre-v5 compatibility store for legacy submitter-path tests only."""
     return AdmissionStore(db_path=tmp_path / "journal.sqlite3")
-
-
-_store = legacy_pre_phase7b_store
 
 
 def _admit(store: AdmissionStore, trigger_key="trg-1") -> None:
@@ -377,7 +374,7 @@ def test_migrated_t2a_adoption_rejects_mismatch_before_port(migrated_submitter_c
 
 
 def test_submit_happy_path_completes_t2a_and_t2b(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit(store)
     port = _FakeOtoPort()
     submitter = OtoSubmitter(port=port, store=store)
@@ -413,7 +410,7 @@ def test_submit_holds_no_state_beyond_t2a_when_rpc_raises(tmp_path):
     """If the broker RPC itself raises, T2a's commit already happened
     (durable), but T2b never runs — the reservation stays CLAIMED, not
     SUBMITTED, and no oto_children row is written."""
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit(store)
     port = _FakeOtoPort()
     port.raise_on_submit = ConnectionError("simulated network failure")
@@ -458,7 +455,7 @@ def test_recover_completes_t2b_after_a_lost_response(tmp_path):
     network failure on OUR side reading the response, not a broker
     rejection) — recover() finds it via the port's explicit-nested lookup
     and finishes T2b without a second submission."""
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit(store)
     port = _FakeOtoPort()
     port.raise_on_submit = ConnectionError("response lost after broker accepted it")
@@ -487,7 +484,7 @@ def test_recover_completes_t2b_after_a_lost_response(tmp_path):
 
 
 def test_recover_returns_none_when_broker_has_no_record(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit(store)
     port = _FakeOtoPort()  # never called submit_oto — nothing to recover
     submitter = OtoSubmitter(port=port, store=store)
@@ -499,7 +496,7 @@ def test_recover_returns_none_when_broker_has_no_record(tmp_path):
 def test_submit_retry_after_full_success_fails_before_a_second_port_call(tmp_path):
     """A completed CPA is not a pre-submit authorization. A blind retry
     therefore fails closed in T2a instead of calling the broker port again."""
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit(store)
     port = _FakeOtoPort()
     submitter = OtoSubmitter(port=port, store=store)
@@ -576,7 +573,7 @@ class TestLostAfterT2aBeforeRpcReplayClosesFifteenthRoundFinding1:
         )
 
     def test_exact_retry_after_lost_response_completes_via_one_port_call(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_t2a_anchor(store)
         port = _FakeOtoPort()
         submitter = OtoSubmitter(port=port, store=store)
@@ -599,7 +596,7 @@ class TestLostAfterT2aBeforeRpcReplayClosesFifteenthRoundFinding1:
         assert len(port.submit_calls) == 1
 
     def test_conflicting_quantity_retry_blocks_before_any_port_call(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_t2a_anchor(store)
         port = _FakeOtoPort()
         submitter = OtoSubmitter(port=port, store=store)
@@ -679,7 +676,7 @@ class TestCpaParentBindingRevalidatedClosesSixteenthRoundFinding1:
     def test_retry_after_cpa_parent_binding_corrupted_to_null_blocks_before_any_port_call(
         self, tmp_path
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_t2a_anchor(store)
 
         conn = open_connection(tmp_path / "journal.sqlite3")
@@ -767,7 +764,7 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
     def test_retry_after_cpa_state_corrupted_to_terminal_blocks_before_any_port_call(
         self, tmp_path
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_t2a_anchor(store)
 
         conn = open_connection(tmp_path / "journal.sqlite3")
@@ -829,7 +826,7 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
     def test_retry_after_any_post_claim_lifecycle_shape_blocks_before_port(
         self, tmp_path, lifecycle
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_t2a_anchor(store)
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:

@@ -71,11 +71,8 @@ EXPECTED_CHILD = ExpectedChildSpec(
 
 
 def legacy_pre_phase7b_store(tmp_path) -> AdmissionStore:
-    """Builds the deliberately pre-Phase-7B store for legacy compatibility tests."""
+    """Builds the pre-v5 compatibility store for legacy admission-path tests only."""
     return AdmissionStore(db_path=tmp_path / "journal.sqlite3")
-
-
-_store = legacy_pre_phase7b_store
 
 
 # --- Migrated-schema T2a adoption (Phase 7 audit remediation, Task 1) ---
@@ -319,7 +316,7 @@ def _admit_decision_with_entry_reservation(store: AdmissionStore, trigger_key="t
 
 
 def test_t1_records_decision_and_reservation_atomically(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
 
     conn = open_connection(tmp_path / "journal.sqlite3")
@@ -346,7 +343,7 @@ def test_t1_records_decision_and_reservation_atomically(tmp_path):
 
 
 def test_t1_is_idempotent_on_trigger_key(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
     # A second call with the same trigger_key must not create a second
     # reservation or a second risk_decisions row.
@@ -372,7 +369,7 @@ def test_t1_is_idempotent_on_trigger_key(tmp_path):
 
 
 def test_t2a_then_t2b_full_resolution(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
 
     expected_id = store.t2a_presubmit_admission(
@@ -459,7 +456,7 @@ def test_t2a_then_t2b_full_resolution(tmp_path):
 
 
 def test_t2a_retry_with_same_parent_id_is_idempotent(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
     first = store.t2a_presubmit_admission(
         entry_reservation_id="er-trg-1",
@@ -496,7 +493,7 @@ def test_t2a_retry_with_same_parent_id_is_idempotent(tmp_path):
 
 
 def test_t2a_rejects_claiming_an_already_claimed_reservation_with_a_different_parent(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
     store.t2a_presubmit_admission(
         entry_reservation_id="er-trg-1",
@@ -566,7 +563,7 @@ def _admitted_and_t2a(store: AdmissionStore) -> None:
 
 
 def test_t2b_duplicate_ingestion_with_identical_evidence_is_a_noop(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     kwargs = dict(
         parent_client_order_id="tb-parent-1",
@@ -589,7 +586,7 @@ def test_t2b_duplicate_ingestion_with_identical_evidence_is_a_noop(tmp_path):
 
 
 def test_t2b_conflicting_replay_is_never_silently_overwritten(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -620,7 +617,7 @@ def test_t2b_conflicting_replay_is_never_silently_overwritten(tmp_path):
 
 
 def test_t2b_zero_children_blocks_the_trigger(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     result = store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -641,7 +638,7 @@ def test_t2b_zero_children_blocks_the_trigger(tmp_path):
 
 
 def test_t2b_multiple_children_blocks_the_trigger(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     result = store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -668,7 +665,7 @@ def test_t2b_multiple_children_blocks_the_trigger(tmp_path):
     ],
 )
 def test_t2b_spec_mismatch_blocks_the_trigger(tmp_path, override):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     result = store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -704,7 +701,7 @@ def test_contingent_authorization_transitions_table_is_publicly_importable():
 
 
 def test_valid_contingent_authorization_transitions(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
     store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
     store.transition_contingent_authorization(
@@ -768,7 +765,7 @@ _STEP_KWARGS: dict[str, dict] = {
     ],
 )
 def test_invalid_contingent_authorization_transitions_are_rejected(tmp_path, from_state, to_state):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
     # Drive to from_state via only valid intermediate transitions where needed.
     path = {
@@ -799,7 +796,7 @@ def test_invalid_contingent_authorization_transitions_are_rejected(tmp_path, fro
 
 class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
     def test_converted_requires_explicit_quantities(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -809,7 +806,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             store.transition_contingent_authorization("cpa-er-trg-1", "CONVERTED")
 
     def test_converted_rejects_zero_activated_quantity(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -825,7 +822,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             )
 
     def test_converted_rejects_converted_quantity_below_activated(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -844,7 +841,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
         """authorized=100_000_000 but activated(60M)+released(0) leaves 40M
         unaccounted -- CONVERTED requires every authorized share to already
         be activated or released."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -866,7 +863,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
         """CONVERTED is directly reachable from PARTIALLY_ACTIVE (never
         through FULLY_ACTIVE) when the conversion itself releases the
         never-activated remainder in the same transition."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -896,7 +893,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             conn.close()
 
     def test_quantities_can_never_decrease(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -914,7 +911,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             )
 
     def test_claimed_rejects_quantity_kwargs(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         with pytest.raises(InvalidContingentAuthorizationQuantityError):
             store.transition_contingent_authorization(
@@ -922,7 +919,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             )
 
     def test_identical_replay_is_idempotent_no_op(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -933,7 +930,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
         )
 
     def test_conflicting_replay_rejected(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -948,7 +945,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
             )
 
     def test_released_permits_fully_unactivated_release(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -960,7 +957,7 @@ class TestContingentAuthorizationQuantityLifecycleClosesEleventhRoundFinding2:
         to claim the contingent authorization, then drives it through the
         real transition API to CONVERTED, proving the quantities this
         module persists agree with the real authorized_quantity T1 set."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.t2a_presubmit_admission(
             entry_reservation_id="er-trg-1",
@@ -1020,7 +1017,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
         """Exact accepted repro: CLAIMED -> RELEASED with
         activated_quantity=0/released_quantity=0 — authorized_quantity
         stays unaccounted for and nothing was genuinely released."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         with pytest.raises(InvalidContingentAuthorizationQuantityError):
@@ -1032,7 +1029,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
         """activated_quantity + released_quantity < authorized_quantity —
         some shares are neither activated nor released, an impossible
         shape for a terminal RELEASED authorization."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         with pytest.raises(InvalidContingentAuthorizationQuantityError):
@@ -1048,7 +1045,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
         released_quantity=0 conserves the total exactly, but nothing was
         genuinely released — that shape belongs to FULLY_ACTIVE/CONVERTED,
         not RELEASED."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         with pytest.raises(InvalidContingentAuthorizationQuantityError):
@@ -1060,7 +1057,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
             )
 
     def test_released_rejects_over_release_beyond_authorized(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         with pytest.raises(InvalidContingentAuthorizationQuantityError):
@@ -1074,7 +1071,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
     def test_released_accepts_full_release_from_claimed(self, tmp_path):
         """Full release, nothing ever activated — the legitimate "never
         submitted, fully released" path."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -1098,7 +1095,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
         """A legal PARTIALLY_ACTIVE -> RELEASED transition: some shares
         were already activated, and the remainder — never activated — is
         now released, exactly conserving authorized_quantity."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -1128,7 +1125,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
             conn.close()
 
     def test_released_replay_with_identical_quantities_is_idempotent(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -1139,7 +1136,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
         )
 
     def test_released_replay_with_mismatched_quantities_rejected(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.transition_contingent_authorization("cpa-er-trg-1", "CLAIMED")
         store.transition_contingent_authorization(
@@ -1158,7 +1155,7 @@ class TestReleasedConservationClosesTwelfthRoundFinding3:
 
 
 def test_t5_records_cancellation_intent_as_requested(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t5_record_cancellation_intent(
         cancellation_intent_id="ci-1", target_client_order_id="tb-parent-1"
@@ -1174,7 +1171,7 @@ def test_t5_records_cancellation_intent_as_requested(tmp_path):
 
 
 def test_t5_is_idempotent(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t5_record_cancellation_intent(
         cancellation_intent_id="ci-1", target_client_order_id="tb-parent-1"
@@ -1193,7 +1190,7 @@ def test_t5_is_idempotent(tmp_path):
 
 
 def test_t7_resolves_cancellation_outcome(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t5_record_cancellation_intent(
         cancellation_intent_id="ci-1", target_client_order_id="tb-parent-1"
@@ -1216,7 +1213,7 @@ def test_t7_resolves_cancellation_outcome(tmp_path):
 
 
 def test_t7_can_durably_record_still_ambiguous(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t5_record_cancellation_intent(
         cancellation_intent_id="ci-1", target_client_order_id="tb-parent-1"
@@ -1240,7 +1237,7 @@ def test_t7_can_durably_record_still_ambiguous(tmp_path):
 
 
 def test_unit_of_work_rolls_back_entirely_on_failure(tmp_path, monkeypatch):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admit_decision_with_entry_reservation(store)
 
     # sqlite3.Connection is a C-extension type — its methods cannot be
@@ -1309,7 +1306,7 @@ def test_t2b_journals_resolved_child_quantity_and_stop_price_in_real_units(tmp_p
     stop must sit strictly below the ACTUAL parent limit_price, not merely
     below the reservation's authority ceiling — $10.00 would no longer
     admit this same $182.00 probe value)."""
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     store.t1_decision_and_initial_reservation(
         trigger_key="trg-1",
         trigger_type="startup_protection_sweep",
@@ -1368,7 +1365,7 @@ def test_t2b_journals_resolved_child_quantity_and_stop_price_in_real_units(tmp_p
 
 
 def test_block_trigger_raises_when_risk_decision_row_is_missing(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     conn = open_connection(tmp_path / "journal.sqlite3")
     try:
@@ -1407,7 +1404,7 @@ def test_t2b_scale_mismatch_blocks_the_trigger(tmp_path, override):
     """Identical scaled-integer values at different scales represent
     different real quantities/prices and must be treated as conflicting
     evidence, not accepted as matching."""
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     result = store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -1423,7 +1420,7 @@ def test_t2b_scale_mismatch_blocks_the_trigger(tmp_path, override):
 
 
 def test_valid_parent_evidence_preserved_when_t2b_blocks_on_zero_children(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     result = store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -1459,7 +1456,7 @@ def test_valid_parent_evidence_preserved_when_t2b_blocks_on_zero_children(tmp_pa
 
 
 def test_valid_parent_evidence_preserved_when_t2b_blocks_on_spec_mismatch(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     result = store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -1485,7 +1482,7 @@ def test_valid_parent_evidence_preserved_when_t2b_blocks_on_spec_mismatch(tmp_pa
 
 
 def test_valid_parent_evidence_preserved_when_t2b_blocks_on_conflicting_replay(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t2b_response_ingestion(
         parent_client_order_id="tb-parent-1",
@@ -1530,7 +1527,7 @@ def test_valid_parent_evidence_preserved_when_t2b_blocks_on_conflicting_replay(t
 
 
 def test_t7_raises_when_cancellation_intent_is_missing(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     with pytest.raises(AdmissionRowMissingError):
         store.t7_cancellation_outcome_resolution(
             cancellation_intent_id="ci-does-not-exist",
@@ -1540,7 +1537,7 @@ def test_t7_raises_when_cancellation_intent_is_missing(tmp_path):
 
 
 def test_t7_valid_forward_transition_through_submitted_to_broker(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t5_record_cancellation_intent(
         cancellation_intent_id="ci-1", target_client_order_id="tb-parent-1"
@@ -1566,7 +1563,7 @@ def test_t7_valid_forward_transition_through_submitted_to_broker(tmp_path):
 
 
 def test_t7_same_state_replay_is_idempotent_noop(tmp_path):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t5_record_cancellation_intent(
         cancellation_intent_id="ci-1", target_client_order_id="tb-parent-1"
@@ -1618,7 +1615,7 @@ def test_t7_same_state_replay_is_idempotent_noop(tmp_path):
 def test_t7_rejects_regression_from_every_terminal_state(
     tmp_path, terminal_state, regression_target
 ):
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     _admitted_and_t2a(store)
     store.t5_record_cancellation_intent(
         cancellation_intent_id="ci-1", target_client_order_id="tb-parent-1"
@@ -1662,7 +1659,7 @@ def test_t1_rejects_strategy_signal_when_evidence_table_absent(tmp_path):
     Phase 7B evidence table itself is absent — fail closed rather than
     silently creating a bare trigger, and leave every Phase 7A admission
     table exactly as it was."""
-    store = _store(tmp_path)
+    store = legacy_pre_phase7b_store(tmp_path)
     db_path = tmp_path / "journal.sqlite3"
     conn = open_connection(db_path)
     try:
@@ -1952,7 +1949,7 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
         must reach CPA state CONVERTED with activated_quantity/
         converted_quantity exactly equal to authorized_quantity and
         released_quantity 0."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
 
         cpa = _cpa_row(tmp_path)
@@ -1979,7 +1976,7 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
         separately proves the deeper CPA-vs-expected_child binding with a
         child that *does* match its own, differently-wrong,
         expected_child.)"""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.t2a_presubmit_admission(
             entry_reservation_id="er-trg-1",
@@ -2010,7 +2007,7 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
         """A second, identical T2b call (the real idempotent-replay path)
         must not re-mutate or double-transition the CPA -- it verifies the
         already-CONVERTED row and returns the same terminal state."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         first = _cpa_row(tmp_path)
 
@@ -2057,7 +2054,7 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
         conflict -- T2b must fail closed (raise, rolling back the whole
         transaction) rather than silently reviving/converting a released
         authorization."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         store.t2a_presubmit_admission(
             entry_reservation_id="er-trg-1",
@@ -2197,7 +2194,7 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
         @ scale 6, not the undersized 100 @ scale 6 from the accepted
         repro) -- T2b must resolve normally, convert the CPA, and journal
         a materialized local order for the real 100.0 shares."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         legitimate_expected_child = EXPECTED_CHILD.model_copy(update={"max_quantity": 100_000_000})
         self._admit_and_t2a(store, legitimate_expected_child)
 
@@ -2235,7 +2232,7 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
         persisted row is undersized for any other reason (tampering,
         corruption) -- never converting the CPA or journaling the
         undersized child."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._admit_t2a_then_corrupt_expected_child(
             store, tmp_path, max_quantity=100, quantity_scale=6
         )
@@ -2274,7 +2271,7 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
         proves T2b's own independent check also fails closed if the
         persisted row is oversized for any other reason -- never
         converted, whichever direction the mismatch runs."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._admit_t2a_then_corrupt_expected_child(
             store, tmp_path, max_quantity=200_000_000, quantity_scale=6
         )
@@ -2300,7 +2297,7 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
         other reason. Scale metadata identity is required wherever the
         contract demands it; a same-economic-value spoof through a
         different scale must never be silently accepted."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._admit_t2a_then_corrupt_expected_child(
             store, tmp_path, max_quantity=100, quantity_scale=0
         )
@@ -2324,7 +2321,7 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
         must never convert the CPA at its old, larger quantity -- T2b
         re-checks the CPA's own row fresh, not whatever was true at T2a
         time."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         expected_child_at_full_authorization = EXPECTED_CHILD.model_copy(
             update={"max_quantity": 100_000_000}
         )
@@ -2387,7 +2384,7 @@ class TestT2aBindingViolationClosesFourteenthRoundFinding1:
         value genuinely bound to the reservation/CPA it claims, must
         still resolve normally -- this remediation must never turn into a
         blanket rejection."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
         result = store.t2b_response_ingestion(
@@ -2400,7 +2397,7 @@ class TestT2aBindingViolationClosesFourteenthRoundFinding1:
         assert result.outcome == T2bIngestionOutcome.RESOLVED
 
     def test_replay_with_identical_valid_values_is_still_idempotent(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         first = store.t2a_presubmit_admission(**self._valid_kwargs())
         second = store.t2a_presubmit_admission(**self._valid_kwargs())
@@ -2412,7 +2409,7 @@ class TestT2aBindingViolationClosesFourteenthRoundFinding1:
         Must raise before any mutation, and er-trg-2's own CPA must never
         be touched -- the accepted repro's "cpa-er-trg-2 becomes CONVERTED
         for parent1" must be structurally impossible."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         _admit_decision_with_entry_reservation(store, trigger_key="trg-2")
         kwargs = self._valid_kwargs()
@@ -2449,7 +2446,7 @@ class TestT2aBindingViolationClosesFourteenthRoundFinding1:
             conn.close()
 
     def test_missing_cpa_row_raises(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
@@ -2489,7 +2486,7 @@ class TestT2aBindingViolationClosesFourteenthRoundFinding1:
         ],
     )
     def test_parent_order_term_mismatch_blocks(self, tmp_path, override):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs()
         kwargs.update(override)
@@ -2531,7 +2528,7 @@ class TestT2aBindingViolationClosesFourteenthRoundFinding1:
         here, before the parent is even journaled, rather than only at
         T2b (after a broker RPC would already have been attempted in the
         real OtoSubmitter orchestration)."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs()
         kwargs["expected_child"] = EXPECTED_CHILD.model_copy(update=child_override)
@@ -2579,7 +2576,7 @@ class TestT2aReplayRevalidationClosesFifteenthRoundFinding1:
         )
 
     def test_exact_retry_after_durable_anchor_returns_deterministic_result(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         first = store.t2a_presubmit_admission(**self._valid_kwargs())
         second = store.t2a_presubmit_admission(**self._valid_kwargs())
@@ -2598,7 +2595,7 @@ class TestT2aReplayRevalidationClosesFifteenthRoundFinding1:
         """The exact accepted repro: a durable T2a anchor for 100 shares,
         retried with a caller-asserted quantity of 1000 for the same
         parent_client_order_id."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
 
@@ -2637,7 +2634,7 @@ class TestT2aReplayRevalidationClosesFifteenthRoundFinding1:
         ],
     )
     def test_conflicting_parent_order_term_retry_blocks(self, tmp_path, override):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
         kwargs = self._valid_kwargs()
@@ -2667,7 +2664,7 @@ class TestT2aReplayRevalidationClosesFifteenthRoundFinding1:
         ],
     )
     def test_conflicting_expected_child_retry_blocks(self, tmp_path, child_override):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
         kwargs = self._valid_kwargs()
@@ -2693,7 +2690,7 @@ class TestT2aReplayRevalidationClosesFifteenthRoundFinding1:
         entry_reservation_id/contingent_authorization_id pair passes on
         its own terms, since er-trg-2/cpa-er-trg-2 are themselves a
         real, mutually-consistent pair)."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         _admit_decision_with_entry_reservation(store, trigger_key="trg-2")
         store.t2a_presubmit_admission(**self._valid_kwargs())
@@ -2746,7 +2743,7 @@ class TestT2aEconomicValidationClosesFifteenthRoundFinding3:
         ids=["nan", "inf", "neg_inf", "negative", "zero"],
     )
     def test_hostile_limit_price_rejected(self, tmp_path, limit_price):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs()
         kwargs["limit_price"] = limit_price
@@ -2759,7 +2756,7 @@ class TestT2aEconomicValidationClosesFifteenthRoundFinding3:
             conn.close()
 
     def test_bool_limit_price_rejected(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs()
         kwargs["limit_price"] = True
@@ -2767,7 +2764,7 @@ class TestT2aEconomicValidationClosesFifteenthRoundFinding3:
             store.t2a_presubmit_admission(**kwargs)
 
     def test_legitimate_limit_price_at_ceiling_still_admits(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs()
         kwargs["limit_price"] = 250.00  # exactly the reservation's own ceiling
@@ -2801,7 +2798,7 @@ class TestT2aEconomicValidationClosesFifteenthRoundFinding3:
         ],
     )
     def test_hostile_expected_child_economics_rejected(self, tmp_path, child_override):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs()
         kwargs["expected_child"] = EXPECTED_CHILD.model_copy(update=child_override)
@@ -2846,7 +2843,7 @@ class TestT2bFullChainDefenseInDepthClosesFifteenthRoundFinding2:
         )
 
     def test_parent_quantity_tampered_between_t2a_and_t2b_blocks(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._admit_and_t2a(store)
 
         conn = open_connection(tmp_path / "journal.sqlite3")
@@ -2897,7 +2894,7 @@ class TestT2bFullChainDefenseInDepthClosesFifteenthRoundFinding2:
         ],
     )
     def test_parent_order_field_tampered_between_t2a_and_t2b_blocks(self, tmp_path, column, value):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._admit_and_t2a(store)
 
         conn = open_connection(tmp_path / "journal.sqlite3")
@@ -2926,7 +2923,7 @@ class TestT2bFullChainDefenseInDepthClosesFifteenthRoundFinding2:
         point elsewhere -- the chain check must catch this even though
         `_spec_mismatch`/`_authorization_quantity_mismatch` never look at
         this column at all."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._admit_and_t2a(store)
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
@@ -2963,7 +2960,7 @@ class TestT2bFullChainDefenseInDepthClosesFifteenthRoundFinding2:
         """Positive control: an unmutated, genuinely consistent chain
         must still resolve normally -- this remediation must never turn
         into a blanket rejection."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._admit_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3023,7 +3020,7 @@ class TestT2aCpaParentBindingRevalidatedClosesSixteenthRoundFinding1:
             conn.close()
 
     def test_replay_with_cpa_parent_binding_nulled_blocks_before_any_mutation(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
         self._set_cpa_parent_client_order_id(tmp_path, None)
@@ -3049,7 +3046,7 @@ class TestT2aCpaParentBindingRevalidatedClosesSixteenthRoundFinding1:
     def test_replay_with_cpa_bound_to_a_different_parent_blocks(self, tmp_path):
         """A CPA corrupted to point at some other real order (rather
         than NULL) is caught the same way."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
 
@@ -3078,7 +3075,7 @@ class TestT2aCpaParentBindingRevalidatedClosesSixteenthRoundFinding1:
         """Positive control: an unmutated, genuinely consistent chain
         must still replay normally -- this remediation must never turn
         into a blanket rejection."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         first = store.t2a_presubmit_admission(**self._valid_kwargs())
         second = store.t2a_presubmit_admission(**self._valid_kwargs())
@@ -3123,7 +3120,7 @@ class TestT2aStopPriceBoundToActualParentLimitClosesSixteenthRoundFinding2:
     def test_exact_repro_stop_below_reservation_ceiling_but_above_actual_limit_blocks(
         self, tmp_path
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs(
             expected_child=EXPECTED_CHILD.model_copy(update={"stop_price": 20000})  # $200.00
@@ -3141,13 +3138,13 @@ class TestT2aStopPriceBoundToActualParentLimitClosesSixteenthRoundFinding2:
             conn.close()
 
     def test_stop_strictly_below_actual_limit_price_admits(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         # EXPECTED_CHILD: $5.00 stop, $10.00 limit
         store.t2a_presubmit_admission(**self._valid_kwargs())
 
     def test_stop_exactly_at_actual_limit_price_blocks(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         kwargs = self._valid_kwargs(
             expected_child=EXPECTED_CHILD.model_copy(update={"stop_price": 1000})  # $10.00, equal
@@ -3163,7 +3160,7 @@ class TestT2aStopPriceBoundToActualParentLimitClosesSixteenthRoundFinding2:
         the CPA's authority -- a legitimate $10.00-limit/$5.00-stop
         T2a, then the persisted parent limit_price tampered down to
         $3.00 (below the stop), must block at T2b."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
 
@@ -3192,7 +3189,7 @@ class TestT2aStopPriceBoundToActualParentLimitClosesSixteenthRoundFinding2:
     def test_legitimate_untampered_chain_still_resolves_at_t2b(self, tmp_path):
         """Positive control: T2b's new stop/actual-limit re-derivation
         must not turn a genuinely legitimate chain into a rejection."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         store.t2a_presubmit_admission(**self._valid_kwargs())
         result = store.t2b_response_ingestion(
@@ -3225,7 +3222,7 @@ class TestT2bAlreadyResolvedReplayRevalidatesParentEvidenceClosesSixteenthRoundF
     the already-resolved state exactly as it was."""
 
     def test_exact_replay_with_unchanged_parent_evidence_is_a_safe_no_op(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3272,7 +3269,7 @@ class TestT2bAlreadyResolvedReplayRevalidatesParentEvidenceClosesSixteenthRoundF
     def test_replay_with_changed_parent_evidence_blocks_with_zero_writes(
         self, tmp_path, override, expected_outcome
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         cpa_before = _cpa_row(tmp_path)
         conn = open_connection(tmp_path / "journal.sqlite3")
@@ -3413,7 +3410,7 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
         ["PENDING_ENTRY", "PARTIALLY_ACTIVE", "FULLY_ACTIVE", "CONVERTED", "RELEASED", "TERMINAL"],
     )
     def test_replay_with_cpa_state_corrupted_away_from_claimed_blocks(self, tmp_path, state):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_anchor(store)
         _mutate_cpa(tmp_path, state=state)
 
@@ -3449,7 +3446,7 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
         machine API, so this can only be direct row tampering) is exactly
         as impossible a pre-submit shape as a wrong state, and must be
         rejected the same way."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_anchor(store)
         _mutate_cpa(tmp_path, **quantities)
 
@@ -3462,7 +3459,7 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
         CLAIMED before T2a ever ran (simulating storage corruption) is
         never a legitimate "someone already claimed it" shape, since the
         reservation itself is still RESERVED, not CLAIMED."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         _mutate_cpa(tmp_path, state="CLAIMED")
 
@@ -3490,13 +3487,13 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
         assert order_count == 0  # the parent order was never journaled
 
     def test_positive_control_untampered_replay_still_succeeds(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_anchor(store)
         expected_id = store.t2a_presubmit_admission(**self._replay_kwargs())
         assert expected_id == build_expected_child_spec_id("tb-parent-1", "stop_child")
 
     def test_positive_control_untampered_fresh_claim_still_succeeds(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admit_decision_with_entry_reservation(store)
         expected_id = store.t2a_presubmit_admission(
             entry_reservation_id="er-trg-1",
@@ -3519,7 +3516,7 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
         validator — a CPA corrupted to TERMINAL strictly between T2a and
         T2b (never observed by a T2a replay in this scenario) must still
         be caught before any child insert or CPA transition."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         self._durable_anchor(store)
         _mutate_cpa(tmp_path, state="TERMINAL")
 
@@ -3555,7 +3552,7 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
     already-resolved replay's own asserted evidence."""
 
     def test_exact_repro_blocks_before_any_write(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3643,7 +3640,7 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
         ],
     )
     def test_hostile_parent_evidence_values_block_with_zero_writes(self, tmp_path, override):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         kwargs = dict(
             parent_client_order_id="tb-parent-1",
@@ -3672,7 +3669,7 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
         validate the replay's own evidence before ever comparing it to
         the persisted original — a malformed replay is never treated as
         trustworthy just because the child identity matches."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3711,7 +3708,7 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
         assert parent["status"] == "submitted"  # the original resolution, untouched
 
     def test_positive_control_legitimate_accepted_evidence_still_resolves(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3726,7 +3723,7 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
         assert parent.status == OrderStatus.SUBMITTED
 
     def test_positive_control_legitimate_filled_evidence_still_resolves(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3754,7 +3751,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
     against the durable original."""
 
     def test_exact_repro_blocks_with_zero_writes(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3809,7 +3806,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         (non-blank string) regardless of value, so an independent
         mutation of either must be caught by the persisted-comparison
         check specifically, not merely by domain validation."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         kwargs = dict(
             child_client_order_id="alpaca-child-xyz",
@@ -3852,7 +3849,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         freshly-submitted-child shape is rejected — whether as a domain
         violation or a persisted-mismatch, either is an acceptable
         integrity/manual-conflict outcome (never silently accepted)."""
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3890,7 +3887,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         assert child["status"] == "held"  # original, untouched
 
     def test_first_ingestion_with_blank_broker_child_order_id_blocks(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3915,7 +3912,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
     def test_first_ingestion_with_noncanonical_child_client_id_blocks_zero_writes(
         self, tmp_path, child_client_order_id
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3933,7 +3930,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         assert _cpa_row(tmp_path)["state"] == "CLAIMED"
 
     def test_first_ingestion_child_id_collision_with_unrelated_order_blocks(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
@@ -3961,7 +3958,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         assert _cpa_row(tmp_path)["state"] == "CLAIMED"
 
     def test_first_ingestion_with_hostile_status_blocks(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3976,7 +3973,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         assert cpa["converted_quantity"] == 0
 
     def test_first_ingestion_with_blank_evidence_blocks(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -3988,7 +3985,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_MALFORMED_CHILD_EVIDENCE
 
     def test_positive_control_exact_replay_still_matches(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         result = store.t2b_response_ingestion(
             parent_client_order_id="tb-parent-1",
@@ -4048,7 +4045,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
     def test_resolved_replay_revalidates_every_materialized_child_order_field(
         self, tmp_path, mutation
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         _mutate_child_order(tmp_path, **mutation)
         result = store.t2b_response_ingestion(
@@ -4073,7 +4070,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
             assert persisted == value
 
     def test_resolved_replay_revalidates_persisted_child_provenance(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
@@ -4097,7 +4094,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
         )
 
     def test_resolved_replay_detects_tampered_oto_child_link_with_zero_writes(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _run_real_t2a_then_t2b(store, child_quantity=EXPECTED_CHILD.max_quantity)
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
@@ -4216,7 +4213,7 @@ class TestT2bBrokerOrderIdentityOwnershipClosesNineteenthRoundFinding:
         assert _cpa_row(tmp_path)["state"] == "CLAIMED"
 
     def test_first_ingestion_rejects_child_reusing_parent_broker_order_id(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
 
         result = store.t2b_response_ingestion(
@@ -4231,7 +4228,7 @@ class TestT2bBrokerOrderIdentityOwnershipClosesNineteenthRoundFinding:
         self._assert_unresolved_zero_write_state(tmp_path)
 
     def test_first_ingestion_rejects_child_broker_id_owned_by_unrelated_order(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         self._insert_unrelated_order(
             tmp_path, client_order_id="unrelated-order", broker_order_id="duplicate-broker-id"
@@ -4249,7 +4246,7 @@ class TestT2bBrokerOrderIdentityOwnershipClosesNineteenthRoundFinding:
         self._assert_unresolved_zero_write_state(tmp_path)
 
     def test_first_ingestion_rejects_parent_broker_id_owned_by_unrelated_order(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         self._insert_unrelated_order(
             tmp_path, client_order_id="unrelated-order", broker_order_id="duplicate-parent-id"
@@ -4283,7 +4280,7 @@ class TestT2bBrokerOrderIdentityOwnershipClosesNineteenthRoundFinding:
     def test_resolved_replay_rejects_duplicate_broker_id_ownership(
         self, tmp_path, broker_order_id, expected_outcome
     ):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         self._resolve(store)
         self._insert_unrelated_order(
@@ -4313,7 +4310,7 @@ class TestT2bBrokerOrderIdentityOwnershipClosesNineteenthRoundFinding:
             conn.close()
 
     def test_resolved_exact_replay_with_unique_broker_ids_still_matches(self, tmp_path):
-        store = _store(tmp_path)
+        store = legacy_pre_phase7b_store(tmp_path)
         _admitted_and_t2a(store)
         self._resolve(store)
 
