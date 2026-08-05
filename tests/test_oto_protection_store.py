@@ -21,6 +21,7 @@ from tradebot.core.models import (
     OrderSide,
     OrderStatus,
     OrderType,
+    Position,
     Signal,
     SignalAction,
     TimeInForce,
@@ -55,6 +56,10 @@ from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSign
 from tradebot.execution.admission.phase7b_unit_of_work import UnitOfWorkAlreadyActiveError
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
+from tradebot.execution.broker_position_stop_provenance_adapter import (
+    BrokerPositionStopProvenanceAdapter,
+    BrokerPositionStopProvenanceUnresolvedError,
+)
 from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.journal import OrderJournal
 
@@ -308,6 +313,16 @@ class OtoRuntimeCase:
             updated_at=_BAR_END + timedelta(minutes=1),
         )
 
+    def broker_position(self, quantity: float = 10.0) -> Position:
+        """Return the canonical broker position matching the opening fill."""
+
+        return Position(
+            symbol=_SYMBOL,
+            quantity=quantity,
+            avg_entry_price=450.0,
+            current_price=451.0,
+        )
+
     def row(self, table: str, key: str) -> sqlite3.Row:
         key_columns = {
             "entry_reservations": "entry_reservation_id",
@@ -533,7 +548,7 @@ class OtoRuntimeCase:
         self.journal.record_fill(self.opening_fill())
         self.journal.record_order(
             self.live_child_order(),
-            f"{self.strategy_id}|{_SYMBOL}|sell|oto-child",
+            f"{self.parent_client_order_id}|stop_child",
             self.strategy_id,
         )
 
@@ -623,6 +638,34 @@ def test_materializes_complete_oto_protection_chain_using_production_writers(
     assert case.row("position_episodes", record.position_episode_id)["state"] == "OPEN"
     assert case.row("close_reservations", record.close_reservation_id)["state"] == "CLAIMED"
     assert case.row("protective_stops", record.protective_stop_id)["state"] == "ACTIVE"
+
+
+def test_production_materialized_chain_resolves_against_matching_broker_snapshot(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    case.prepare_filled_chain()
+    record = case.materialize()
+
+    resolved = BrokerPositionStopProvenanceAdapter(case.conn).resolve(
+        case.broker_position(float(record.covered_quantity)),
+        [case.live_child_order()],
+    )
+
+    assert resolved.symbol == _SYMBOL
+    assert resolved.quantity == record.covered_quantity
+    assert resolved.stop_distance == 50.0
+
+
+def test_production_materialized_chain_fails_without_live_child_broker_evidence(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    case.prepare_filled_chain()
+    case.materialize()
+
+    with pytest.raises(BrokerPositionStopProvenanceUnresolvedError):
+        BrokerPositionStopProvenanceAdapter(case.conn).resolve(case.broker_position(), [])
 
 
 def test_parent_canonical_identity_mismatch_is_rejected_before_every_write(
