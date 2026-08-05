@@ -1767,6 +1767,114 @@ def _migrate_complete_phase7d(conn: sqlite3.Connection) -> None:
     assert phase7d.migrate_phase7d_schema_v7(conn) == "APPLIED"
 
 
+def _open_phase7b_v4_database(path: Path) -> sqlite3.Connection:
+    conn = open_connection(path)
+    init_schema(conn)
+    assert p._migrate_v1(conn) == "APPLIED"
+    assert p._migrate_v2(conn) == "APPLIED"
+    assert p._migrate_v3(conn) == "APPLIED"
+    assert p._migrate_v4(conn) == "APPLIED"
+    return conn
+
+
+def test_v5_first_apply_rejects_forged_phase7d_v7_successor_and_rolls_back(tmp_path):
+    conn = _open_phase7b_v4_database(tmp_path / "v5_first_apply_forged_v7.sqlite3")
+    _migrate_complete_phase7d(conn)
+    conn.execute("DROP TRIGGER trg_hold_state_transition")
+    conn.execute(
+        "CREATE TRIGGER trg_hold_state_transition "
+        "BEFORE UPDATE OF state ON trigger_integrity_holds "
+        "BEGIN SELECT 1; END"
+    )
+    forged_v7_fingerprint = phase7d.compute_owned_schema_fingerprint_v7(conn)
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged_v7_fingerprint, phase7d.MIGRATION_VERSION_V7),
+    )
+    conn.commit()
+
+    assert phase7d.migrate_phase7d_schema_v7(conn) == "NOOP"
+    before_schema = [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ]
+    before_ledgers = [
+        tuple(row)
+        for row in conn.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v5(conn)
+
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ] == before_schema
+    assert [
+        tuple(row)
+        for row in conn.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+    assert (
+        conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+            (p.MIGRATION_VERSION_V5,),
+        ).fetchone()
+        is None
+    )
+    conn.close()
+
+
+def test_v5_first_apply_accepts_exact_phase7d_v7_handoff(tmp_path):
+    conn = _open_phase7b_v4_database(tmp_path / "v5_first_apply_exact_v7.sqlite3")
+    _migrate_complete_phase7d(conn)
+
+    assert p._migrate_v5(conn) == "APPLIED"
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V5,),
+    ).fetchone()
+    assert v5_row["migration_checksum"] == p.MIGRATION_CHECKSUM_V5
+    assert v5_row["schema_fingerprint"] == p.compute_owned_schema_fingerprint(conn)
+    assert p._migrate_v5(conn) == "NOOP_ALREADY_APPLIED"
+    conn.close()
+
+
+@pytest.mark.parametrize("phase7d_state", ["v1_only", "v7_only"])
+def test_v5_first_apply_rejects_partial_phase7d_handoff_ledgers(tmp_path, phase7d_state):
+    conn = _open_phase7b_v4_database(tmp_path / f"v5_partial_{phase7d_state}.sqlite3")
+    if phase7d_state == "v1_only":
+        _migrate_phase7d_through_v6(conn)
+    else:
+        _migrate_complete_phase7d(conn)
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE migration_version=?",
+            (phase7d.MIGRATION_VERSION,),
+        )
+        conn.commit()
+
+    before_ledgers = [
+        tuple(row)
+        for row in conn.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v5(conn)
+
+    assert [
+        tuple(row)
+        for row in conn.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    conn.close()
+
+
 def test_v5_repeat_rejects_weakened_phase7d_v1_to_v6_successor(conn):
     _migrate_phase7d_through_v6(conn)
 

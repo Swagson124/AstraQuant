@@ -2209,8 +2209,10 @@ def _migrate_v5(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
     close reservation without a safety authorization. Requires `phase_7b_v4`
     to have already been applied. Returns 'APPLIED' or 'NOOP_ALREADY_
     APPLIED'; raises `MigrationDriftError` on an existing ledger-row
-    checksum or fingerprint disagreement (see `_verify_v5_noop`). Raises on
-    injected (`fail_at`, test-only) or real failure; the transaction is
+    checksum or fingerprint disagreement (see `_verify_v5_noop`). A first
+    application after Phase 7D has started also requires the exact repaired
+    v1/v7 ownership-transfer evidence before writing the v5 ledger. Raises
+    on injected (`fail_at`, test-only) or real failure; the transaction is
     always rolled back and `PRAGMA foreign_keys` is always restored to ON."""
     v4_row = conn.execute(
         "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
@@ -2243,6 +2245,12 @@ def _migrate_v5(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
             raise Phase7BSchemaVerificationError(f"foreign_key_check violations: {violations}")
 
         fingerprint = compute_owned_schema_fingerprint(conn)
+        phase7d_transfer_started = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version IN (?, ?) LIMIT 1",
+            (_PHASE7D_V1_TRANSFER_VERSION, _PHASE7D_V7_TRANSFER_VERSION),
+        ).fetchone()
+        if phase7d_transfer_started is not None:
+            _verify_phase7d_v7_ownership_transfer(conn, fingerprint)
         _write_v5_ledger(conn, fingerprint)
         if fail_at == "v5_after_ledger_write":
             raise InjectedMigrationFailure("v5_after_ledger_write")
