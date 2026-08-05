@@ -6,15 +6,26 @@ prove the orchestration stays broker-agnostic by construction, matching
 this project's existing convention for OrderManager/Reconciler tests.
 """
 
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
 import pytest
 
+from tradebot.core.models import OrderSide, SignalAction
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.models import (
     ExpectedChildSpec,
     ResolvedChildEvidence,
     T2bIngestionOutcome,
 )
+from tradebot.execution.admission.phase7b_entry_reservation_store import (
+    Phase7BEntryReservationStore,
+)
+from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore, T2aBindingViolationError
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.oto_submitter import OtoParentSubmissionResult, OtoSubmitter
 
 
@@ -86,6 +97,270 @@ def _admit(store: AdmissionStore, trigger_key="trg-1") -> None:
             "expires_at": "2026-07-20T20:00:00+00:00",
         },
     )
+
+
+# --- Migrated-schema T2a adoption mismatch/broker-port barrier coverage
+# (Phase 7 audit remediation, Task 1) ---
+
+_MIGRATED_STRATEGY_ID = "spy_migrated_oto"
+_MIGRATED_SYMBOL = "SPY"
+_MIGRATED_DECISION_TIME = datetime(2026, 8, 4, 14, 30, 0, tzinfo=UTC)
+
+
+def _seed_migrated_envelope(
+    db_path: Path,
+    *,
+    trigger_key: str,
+    strategy_id: str = _MIGRATED_STRATEGY_ID,
+    symbol: str = _MIGRATED_SYMBOL,
+    decision_time: datetime = _MIGRATED_DECISION_TIME,
+    action: str = SignalAction.ENTER_LONG.value,
+) -> None:
+    """Seeds the trigger/policy/envelope evidence
+    `Phase7BEntryReservationStore.admit_entry_reservation` requires,
+    directly — mirroring `tests/test_admission_store.py`'s own
+    `_seed_migrated_envelope`, since Slice 4's real signal-intake writer is
+    covered by its own integration suite, not retested here."""
+    conn = open_connection(db_path)
+    try:
+        now = datetime.now(UTC).isoformat()
+        conn.execute(
+            "INSERT OR IGNORE INTO triggers "
+            "(trigger_id, trigger_key, trigger_type, created_at) VALUES (?, ?, ?, ?)",
+            (f"trg-id-{trigger_key}", trigger_key, "strategy_signal", now),
+        )
+        conn.execute(
+            "INSERT INTO risk_policy_snapshots "
+            "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+            "first_recorded_at) VALUES (?, 1, '{}', 1, ?)",
+            (f"pol-{trigger_key}", now),
+        )
+        conn.execute(
+            "INSERT INTO trigger_signal_envelopes "
+            "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
+            "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
+            "economic_expiry_at, recorded_at) "
+            "VALUES (?, 1, ?, ?, ?, ?, '15Min', 'bar-1', '{}', 'hash', ?, ?, ?)",
+            (
+                trigger_key,
+                strategy_id,
+                symbol,
+                action,
+                decision_time.isoformat(),
+                f"pol-{trigger_key}",
+                (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@dataclass
+class MigratedSubmitterCase:
+    """A fully migrated, T1-admitted, `admit_entry_reservation`-claimed
+    entry reservation wired into a real `OtoSubmitter` against a fake
+    port — plus a `mutate()` helper that corrupts exactly one persisted
+    row or caller-asserted argument at a time, for the parameterized
+    mismatch matrix below."""
+
+    db_path: Path
+    entry_reservation_id: str
+    contingent_authorization_id: str
+    parent_client_order_id: str
+    submitter: OtoSubmitter
+    port: "_FakeOtoPort"
+    submit_kwargs: dict = field(default_factory=dict)
+
+    def _execute(
+        self,
+        sql: str,
+        *params,
+        drop_triggers: tuple[str, ...] = (),
+        ignore_check_constraints: bool = False,
+    ) -> None:
+        conn = open_connection(self.db_path)
+        try:
+            if ignore_check_constraints:
+                conn.execute("PRAGMA ignore_check_constraints = ON")
+            for trigger_name in drop_triggers:
+                conn.execute(f"DROP TRIGGER {trigger_name}")
+            conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def mutate(self, mutation: str) -> None:
+        if mutation == "reservation_expected_id":
+            self._execute(
+                "UPDATE entry_reservations SET expected_client_order_id = ? "
+                "WHERE entry_reservation_id = ?",
+                "tb-wrong-parent-id",
+                self.entry_reservation_id,
+                drop_triggers=("trg_entry_reservation_expected_client_order_id_assignment",),
+                ignore_check_constraints=True,
+            )
+        elif mutation == "reservation_scheme":
+            self._execute(
+                "UPDATE entry_reservations SET client_order_id_scheme = 'legacy_migration_v1' "
+                "WHERE entry_reservation_id = ?",
+                self.entry_reservation_id,
+                drop_triggers=("trg_entry_reservation_expected_client_order_id_assignment",),
+                ignore_check_constraints=True,
+            )
+        elif mutation == "reservation_source":
+            self._execute(
+                "UPDATE entry_reservations SET identity_source_type = "
+                "'startup_protection_sweep' WHERE entry_reservation_id = ?",
+                self.entry_reservation_id,
+                drop_triggers=("trg_entry_reservation_expected_client_order_id_assignment",),
+                ignore_check_constraints=True,
+            )
+        elif mutation == "parent_canonical_identity":
+            self._execute(
+                "UPDATE orders SET canonical_identity = ? WHERE client_order_id = ?",
+                "wrong_strategy|WRONG|buy|2020-01-01T00:00:00+00:00",
+                self.parent_client_order_id,
+            )
+        elif mutation == "parent_strategy":
+            self._execute(
+                "UPDATE orders SET strategy_id = 'wrong_strategy' WHERE client_order_id = ?",
+                self.parent_client_order_id,
+                drop_triggers=("trg_order_identity_fields_immutable",),
+            )
+        elif mutation == "parent_symbol":
+            self._execute(
+                "UPDATE orders SET symbol = 'QQQ' WHERE client_order_id = ?",
+                self.parent_client_order_id,
+                drop_triggers=("trg_order_identity_fields_immutable",),
+            )
+        elif mutation == "parent_quantity":
+            self._execute(
+                "UPDATE orders SET quantity = 999.0 WHERE client_order_id = ?",
+                self.parent_client_order_id,
+            )
+        elif mutation == "parent_limit":
+            self._execute(
+                "UPDATE orders SET limit_price = 999.0 WHERE client_order_id = ?",
+                self.parent_client_order_id,
+            )
+        elif mutation == "parent_tif":
+            self._execute(
+                "UPDATE orders SET time_in_force = 'gtc' WHERE client_order_id = ?",
+                self.parent_client_order_id,
+            )
+        elif mutation == "cpa_parent":
+            self._execute(
+                "UPDATE contingent_protective_authorizations SET parent_client_order_id = NULL "
+                "WHERE contingent_authorization_id = ?",
+                self.contingent_authorization_id,
+            )
+        elif mutation == "expected_child_quantity":
+            self.submit_kwargs["quantity"] = 999
+        elif mutation == "expected_child_stop":
+            self.submit_kwargs["stop_price"] = 46000
+        else:
+            raise ValueError(f"unknown mutation {mutation!r}")
+
+
+@pytest.fixture
+def migrated_submitter_case(tmp_path) -> MigratedSubmitterCase:
+    db_path = tmp_path / "journal.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+
+    entry_reservation_id = "er-migrated-submitter-1"
+    trigger_key = "trg-migrated-submitter-1"
+    contingent_authorization_id = f"cpa-{entry_reservation_id}"
+    _seed_migrated_envelope(db_path, trigger_key=trigger_key)
+
+    admission_store = AdmissionStore(db_path=db_path)
+    admission_store.t1_decision_and_initial_reservation(
+        trigger_key=trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": _MIGRATED_STRATEGY_ID,
+            "symbol": _MIGRATED_SYMBOL,
+            "quantity_scale": 0,
+            "price_scale": 2,
+            "money_scale": 2,
+            "original_quantity": 10,
+            "max_limit_price": 45000,
+            "original_notional": 450000,
+            "original_risk_amount": 4500,
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        },
+    )
+
+    parent_client_order_id = generate_client_order_id(
+        _MIGRATED_STRATEGY_ID, _MIGRATED_SYMBOL, OrderSide.BUY, _MIGRATED_DECISION_TIME
+    )
+    canonical_identity = build_canonical_identity(
+        _MIGRATED_STRATEGY_ID, _MIGRATED_SYMBOL, OrderSide.BUY, _MIGRATED_DECISION_TIME
+    )
+
+    entry_conn = open_connection(db_path)
+    Phase7BEntryReservationStore(entry_conn).admit_entry_reservation(entry_reservation_id)
+    entry_conn.close()
+
+    port = _FakeOtoPort()
+    submitter = OtoSubmitter(port=port, store=admission_store)
+    submit_kwargs = dict(
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+        canonical_identity=canonical_identity,
+        strategy_id=_MIGRATED_STRATEGY_ID,
+        symbol=_MIGRATED_SYMBOL,
+        quantity=10,
+        limit_price=45000,
+        stop_price=40000,
+        time_in_force="day",
+        quantity_scale=0,
+        price_scale=2,
+    )
+
+    return MigratedSubmitterCase(
+        db_path=db_path,
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+        submitter=submitter,
+        port=port,
+        submit_kwargs=submit_kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "reservation_expected_id",
+        "reservation_scheme",
+        "reservation_source",
+        "parent_canonical_identity",
+        "parent_strategy",
+        "parent_symbol",
+        "parent_quantity",
+        "parent_limit",
+        "parent_tif",
+        "cpa_parent",
+        "expected_child_quantity",
+        "expected_child_stop",
+    ],
+)
+def test_migrated_t2a_adoption_rejects_mismatch_before_port(migrated_submitter_case, mutation):
+    migrated_submitter_case.mutate(mutation)
+    with pytest.raises(T2aBindingViolationError):
+        migrated_submitter_case.submitter.submit(**migrated_submitter_case.submit_kwargs)
+    assert migrated_submitter_case.port.submit_calls == []
 
 
 def test_submit_happy_path_completes_t2a_and_t2b(tmp_path):

@@ -194,6 +194,10 @@ class T2aBindingViolationError(Exception):
     order/reservation/CPA write."""
 
 
+class MigratedT2aOrderingError(T2aBindingViolationError):
+    """T2a was called before the migrated entry-admission authority."""
+
+
 class StrategySignalEnvelopePrerequisiteError(AdmissionRowMissingError):
     """Raised when T1 cannot prove its required strategy-signal envelope
     (Phase 7B Slice 5). Phase7BSignalIntakeStore.record_strategy_signal
@@ -566,10 +570,16 @@ class AdmissionStore:
         validation precedes the RPC.
         """
         with self._unit_of_work() as conn:
+            # 18th-round remediation (Phase 7 audit, Task 1): `SELECT *`
+            # rather than a fixed column list, so this one query works
+            # unchanged against both the legacy pre-migration schema and
+            # the Phase 7B-migrated schema (which adds `expected_client_
+            # order_id`/`client_order_id_scheme`/`identity_source_type`/
+            # `identity_source_id`) — `"expected_client_order_id" in
+            # reservation.keys()` below is how this method tells the two
+            # schemas apart, never a caller-supplied flag.
             reservation = conn.execute(
-                "SELECT state, claimed_client_order_id, strategy_id, symbol, quantity_scale, "
-                "price_scale, original_quantity, max_limit_price, position_episode_id "
-                "FROM entry_reservations WHERE entry_reservation_id = ?",
+                "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
                 (entry_reservation_id,),
             ).fetchone()
             if reservation is None:
@@ -693,6 +703,64 @@ class AdmissionStore:
                     f"{reservation['claimed_client_order_id']!r}, not {parent_client_order_id!r}"
                 )
 
+            # Phase 7 audit remediation, Task 1: the migrated schema's
+            # `Phase7BEntryReservationStore.admit_entry_reservation` is
+            # the sole authority that derives a migrated reservation's
+            # parent client-order identity, journals the parent order,
+            # claims the reservation, and claims its CPA — T2a must never
+            # duplicate that (the legacy branch below does, which is
+            # exactly why it cannot run unchanged against a migrated
+            # CLAIMED reservation: its own `_insert_order_row` call would
+            # collide with the parent order admit_entry_reservation
+            # already journaled). A migrated RESERVED reservation has not
+            # yet gone through that authority at all — T2a must not race
+            # ahead of it. `"expected_client_order_id" in reservation.
+            # keys()` is schema-level (the column only exists after
+            # `phase7b_schema.migrate_phase7b_schema`), never dependent on
+            # this particular row's own claim state.
+            if "expected_client_order_id" in reservation.keys():
+                if reservation["state"] == "RESERVED":
+                    raise MigratedT2aOrderingError(
+                        f"entry_reservation {entry_reservation_id!r} is RESERVED on a "
+                        "migrated schema — Phase7BEntryReservationStore."
+                        "admit_entry_reservation must run before t2a_presubmit_admission"
+                    )
+                self._require_phase7b_parent_adoption(
+                    conn,
+                    reservation=reservation,
+                    cpa_row=cpa_row,
+                    parent_client_order_id=parent_client_order_id,
+                    canonical_identity=canonical_identity,
+                    strategy_id=strategy_id,
+                    symbol=symbol,
+                    quantity=quantity,
+                    limit_price=limit_price,
+                    time_in_force=time_in_force,
+                )
+                self._require_expected_child_binds_to_cpa(
+                    reservation,
+                    cpa_row,
+                    expected_child.model_dump(),
+                    parent_client_order_id=parent_client_order_id,
+                    parent_limit_price=limit_price,
+                )
+                expected_child_spec_id = build_expected_child_spec_id(
+                    parent_client_order_id, "stop_child"
+                )
+                self._insert_oto_expected_children_row(
+                    conn,
+                    expected_child_spec_id=expected_child_spec_id,
+                    parent_client_order_id=parent_client_order_id,
+                    contingent_authorization_id=contingent_authorization_id,
+                    expected_child=expected_child,
+                )
+                return expected_child_spec_id
+
+            # --- explicitly named legacy/pre-migration path: T2a itself
+            # claims the reservation and journals the parent order (the
+            # migrated schema's own authority above does not exist yet on
+            # this schema) — unchanged. ---
+
             # 16th-round independent-review remediation, Finding 1
             # (CRITICAL): the reservation-state checks above already prove
             # this fresh-admission path is either a genuinely new claim
@@ -781,30 +849,50 @@ class AdmissionStore:
             expected_child_spec_id = build_expected_child_spec_id(
                 parent_client_order_id, "stop_child"
             )
-            conn.execute(
-                """
-                INSERT INTO oto_expected_children (
-                    expected_child_spec_id, parent_client_order_id, contingent_authorization_id,
-                    symbol, side, max_quantity, quantity_scale, stop_price, price_scale,
-                    order_type, time_in_force, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    expected_child_spec_id,
-                    parent_client_order_id,
-                    contingent_authorization_id,
-                    expected_child.symbol,
-                    expected_child.side,
-                    expected_child.max_quantity,
-                    expected_child.quantity_scale,
-                    expected_child.stop_price,
-                    expected_child.price_scale,
-                    expected_child.order_type,
-                    expected_child.time_in_force,
-                    _now_iso(),
-                ),
+            self._insert_oto_expected_children_row(
+                conn,
+                expected_child_spec_id=expected_child_spec_id,
+                parent_client_order_id=parent_client_order_id,
+                contingent_authorization_id=contingent_authorization_id,
+                expected_child=expected_child,
             )
             return expected_child_spec_id
+
+    @staticmethod
+    def _insert_oto_expected_children_row(
+        conn: sqlite3.Connection,
+        *,
+        expected_child_spec_id: str,
+        parent_client_order_id: str,
+        contingent_authorization_id: str,
+        expected_child: ExpectedChildSpec,
+    ) -> None:
+        """Shared by both the legacy fresh-admission path and the
+        migrated-schema adoption path (Phase 7 audit remediation, Task 1)
+        — one INSERT shape, never two independently-drifting copies."""
+        conn.execute(
+            """
+            INSERT INTO oto_expected_children (
+                expected_child_spec_id, parent_client_order_id, contingent_authorization_id,
+                symbol, side, max_quantity, quantity_scale, stop_price, price_scale,
+                order_type, time_in_force, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                expected_child_spec_id,
+                parent_client_order_id,
+                contingent_authorization_id,
+                expected_child.symbol,
+                expected_child.side,
+                expected_child.max_quantity,
+                expected_child.quantity_scale,
+                expected_child.stop_price,
+                expected_child.price_scale,
+                expected_child.order_type,
+                expected_child.time_in_force,
+                _now_iso(),
+            ),
+        )
 
     @staticmethod
     def _require_t2a_replay_matches_persisted(
@@ -889,6 +977,122 @@ class AdmissionStore:
             raise T2aBindingViolationError(
                 f"T2a replay for {parent_client_order_id!r} disagrees with its own "
                 f"already-persisted admission: {mismatches!r}"
+            )
+
+    @staticmethod
+    def _require_phase7b_parent_adoption(
+        conn: sqlite3.Connection,
+        *,
+        reservation: sqlite3.Row,
+        cpa_row: sqlite3.Row,
+        parent_client_order_id: str,
+        canonical_identity: str,
+        strategy_id: str,
+        symbol: str,
+        quantity: float,
+        limit_price: float,
+        time_in_force: str,
+    ) -> None:
+        """Phase 7 audit remediation, Task 1: proves a migrated CLAIMED
+        `entry_reservation` was genuinely claimed by `Phase7BEntryReservationStore.
+        admit_entry_reservation` — never merely schema-shaped — before T2a
+        adopts its already-journaled parent order and writes only the
+        `oto_expected_children` row for it. Performs no UPDATE or INSERT of
+        its own; a mismatch here always raises before any mutation.
+
+        Reuses `_require_cpa_bound_to_parent` (the CPA must already be
+        bound to this exact parent — never a different one or NULL) and
+        `_require_parent_order_terms_agree` (this call's own strategy_id/
+        symbol/quantity/limit_price/time_in_force/canonical_identity must
+        agree with the reservation's own persisted terms) rather than
+        reimplementing either — the same two validators the legacy
+        fresh-admission path below already runs. What only this path
+        needs is proof that those *caller-asserted* terms also agree with
+        the *already-persisted parent `orders` row* — the reservation-vs-
+        caller agreement those two reused validators check is not, by
+        itself, proof that the specific parent order this method is about
+        to adopt (rather than some other row) matches, since that order
+        was never journaled by this call in the first place."""
+        entry_reservation_id = reservation["entry_reservation_id"]
+        if reservation["expected_client_order_id"] != parent_client_order_id:
+            raise T2aBindingViolationError(
+                f"entry_reservation {entry_reservation_id!r}'s own expected_client_order_id "
+                f"{reservation['expected_client_order_id']!r} disagrees with "
+                f"parent_client_order_id {parent_client_order_id!r}"
+            )
+        if reservation["claimed_client_order_id"] != parent_client_order_id:
+            raise T2aBindingViolationError(
+                f"entry_reservation {entry_reservation_id!r}'s own claimed_client_order_id "
+                f"{reservation['claimed_client_order_id']!r} disagrees with "
+                f"parent_client_order_id {parent_client_order_id!r}"
+            )
+        if reservation["client_order_id_scheme"] != "strategy_signal_v1":
+            raise T2aBindingViolationError(
+                f"entry_reservation {entry_reservation_id!r}'s own client_order_id_scheme "
+                f"{reservation['client_order_id_scheme']!r} disagrees with the one migrated-"
+                "schema scheme T2a adoption ever accepts, 'strategy_signal_v1'"
+            )
+        if reservation["identity_source_type"] != "trigger_signal_envelope":
+            raise T2aBindingViolationError(
+                f"entry_reservation {entry_reservation_id!r}'s own identity_source_type "
+                f"{reservation['identity_source_type']!r} disagrees with the one migrated-"
+                "schema source type T2a adoption ever accepts, 'trigger_signal_envelope'"
+            )
+        if reservation["identity_source_id"] != reservation["trigger_key"]:
+            raise T2aBindingViolationError(
+                f"entry_reservation {entry_reservation_id!r}'s own identity_source_id "
+                f"{reservation['identity_source_id']!r} disagrees with its own trigger_key "
+                f"{reservation['trigger_key']!r}"
+            )
+
+        AdmissionStore._require_cpa_bound_to_parent(
+            cpa_row,
+            contingent_authorization_id=cpa_row["contingent_authorization_id"],
+            expected_parent_client_order_id=parent_client_order_id,
+        )
+        AdmissionStore._require_parent_order_terms_agree(
+            reservation,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            quantity=quantity,
+            limit_price=limit_price,
+            time_in_force=time_in_force,
+            canonical_identity=canonical_identity,
+        )
+
+        order_row = conn.execute(
+            "SELECT canonical_identity, strategy_id, symbol, side, quantity, order_type, "
+            "time_in_force, limit_price FROM orders WHERE client_order_id = ?",
+            (parent_client_order_id,),
+        ).fetchone()
+        if order_row is None:
+            raise AdmissionRowMissingError(
+                f"entry_reservation {entry_reservation_id!r} is CLAIMED at "
+                f"{parent_client_order_id!r} on a migrated schema but its own parent orders "
+                "row is missing — Phase7BEntryReservationStore.admit_entry_reservation always "
+                "journals the parent atomically with the claim"
+            )
+        mismatches: dict[str, tuple[object, object]] = {}
+        if order_row["canonical_identity"] != canonical_identity:
+            mismatches["canonical_identity"] = (order_row["canonical_identity"], canonical_identity)
+        if order_row["strategy_id"] != strategy_id:
+            mismatches["strategy_id"] = (order_row["strategy_id"], strategy_id)
+        if order_row["symbol"] != symbol:
+            mismatches["symbol"] = (order_row["symbol"], symbol)
+        if order_row["side"] != "buy":
+            mismatches["side"] = (order_row["side"], "buy")
+        if order_row["order_type"] != "limit":
+            mismatches["order_type"] = (order_row["order_type"], "limit")
+        if order_row["quantity"] != quantity:
+            mismatches["quantity"] = (order_row["quantity"], quantity)
+        if order_row["limit_price"] != limit_price:
+            mismatches["limit_price"] = (order_row["limit_price"], limit_price)
+        if order_row["time_in_force"] != time_in_force:
+            mismatches["time_in_force"] = (order_row["time_in_force"], time_in_force)
+        if mismatches:
+            raise T2aBindingViolationError(
+                f"migrated parent order {parent_client_order_id!r} disagrees with T2a's own "
+                f"caller-asserted terms: {mismatches!r}"
             )
 
     @staticmethod

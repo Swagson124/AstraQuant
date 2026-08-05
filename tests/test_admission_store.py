@@ -5,19 +5,23 @@ and unit-of-work rollback (Phase 7A, architecture review items 2-4, 6-9)."""
 import subprocess
 import sys
 import textwrap
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.identity import build_expected_child_spec_id
-from tradebot.core.models import OrderStatus
+from tradebot.core.models import OrderSide, OrderStatus, SignalAction
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.models import (
     ExpectedChildSpec,
     ResolvedChildEvidence,
     T2bIngestionOutcome,
+)
+from tradebot.execution.admission.phase7b_entry_reservation_store import (
+    Phase7BEntryReservationStore,
 )
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.schema import init_schema
@@ -27,10 +31,12 @@ from tradebot.execution.admission.store import (
     AdmissionStore,
     InvalidContingentAuthorizationQuantityError,
     InvalidStateTransitionError,
+    MigratedT2aOrderingError,
     ReservationConflictError,
     StrategySignalEnvelopePrerequisiteError,
     T2aBindingViolationError,
 )
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.journal import OrderJournal
 
 EXPECTED_CHILD = ExpectedChildSpec(
@@ -63,6 +69,215 @@ EXPECTED_CHILD = ExpectedChildSpec(
 
 def _store(tmp_path) -> AdmissionStore:
     return AdmissionStore(db_path=tmp_path / "journal.sqlite3")
+
+
+# --- Migrated-schema T2a adoption (Phase 7 audit remediation, Task 1) ---
+
+_MIGRATED_STRATEGY_ID = "spy_migrated_oto"
+_MIGRATED_SYMBOL = "SPY"
+_MIGRATED_DECISION_TIME = datetime(2026, 8, 4, 14, 30, 0, tzinfo=UTC)
+
+
+def _migrate_admission_db(db_path: Path) -> None:
+    conn = open_connection(db_path)
+    try:
+        init_schema(conn)
+        migrate_phase7b_schema(conn)
+    finally:
+        conn.close()
+
+
+def _seed_migrated_envelope(
+    db_path: Path,
+    *,
+    trigger_key: str,
+    strategy_id: str = _MIGRATED_STRATEGY_ID,
+    symbol: str = _MIGRATED_SYMBOL,
+    decision_time: datetime = _MIGRATED_DECISION_TIME,
+    action: str = SignalAction.ENTER_LONG.value,
+) -> None:
+    """Seeds the trigger/policy/envelope evidence
+    `Phase7BEntryReservationStore.admit_entry_reservation` requires,
+    directly — mirroring `tests/test_phase7b_entry_reservation_admission.py`'s
+    own `_seed_envelope` fixture, since Slice 4's real signal-intake writer
+    is covered by its own integration suite, not retested here."""
+    conn = open_connection(db_path)
+    try:
+        now = datetime.now(UTC).isoformat()
+        conn.execute(
+            "INSERT OR IGNORE INTO triggers "
+            "(trigger_id, trigger_key, trigger_type, created_at) VALUES (?, ?, ?, ?)",
+            (f"trg-id-{trigger_key}", trigger_key, "strategy_signal", now),
+        )
+        conn.execute(
+            "INSERT INTO risk_policy_snapshots "
+            "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+            "first_recorded_at) VALUES (?, 1, '{}', 1, ?)",
+            (f"pol-{trigger_key}", now),
+        )
+        conn.execute(
+            "INSERT INTO trigger_signal_envelopes "
+            "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
+            "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
+            "economic_expiry_at, recorded_at) "
+            "VALUES (?, 1, ?, ?, ?, ?, '15Min', 'bar-1', '{}', 'hash', ?, ?, ?)",
+            (
+                trigger_key,
+                strategy_id,
+                symbol,
+                action,
+                decision_time.isoformat(),
+                f"pol-{trigger_key}",
+                (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _create_migrated_reservation(
+    db_path: Path,
+    *,
+    entry_reservation_id: str,
+    trigger_key: str,
+    strategy_id: str = _MIGRATED_STRATEGY_ID,
+    symbol: str = _MIGRATED_SYMBOL,
+    quantity_scale: int = 0,
+    price_scale: int = 2,
+    money_scale: int = 2,
+    original_quantity: int = 10,
+    max_limit_price: int = 45000,
+    original_notional: int = 450000,
+    original_risk_amount: int = 4500,
+) -> str:
+    """Real production creation via T1 (`AdmissionStore.
+    t1_decision_and_initial_reservation`) against an already-migrated
+    schema — never a hand-built `entry_reservations`/`contingent_protective_
+    authorizations` row. Returns the contingent_authorization_id T1
+    created."""
+    _seed_migrated_envelope(
+        db_path, trigger_key=trigger_key, strategy_id=strategy_id, symbol=symbol
+    )
+    store = AdmissionStore(db_path=db_path)
+    contingent_authorization_id = f"cpa-{entry_reservation_id}"
+    store.t1_decision_and_initial_reservation(
+        trigger_key=trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": strategy_id,
+            "symbol": symbol,
+            "quantity_scale": quantity_scale,
+            "price_scale": price_scale,
+            "money_scale": money_scale,
+            "original_quantity": original_quantity,
+            "max_limit_price": max_limit_price,
+            "original_notional": original_notional,
+            "original_risk_amount": original_risk_amount,
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        },
+    )
+    return contingent_authorization_id
+
+
+@dataclass
+class MigratedOtoCase:
+    """A fully migrated, T1-admitted (still RESERVED — not yet run through
+    `Phase7BEntryReservationStore.admit_entry_reservation`) entry
+    reservation, plus the exact T2a kwargs that claim it."""
+
+    db_path: Path
+    entry_reservation_id: str
+    contingent_authorization_id: str
+    parent_client_order_id: str
+    entry_store: Phase7BEntryReservationStore
+    admission_store: AdmissionStore
+    t2a_kwargs: dict
+
+    def scalar(self, sql: str, *params):
+        conn = open_connection(self.db_path)
+        try:
+            row = conn.execute(sql, params).fetchone()
+            return row[0] if row is not None else None
+        finally:
+            conn.close()
+
+
+@pytest.fixture
+def migrated_oto_case(tmp_path) -> MigratedOtoCase:
+    db_path = tmp_path / "journal.sqlite3"
+    _migrate_admission_db(db_path)
+
+    entry_reservation_id = "er-migrated-oto-1"
+    trigger_key = "trg-migrated-oto-1"
+    contingent_authorization_id = _create_migrated_reservation(
+        db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key
+    )
+
+    parent_client_order_id = generate_client_order_id(
+        _MIGRATED_STRATEGY_ID, _MIGRATED_SYMBOL, OrderSide.BUY, _MIGRATED_DECISION_TIME
+    )
+    canonical_identity = build_canonical_identity(
+        _MIGRATED_STRATEGY_ID, _MIGRATED_SYMBOL, OrderSide.BUY, _MIGRATED_DECISION_TIME
+    )
+
+    entry_conn = open_connection(db_path)
+    entry_store = Phase7BEntryReservationStore(entry_conn)
+
+    t2a_kwargs = dict(
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+        canonical_identity=canonical_identity,
+        strategy_id=_MIGRATED_STRATEGY_ID,
+        symbol=_MIGRATED_SYMBOL,
+        quantity=10.0,
+        limit_price=450.0,
+        time_in_force="day",
+        expected_child=ExpectedChildSpec(
+            parent_client_order_id=parent_client_order_id,
+            symbol=_MIGRATED_SYMBOL,
+            max_quantity=10,
+            quantity_scale=0,
+            stop_price=40000,
+            price_scale=2,
+            order_type="stop",
+            time_in_force="day",
+        ),
+    )
+
+    return MigratedOtoCase(
+        db_path=db_path,
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+        entry_store=entry_store,
+        admission_store=AdmissionStore(db_path=db_path),
+        t2a_kwargs=t2a_kwargs,
+    )
+
+
+def test_t2a_adopts_phase7b_claim_without_reinserting_parent(migrated_oto_case):
+    case = migrated_oto_case
+    case.entry_store.admit_entry_reservation(case.entry_reservation_id)
+    expected_id = case.admission_store.t2a_presubmit_admission(**case.t2a_kwargs)
+    assert expected_id == build_expected_child_spec_id(case.parent_client_order_id, "stop_child")
+    assert (
+        case.scalar(
+            "SELECT count(*) FROM orders WHERE client_order_id = ?", case.parent_client_order_id
+        )
+        == 1
+    )
+
+
+def test_t2a_rejects_migrated_reserved_ordering_before_any_child_write(migrated_oto_case):
+    with pytest.raises(MigratedT2aOrderingError):
+        migrated_oto_case.admission_store.t2a_presubmit_admission(**migrated_oto_case.t2a_kwargs)
+    assert migrated_oto_case.scalar("SELECT count(*) FROM oto_expected_children") == 0
 
 
 def _admit_decision_with_entry_reservation(store: AdmissionStore, trigger_key="trg-1") -> str:
