@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,6 +39,8 @@ from tradebot.execution.admission.oto_protection_models import (
 )
 from tradebot.execution.admission.oto_protection_store import (
     OtoProtectionLifecycleStore,
+    _raise_translated_integrity_error,
+    _row_exists,
     _scaled_numeric,
 )
 from tradebot.execution.admission.phase7b_entry_reservation_store import (
@@ -55,6 +60,65 @@ _SYMBOL = "SPY"
 _TIMEFRAME = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
 _BAR_START = datetime(2026, 8, 4, 14, 15, tzinfo=UTC)
 _BAR_END = datetime(2026, 8, 4, 14, 30, tzinfo=UTC)
+
+_OPTIMIZED_PROBE = """
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+root = Path.cwd()
+sys.path.insert(0, str(root / "src"))
+spec = importlib.util.spec_from_file_location(
+    "oto_probe_fixture", root / "tests" / "test_oto_protection_store.py"
+)
+if spec is None or spec.loader is None:
+    raise RuntimeError("unable to load isolated OTO probe fixture")
+fixture_module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = fixture_module
+spec.loader.exec_module(fixture_module)
+case_generator = fixture_module.oto_runtime_case.__wrapped__(Path(os.environ["OTO_PROBE_DIR"]))
+case = next(case_generator)
+scenario = os.environ["OTO_SCENARIO"]
+try:
+    if scenario == "overfill":
+        case.mutate("fill_total_mismatch")
+        expected_error = fixture_module.OtoProtectionEvidenceError
+    elif scenario == "terminal_child":
+        case.mutate("child_terminal")
+        expected_error = fixture_module.OtoProtectionStateError
+    elif scenario == "partial_chain":
+        case.prepare_filled_chain()
+        case.seed_conflicting_partial_row("episode")
+        expected_error = fixture_module.OtoProtectionConflictError
+    elif scenario == "conflicting_replay":
+        case.prepare_filled_chain()
+        case.materialize()
+        expected_error = fixture_module.OtoProtectionConflictError
+    else:
+        raise RuntimeError(f"unknown probe scenario: {scenario!r}")
+    before = case.snapshot_business_tables()
+    try:
+        if scenario == "conflicting_replay":
+            fixture_module.OtoProtectionLifecycleStore(case.conn).materialize_from_entry_fill(
+                parent_client_order_id=case.parent_client_order_id,
+                opening_fill_id=case.opening_fill_id,
+                expires_at=case.expires_at + fixture_module.timedelta(microseconds=1),
+            )
+        else:
+            case.materialize()
+    except expected_error:
+        pass
+    else:
+        raise RuntimeError(f"{scenario} did not fail closed")
+    if case.snapshot_business_tables() != before:
+        raise RuntimeError(f"{scenario} mutated business tables")
+finally:
+    try:
+        next(case_generator)
+    except StopIteration:
+        pass
+"""
 
 
 @dataclass
@@ -237,6 +301,152 @@ class OtoRuntimeCase:
         ).fetchone()
         assert row is not None
         return row
+
+    def snapshot_business_tables(self) -> dict[str, list[tuple[object, ...]]]:
+        """Return a literal, ordered snapshot around a failed materialization."""
+
+        tables = (
+            "orders",
+            "fills",
+            "entry_reservations",
+            "position_episodes",
+            "contingent_protective_authorizations",
+            "oto_expected_children",
+            "oto_children",
+            "close_reservations",
+            "protective_stops",
+        )
+        return {
+            table: [tuple(row) for row in self.conn.execute(f"SELECT * FROM {table} ORDER BY 1")]
+            for table in tables
+        }
+
+    def mutate(self, mutation: str) -> None:
+        """Inject durable corruption after the production chain is otherwise complete."""
+
+        self.prepare_filled_chain()
+        if mutation == "missing_opening_fill":
+            self.conn.execute("DELETE FROM fills WHERE fill_id = ?", (self.opening_fill_id,))
+        elif mutation == "fill_wrong_parent":
+            self.conn.execute("PRAGMA foreign_keys = OFF")
+            self.conn.execute(
+                "UPDATE fills SET client_order_id = 'other-parent' WHERE fill_id = ?",
+                (self.opening_fill_id,),
+            )
+            self.conn.commit()
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            return
+        elif mutation == "fill_wrong_side":
+            self.conn.execute(
+                "UPDATE fills SET side = 'sell' WHERE fill_id = ?", (self.opening_fill_id,)
+            )
+        elif mutation == "fill_total_mismatch":
+            self.conn.execute(
+                "UPDATE fills SET quantity = 9 WHERE fill_id = ?", (self.opening_fill_id,)
+            )
+        elif mutation == "parent_missing_broker_id":
+            self.conn.execute(
+                "UPDATE orders SET broker_order_id = NULL WHERE client_order_id = ?",
+                (self.parent_client_order_id,),
+            )
+        elif mutation == "parent_noncanonical_avg_price":
+            self.conn.execute(
+                "UPDATE orders SET filled_avg_price = 449 WHERE client_order_id = ?",
+                (self.parent_client_order_id,),
+            )
+        elif mutation == "cpa_not_converted":
+            self.conn.execute(
+                "UPDATE contingent_protective_authorizations SET state = 'RELEASED' "
+                "WHERE contingent_authorization_id = ?",
+                (self.contingent_authorization_id,),
+            )
+        elif mutation == "cpa_wrong_episode":
+            self.conn.execute("PRAGMA foreign_keys = OFF")
+            self.conn.execute(
+                "UPDATE contingent_protective_authorizations SET position_episode_id = 'pe-other' "
+                "WHERE contingent_authorization_id = ?",
+                (self.contingent_authorization_id,),
+            )
+            self.conn.commit()
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            return
+        elif mutation == "child_unresolved":
+            self.conn.execute(
+                "DELETE FROM oto_children WHERE expected_child_spec_id = ?",
+                (self.expected_child_spec_id,),
+            )
+        elif mutation == "child_held":
+            self.conn.execute(
+                "UPDATE orders SET status = 'held' WHERE client_order_id = ?",
+                (self.child_client_order_id,),
+            )
+        elif mutation == "child_terminal":
+            self.conn.execute(
+                "UPDATE orders SET status = 'canceled' WHERE client_order_id = ?",
+                (self.child_client_order_id,),
+            )
+        elif mutation == "child_wrong_stop":
+            self.conn.execute(
+                "UPDATE orders SET stop_price = 399 WHERE client_order_id = ?",
+                (self.child_client_order_id,),
+            )
+        elif mutation == "child_incomplete_coverage":
+            self.conn.execute(
+                "UPDATE orders SET quantity = 9 WHERE client_order_id = ?",
+                (self.child_client_order_id,),
+            )
+        elif mutation == "prior_exit_obligation":
+            record = self.materialize()
+            self.conn.execute(
+                "UPDATE close_reservations SET expires_at = ? " "WHERE close_reservation_id = ?",
+                ((self.expires_at + timedelta(seconds=1)).isoformat(), record.close_reservation_id),
+            )
+        elif mutation == "protective_stop_terminal":
+            record = self.materialize()
+            self.conn.execute(
+                "UPDATE protective_stops SET state = 'CANCELED' WHERE protective_stop_id = ?",
+                (record.protective_stop_id,),
+            )
+        else:
+            raise ValueError(f"unknown mutation {mutation!r}")
+        self.conn.commit()
+
+    def seed_conflicting_partial_row(self, partial_row: str) -> None:
+        """Corrupt a completed chain to model a crash between lifecycle writes."""
+
+        record = self.materialize()
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        if partial_row == "episode":
+            self.conn.execute(
+                "DELETE FROM protective_stops WHERE protective_stop_id = ?",
+                (record.protective_stop_id,),
+            )
+            self.conn.execute(
+                "DELETE FROM close_reservations WHERE close_reservation_id = ?",
+                (record.close_reservation_id,),
+            )
+        elif partial_row == "close_reservation":
+            self.conn.execute(
+                "DELETE FROM protective_stops WHERE protective_stop_id = ?",
+                (record.protective_stop_id,),
+            )
+            self.conn.execute(
+                "DELETE FROM position_episodes WHERE position_episode_id = ?",
+                (record.position_episode_id,),
+            )
+        elif partial_row == "protective_stop":
+            self.conn.execute(
+                "DELETE FROM position_episodes WHERE position_episode_id = ?",
+                (record.position_episode_id,),
+            )
+            self.conn.execute(
+                "DELETE FROM close_reservations WHERE close_reservation_id = ?",
+                (record.close_reservation_id,),
+            )
+        else:
+            raise ValueError(f"unknown partial row {partial_row!r}")
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = ON")
 
     def materialize(self):
         return OtoProtectionLifecycleStore(self.conn).materialize_from_entry_fill(
@@ -530,3 +740,112 @@ def test_materialization_rejects_active_caller_transaction(oto_runtime_case):
             case.materialize()
     finally:
         case.conn.rollback()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "error_type"),
+    [
+        ("missing_opening_fill", OtoProtectionNotFoundError),
+        ("fill_wrong_parent", OtoProtectionEvidenceError),
+        ("fill_wrong_side", OtoProtectionEvidenceError),
+        ("fill_total_mismatch", OtoProtectionEvidenceError),
+        ("parent_missing_broker_id", OtoProtectionEvidenceError),
+        ("parent_noncanonical_avg_price", OtoProtectionEvidenceError),
+        ("cpa_not_converted", OtoProtectionStateError),
+        ("cpa_wrong_episode", OtoProtectionConflictError),
+        ("child_unresolved", OtoProtectionNotFoundError),
+        ("child_held", OtoProtectionStateError),
+        ("child_terminal", OtoProtectionStateError),
+        ("child_wrong_stop", OtoProtectionEvidenceError),
+        ("child_incomplete_coverage", OtoProtectionEvidenceError),
+        ("prior_exit_obligation", OtoProtectionConflictError),
+        ("protective_stop_terminal", OtoProtectionStateError),
+    ],
+)
+def test_invalid_evidence_rolls_back_every_write(oto_runtime_case, mutation, error_type):
+    """Every corrupted durable input fails closed without lifecycle writes."""
+
+    case = oto_runtime_case
+    case.mutate(mutation)
+    before = case.snapshot_business_tables()
+
+    with pytest.raises(error_type):
+        case.materialize()
+
+    assert case.snapshot_business_tables() == before
+
+
+@pytest.mark.parametrize("partial_row", ["episode", "close_reservation", "protective_stop"])
+def test_partial_materialization_is_conflict_not_repair(oto_runtime_case, partial_row):
+    """A crash-shaped partial deterministic chain is never silently repaired."""
+
+    case = oto_runtime_case
+    case.prepare_filled_chain()
+    case.seed_conflicting_partial_row(partial_row)
+    before = case.snapshot_business_tables()
+
+    with pytest.raises(OtoProtectionConflictError):
+        case.materialize()
+
+    assert case.snapshot_business_tables() == before
+
+
+def test_row_exists_rejects_non_lifecycle_sql_identifiers(oto_runtime_case):
+    """The dynamic SQL helper accepts only the three deterministic lifecycle keys."""
+
+    case = oto_runtime_case
+
+    with pytest.raises(ValueError):
+        _row_exists(case.conn, "orders", "client_order_id", case.parent_client_order_id)  # type: ignore[arg-type]
+
+
+def test_recognized_integrity_failure_preserves_its_sqlite_cause():
+    """Only a known lifecycle trigger is translated at the SQLite boundary."""
+
+    original = sqlite3.IntegrityError(
+        "opening evidence must reference a matching partially-or-fully filled "
+        "unlinked entry reservation"
+    )
+
+    with pytest.raises(OtoProtectionConflictError) as raised:
+        _raise_translated_integrity_error(original)
+
+    assert raised.value.__cause__ is original
+
+
+def test_unrecognized_sqlite_failure_is_not_reclassified():
+    """Unrelated SQLite faults retain their original operational meaning."""
+
+    original = sqlite3.IntegrityError("database disk image is malformed")
+
+    with pytest.raises(sqlite3.IntegrityError) as raised:
+        _raise_translated_integrity_error(original)
+
+    assert raised.value is original
+
+
+@pytest.mark.parametrize(
+    "scenario", ["overfill", "terminal_child", "partial_chain", "conflicting_replay"]
+)
+def test_optimized_python_fails_closed_for_lifecycle_corruption(tmp_path, scenario):
+    """Capital-sensitive lifecycle failures do not depend on ``assert`` statements."""
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            _OPTIMIZED_PROBE,
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={
+            **os.environ,
+            "OTO_PROBE_DIR": str(tmp_path),
+            "OTO_SCENARIO": scenario,
+        },
+    )
+
+    assert result.returncode == 0, f"{scenario} probe failed:\n{result.stdout}\n{result.stderr}"

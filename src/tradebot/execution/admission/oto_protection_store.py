@@ -11,6 +11,7 @@ import math
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 from tradebot.core.identity import (
     build_oto_close_reservation_id,
@@ -20,9 +21,11 @@ from tradebot.core.identity import (
 from tradebot.core.models import OrderSide
 from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
 from tradebot.execution.admission.oto_protection_models import (
+    LifecycleIds,
     OtoProtectionConflictError,
     OtoProtectionEvidenceError,
     OtoProtectionExpiryError,
+    OtoProtectionLifecycleError,
     OtoProtectionNotFoundError,
     OtoProtectionRecord,
     OtoProtectionStateError,
@@ -33,6 +36,12 @@ from tradebot.execution.idempotency import build_canonical_identity
 
 _LIVE_CHILD_STATUSES = frozenset({"submitted", "partially_filled"})
 _PARENT_FILLED_STATES = frozenset({"filled", "partially_filled"})
+
+_ROW_EXISTS_IDENTIFIERS = {
+    ("position_episodes", "position_episode_id"),
+    ("close_reservations", "close_reservation_id"),
+    ("protective_stops", "protective_stop_id"),
+}
 
 
 def _canonical_first_materialization_expiry(value: datetime) -> datetime:
@@ -117,6 +126,33 @@ def _require_canonical_broker_id(field: str, value: object) -> str:
     return value
 
 
+def _row_exists(
+    conn: sqlite3.Connection,
+    table: Literal["position_episodes", "close_reservations", "protective_stops"],
+    key_column: Literal["position_episode_id", "close_reservation_id", "protective_stop_id"],
+    key: str,
+) -> bool:
+    """Return whether one allowlisted lifecycle row exists by its fixed key."""
+
+    if (table, key_column) not in _ROW_EXISTS_IDENTIFIERS:
+        raise ValueError("table and key_column must be an allowlisted lifecycle identifier pair")
+    return (
+        conn.execute(f"SELECT 1 FROM {table} WHERE {key_column} = ?", (key,)).fetchone() is not None
+    )
+
+
+def _raise_conflict_if_any_partial_chain(conn: sqlite3.Connection, ids: LifecycleIds) -> None:
+    """Reject crash-shaped partial lifecycle materialization before any DML."""
+
+    present = {
+        "episode": _row_exists(conn, "position_episodes", "position_episode_id", ids.episode_id),
+        "close": _row_exists(conn, "close_reservations", "close_reservation_id", ids.close_id),
+        "stop": _row_exists(conn, "protective_stops", "protective_stop_id", ids.stop_id),
+    }
+    if any(present.values()) and not all(present.values()):
+        raise OtoProtectionConflictError(f"partial OTO protection chain: {present!r}")
+
+
 def _row_to_record(row: sqlite3.Row) -> OtoProtectionRecord:
     return OtoProtectionRecord(
         position_episode_id=row["position_episode_id"],
@@ -151,7 +187,8 @@ def _load_existing_record(
                pe.opening_fill_id, oc.child_client_order_id,
                cr.close_reservation_id, ps.protective_stop_id,
                pe.strategy_id, pe.symbol, ps.covered_quantity,
-               ps.quantity_scale, ps.stop_price, ps.price_scale, cr.expires_at
+               ps.quantity_scale, ps.stop_price, ps.price_scale, cr.expires_at,
+               ps.state AS protective_stop_state
         FROM entry_reservations AS er
         JOIN position_episodes AS pe
           ON pe.opening_entry_reservation_id = er.entry_reservation_id
@@ -176,7 +213,13 @@ def _load_existing_record(
         """,
         (parent_client_order_id,),
     ).fetchone()
-    return _row_to_record(row) if row is not None else None
+    if row is None:
+        return None
+    if row["protective_stop_state"] != "ACTIVE":
+        raise OtoProtectionStateError(
+            f"materialized protective stop is {row['protective_stop_state']!r}, not ACTIVE"
+        )
+    return _row_to_record(row)
 
 
 def _verify_exact_replay(
@@ -190,6 +233,37 @@ def _verify_exact_replay(
     if mismatches:
         raise OtoProtectionConflictError(f"OTO protection replay disagrees: {mismatches!r}")
     return record
+
+
+def _raise_conflict_for_partial_materialization(
+    conn: sqlite3.Connection, entry: sqlite3.Row, parent: sqlite3.Row
+) -> None:
+    """Reject any deterministic lifecycle residue before a new write begins."""
+
+    episode_id = build_oto_position_episode_id(parent["client_order_id"])
+    expected = conn.execute(
+        """
+        SELECT oec.expected_child_spec_id
+        FROM contingent_protective_authorizations AS cpa
+        JOIN oto_expected_children AS oec
+          ON oec.contingent_authorization_id = cpa.contingent_authorization_id
+        WHERE cpa.entry_reservation_id = ?
+        """,
+        (entry["entry_reservation_id"],),
+    ).fetchone()
+    if expected is None:
+        if _row_exists(conn, "position_episodes", "position_episode_id", episode_id):
+            raise OtoProtectionConflictError("partial OTO protection chain has an episode only")
+        return
+    expected_child_spec_id = expected["expected_child_spec_id"]
+    _raise_conflict_if_any_partial_chain(
+        conn,
+        LifecycleIds(
+            episode_id=episode_id,
+            close_id=build_oto_close_reservation_id(expected_child_spec_id),
+            stop_id=build_oto_protective_stop_id(expected_child_spec_id),
+        ),
+    )
 
 
 def _load_and_validate_parent(
@@ -253,6 +327,13 @@ def _load_and_validate_parent_fills(
 ) -> list[sqlite3.Row]:
     if type(opening_fill_id) is not str or not opening_fill_id:
         raise OtoProtectionEvidenceError("opening_fill_id must be a nonempty exact str")
+    opening_row = conn.execute(
+        "SELECT * FROM fills WHERE fill_id = ?", (opening_fill_id,)
+    ).fetchone()
+    if opening_row is None:
+        raise OtoProtectionNotFoundError(f"opening fill {opening_fill_id!r} is absent")
+    if opening_row["client_order_id"] != parent["client_order_id"]:
+        raise OtoProtectionEvidenceError("opening fill belongs to a different parent")
     rows = conn.execute(
         "SELECT * FROM fills WHERE client_order_id = ? ORDER BY filled_at, fill_id",
         (parent["client_order_id"],),
@@ -271,7 +352,6 @@ def _load_and_validate_parent_fills(
     price_scale = _require_db_int("entry_reservations.price_scale", entry["price_scale"])
     total_quantity = 0
     weighted_price = 0
-    opening_row: sqlite3.Row | None = None
     for row in rows:
         if row["client_order_id"] != parent["client_order_id"]:
             raise OtoProtectionEvidenceError("fill belongs to a different parent")
@@ -282,8 +362,6 @@ def _load_and_validate_parent_fills(
         _parse_utc_timestamp("fills.filled_at", row["filled_at"])
         total_quantity += quantity
         weighted_price += quantity * price
-        if row["fill_id"] == opening_fill_id:
-            opening_row = row
     parent_quantity = _scaled_numeric(
         "orders.quantity", parent["quantity"], quantity_scale, positive=True
     )
@@ -306,10 +384,6 @@ def _load_and_validate_parent_fills(
     )
     if expected_average != actual_average:
         raise OtoProtectionEvidenceError("parent average price disagrees with exact fill economics")
-    if opening_row is None:
-        raise OtoProtectionNotFoundError(
-            f"opening fill {opening_fill_id!r} disappeared during validation"
-        )
     opening_quantity = _scaled_numeric(
         "fills.quantity", opening_row["quantity"], quantity_scale, positive=True
     )
@@ -621,6 +695,32 @@ def _materialize_close_and_stop(
     return _row_to_record(row)
 
 
+def _translate_known_integrity_error(
+    exc: sqlite3.IntegrityError,
+) -> OtoProtectionLifecycleError | None:
+    """Map only lifecycle-writer trigger failures whose meanings are stable."""
+
+    message = str(exc)
+    if message.startswith("close reservation insertion requires"):
+        return OtoProtectionConflictError(
+            "close reservation authority conflicts with OTO lifecycle"
+        )
+    if message.startswith("expected client-order identity may only be assigned once"):
+        return OtoProtectionConflictError("OTO close reservation identity conflicts with lifecycle")
+    if message.startswith("opening evidence must reference a matching"):
+        return OtoProtectionConflictError("opening evidence conflicts with a partial OTO lifecycle")
+    return None
+
+
+def _raise_translated_integrity_error(exc: sqlite3.IntegrityError) -> None:
+    """Raise a typed lifecycle failure only for a recognized SQLite boundary."""
+
+    translated = _translate_known_integrity_error(exc)
+    if translated is not None:
+        raise translated from exc
+    raise exc
+
+
 class OtoProtectionLifecycleStore:
     """Materialize one filled entry's complete OTO protection chain."""
 
@@ -635,17 +735,23 @@ class OtoProtectionLifecycleStore:
         expires_at: datetime,
     ) -> OtoProtectionRecord:
         canonical_expiry = _canonical_first_materialization_expiry(expires_at)
-        with self._uow.transaction() as conn:
-            existing = _load_existing_record(conn, parent_client_order_id)
-            if existing is not None:
-                return _verify_exact_replay(existing, opening_fill_id, canonical_expiry)
-            if canonical_expiry <= datetime.now(UTC):
-                raise OtoProtectionExpiryError(
-                    "expires_at must be in the future on first materialization"
+        try:
+            with self._uow.transaction() as conn:
+                existing = _load_existing_record(conn, parent_client_order_id)
+                if existing is not None:
+                    return _verify_exact_replay(existing, opening_fill_id, canonical_expiry)
+                entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
+                _raise_conflict_for_partial_materialization(conn, entry, parent)
+                if canonical_expiry <= datetime.now(UTC):
+                    raise OtoProtectionExpiryError(
+                        "expires_at must be in the future on first materialization"
+                    )
+                fills = _load_and_validate_parent_fills(conn, parent, opening_fill_id)
+                entry = _synchronize_entry_reservation(conn, entry, parent, fills)
+                episode = _open_position_episode(conn, entry, parent, fills)
+                authority = _load_and_validate_oto_authority(conn, entry, episode)
+                return _materialize_close_and_stop(
+                    conn, entry, episode, authority, canonical_expiry
                 )
-            entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
-            fills = _load_and_validate_parent_fills(conn, parent, opening_fill_id)
-            entry = _synchronize_entry_reservation(conn, entry, parent, fills)
-            episode = _open_position_episode(conn, entry, parent, fills)
-            authority = _load_and_validate_oto_authority(conn, entry, episode)
-            return _materialize_close_and_stop(conn, entry, episode, authority, canonical_expiry)
+        except sqlite3.IntegrityError as exc:
+            _raise_translated_integrity_error(exc)

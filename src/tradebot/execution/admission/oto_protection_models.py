@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
+
+
+@dataclass(frozen=True)
+class LifecycleIds:
+    """Deterministic primary keys for one materialized OTO protection chain."""
+
+    episode_id: str
+    close_id: str
+    stop_id: str
 
 
 class OtoProtectionRecord(BaseModel):
