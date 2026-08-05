@@ -1,7 +1,7 @@
 # Phase 7 OTO Protection Completion Design
 
-**Date:** 2026-08-04  
-**Branch:** `codex/phase-7b-slice-10`  
+**Date:** 2026-08-04
+**Branch:** `codex/phase-7b-slice-10`
 **Audit basis:** `reports/phase7_cowork_audit.json` against `c12cb90b467fd6bc4ecadf5460f1be06c11110f6`
 
 ## 1. Objective
