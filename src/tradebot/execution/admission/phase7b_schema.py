@@ -1440,6 +1440,347 @@ def _migrate_v4(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
         raise
 
 
+# ---------------------------------------------------------------------------
+# phase_7b_v5 (additive) -- a resolved OTO stop-loss child's own close
+# reservation may be admitted as `protective_stop` without a
+# `hold_safety_authorizations` row (there is no hold to authorize against;
+# the child was never blocked), and may have its expected client-order
+# identity assigned via a new `oto_child_v1` scheme -- but only when the
+# parent entry, originating CPA (state `CONVERTED`), OPEN episode, expected
+# child, resolved child, and child order all agree on trigger/symbol/
+# strategy/scale/quantity. `close_reservations` cannot gain a new CHECK
+# branch via ALTER TABLE, so it is rebuilt exactly like `phase_7b_v2`
+# rebuilt `hold_safety_authorizations`: a new table with the corrected DDL,
+# every real existing row copied in by explicit column list, the old table
+# dropped (which also drops every trigger created directly ON it), then the
+# new table renamed into place and every one of those triggers recreated --
+# the two rebuilt ones (`trg_close_reservation_insert_shape`, `trg_close_
+# reservation_expected_client_order_id_assignment`) with their new OTO
+# branch, every other one byte-identical via `_trigger_ddl_by_name`.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V5 = "phase_7b_v5"
+
+V5_CLOSE_RESERVATIONS_REBUILD_TABLE = "close_reservations_v5next"
+
+V5_CLOSE_RESERVATIONS_REBUILD_TABLE_DDL: str = (
+    "\n    CREATE TABLE "
+    + V5_CLOSE_RESERVATIONS_REBUILD_TABLE
+    + " (\n        close_reservation_id TEXT PRIMARY KEY,\n        trigger_key TEXT NOT NULL REFERENCES triggers(trigger_key),\n        position_episode_id TEXT NOT NULL REFERENCES position_episodes(position_episode_id),\n        parent_entry_reservation_id TEXT REFERENCES entry_reservations(entry_reservation_id),\n        originating_contingent_authorization_id TEXT REFERENCES contingent_protective_authorizations(contingent_authorization_id),\n        reservation_kind TEXT NOT NULL CHECK (reservation_kind IN ('strategy_exit','protective_stop','daily_loss_liquidation','drawdown_liquidation','pending_entry_partial_close')),\n        strategy_id TEXT NOT NULL,\n        symbol TEXT NOT NULL,\n        quantity_scale INTEGER NOT NULL,\n        price_scale INTEGER NOT NULL,\n        requested_quantity INTEGER NOT NULL,\n        granted_quantity INTEGER NOT NULL,\n        filled_quantity INTEGER NOT NULL DEFAULT 0,\n        remaining_quantity INTEGER NOT NULL,\n        released_quantity INTEGER NOT NULL DEFAULT 0,\n        state TEXT NOT NULL CHECK (state IN ('RESERVED','CLAIMED','SUBMITTED','PARTIALLY_FILLED','FILLED','RELEASED','UNCONFIRMED','CANCELLATION_PENDING')),\n        claimed_client_order_id TEXT UNIQUE REFERENCES orders(client_order_id),\n        supersedes_close_reservation_id TEXT REFERENCES close_reservations(close_reservation_id),\n        created_at TEXT NOT NULL,\n        expires_at TEXT NOT NULL,\n        released_at TEXT,\n        release_reason TEXT,\n        claimed_at INTEGER,\n        safety_authorization_id TEXT REFERENCES hold_safety_authorizations(safety_authorization_id),\n        consumption_evidence_id TEXT REFERENCES safety_consumption_evidence(consumption_evidence_id),\n        permanently_quarantined_at INTEGER,\n        permanent_quarantine_target_id TEXT REFERENCES integrity_hold_targets(target_id),\n        validation_revision INTEGER NOT NULL DEFAULT 0,\n        expected_client_order_id TEXT,\n        client_order_id_scheme TEXT,\n        client_order_id_scheme_version INTEGER,\n        identity_source_type TEXT,\n        identity_source_id TEXT,\n        CHECK (remaining_quantity >= 0),\n        CHECK (granted_quantity <= requested_quantity),\n        CHECK (filled_quantity + remaining_quantity + released_quantity = granted_quantity),\n        CHECK (\n            (state = 'RESERVED' AND claimed_client_order_id IS NULL AND claimed_at IS NULL)\n            OR (state = 'RELEASED' AND claimed_client_order_id IS NULL AND claimed_at IS NULL)\n            OR (state = 'RELEASED' AND claimed_client_order_id IS NOT NULL AND claimed_at IS NOT NULL\n                AND typeof(claimed_at) = 'integer' AND claimed_at BETWEEN 1577836800000000 AND 4102444800000000\n                AND expected_client_order_id IS NOT NULL AND claimed_client_order_id IS expected_client_order_id)\n            OR (state IN ('CLAIMED','SUBMITTED','PARTIALLY_FILLED','FILLED','UNCONFIRMED','CANCELLATION_PENDING')\n                AND claimed_client_order_id IS NOT NULL AND claimed_at IS NOT NULL\n                AND typeof(claimed_at) = 'integer' AND claimed_at BETWEEN 1577836800000000 AND 4102444800000000\n                AND expected_client_order_id IS NOT NULL AND claimed_client_order_id IS expected_client_order_id)\n        ),\n        CHECK (\n            (expected_client_order_id IS NULL AND client_order_id_scheme IS NULL AND client_order_id_scheme_version IS NULL\n             AND identity_source_type IS NULL AND identity_source_id IS NULL)\n            OR (expected_client_order_id IS NOT NULL AND length(expected_client_order_id) > 0 AND client_order_id_scheme_version = 1\n                AND (\n                    (client_order_id_scheme = 'strategy_signal_v1' AND identity_source_type = 'trigger_signal_envelope'\n                     AND identity_source_id IS NOT NULL AND length(identity_source_id) > 0)\n                    OR (client_order_id_scheme = 'safety_authorization_v1' AND identity_source_type = 'safety_authorization'\n                        AND identity_source_id IS NOT NULL AND length(identity_source_id) > 0)\n                    OR (client_order_id_scheme = 'legacy_migration_v1' AND identity_source_type = 'legacy_migration'\n                        AND identity_source_id IS close_reservation_id AND expected_client_order_id IS claimed_client_order_id)\n                    OR (client_order_id_scheme = 'oto_child_v1' AND client_order_id_scheme_version = 1\n                        AND identity_source_type = 'oto_expected_child' AND identity_source_id IS NOT NULL\n                        AND expected_client_order_id IS NOT NULL)\n                ))\n        )\n    )\n    "  # noqa: E501
+)
+
+V5_CLOSE_RESERVATIONS_DATA_COPY_COLUMNS: tuple[str, ...] = (
+    "close_reservation_id",
+    "trigger_key",
+    "position_episode_id",
+    "parent_entry_reservation_id",
+    "originating_contingent_authorization_id",
+    "reservation_kind",
+    "strategy_id",
+    "symbol",
+    "quantity_scale",
+    "price_scale",
+    "requested_quantity",
+    "granted_quantity",
+    "filled_quantity",
+    "remaining_quantity",
+    "released_quantity",
+    "state",
+    "claimed_client_order_id",
+    "supersedes_close_reservation_id",
+    "created_at",
+    "expires_at",
+    "released_at",
+    "release_reason",
+    "claimed_at",
+    "safety_authorization_id",
+    "consumption_evidence_id",
+    "permanently_quarantined_at",
+    "permanent_quarantine_target_id",
+    "validation_revision",
+    "expected_client_order_id",
+    "client_order_id_scheme",
+    "client_order_id_scheme_version",
+    "identity_source_type",
+    "identity_source_id",
+)
+
+V5_CLOSE_RESERVATIONS_DATA_COPY_DDL: str = (
+    "INSERT INTO "
+    + V5_CLOSE_RESERVATIONS_REBUILD_TABLE
+    + " ("
+    + ", ".join(V5_CLOSE_RESERVATIONS_DATA_COPY_COLUMNS)
+    + ") SELECT "
+    + ", ".join(V5_CLOSE_RESERVATIONS_DATA_COPY_COLUMNS)
+    + " FROM close_reservations"
+)
+
+V5_CLOSE_RESERVATIONS_DROP_OLD_DDL = "DROP TABLE close_reservations"
+V5_CLOSE_RESERVATIONS_RENAME_DDL = (
+    f"ALTER TABLE {V5_CLOSE_RESERVATIONS_REBUILD_TABLE} RENAME TO close_reservations"
+)
+
+V5_REPLACED_TRIGGER_NAMES = frozenset(
+    {
+        "trg_close_reservation_insert_shape",
+        "trg_close_reservation_expected_client_order_id_assignment",
+    }
+)
+
+# Every other trigger created directly ON close_reservations -- dropped
+# along with the table by V5_CLOSE_RESERVATIONS_DROP_OLD_DDL and recreated,
+# byte-identical, after the rename. Excludes trg_close_reservation_release_
+# expires_linked_authorization: its *currently installed* body is phase_7b_
+# v2's replacement (V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DDL), not the stale
+# original text still sitting in TRIGGER_DDL, so it is recreated from that
+# v2 constant explicitly below instead of via _trigger_ddl_by_name.
+_CLOSE_RESERVATIONS_UNCHANGED_OWN_TRIGGER_NAMES: frozenset[str] = frozenset(
+    {
+        "trg_close_reservation_state_transition",
+        "trg_close_reservation_safety_authorization_id_immutable",
+        "trg_close_reservation_core_identity_immutable",
+        "trg_close_reservation_link_safety_authorization",
+        "trg_close_reservation_claim_atomicity",
+        "trg_close_reservation_claim_immutable_after_set",
+        "trg_close_reservation_claim_gate",
+        "trg_close_reservation_claimed_at_not_materially_skewed",
+        "trg_close_reservation_consumption_evidence_null_at_insertion",
+        "trg_close_reservation_consumption_evidence_shape",
+        "trg_close_reservation_claim_consumes_safety_authorization",
+        "trg_close_reservation_validation_revision_guard",
+        "trg_close_reservation_validation_revision_bump",
+    }
+)
+
+V5_CLOSE_RESERVATIONS_UNCHANGED_TRIGGER_RECREATE_DDL: list[str] = [
+    _trigger_ddl_by_name(name) for name in sorted(_CLOSE_RESERVATIONS_UNCHANGED_OWN_TRIGGER_NAMES)
+] + [V2_CLOSE_RESERVATION_RELEASE_TRIGGER_DDL]
+
+V5_INSERT_SHAPE_TRIGGER_DDL: str = (
+    "\n    CREATE TRIGGER trg_close_reservation_insert_shape\n    BEFORE INSERT ON close_reservations\n    WHEN NOT (\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.safety_authorization_id IS NULL AND NEW.consumption_evidence_id IS NULL\n         AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.reservation_kind IN ('strategy_exit','pending_entry_partial_close')\n         AND NOT EXISTS (SELECT 1 FROM trigger_integrity_holds WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE'))\n        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.safety_authorization_id IS NOT NULL\n         AND EXISTS (\n             SELECT 1 FROM hold_safety_authorizations hsa\n             JOIN trigger_integrity_holds h ON h.hold_id = hsa.hold_id\n             WHERE hsa.safety_authorization_id = NEW.safety_authorization_id\n               AND hsa.state = 'AUTHORIZED' AND hsa.linked_close_reservation_id IS NULL\n               AND (hsa.expires_at IS NULL OR hsa.expires_at > (CAST(strftime('%s','now') AS INTEGER) * 1000000))\n               AND h.state = 'ACTIVE'\n               AND hsa.trigger_key = NEW.trigger_key AND hsa.position_episode_id = NEW.position_episode_id\n               AND hsa.strategy_id = NEW.strategy_id AND hsa.symbol = NEW.symbol\n               AND NEW.granted_quantity <= hsa.max_authorized_quantity\n               AND ((hsa.purpose = 'protective_stop_restoration' AND NEW.reservation_kind = 'protective_stop' AND hsa.order_type IN ('stop','stop_limit'))\n                    OR (hsa.purpose = 'emergency_exit' AND NEW.reservation_kind IN ('daily_loss_liquidation','drawdown_liquidation') AND hsa.order_type IN ('stop','stop_limit')))\n         ))\n        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.safety_authorization_id IS NULL\n         AND NEW.reservation_kind = 'protective_stop'\n         AND NEW.originating_contingent_authorization_id IS NOT NULL AND NEW.parent_entry_reservation_id IS NOT NULL\n         AND NOT EXISTS (SELECT 1 FROM trigger_integrity_holds WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE')\n         AND EXISTS (\n             SELECT 1 FROM contingent_protective_authorizations cpa\n             JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id\n             JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id\n             JOIN oto_expected_children oec ON oec.contingent_authorization_id = cpa.contingent_authorization_id\n             JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n             JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n             WHERE cpa.contingent_authorization_id = NEW.originating_contingent_authorization_id\n               AND cpa.entry_reservation_id = NEW.parent_entry_reservation_id\n               AND cpa.position_episode_id = NEW.position_episode_id\n               AND pe.state = 'OPEN'\n               AND er.trigger_key = NEW.trigger_key\n               AND cpa.symbol = NEW.symbol AND cpa.strategy_id = NEW.strategy_id\n               AND oec.symbol = NEW.symbol AND oec.quantity_scale = NEW.quantity_scale\n               AND NEW.granted_quantity <= oec.max_quantity\n         ))\n    )\n    BEGIN SELECT RAISE(ABORT, 'close reservation insertion requires either no active hold, a fully matching unlinked unexpired safety authorization, or a fully matching resolved OTO child chain -- with no claim, quarantine, or identity fields set'); END\n    "  # noqa: E501
+)
+
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND cpa.position_episode_id = NEW.position_episode_id\n               AND pe.state = 'OPEN'",
+    "AND cpa.position_episode_id = NEW.position_episode_id\n"
+    "               AND cpa.state = 'CONVERTED'\n               AND pe.state = 'OPEN'",
+)
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND oec.symbol = NEW.symbol AND oec.quantity_scale = NEW.quantity_scale\n"
+    "               AND NEW.granted_quantity <= oec.max_quantity",
+    "AND oec.symbol = NEW.symbol AND oec.quantity_scale = NEW.quantity_scale\n"
+    "               AND oec.price_scale = NEW.price_scale\n"
+    "               AND child_o.strategy_id = NEW.strategy_id AND child_o.symbol = NEW.symbol\n"
+    "               AND child_o.side = oec.side AND child_o.order_type = oec.order_type\n"
+    "               AND child_o.time_in_force = oec.time_in_force\n"
+    "               AND NEW.granted_quantity <= oec.max_quantity",
+)
+
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL: str = (
+    "\n    CREATE TRIGGER trg_close_reservation_expected_client_order_id_assignment\n    BEFORE UPDATE OF expected_client_order_id, client_order_id_scheme, client_order_id_scheme_version, identity_source_type, identity_source_id\n    ON close_reservations\n    WHEN NOT (\n        (NEW.expected_client_order_id IS OLD.expected_client_order_id AND NEW.client_order_id_scheme IS OLD.client_order_id_scheme\n         AND NEW.client_order_id_scheme_version IS OLD.client_order_id_scheme_version AND NEW.identity_source_type IS OLD.identity_source_type\n         AND NEW.identity_source_id IS OLD.identity_source_id)\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.reservation_kind = 'strategy_exit' AND OLD.safety_authorization_id IS NULL\n            AND NEW.client_order_id_scheme = 'strategy_signal_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'trigger_signal_envelope' AND NEW.identity_source_id = NEW.trigger_key\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM trigger_signal_envelopes e WHERE e.trigger_key = NEW.identity_source_id\n                        AND e.strategy_id = NEW.strategy_id AND e.symbol = NEW.symbol))\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.reservation_kind = 'pending_entry_partial_close' AND OLD.safety_authorization_id IS NULL\n            AND OLD.parent_entry_reservation_id IS NOT NULL\n            AND NEW.client_order_id_scheme = 'strategy_signal_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'trigger_signal_envelope'\n            AND NEW.identity_source_id = (SELECT trigger_key FROM entry_reservations WHERE entry_reservation_id = OLD.parent_entry_reservation_id)\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM entry_reservations p JOIN trigger_signal_envelopes e ON e.trigger_key = p.trigger_key\n                        WHERE p.entry_reservation_id = OLD.parent_entry_reservation_id\n                          AND p.strategy_id = OLD.strategy_id AND p.symbol = OLD.symbol))\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.safety_authorization_id IS NOT NULL\n            AND NEW.client_order_id_scheme = 'safety_authorization_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'safety_authorization' AND NEW.identity_source_id = OLD.safety_authorization_id\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM hold_safety_authorizations hsa\n                        WHERE hsa.safety_authorization_id = OLD.safety_authorization_id\n                          AND hsa.linked_close_reservation_id = OLD.close_reservation_id\n                          AND hsa.expected_client_order_id = NEW.expected_client_order_id))\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.reservation_kind = 'protective_stop' AND OLD.safety_authorization_id IS NULL\n            AND OLD.originating_contingent_authorization_id IS NOT NULL AND OLD.parent_entry_reservation_id IS NOT NULL\n            AND NEW.client_order_id_scheme = 'oto_child_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'oto_expected_child'\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM contingent_protective_authorizations cpa\n                        JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id\n                        JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id\n                        JOIN oto_expected_children oec ON oec.contingent_authorization_id = cpa.contingent_authorization_id\n                        JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n                        WHERE cpa.contingent_authorization_id = OLD.originating_contingent_authorization_id\n                          AND cpa.entry_reservation_id = OLD.parent_entry_reservation_id\n                          AND cpa.position_episode_id = OLD.position_episode_id\n                          AND cpa.state = 'CONVERTED'\n                          AND pe.state = 'OPEN'\n                          AND er.trigger_key = OLD.trigger_key\n                          AND cpa.symbol = OLD.symbol AND cpa.strategy_id = OLD.strategy_id\n                          AND oec.symbol = OLD.symbol AND oec.quantity_scale = OLD.quantity_scale\n                          AND OLD.granted_quantity <= oec.max_quantity\n                          AND NEW.identity_source_id = oec.expected_child_spec_id\n                          AND NEW.expected_client_order_id = oc.child_client_order_id))\n    )\n    BEGIN SELECT RAISE(ABORT, 'expected client-order identity may only be assigned once, while RESERVED/unclaimed/unquarantined/linked-if-safety, bound to its exact source, never combined with a state change'); END\n    "  # noqa: E501
+)
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n"
+    "                        WHERE cpa.contingent_authorization_id",
+    "JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n"
+    "                        JOIN orders child_o ON child_o.client_order_id = "
+    "oc.child_client_order_id\n"
+    "                        WHERE cpa.contingent_authorization_id",
+).replace(
+    "AND oec.symbol = OLD.symbol AND oec.quantity_scale = OLD.quantity_scale\n"
+    "                          AND OLD.granted_quantity <= oec.max_quantity",
+    "AND oec.symbol = OLD.symbol AND oec.quantity_scale = OLD.quantity_scale\n"
+    "                          AND oec.price_scale = OLD.price_scale\n"
+    "                          AND child_o.strategy_id = OLD.strategy_id "
+    "AND child_o.symbol = OLD.symbol\n"
+    "                          AND child_o.side = oec.side "
+    "AND child_o.order_type = oec.order_type\n"
+    "                          AND child_o.time_in_force = oec.time_in_force\n"
+    "                          AND OLD.granted_quantity <= oec.max_quantity",
+)
+
+V5_MIGRATION_STATEMENTS: list[str] = (
+    [
+        V5_CLOSE_RESERVATIONS_REBUILD_TABLE_DDL,
+        V5_CLOSE_RESERVATIONS_DATA_COPY_DDL,
+        V5_CLOSE_RESERVATIONS_DROP_OLD_DDL,
+        V5_CLOSE_RESERVATIONS_RENAME_DDL,
+    ]
+    + V5_CLOSE_RESERVATIONS_UNCHANGED_TRIGGER_RECREATE_DDL
+    + [
+        V5_INSERT_SHAPE_TRIGGER_DDL,
+        V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL,
+    ]
+)
+
+MIGRATION_CHECKSUM_V5: str = hashlib.sha256(
+    "\n".join(V5_MIGRATION_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+class CloseReservationIdentityMigrationError(Exception):
+    """Raised when `phase_7b_v5`'s preflight finds an existing
+    `close_reservations` row that would violate the rebuilt table's
+    identity CHECK (the new `oto_child_v1` OR-branch is additive, so this
+    should never actually happen against real data -- it exists as an
+    explicit, tested gate rather than a silent assumption). Fails the
+    entire `phase_7b_v5` migration closed (full rollback, no partial
+    application) rather than installing a stricter-than-intended schema
+    over data that cannot satisfy it."""
+
+
+def _preflight_v5_close_reservations(conn: sqlite3.Connection) -> None:
+    """Dry-runs the exact rebuilt `close_reservations` CHECK against every
+    already-persisted row: creates the real rebuild table, copies every row
+    into it via the real data-copy statement, then unconditionally rolls
+    back to a SAVEPOINT taken beforehand -- so this never leaves any trace,
+    and the real `_rebuild_close_reservations_for_v5` performs the same
+    CREATE/COPY again, for keeps, afterward. A fresh install has no rows
+    here at all, so this is a no-op for a fresh database."""
+    conn.execute("SAVEPOINT phase_7b_v5_preflight")
+    try:
+        conn.execute(V5_CLOSE_RESERVATIONS_REBUILD_TABLE_DDL)
+        conn.execute(V5_CLOSE_RESERVATIONS_DATA_COPY_DDL)
+    except sqlite3.IntegrityError as exc:
+        raise CloseReservationIdentityMigrationError(
+            "phase_7b_v5 cannot proceed: an existing close_reservations row would violate "
+            f"the rebuilt identity CHECK: {exc}"
+        ) from exc
+    finally:
+        conn.execute("ROLLBACK TO SAVEPOINT phase_7b_v5_preflight")
+        conn.execute("RELEASE SAVEPOINT phase_7b_v5_preflight")
+
+
+def _rebuild_close_reservations_for_v5(
+    conn: sqlite3.Connection, *, fail_at: str | None = None
+) -> None:
+    """Performs the real (kept, not rolled back) create/copy/drop/rename of
+    `close_reservations`, then recreates every trigger lost by the table
+    drop *except* the two `V5_REPLACED_TRIGGER_NAMES` -- those are installed
+    afterward by `_replace_v5_triggers`. There are no separate indexes to
+    recreate: every uniqueness constraint on this table is inline in its own
+    column definition, not a standalone `CREATE INDEX`."""
+    conn.execute(V5_CLOSE_RESERVATIONS_REBUILD_TABLE_DDL)
+    if fail_at == "v5_after_table_rebuild_create":
+        raise InjectedMigrationFailure("v5_after_table_rebuild_create")
+
+    conn.execute(V5_CLOSE_RESERVATIONS_DATA_COPY_DDL)
+    if fail_at == "v5_after_data_copy":
+        raise InjectedMigrationFailure("v5_after_data_copy")
+
+    conn.execute(V5_CLOSE_RESERVATIONS_DROP_OLD_DDL)
+    # See _migrate_v2's identical comment: without this, SQLite's ALTER
+    # TABLE RENAME reference-patching pass tries to recompile every trigger
+    # that merely mentions "close_reservations" in a subquery while the
+    # name is briefly unbound between DROP and RENAME -- and far more
+    # triggers across this schema mention close_reservations than mention
+    # hold_safety_authorizations.
+    conn.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        conn.execute(V5_CLOSE_RESERVATIONS_RENAME_DDL)
+    finally:
+        conn.execute("PRAGMA legacy_alter_table = OFF")
+    if fail_at == "v5_after_table_swap":
+        raise InjectedMigrationFailure("v5_after_table_swap")
+
+    for stmt in V5_CLOSE_RESERVATIONS_UNCHANGED_TRIGGER_RECREATE_DDL:
+        conn.execute(stmt)
+    if fail_at == "v5_after_unchanged_triggers_recreated":
+        raise InjectedMigrationFailure("v5_after_unchanged_triggers_recreated")
+
+
+def _replace_v5_triggers(conn: sqlite3.Connection, *, fail_at: str | None = None) -> None:
+    """Installs the two rebuilt triggers (`V5_REPLACED_TRIGGER_NAMES`) --
+    kept separate from `_rebuild_close_reservations_for_v5` so each has its
+    own injected-failure phase name."""
+    conn.execute(V5_INSERT_SHAPE_TRIGGER_DDL)
+    if fail_at == "v5_after_insert_shape_trigger_installed":
+        raise InjectedMigrationFailure("v5_after_insert_shape_trigger_installed")
+
+    conn.execute(V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL)
+    if fail_at == "v5_after_identity_assignment_trigger_installed":
+        raise InjectedMigrationFailure("v5_after_identity_assignment_trigger_installed")
+
+
+def _verify_v5_noop(conn: sqlite3.Connection, ledger_row: sqlite3.Row) -> None:
+    """Checks both the ledger checksum and current owned-schema fingerprint
+    before treating a repeat `phase_7b_v5` call as a no-op."""
+    if ledger_row["migration_checksum"] != MIGRATION_CHECKSUM_V5:
+        raise MigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V5} has checksum "
+            f"{ledger_row['migration_checksum']} but source checksum is {MIGRATION_CHECKSUM_V5}"
+        )
+    current_fingerprint = compute_owned_schema_fingerprint(conn)
+    if ledger_row["schema_fingerprint"] != current_fingerprint:
+        raise MigrationDriftError(
+            f"{MIGRATION_VERSION_V5} ledger checksum matches but owned-schema "
+            f"fingerprint has drifted: ledger recorded {ledger_row['schema_fingerprint']!r}, "
+            f"currently {current_fingerprint!r}"
+        )
+
+
+def _write_v5_ledger(conn: sqlite3.Connection, fingerprint: str) -> None:
+    conn.execute(
+        "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+        "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+        (MIGRATION_VERSION_V5, MIGRATION_CHECKSUM_V5, fingerprint, now_epoch_us(), "v5.28"),
+    )
+
+
+def _migrate_v5(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
+    """Applies exactly the additive `phase_7b_v5` migration: rebuilds
+    `close_reservations` with a fourth identity CHECK branch (`oto_child_v1`)
+    and two rebuilt triggers admitting a resolved OTO stop-loss child's own
+    close reservation without a safety authorization. Requires `phase_7b_v4`
+    to have already been applied. Returns 'APPLIED' or 'NOOP_ALREADY_
+    APPLIED'; raises `MigrationDriftError` on an existing ledger-row
+    checksum or fingerprint disagreement (see `_verify_v5_noop`). Raises on
+    injected (`fail_at`, test-only) or real failure; the transaction is
+    always rolled back and `PRAGMA foreign_keys` is always restored to ON."""
+    v4_row = conn.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (MIGRATION_VERSION_V4,),
+    ).fetchone()
+    if v4_row is None or v4_row["migration_checksum"] != MIGRATION_CHECKSUM_V4:
+        raise Phase7BSchemaVerificationError("phase_7b_v5 requires the exact phase_7b_v4 ledger")
+
+    existing = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V5,),
+    ).fetchone()
+    if existing is not None:
+        _verify_v5_noop(conn, existing)
+        return "NOOP_ALREADY_APPLIED"
+
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _preflight_v5_close_reservations(conn)
+        if fail_at == "v5_after_preflight":
+            raise InjectedMigrationFailure("v5_after_preflight")
+
+        _rebuild_close_reservations_for_v5(conn, fail_at=fail_at)
+        _replace_v5_triggers(conn, fail_at=fail_at)
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise Phase7BSchemaVerificationError(f"foreign_key_check violations: {violations}")
+
+        fingerprint = compute_owned_schema_fingerprint(conn)
+        _write_v5_ledger(conn, fingerprint)
+        if fail_at == "v5_after_ledger_write":
+            raise InjectedMigrationFailure("v5_after_ledger_write")
+
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
 def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
     """Applies the complete Phase 7B migration against a connection that
     already has the Phase 7A schema (`schema.init_schema()`): `phase_7b_v1`
@@ -1449,19 +1790,21 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
     2026-08-02 (IMPORTANT 3 fix)" paragraph), immediately followed by the
     additive `phase_7b_v3` (`_migrate_v3`, "phase_7b_v3" section above),
     immediately followed by the additive `phase_7b_v4` (`_migrate_v4`,
-    "phase_7b_v4" section above) — each in its own transaction, each
-    independently drift-checked against its own checksum. A fresh install
-    and a genuine `phase_7b_v1`-then-`v2`-then-`v3`-then-`v4` upgrade both
-    end at this same function call, converging on byte-identical final
-    schema.
+    "phase_7b_v4" section above), immediately followed by the additive
+    `phase_7b_v5` (`_migrate_v5`, "phase_7b_v5" section above) — each in its
+    own transaction, each independently drift-checked against its own
+    checksum. A fresh install and a genuine `phase_7b_v1`-then-`v2`-then-
+    `v3`-then-`v4`-then-`v5` upgrade both end at this same function call,
+    converging on byte-identical final schema.
 
     Returns 'APPLIED' if any migration actually applied in this call, or
-    'NOOP_ALREADY_APPLIED' if all four were already applied. Raises
-    `MigrationDriftError` if any existing ledger row's checksum disagrees
-    with this module's current DDL. `fail_at` accepts any migration's own
-    phase names (`_migrate_v1`'s nine, `_migrate_v2`'s five, `_migrate_v3`'s
-    three, or `_migrate_v4`'s four, all disjoint) as a test-only injection
-    seam; each later migration is never attempted if an earlier one raises.
+    'NOOP_ALREADY_APPLIED' if all five were already applied. Raises
+    `MigrationDriftError` if any existing ledger row's checksum (or, for
+    `phase_7b_v5`, fingerprint) disagrees with this module's current DDL.
+    `fail_at` accepts any migration's own phase names (`_migrate_v1`'s nine,
+    `_migrate_v2`'s five, `_migrate_v3`'s three, `_migrate_v4`'s four, or
+    `_migrate_v5`'s eight, all disjoint) as a test-only injection seam; each
+    later migration is never attempted if an earlier one raises.
 
     Deliberately NOT called from `schema.init_schema()` in this slice —
     callers that need the Phase 7B tables to exist must call this
@@ -1471,6 +1814,7 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
     v2_result = _migrate_v2(conn, fail_at=fail_at)
     v3_result = _migrate_v3(conn, fail_at=fail_at)
     v4_result = _migrate_v4(conn, fail_at=fail_at)
-    if "APPLIED" in (v1_result, v2_result, v3_result, v4_result):
+    v5_result = _migrate_v5(conn, fail_at=fail_at)
+    if "APPLIED" in (v1_result, v2_result, v3_result, v4_result, v5_result):
         return "APPLIED"
     return "NOOP_ALREADY_APPLIED"

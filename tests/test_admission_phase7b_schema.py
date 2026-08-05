@@ -81,13 +81,20 @@ def seed_episode(conn, strategy_id: str, symbol: str, state: str = "OPEN") -> st
 
 
 def seed_order(
-    conn, client_order_id, strategy_id, symbol, side="buy", order_type="limit", status="accepted"
+    conn,
+    client_order_id,
+    strategy_id,
+    symbol,
+    side="buy",
+    order_type="limit",
+    status="accepted",
+    time_in_force="day",
 ):
     conn.execute(
         "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
         "side, quantity, order_type, time_in_force, status, created_at) "
-        "VALUES (?, 'x', ?, ?, ?, 1.0, ?, 'day', ?, ?)",
-        (client_order_id, strategy_id, symbol, side, order_type, status, iso_now()),
+        "VALUES (?, 'x', ?, ?, ?, 1.0, ?, ?, ?, ?)",
+        (client_order_id, strategy_id, symbol, side, order_type, time_in_force, status, iso_now()),
     )
 
 
@@ -1017,6 +1024,7 @@ def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_p
     assert p._migrate_v2(uc) == "APPLIED"
     assert p._migrate_v3(uc) == "APPLIED"
     assert p._migrate_v4(uc) == "APPLIED"
+    assert p._migrate_v5(uc) == "APPLIED"
     upgrade_fingerprint = p.compute_owned_schema_fingerprint(uc)
     upgrade_ledger = {
         row["migration_version"]: row["migration_checksum"]
@@ -1031,6 +1039,7 @@ def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_p
         p.MIGRATION_VERSION_V2: p.MIGRATION_CHECKSUM_V2,
         p.MIGRATION_VERSION_V3: p.MIGRATION_CHECKSUM_V3,
         p.MIGRATION_VERSION_V4: p.MIGRATION_CHECKSUM_V4,
+        p.MIGRATION_VERSION_V5: p.MIGRATION_CHECKSUM_V5,
     }
 
 
@@ -1639,3 +1648,604 @@ def test_schema_verification_is_optimization_safe_under_python_dash_o(tmp_path):
         f"--- stderr ---\n{result.stderr}"
     )
     assert "OK" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# phase_7b_v5 (additive): a resolved OTO stop-loss child's own close
+# reservation may be admitted as `protective_stop` without a
+# `hold_safety_authorizations` row, and may have its expected client-order
+# identity assigned via a new `oto_child_v1` scheme -- but only when the
+# parent entry, originating CPA (state `CONVERTED`), OPEN episode, expected
+# child, resolved child, and child order all agree on symbol/strategy/scale/
+# quantity. phase_7b_v1-v4 DDL/checksums are pinned byte-for-byte unchanged.
+# ---------------------------------------------------------------------------
+
+PINNED_V1 = "2e00064fc0ad97f4eb133b530ca785a45bceb9bbccaca899273e72276fe42435"
+PINNED_V2 = "5a9524d37a0dbc57612f5328c6588b5409a412226c1c6a2410ecbd1b7f84798c"
+PINNED_V3 = "b1932030c0b4fc644abe3dbfb5a774daf4cf8022f090fb2fedff06cbe46d2d32"
+PINNED_V4 = "2a16921e65c1cbc7431a28ba7eda944d2c8a17f425b5125bb85fa48ad1e42e1d"
+
+
+def test_phase7b_v5_extends_close_identity_without_changing_v1_to_v4():
+    assert p.MIGRATION_CHECKSUM == PINNED_V1
+    assert p.MIGRATION_CHECKSUM_V2 == PINNED_V2
+    assert p.MIGRATION_CHECKSUM_V3 == PINNED_V3
+    assert p.MIGRATION_CHECKSUM_V4 == PINNED_V4
+    assert p.MIGRATION_VERSION_V5 == "phase_7b_v5"
+
+
+def test_migration_checksum_v5_matches_pinned_value():
+    """Regression pin: `MIGRATION_CHECKSUM_V5` must not silently drift."""
+    assert (
+        p.MIGRATION_CHECKSUM_V5
+        == "5775ed3f879cd65f6ad90ca4d7255878e9a8d1bd141211f8134e32bd7b980045"
+    )
+
+
+def test_v5_replaced_trigger_names_are_exactly_the_two_rebuilt_triggers():
+    assert p.V5_REPLACED_TRIGGER_NAMES == {
+        "trg_close_reservation_insert_shape",
+        "trg_close_reservation_expected_client_order_id_assignment",
+    }
+
+
+def test_v5_fresh_install_applies_and_installs_triggers(tmp_path):
+    c = open_connection(tmp_path / "v5_fresh.sqlite3")
+    init_schema(c)
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    installed = _trigger_names(c)
+    assert p.V5_REPLACED_TRIGGER_NAMES <= installed
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v5_repeat_invocation_is_verified_noop(conn):
+    result = p._migrate_v5(conn)
+    assert result == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(conn)
+
+
+def test_v5_cannot_run_before_v4(tmp_path):
+    c = open_connection(tmp_path / "v5_no_v4.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    with pytest.raises(p.Phase7BSchemaVerificationError):
+        p._migrate_v5(c)
+    c.close()
+
+
+def test_v5_checksum_drift_against_existing_ledger_row_fails_closed(tmp_path):
+    c = open_connection(tmp_path / "v5_drift.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+    p._migrate_v5(c)
+    c.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V5,),
+    )
+    c.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v5(c)
+    c.close()
+
+
+def test_v5_fingerprint_drift_after_checksum_matches_fails_closed(tmp_path):
+    """`_verify_v5_noop` must check the owned-schema fingerprint in addition
+    to the checksum: a matching checksum with a drifted installed schema
+    (e.g. an owned trigger mutated out-of-band after v5 applied) must still
+    fail closed, exactly like a checksum mismatch does."""
+    c = open_connection(tmp_path / "v5_fp_drift.sqlite3")
+    init_schema(c)
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    c.execute(
+        "UPDATE schema_migrations SET schema_fingerprint = 'deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V5,),
+    )
+    c.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v5(c)
+    c.close()
+
+
+def test_v5_noop_rejects_any_owned_schema_fingerprint_drift(tmp_path):
+    c = open_connection(tmp_path / "v5_owned_fp_drift.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+    c.execute("DROP TRIGGER trg_hold_insert_shape")
+    c.execute(
+        "CREATE TRIGGER trg_hold_insert_shape BEFORE INSERT ON trigger_integrity_holds "
+        "WHEN NEW.state != 'ACTIVE' BEGIN SELECT RAISE(ABORT, 'mutated for test'); END"
+    )
+    c.commit()
+
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v5(c)
+    c.close()
+
+
+def test_v5_rebuild_preserves_existing_safety_authorized_close_reservation_row(tmp_path):
+    """The close_reservations table rebuild (SQLite cannot add a CHECK
+    constraint via ALTER TABLE) must carry a real existing row -- including
+    one whose identity was already assigned under the pre-existing
+    `safety_authorization_v1` scheme -- through byte-for-byte."""
+    c = open_connection(tmp_path / "v5_preserve.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    auth_id, episode_id = _seed_authorized_safety_row(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+
+    cr_id = new_id("cr")
+    trigger_key = "trg-hsa-storage-class"
+    c.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "created_at, expires_at, safety_authorization_id) "
+        "VALUES (?, ?, ?, 'protective_stop', 'spy_mean_reversion', 'SPY', 6, 2, "
+        "100000000, 100000000, 100000000, 'RESERVED', ?, ?, ?)",
+        (cr_id, trigger_key, episode_id, iso_now(), iso_now(), auth_id),
+    )
+    c.execute(
+        "UPDATE close_reservations SET expected_client_order_id='tbsafe-storage-class', "
+        "client_order_id_scheme='safety_authorization_v1', client_order_id_scheme_version=1, "
+        "identity_source_type='safety_authorization', identity_source_id=? "
+        "WHERE close_reservation_id=?",
+        (auth_id, cr_id),
+    )
+    c.commit()
+
+    pre_row = dict(
+        c.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id=?", (cr_id,)
+        ).fetchone()
+    )
+
+    result = p._migrate_v5(c)
+    assert result == "APPLIED"
+
+    post_row = dict(
+        c.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id=?", (cr_id,)
+        ).fetchone()
+    )
+    assert post_row == pre_row
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v5_sequential_upgrade_converges_with_fresh_install(tmp_path):
+    seq_path = tmp_path / "v5_seq.sqlite3"
+    c1 = open_connection(seq_path)
+    init_schema(c1)
+    p._migrate_v1(c1)
+    p._migrate_v2(c1)
+    p._migrate_v3(c1)
+    p._migrate_v4(c1)
+    c1.close()
+
+    c2 = open_connection(seq_path)
+    result = p.migrate_phase7b_schema(c2)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c2)
+    seq_ledger = {
+        row["migration_version"]: row["migration_checksum"]
+        for row in c2.execute("SELECT migration_version, migration_checksum FROM schema_migrations")
+    }
+    seq_fingerprint = p.compute_owned_schema_fingerprint(c2)
+    c2.close()
+
+    fresh_path = tmp_path / "v5_fresh_cmp.sqlite3"
+    c3 = open_connection(fresh_path)
+    init_schema(c3)
+    result = p.migrate_phase7b_schema(c3)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c3)
+    fresh_ledger = {
+        row["migration_version"]: row["migration_checksum"]
+        for row in c3.execute("SELECT migration_version, migration_checksum FROM schema_migrations")
+    }
+    fresh_fingerprint = p.compute_owned_schema_fingerprint(c3)
+    c3.close()
+
+    assert seq_ledger == fresh_ledger
+    assert seq_ledger[p.MIGRATION_VERSION_V5] == p.MIGRATION_CHECKSUM_V5
+    assert seq_fingerprint == fresh_fingerprint
+
+    c4 = open_connection(seq_path)
+    assert p.migrate_phase7b_schema(c4) == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(c4)
+    c4.close()
+
+
+V5_FAIL_AT_PHASES = [
+    "v5_after_preflight",
+    "v5_after_table_rebuild_create",
+    "v5_after_data_copy",
+    "v5_after_table_swap",
+    "v5_after_unchanged_triggers_recreated",
+    "v5_after_insert_shape_trigger_installed",
+    "v5_after_identity_assignment_trigger_installed",
+    "v5_after_ledger_write",
+]
+
+
+@pytest.mark.parametrize("fail_at", V5_FAIL_AT_PHASES)
+def test_v5_injected_failure_rolls_back_completely(tmp_path, fail_at):
+    c = open_connection(tmp_path / f"v5_fail_{fail_at}.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+
+    pre_fk_violations = c.execute("PRAGMA foreign_key_check").fetchall()
+
+    with pytest.raises(p.InjectedMigrationFailure):
+        p._migrate_v5(c, fail_at=fail_at)
+
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+    tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "close_reservations" in tables
+    assert "close_reservations_v5next" not in tables
+
+    v5_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V5,)
+    ).fetchone()
+    assert v5_ledger is None, "phase_7b_v5 ledger row must not survive a rolled-back migration"
+
+    v4_ledger = c.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V4,),
+    ).fetchone()
+    assert v4_ledger["migration_checksum"] == p.MIGRATION_CHECKSUM_V4, (
+        "a rolled-back phase_7b_v5 attempt must never disturb the already-applied phase_7b_v4 "
+        "ledger row"
+    )
+
+    post_fk_violations = c.execute("PRAGMA foreign_key_check").fetchall()
+    assert (
+        post_fk_violations == pre_fk_violations
+    ), "FK violation set must be unchanged after rollback"
+
+    result = p._migrate_v5(c)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# OTO child close-reservation chain seeding (used by the raw-SQL identity/
+# insert-shape tests below).
+# ---------------------------------------------------------------------------
+
+
+def _seed_converted_oto_chain(
+    conn: sqlite3.Connection,
+    *,
+    trigger_key: str,
+    entry_reservation_id: str,
+    episode_id: str,
+    cpa_id: str,
+    parent_order_id: str,
+    child_order_id: str,
+    expected_child_spec_id: str,
+    strategy_id: str,
+    symbol: str,
+    quantity_scale: int,
+    price_scale: int,
+    max_quantity: int,
+) -> None:
+    seed_trigger(conn, trigger_key)
+    conn.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 2, ?, ?, 20000, 2000000, 100000, 'RESERVED', ?, ?)",
+        (
+            entry_reservation_id,
+            trigger_key,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            max_quantity,
+            max_quantity,
+            iso_now(),
+            iso_now(),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+        "state, quantity_scale) VALUES (?, ?, ?, ?, 'OPEN', ?)",
+        (episode_id, symbol, strategy_id, iso_now(), quantity_scale),
+    )
+    seed_order(
+        conn, parent_order_id, strategy_id, symbol, side="buy", order_type="limit", status="filled"
+    )
+    conn.execute(
+        "INSERT INTO contingent_protective_authorizations (contingent_authorization_id, "
+        "entry_reservation_id, position_episode_id, parent_client_order_id, symbol, "
+        "strategy_id, quantity_scale, authorized_quantity, activated_quantity, "
+        "released_quantity, converted_quantity, state, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONVERTED', ?, ?)",
+        (
+            cpa_id,
+            entry_reservation_id,
+            episode_id,
+            parent_order_id,
+            symbol,
+            strategy_id,
+            quantity_scale,
+            max_quantity,
+            max_quantity,
+            max_quantity,
+            iso_now(),
+            iso_now(),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO oto_expected_children (expected_child_spec_id, parent_client_order_id, "
+        "contingent_authorization_id, symbol, side, max_quantity, quantity_scale, "
+        "stop_price, price_scale, order_type, time_in_force, created_at) "
+        "VALUES (?, ?, ?, ?, 'sell', ?, ?, 1000, ?, 'stop', 'gtc', ?)",
+        (
+            expected_child_spec_id,
+            parent_order_id,
+            cpa_id,
+            symbol,
+            max_quantity,
+            quantity_scale,
+            price_scale,
+            iso_now(),
+        ),
+    )
+    seed_order(
+        conn,
+        child_order_id,
+        strategy_id,
+        symbol,
+        side="sell",
+        order_type="stop",
+        status="accepted",
+        time_in_force="gtc",
+    )
+    conn.execute(
+        "INSERT INTO oto_children (expected_child_spec_id, child_client_order_id, resolved_at) "
+        "VALUES (?, ?, ?)",
+        (expected_child_spec_id, child_order_id, iso_now()),
+    )
+    conn.commit()
+
+
+class _SeededConvertedOto:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        trigger_key: str,
+        entry_reservation_id: str,
+        episode_id: str,
+        cpa_id: str,
+        expected_child_spec_id: str,
+        child_client_order_id: str,
+        strategy_id: str,
+        symbol: str,
+        quantity_scale: int,
+        price_scale: int,
+        max_quantity: int,
+    ) -> None:
+        self.conn = conn
+        self.trigger_key = trigger_key
+        self.entry_reservation_id = entry_reservation_id
+        self.episode_id = episode_id
+        self.cpa_id = cpa_id
+        self.expected_child_spec_id = expected_child_spec_id
+        self.child_client_order_id = child_client_order_id
+        self.strategy_id = strategy_id
+        self.symbol = symbol
+        self.quantity_scale = quantity_scale
+        self.price_scale = price_scale
+        self.max_quantity = max_quantity
+
+    def insert_reserved_close(
+        self, *, close_reservation_id: str = "cr-oto-1", granted_quantity: int | None = None
+    ) -> str:
+        granted_quantity = self.max_quantity if granted_quantity is None else granted_quantity
+        self.conn.execute(
+            "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+            "position_episode_id, parent_entry_reservation_id, "
+            "originating_contingent_authorization_id, reservation_kind, strategy_id, symbol, "
+            "quantity_scale, price_scale, requested_quantity, granted_quantity, "
+            "remaining_quantity, state, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)",
+            (
+                close_reservation_id,
+                self.trigger_key,
+                self.episode_id,
+                self.entry_reservation_id,
+                self.cpa_id,
+                self.strategy_id,
+                self.symbol,
+                self.quantity_scale,
+                self.price_scale,
+                granted_quantity,
+                granted_quantity,
+                granted_quantity,
+                iso_now(),
+                iso_now(),
+            ),
+        )
+        self.conn.commit()
+        return close_reservation_id
+
+    def break_child_resolution(self) -> None:
+        self.conn.execute(
+            "DELETE FROM oto_children WHERE expected_child_spec_id = ?",
+            (self.expected_child_spec_id,),
+        )
+        self.conn.commit()
+
+
+@pytest.fixture
+def seeded_converted_oto(conn) -> _SeededConvertedOto:
+    kwargs = dict(
+        trigger_key="trg-oto-v5",
+        entry_reservation_id="er-oto-v5",
+        episode_id="ep-oto-v5",
+        cpa_id="cpa-oto-v5",
+        parent_order_id="co-oto-parent-v5",
+        child_order_id="co-oto-child-v5",
+        expected_child_spec_id="ecs-oto-v5",
+        strategy_id="spy_oto",
+        symbol="SPY",
+        quantity_scale=6,
+        price_scale=2,
+        max_quantity=100000000,
+    )
+    _seed_converted_oto_chain(conn, **kwargs)
+    return _SeededConvertedOto(
+        conn,
+        trigger_key=kwargs["trigger_key"],
+        entry_reservation_id=kwargs["entry_reservation_id"],
+        episode_id=kwargs["episode_id"],
+        cpa_id=kwargs["cpa_id"],
+        expected_child_spec_id=kwargs["expected_child_spec_id"],
+        child_client_order_id=kwargs["child_order_id"],
+        strategy_id=kwargs["strategy_id"],
+        symbol=kwargs["symbol"],
+        quantity_scale=kwargs["quantity_scale"],
+        price_scale=kwargs["price_scale"],
+        max_quantity=kwargs["max_quantity"],
+    )
+
+
+def test_v5_oto_child_close_reservation_insert_is_accepted(conn, seeded_converted_oto):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    row = conn.execute(
+        "SELECT reservation_kind, safety_authorization_id FROM close_reservations "
+        "WHERE close_reservation_id=?",
+        (close_id,),
+    ).fetchone()
+    assert row["reservation_kind"] == "protective_stop"
+    assert row["safety_authorization_id"] is None
+
+
+def test_v5_oto_child_insert_rejected_when_granted_quantity_exceeds_expected_max(
+    conn, seeded_converted_oto
+):
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close(
+            granted_quantity=seeded_converted_oto.max_quantity + 1
+        )
+
+
+def test_v5_oto_child_insert_rejected_when_episode_not_open(conn, seeded_converted_oto):
+    conn.execute(
+        "UPDATE position_episodes SET state='CLOSED', closed_at=? WHERE position_episode_id=?",
+        (iso_now(), seeded_converted_oto.episode_id),
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close()
+
+
+def test_v5_oto_child_insert_rejected_when_cpa_not_converted(conn, seeded_converted_oto):
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET state='FULLY_ACTIVE' "
+        "WHERE contingent_authorization_id=?",
+        (seeded_converted_oto.cpa_id,),
+    )
+    conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close()
+
+
+def test_v5_oto_child_insert_rejected_when_child_order_terms_do_not_match(
+    conn, seeded_converted_oto
+):
+    conn.execute(
+        "UPDATE orders SET order_type='limit' WHERE client_order_id=?",
+        (seeded_converted_oto.child_client_order_id,),
+    )
+    conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close()
+
+
+def test_v5_oto_child_identity_assignment_is_accepted(conn, seeded_converted_oto):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    conn.execute(
+        "UPDATE close_reservations SET expected_client_order_id=?, "
+        "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
+        "identity_source_type='oto_expected_child', identity_source_id=? "
+        "WHERE close_reservation_id=?",
+        (
+            seeded_converted_oto.child_client_order_id,
+            seeded_converted_oto.expected_child_spec_id,
+            close_id,
+        ),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT expected_client_order_id, client_order_id_scheme, identity_source_type, "
+        "identity_source_id FROM close_reservations WHERE close_reservation_id=?",
+        (close_id,),
+    ).fetchone()
+    assert row["client_order_id_scheme"] == "oto_child_v1"
+    assert row["expected_client_order_id"] == seeded_converted_oto.child_client_order_id
+    assert row["identity_source_type"] == "oto_expected_child"
+    assert row["identity_source_id"] == seeded_converted_oto.expected_child_spec_id
+
+
+def test_v5_oto_child_identity_assignment_rejected_when_cpa_not_converted(
+    conn, seeded_converted_oto
+):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET state='FULLY_ACTIVE' "
+        "WHERE contingent_authorization_id=?",
+        (seeded_converted_oto.cpa_id,),
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id=?, "
+            "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
+            "identity_source_type='oto_expected_child', identity_source_id=? "
+            "WHERE close_reservation_id=?",
+            (
+                seeded_converted_oto.child_client_order_id,
+                seeded_converted_oto.expected_child_spec_id,
+                close_id,
+            ),
+        )
+
+
+def test_raw_oto_identity_assignment_requires_exact_resolved_chain(conn, seeded_converted_oto):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    seeded_converted_oto.break_child_resolution()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id=?, "
+            "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
+            "identity_source_type='oto_expected_child', identity_source_id=? "
+            "WHERE close_reservation_id=?",
+            (
+                seeded_converted_oto.child_client_order_id,
+                seeded_converted_oto.expected_child_spec_id,
+                close_id,
+            ),
+        )
