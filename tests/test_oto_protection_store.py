@@ -43,6 +43,9 @@ from tradebot.execution.admission.oto_protection_store import (
     _row_exists,
     _scaled_numeric,
 )
+from tradebot.execution.admission.phase7b_close_reservation_store import (
+    Phase7BCloseReservationStore,
+)
 from tradebot.execution.admission.phase7b_entry_reservation_store import (
     Phase7BEntryReservationStore,
 )
@@ -60,6 +63,20 @@ _SYMBOL = "SPY"
 _TIMEFRAME = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
 _BAR_START = datetime(2026, 8, 4, 14, 15, tzinfo=UTC)
 _BAR_END = datetime(2026, 8, 4, 14, 30, tzinfo=UTC)
+
+
+class _CreationOnlyBroker:
+    """Fails loudly if ordinary-reservation creation unexpectedly reads a broker."""
+
+    def get_account(self):
+        raise AssertionError("creation-only close reservation must not read broker evidence")
+
+    def get_positions(self):
+        raise AssertionError("creation-only close reservation must not read broker evidence")
+
+    def list_open_orders(self):
+        raise AssertionError("creation-only close reservation must not read broker evidence")
+
 
 _OPTIMIZED_PROBE = """
 import importlib.util
@@ -80,6 +97,8 @@ spec.loader.exec_module(fixture_module)
 case_generator = fixture_module.oto_runtime_case.__wrapped__(Path(os.environ["OTO_PROBE_DIR"]))
 case = next(case_generator)
 scenario = os.environ["OTO_SCENARIO"]
+if os.environ.get("OTO_PROBE_CHILD") != "1":
+    raise RuntimeError("OTO probe must run only as an isolated child process")
 try:
     if scenario == "overfill":
         case.mutate("fill_total_mismatch")
@@ -342,7 +361,7 @@ class OtoRuntimeCase:
             )
         elif mutation == "fill_total_mismatch":
             self.conn.execute(
-                "UPDATE fills SET quantity = 9 WHERE fill_id = ?", (self.opening_fill_id,)
+                "UPDATE fills SET quantity = 11 WHERE fill_id = ?", (self.opening_fill_id,)
             )
         elif mutation == "parent_missing_broker_id":
             self.conn.execute(
@@ -410,6 +429,53 @@ class OtoRuntimeCase:
         else:
             raise ValueError(f"unknown mutation {mutation!r}")
         self.conn.commit()
+
+    def create_competing_strategy_exit(self) -> str:
+        """Create a real ordinary exit reservation against the OTO episode."""
+
+        record = self.materialize()
+        decision_time = _BAR_END + timedelta(minutes=15)
+        signal = Signal(
+            strategy_id=self.strategy_id,
+            symbol=_SYMBOL,
+            timeframe=_TIMEFRAME,
+            action=SignalAction.EXIT_LONG,
+            decision_time=decision_time,
+            reason="production competing ordinary exit",
+        )
+        bar = Bar(
+            symbol=_SYMBOL,
+            timeframe=_TIMEFRAME,
+            start=decision_time - timedelta(minutes=15),
+            end=decision_time,
+            open=450.0,
+            high=451.0,
+            low=449.0,
+            close=450.0,
+            volume=10_000.0,
+        )
+        intake = Phase7BSignalIntakeStore(self.conn).record_strategy_signal(
+            signal=signal,
+            source_bar=bar,
+            policy_snapshot=RiskPolicySnapshotInput(
+                evaluator_version=1, policy=load_risk_config(DEFAULT_CONFIG_DIR)
+            ),
+            economic_expiry_at=decision_time + timedelta(hours=1),
+        )
+        reservation = Phase7BCloseReservationStore(
+            self.conn, _CreationOnlyBroker()
+        ).create_strategy_exit_reservation(
+            trigger_key=intake.trigger_key,
+            position_episode_id=record.position_episode_id,
+            strategy_id=self.strategy_id,
+            symbol=_SYMBOL,
+            quantity_scale=record.quantity_scale,
+            granted_quantity=record.covered_quantity,
+            price_scale=record.price_scale,
+            expires_at=self.expires_at,
+            parent_entry_reservation_id=self.entry_reservation_id,
+        )
+        return reservation.close_reservation_id
 
     def seed_conflicting_partial_row(self, partial_row: str) -> None:
         """Corrupt a completed chain to model a crash between lifecycle writes."""
@@ -675,6 +741,38 @@ def test_exact_replay_returns_same_record_with_zero_sql_writes(oto_runtime_case)
     assert writes == []
 
 
+def test_real_ordinary_exit_obligation_blocks_oto_replay_before_every_write(oto_runtime_case):
+    """A separate production-created exit must block an OTO replay, never over-exit."""
+
+    case = oto_runtime_case
+    case.prepare_filled_chain()
+    oto_record = case.materialize()
+    competing_close_id = case.create_competing_strategy_exit()
+    active_exit_rows = case.conn.execute(
+        "SELECT count(*) FROM close_reservations WHERE position_episode_id = ? "
+        "AND state IN ('RESERVED', 'CLAIMED', 'SUBMITTED', 'PARTIALLY_FILLED', "
+        "'UNCONFIRMED', 'CANCELLATION_PENDING')",
+        (oto_record.position_episode_id,),
+    ).fetchone()[0]
+    assert active_exit_rows == 2
+    assert competing_close_id != oto_record.close_reservation_id
+    before = case.snapshot_business_tables()
+    writes: list[str] = []
+    case.conn.set_trace_callback(
+        lambda sql: (
+            writes.append(sql)
+            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+            else None
+        )
+    )
+
+    with pytest.raises(OtoProtectionConflictError):
+        case.materialize()
+
+    assert writes == []
+    assert case.snapshot_business_tables() == before
+
+
 @pytest.mark.parametrize("field", ["opening_fill_id", "expires_at"])
 def test_replay_requires_exact_fill_and_expiry(oto_runtime_case, field):
     case = oto_runtime_case
@@ -824,28 +922,36 @@ def test_unrecognized_sqlite_failure_is_not_reclassified():
     assert raised.value is original
 
 
+@pytest.mark.parametrize("optimized", [False, True], ids=["normal", "optimized"])
 @pytest.mark.parametrize(
     "scenario", ["overfill", "terminal_child", "partial_chain", "conflicting_replay"]
 )
-def test_optimized_python_fails_closed_for_lifecycle_corruption(tmp_path, scenario):
+def test_subprocess_fails_closed_for_lifecycle_corruption(tmp_path, scenario, optimized):
     """Capital-sensitive lifecycle failures do not depend on ``assert`` statements."""
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-O",
-            "-c",
-            _OPTIMIZED_PROBE,
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        text=True,
-        capture_output=True,
-        check=False,
-        env={
-            **os.environ,
-            "OTO_PROBE_DIR": str(tmp_path),
-            "OTO_SCENARIO": scenario,
-        },
-    )
+    command = [sys.executable]
+    if optimized:
+        command.append("-O")
+    command.extend(["-c", _OPTIMIZED_PROBE])
+    try:
+        result = subprocess.run(
+            command,
+            cwd=Path(__file__).resolve().parents[1],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+            env={
+                **os.environ,
+                "OTO_PROBE_CHILD": "1",
+                "OTO_PROBE_DIR": str(tmp_path),
+                "OTO_SCENARIO": scenario,
+            },
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"{scenario} probe timed out after {exc.timeout} seconds")
 
-    assert result.returncode == 0, f"{scenario} probe failed:\n{result.stdout}\n{result.stderr}"
+    mode = "optimized" if optimized else "normal"
+    assert (
+        result.returncode == 0
+    ), f"{scenario} {mode} probe failed:\n{result.stdout}\n{result.stderr}"

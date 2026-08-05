@@ -153,6 +153,34 @@ def _raise_conflict_if_any_partial_chain(conn: sqlite3.Connection, ids: Lifecycl
         raise OtoProtectionConflictError(f"partial OTO protection chain: {present!r}")
 
 
+def _raise_conflict_if_competing_close_obligation(
+    conn: sqlite3.Connection, ids: LifecycleIds
+) -> None:
+    """Reject a nonterminal close obligation other than this OTO child close."""
+
+    rows = conn.execute(
+        """
+        SELECT close_reservation_id, reservation_kind, state
+        FROM close_reservations
+        WHERE position_episode_id = ?
+          AND close_reservation_id != ?
+          AND state IN (
+              'RESERVED', 'CLAIMED', 'SUBMITTED', 'PARTIALLY_FILLED',
+              'UNCONFIRMED', 'CANCELLATION_PENDING'
+          )
+        ORDER BY close_reservation_id
+        """,
+        (ids.episode_id, ids.close_id),
+    ).fetchall()
+    if rows:
+        obligations = [
+            (row["close_reservation_id"], row["reservation_kind"], row["state"]) for row in rows
+        ]
+        raise OtoProtectionConflictError(
+            f"competing nonterminal close obligation(s): {obligations!r}"
+        )
+
+
 def _row_to_record(row: sqlite3.Row) -> OtoProtectionRecord:
     return OtoProtectionRecord(
         position_episode_id=row["position_episode_id"],
@@ -237,7 +265,7 @@ def _verify_exact_replay(
 
 def _raise_conflict_for_partial_materialization(
     conn: sqlite3.Connection, entry: sqlite3.Row, parent: sqlite3.Row
-) -> None:
+) -> LifecycleIds | None:
     """Reject any deterministic lifecycle residue before a new write begins."""
 
     episode_id = build_oto_position_episode_id(parent["client_order_id"])
@@ -254,16 +282,15 @@ def _raise_conflict_for_partial_materialization(
     if expected is None:
         if _row_exists(conn, "position_episodes", "position_episode_id", episode_id):
             raise OtoProtectionConflictError("partial OTO protection chain has an episode only")
-        return
+        return None
     expected_child_spec_id = expected["expected_child_spec_id"]
-    _raise_conflict_if_any_partial_chain(
-        conn,
-        LifecycleIds(
-            episode_id=episode_id,
-            close_id=build_oto_close_reservation_id(expected_child_spec_id),
-            stop_id=build_oto_protective_stop_id(expected_child_spec_id),
-        ),
+    ids = LifecycleIds(
+        episode_id=episode_id,
+        close_id=build_oto_close_reservation_id(expected_child_spec_id),
+        stop_id=build_oto_protective_stop_id(expected_child_spec_id),
     )
+    _raise_conflict_if_any_partial_chain(conn, ids)
+    return ids
 
 
 def _load_and_validate_parent(
@@ -739,9 +766,17 @@ class OtoProtectionLifecycleStore:
             with self._uow.transaction() as conn:
                 existing = _load_existing_record(conn, parent_client_order_id)
                 if existing is not None:
+                    _raise_conflict_if_competing_close_obligation(
+                        conn,
+                        LifecycleIds(
+                            episode_id=existing.position_episode_id,
+                            close_id=existing.close_reservation_id,
+                            stop_id=existing.protective_stop_id,
+                        ),
+                    )
                     return _verify_exact_replay(existing, opening_fill_id, canonical_expiry)
                 entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
-                _raise_conflict_for_partial_materialization(conn, entry, parent)
+                ids = _raise_conflict_for_partial_materialization(conn, entry, parent)
                 if canonical_expiry <= datetime.now(UTC):
                     raise OtoProtectionExpiryError(
                         "expires_at must be in the future on first materialization"
@@ -749,6 +784,8 @@ class OtoProtectionLifecycleStore:
                 fills = _load_and_validate_parent_fills(conn, parent, opening_fill_id)
                 entry = _synchronize_entry_reservation(conn, entry, parent, fills)
                 episode = _open_position_episode(conn, entry, parent, fills)
+                if ids is not None:
+                    _raise_conflict_if_competing_close_obligation(conn, ids)
                 authority = _load_and_validate_oto_authority(conn, entry, episode)
                 return _materialize_close_and_stop(
                     conn, entry, episode, authority, canonical_expiry
