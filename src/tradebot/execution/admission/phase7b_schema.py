@@ -1575,6 +1575,52 @@ V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
     "               AND child_o.time_in_force = oec.time_in_force\n"
     "               AND NEW.granted_quantity <= oec.max_quantity",
 )
+# Task 2 fix round 1: the OTO branch above proved trigger/symbol/strategy/
+# scale/quantity agreement across the whole chain but never proved the
+# resolved child order itself was still economically live -- a terminal
+# (filled/canceled/rejected/expired), HELD, or pending_submit child, a
+# child missing a real broker-assigned identity, one whose filled/open
+# quantity no longer matches, one linked to the wrong parent order, or one
+# whose reservation covers less than its full currently-open quantity all
+# used to be silently authorized/claimed. Every predicate below is on the
+# resolved child's own `orders` row or its `oto_expected_children`/`cpa`/
+# `entry_reservations` chain -- none touches the shape/state predicates
+# above it.
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND child_o.time_in_force = oec.time_in_force\n"
+    "               AND NEW.granted_quantity <= oec.max_quantity",
+    "AND child_o.time_in_force = oec.time_in_force\n"
+    "               AND oec.parent_client_order_id = cpa.parent_client_order_id\n"
+    "               AND er.quantity_scale = NEW.quantity_scale\n"
+    "               AND cpa.quantity_scale = NEW.quantity_scale\n"
+    "               AND pe.quantity_scale = NEW.quantity_scale\n"
+    "               AND er.state IN ('CLAIMED','SUBMITTED','PARTIALLY_FILLED','FILLED')\n"
+    "               AND er.claimed_client_order_id = cpa.parent_client_order_id\n"
+    "               AND er.original_quantity = cpa.authorized_quantity\n"
+    "               AND cpa.authorized_quantity = cpa.activated_quantity\n"
+    "               AND cpa.activated_quantity = cpa.converted_quantity\n"
+    "               AND cpa.converted_quantity = oec.max_quantity\n"
+    "               AND cpa.released_quantity = 0\n"
+    "               AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n"
+    "               AND NEW.requested_quantity = NEW.granted_quantity\n"
+    "               AND NEW.granted_quantity = NEW.remaining_quantity\n"
+    "               AND child_o.status IN ('submitted','partially_filled')\n"
+    "               AND child_o.filled_quantity >= 0\n"
+    "               AND child_o.filled_quantity <= child_o.quantity\n"
+    "               AND child_o.broker_order_id IS NOT NULL\n"
+    "               AND length(child_o.broker_order_id) > 0\n"
+    "               AND trim(child_o.broker_order_id) = child_o.broker_order_id\n"
+    "               AND child_o.quantity = "
+    "CAST(oec.max_quantity AS REAL) / POW(10, oec.quantity_scale)\n"
+    "               AND child_o.stop_price = "
+    "CAST(oec.stop_price AS REAL) / POW(10, oec.price_scale)\n"
+    "               AND ((child_o.order_type = 'stop' AND child_o.limit_price IS NULL)\n"
+    "                    OR (child_o.order_type = 'stop_limit' "
+    "AND child_o.limit_price IS NOT NULL))\n"
+    "               AND (child_o.quantity - child_o.filled_quantity)\n"
+    "                   = CAST(NEW.granted_quantity AS REAL) / POW(10, NEW.quantity_scale)\n"
+    "               AND NEW.granted_quantity <= oec.max_quantity",
+)
 
 V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL: str = (
     "\n    CREATE TRIGGER trg_close_reservation_expected_client_order_id_assignment\n    BEFORE UPDATE OF expected_client_order_id, client_order_id_scheme, client_order_id_scheme_version, identity_source_type, identity_source_id\n    ON close_reservations\n    WHEN NOT (\n        (NEW.expected_client_order_id IS OLD.expected_client_order_id AND NEW.client_order_id_scheme IS OLD.client_order_id_scheme\n         AND NEW.client_order_id_scheme_version IS OLD.client_order_id_scheme_version AND NEW.identity_source_type IS OLD.identity_source_type\n         AND NEW.identity_source_id IS OLD.identity_source_id)\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.reservation_kind = 'strategy_exit' AND OLD.safety_authorization_id IS NULL\n            AND NEW.client_order_id_scheme = 'strategy_signal_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'trigger_signal_envelope' AND NEW.identity_source_id = NEW.trigger_key\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM trigger_signal_envelopes e WHERE e.trigger_key = NEW.identity_source_id\n                        AND e.strategy_id = NEW.strategy_id AND e.symbol = NEW.symbol))\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.reservation_kind = 'pending_entry_partial_close' AND OLD.safety_authorization_id IS NULL\n            AND OLD.parent_entry_reservation_id IS NOT NULL\n            AND NEW.client_order_id_scheme = 'strategy_signal_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'trigger_signal_envelope'\n            AND NEW.identity_source_id = (SELECT trigger_key FROM entry_reservations WHERE entry_reservation_id = OLD.parent_entry_reservation_id)\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM entry_reservations p JOIN trigger_signal_envelopes e ON e.trigger_key = p.trigger_key\n                        WHERE p.entry_reservation_id = OLD.parent_entry_reservation_id\n                          AND p.strategy_id = OLD.strategy_id AND p.symbol = OLD.symbol))\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.safety_authorization_id IS NOT NULL\n            AND NEW.client_order_id_scheme = 'safety_authorization_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'safety_authorization' AND NEW.identity_source_id = OLD.safety_authorization_id\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM hold_safety_authorizations hsa\n                        WHERE hsa.safety_authorization_id = OLD.safety_authorization_id\n                          AND hsa.linked_close_reservation_id = OLD.close_reservation_id\n                          AND hsa.expected_client_order_id = NEW.expected_client_order_id))\n        OR (OLD.expected_client_order_id IS NULL AND OLD.state = 'RESERVED' AND NEW.state = 'RESERVED'\n            AND OLD.claimed_client_order_id IS NULL AND OLD.permanently_quarantined_at IS NULL\n            AND OLD.reservation_kind = 'protective_stop' AND OLD.safety_authorization_id IS NULL\n            AND OLD.originating_contingent_authorization_id IS NOT NULL AND OLD.parent_entry_reservation_id IS NOT NULL\n            AND NEW.client_order_id_scheme = 'oto_child_v1' AND NEW.client_order_id_scheme_version = 1\n            AND NEW.identity_source_type = 'oto_expected_child'\n            AND NEW.expected_client_order_id IS NOT NULL AND length(NEW.expected_client_order_id) > 0\n            AND EXISTS (SELECT 1 FROM contingent_protective_authorizations cpa\n                        JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id\n                        JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id\n                        JOIN oto_expected_children oec ON oec.contingent_authorization_id = cpa.contingent_authorization_id\n                        JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n                        WHERE cpa.contingent_authorization_id = OLD.originating_contingent_authorization_id\n                          AND cpa.entry_reservation_id = OLD.parent_entry_reservation_id\n                          AND cpa.position_episode_id = OLD.position_episode_id\n                          AND cpa.state = 'CONVERTED'\n                          AND pe.state = 'OPEN'\n                          AND er.trigger_key = OLD.trigger_key\n                          AND cpa.symbol = OLD.symbol AND cpa.strategy_id = OLD.strategy_id\n                          AND oec.symbol = OLD.symbol AND oec.quantity_scale = OLD.quantity_scale\n                          AND OLD.granted_quantity <= oec.max_quantity\n                          AND NEW.identity_source_id = oec.expected_child_spec_id\n                          AND NEW.expected_client_order_id = oc.child_client_order_id))\n    )\n    BEGIN SELECT RAISE(ABORT, 'expected client-order identity may only be assigned once, while RESERVED/unclaimed/unquarantined/linked-if-safety, bound to its exact source, never combined with a state change'); END\n    "  # noqa: E501
@@ -1597,6 +1643,110 @@ V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
     "AND child_o.order_type = oec.order_type\n"
     "                          AND child_o.time_in_force = oec.time_in_force\n"
     "                          AND OLD.granted_quantity <= oec.max_quantity",
+)
+# Task 2 fix round 1: mirrors the insert-shape trigger's new economic-
+# exactness predicates (see its own comment above) -- identity assignment
+# re-proves the resolved child is still live/exact at UPDATE time, not
+# merely trusting whatever was true when the close_reservations row was
+# first inserted (a fill can land in between).
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "AND child_o.time_in_force = oec.time_in_force\n"
+    "                          AND OLD.granted_quantity <= oec.max_quantity",
+    "AND child_o.time_in_force = oec.time_in_force\n"
+    "                          AND oec.parent_client_order_id = cpa.parent_client_order_id\n"
+    "                          AND er.quantity_scale = OLD.quantity_scale\n"
+    "                          AND cpa.quantity_scale = OLD.quantity_scale\n"
+    "                          AND pe.quantity_scale = OLD.quantity_scale\n"
+    "                          AND er.state IN "
+    "('CLAIMED','SUBMITTED','PARTIALLY_FILLED','FILLED')\n"
+    "                          AND er.claimed_client_order_id = cpa.parent_client_order_id\n"
+    "                          AND er.original_quantity = cpa.authorized_quantity\n"
+    "                          AND cpa.authorized_quantity = cpa.activated_quantity\n"
+    "                          AND cpa.activated_quantity = cpa.converted_quantity\n"
+    "                          AND cpa.converted_quantity = oec.max_quantity\n"
+    "                          AND cpa.released_quantity = 0\n"
+    "                          AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n"
+    "                          AND OLD.requested_quantity = OLD.granted_quantity\n"
+    "                          AND OLD.granted_quantity = OLD.remaining_quantity\n"
+    "                          AND child_o.status IN ('submitted','partially_filled')\n"
+    "                          AND child_o.filled_quantity >= 0\n"
+    "                          AND child_o.filled_quantity <= child_o.quantity\n"
+    "                          AND child_o.broker_order_id IS NOT NULL\n"
+    "                          AND length(child_o.broker_order_id) > 0\n"
+    "                          AND trim(child_o.broker_order_id) = child_o.broker_order_id\n"
+    "                          AND child_o.quantity = "
+    "CAST(oec.max_quantity AS REAL) / POW(10, oec.quantity_scale)\n"
+    "                          AND child_o.stop_price = "
+    "CAST(oec.stop_price AS REAL) / POW(10, oec.price_scale)\n"
+    "                          AND ((child_o.order_type = 'stop' AND child_o.limit_price IS NULL)\n"
+    "                               OR (child_o.order_type = 'stop_limit' "
+    "AND child_o.limit_price IS NOT NULL))\n"
+    "                          AND (child_o.quantity - child_o.filled_quantity)\n"
+    "                              = CAST(OLD.granted_quantity AS REAL) "
+    "/ POW(10, OLD.quantity_scale)\n"
+    "                          AND OLD.granted_quantity <= oec.max_quantity",
+)
+
+# Task 2 fix round 1, IMPORTANT regression: every branch above proves the
+# *identity* columns are being assigned from an exact, live source -- none
+# of them constrain any *other* column. Because this trigger fires on
+# `BEFORE UPDATE OF <the five identity columns>`, a single UPDATE statement
+# that both assigns identity and smuggles in a change to e.g.
+# quantity_scale, price_scale, or any requested/granted/filled/remaining/
+# released quantity previously sailed through untouched, since every
+# branch's own predicates reference only OLD (the pre-update row) for
+# those fields, never NEW. The fix is identity-only: an outer guard,
+# ANDed across every branch (including the "ordinary" ITSELF-a
+# reassignment first branch), requiring every column except the five
+# identity columns and `validation_revision` (bumped by a separate AFTER
+# UPDATE trigger, never by this one) to stay `NEW IS OLD`.
+_V5_IDENTITY_ONLY_NON_IDENTITY_COLUMNS: tuple[str, ...] = (
+    "close_reservation_id",
+    "trigger_key",
+    "position_episode_id",
+    "parent_entry_reservation_id",
+    "originating_contingent_authorization_id",
+    "reservation_kind",
+    "strategy_id",
+    "symbol",
+    "quantity_scale",
+    "price_scale",
+    "requested_quantity",
+    "granted_quantity",
+    "filled_quantity",
+    "remaining_quantity",
+    "released_quantity",
+    "state",
+    "claimed_client_order_id",
+    "supersedes_close_reservation_id",
+    "created_at",
+    "expires_at",
+    "released_at",
+    "release_reason",
+    "claimed_at",
+    "safety_authorization_id",
+    "consumption_evidence_id",
+    "permanently_quarantined_at",
+    "permanent_quarantine_target_id",
+)
+
+V5_IDENTITY_ONLY_GUARD_SQL: str = " AND ".join(
+    f"NEW.{col} IS OLD.{col}" for col in _V5_IDENTITY_ONLY_NON_IDENTITY_COLUMNS
+)
+
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "ON close_reservations\n    WHEN NOT (\n        "
+    "(NEW.expected_client_order_id IS OLD.expected_client_order_id",
+    "ON close_reservations\n    WHEN NOT (\n        ("
+    + V5_IDENTITY_ONLY_GUARD_SQL
+    + ")\n        AND (\n        "
+    "(NEW.expected_client_order_id IS OLD.expected_client_order_id",
+)
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "AND NEW.expected_client_order_id = oc.child_client_order_id))\n    )\n    "
+    "BEGIN SELECT RAISE(ABORT, 'expected client-order identity",
+    "AND NEW.expected_client_order_id = oc.child_client_order_id))\n    )\n    )\n    "
+    "BEGIN SELECT RAISE(ABORT, 'expected client-order identity",
 )
 
 V5_MIGRATION_STATEMENTS: list[str] = (

@@ -69,6 +69,25 @@ def seed_trigger(conn, trigger_key: str, trigger_type: str = "strategy_signal") 
     )
 
 
+def seed_signal_envelope(conn, trigger_key: str, strategy_id: str, symbol: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO risk_policy_snapshots "
+        "(policy_hash, schema_version, canonical_policy_json, evaluator_version, "
+        "first_recorded_at) "
+        "VALUES ('phase7b-v5-oto-policy', 1, '{}', 1, ?)",
+        (iso_now(),),
+    )
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes "
+        "(trigger_key, schema_version, strategy_id, symbol, action, decision_time, "
+        "timeframe, source_bar_identity, payload_json, payload_hash, policy_hash, "
+        "economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, 'ENTER_LONG', ?, '1hour', 'v5-oto-bar', '{}', "
+        "'v5-oto-payload', 'phase7b-v5-oto-policy', ?, ?)",
+        (trigger_key, strategy_id, symbol, iso_now(), iso_now(), iso_now()),
+    )
+
+
 def seed_episode(conn, strategy_id: str, symbol: str, state: str = "OPEN") -> str:
     episode_id = new_id("ep")
     conn.execute(
@@ -89,12 +108,32 @@ def seed_order(
     order_type="limit",
     status="accepted",
     time_in_force="day",
+    quantity=1.0,
+    stop_price=None,
+    limit_price=None,
+    broker_order_id=None,
+    filled_quantity=0.0,
 ):
     conn.execute(
         "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
-        "side, quantity, order_type, time_in_force, status, created_at) "
-        "VALUES (?, 'x', ?, ?, ?, 1.0, ?, ?, ?, ?)",
-        (client_order_id, strategy_id, symbol, side, order_type, time_in_force, status, iso_now()),
+        "side, quantity, order_type, time_in_force, status, stop_price, limit_price, "
+        "broker_order_id, filled_quantity, created_at) "
+        "VALUES (?, 'x', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            client_order_id,
+            strategy_id,
+            symbol,
+            side,
+            quantity,
+            order_type,
+            time_in_force,
+            status,
+            stop_price,
+            limit_price,
+            broker_order_id,
+            filled_quantity,
+            iso_now(),
+        ),
     )
 
 
@@ -1678,7 +1717,7 @@ def test_migration_checksum_v5_matches_pinned_value():
     """Regression pin: `MIGRATION_CHECKSUM_V5` must not silently drift."""
     assert (
         p.MIGRATION_CHECKSUM_V5
-        == "5775ed3f879cd65f6ad90ca4d7255878e9a8d1bd141211f8134e32bd7b980045"
+        == "71aee481cece094748abd31c2025dbbe8e9c614205f18b4adfca34f882ad03b6"
     )
 
 
@@ -1887,7 +1926,40 @@ def test_v5_injected_failure_rolls_back_completely(tmp_path, fail_at):
     p._migrate_v3(c)
     p._migrate_v4(c)
 
+    # A real existing row (Task 2 fix round 1: "representative rows for
+    # every failure") -- the rebuild-in-progress must never lose or alter
+    # it, whichever phase the injected failure lands in. Reuses the exact
+    # `_seed_authorized_safety_row` fixture pattern (and its own already-
+    # inserted `trg-hsa-storage-class` trigger row) that `test_v5_rebuild_
+    # preserves_existing_safety_authorized_close_reservation_row` uses.
+    auth_id, episode_id = _seed_authorized_safety_row(c)
+    cr_id = new_id("cr")
+    trigger_key = "trg-hsa-storage-class"
+    c.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "created_at, expires_at, safety_authorization_id) "
+        "VALUES (?, ?, ?, 'protective_stop', 'spy_mean_reversion', 'SPY', 6, 2, "
+        "100000000, 100000000, 100000000, 'RESERVED', ?, ?, ?)",
+        (cr_id, trigger_key, episode_id, iso_now(), iso_now(), auth_id),
+    )
+    c.commit()
+
     pre_fk_violations = c.execute("PRAGMA foreign_key_check").fetchall()
+    pre_v4_fingerprint = p.compute_owned_schema_fingerprint(c)
+    pre_trigger_names = _trigger_names(c)
+    pre_representative_row = dict(
+        c.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id=?", (cr_id,)
+        ).fetchone()
+    )
+    pre_hsa_row = dict(
+        c.execute(
+            "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id=?",
+            (auth_id,),
+        ).fetchone()
+    )
 
     with pytest.raises(p.InjectedMigrationFailure):
         p._migrate_v5(c, fail_at=fail_at)
@@ -1897,6 +1969,36 @@ def test_v5_injected_failure_rolls_back_completely(tmp_path, fail_at):
     tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "close_reservations" in tables
     assert "close_reservations_v5next" not in tables
+
+    post_v4_fingerprint = p.compute_owned_schema_fingerprint(c)
+    assert post_v4_fingerprint == pre_v4_fingerprint, (
+        f"owned-schema fingerprint must be identical immediately after a rolled-back "
+        f"phase_7b_v5 attempt ({fail_at}) as it was immediately before"
+    )
+    post_trigger_names = _trigger_names(c)
+    assert post_trigger_names == pre_trigger_names, (
+        f"installed trigger set must be identical immediately after a rolled-back "
+        f"phase_7b_v5 attempt ({fail_at}) as it was immediately before"
+    )
+    post_representative_row = dict(
+        c.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id=?", (cr_id,)
+        ).fetchone()
+    )
+    assert post_representative_row == pre_representative_row, (
+        f"a real existing close_reservations row must survive a rolled-back "
+        f"phase_7b_v5 attempt ({fail_at}) byte-for-byte"
+    )
+    post_hsa_row = dict(
+        c.execute(
+            "SELECT * FROM hold_safety_authorizations WHERE safety_authorization_id=?",
+            (auth_id,),
+        ).fetchone()
+    )
+    assert post_hsa_row == pre_hsa_row, (
+        f"a real existing hold_safety_authorizations row must survive a rolled-back "
+        f"phase_7b_v5 attempt ({fail_at}) byte-for-byte"
+    )
 
     v5_ledger = c.execute(
         "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V5,)
@@ -1946,6 +2048,10 @@ def _seed_converted_oto_chain(
     max_quantity: int,
 ) -> None:
     seed_trigger(conn, trigger_key)
+    seed_signal_envelope(conn, trigger_key, strategy_id, symbol)
+    seed_order(
+        conn, parent_order_id, strategy_id, symbol, side="buy", order_type="limit", status="filled"
+    )
     conn.execute(
         "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
         "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
@@ -1966,12 +2072,21 @@ def _seed_converted_oto_chain(
         ),
     )
     conn.execute(
-        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
-        "state, quantity_scale) VALUES (?, ?, ?, ?, 'OPEN', ?)",
-        (episode_id, symbol, strategy_id, iso_now(), quantity_scale),
+        "UPDATE entry_reservations SET expected_client_order_id=?, "
+        "client_order_id_scheme='strategy_signal_v1', client_order_id_scheme_version=1, "
+        "identity_source_type='trigger_signal_envelope', identity_source_id=? "
+        "WHERE entry_reservation_id=?",
+        (parent_order_id, trigger_key, entry_reservation_id),
     )
-    seed_order(
-        conn, parent_order_id, strategy_id, symbol, side="buy", order_type="limit", status="filled"
+    conn.execute(
+        "UPDATE entry_reservations SET claimed_client_order_id=?, claimed_at=?, state='CLAIMED' "
+        "WHERE entry_reservation_id=?",
+        (parent_order_id, now_epoch_us(), entry_reservation_id),
+    )
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+        "state, max_attributed_quantity_reached, quantity_scale) VALUES (?, ?, ?, ?, 'OPEN', ?, ?)",
+        (episode_id, symbol, strategy_id, iso_now(), max_quantity, quantity_scale),
     )
     conn.execute(
         "INSERT INTO contingent_protective_authorizations (contingent_authorization_id, "
@@ -1994,11 +2109,12 @@ def _seed_converted_oto_chain(
             iso_now(),
         ),
     )
+    stop_price_scaled = 1000
     conn.execute(
         "INSERT INTO oto_expected_children (expected_child_spec_id, parent_client_order_id, "
         "contingent_authorization_id, symbol, side, max_quantity, quantity_scale, "
         "stop_price, price_scale, order_type, time_in_force, created_at) "
-        "VALUES (?, ?, ?, ?, 'sell', ?, ?, 1000, ?, 'stop', 'gtc', ?)",
+        "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, 'stop', 'gtc', ?)",
         (
             expected_child_spec_id,
             parent_order_id,
@@ -2006,10 +2122,19 @@ def _seed_converted_oto_chain(
             symbol,
             max_quantity,
             quantity_scale,
+            stop_price_scaled,
             price_scale,
             iso_now(),
         ),
     )
+    # Economically exact evidence (Task 2 fix round 1): the resolved child's
+    # own `orders` row must agree, in real units, with what `oto_expected_
+    # children` actually specified -- not a generic placeholder (quantity
+    # 1.0, no stop price, no broker identity) that happens to satisfy only
+    # the loose symbol/side/order_type/time_in_force checks the v5 triggers
+    # used to enforce.
+    real_child_quantity = max_quantity / (10**quantity_scale)
+    real_child_stop_price = stop_price_scaled / (10**price_scale)
     seed_order(
         conn,
         child_order_id,
@@ -2017,8 +2142,12 @@ def _seed_converted_oto_chain(
         symbol,
         side="sell",
         order_type="stop",
-        status="accepted",
+        status="submitted",
         time_in_force="gtc",
+        quantity=real_child_quantity,
+        stop_price=real_child_stop_price,
+        broker_order_id=f"brk-{child_order_id}",
+        filled_quantity=0.0,
     )
     conn.execute(
         "INSERT INTO oto_children (expected_child_spec_id, child_client_order_id, resolved_at) "
@@ -2243,6 +2372,279 @@ def test_raw_oto_identity_assignment_requires_exact_resolved_chain(conn, seeded_
             "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
             "identity_source_type='oto_expected_child', identity_source_id=? "
             "WHERE close_reservation_id=?",
+            (
+                seeded_converted_oto.child_client_order_id,
+                seeded_converted_oto.expected_child_spec_id,
+                close_id,
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Task 2 fix round 1 RED regressions: both v5 trigger chains (insert-shape,
+# identity-assignment) currently authorize/claim a resolved OTO child that
+# is terminal, economically mismatched, or missing a real broker identity.
+# `OTO_CHAIN_VIOLATIONS` is one shared table of raw-SQL mutations applied to
+# an otherwise-valid `seeded_converted_oto` chain -- each entry is proven
+# against *both* chains below, never just one.
+# ---------------------------------------------------------------------------
+
+
+def _seed_decoy_order(conn, seeded) -> str:
+    decoy_id = f"decoy-parent-{seeded.trigger_key}"
+    seed_order(
+        conn,
+        decoy_id,
+        seeded.strategy_id,
+        seeded.symbol,
+        side="buy",
+        order_type="limit",
+        status="filled",
+    )
+    return decoy_id
+
+
+def _mutate_parent_linkage_mismatch(conn, seeded) -> None:
+    decoy_id = _seed_decoy_order(conn, seeded)
+    conn.execute(
+        "UPDATE oto_expected_children SET parent_client_order_id=? "
+        "WHERE expected_child_spec_id=?",
+        (decoy_id, seeded.expected_child_spec_id),
+    )
+
+
+OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
+    (
+        "child_status_terminal_filled",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET status='filled' WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_status_held_not_allowlisted",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET status='held' WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_broker_id_missing",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=NULL WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_broker_id_blank",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id='' WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_broker_id_noncanonical_whitespace",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=' broker-child ' WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_filled_quantity_negative",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET filled_quantity=-1.0 WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_filled_quantity_exceeds_quantity",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET filled_quantity=200.0 WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_quantity_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET quantity=50.0 WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_stop_price_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET stop_price=5.0 WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    (
+        "child_limit_price_set_for_stop_order",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET limit_price=1.23 WHERE client_order_id=?",
+            (s.child_client_order_id,),
+        ),
+    ),
+    ("parent_order_linkage_mismatch", _mutate_parent_linkage_mismatch),
+    (
+        "entry_reservation_quantity_scale_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE entry_reservations SET quantity_scale=8 WHERE entry_reservation_id=?",
+            (s.entry_reservation_id,),
+        ),
+    ),
+    (
+        "cpa_quantity_scale_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE contingent_protective_authorizations SET quantity_scale=8 "
+            "WHERE contingent_authorization_id=?",
+            (s.cpa_id,),
+        ),
+    ),
+    (
+        "entry_original_quantity_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE entry_reservations SET original_quantity=original_quantity + 1, "
+            "remaining_quantity=remaining_quantity + 1 WHERE entry_reservation_id=?",
+            (s.entry_reservation_id,),
+        ),
+    ),
+    (
+        "cpa_converted_quantity_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE contingent_protective_authorizations SET "
+            "activated_quantity=activated_quantity - 1, "
+            "converted_quantity=converted_quantity - 1 WHERE contingent_authorization_id=?",
+            (s.cpa_id,),
+        ),
+    ),
+    (
+        "episode_attributed_quantity_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE position_episodes SET max_attributed_quantity_reached="
+            "max_attributed_quantity_reached - 1 WHERE position_episode_id=?",
+            (s.episode_id,),
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name,mutate", OTO_CHAIN_VIOLATIONS, ids=[c[0] for c in OTO_CHAIN_VIOLATIONS]
+)
+def test_v5_oto_child_insert_rejected_for_violation(conn, seeded_converted_oto, name, mutate):
+    mutate(conn, seeded_converted_oto)
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close()
+
+
+@pytest.mark.parametrize(
+    "name,mutate", OTO_CHAIN_VIOLATIONS, ids=[c[0] for c in OTO_CHAIN_VIOLATIONS]
+)
+def test_v5_oto_child_identity_assignment_rejected_for_violation(
+    conn, seeded_converted_oto, name, mutate
+):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    mutate(conn, seeded_converted_oto)
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id=?, "
+            "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
+            "identity_source_type='oto_expected_child', identity_source_id=? "
+            "WHERE close_reservation_id=?",
+            (
+                seeded_converted_oto.child_client_order_id,
+                seeded_converted_oto.expected_child_spec_id,
+                close_id,
+            ),
+        )
+
+
+def test_v5_oto_child_insert_rejected_when_reservation_is_partial_not_full_coverage(
+    conn, seeded_converted_oto
+):
+    """Even though `granted_quantity` <= `oec.max_quantity`, a reservation
+    that covers less than the child order's *entire* currently-open
+    (unfilled) quantity must be rejected -- a resolved OTO stop-loss child
+    may never be left partially unprotected."""
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close(
+            granted_quantity=seeded_converted_oto.max_quantity // 2
+        )
+
+
+def test_v5_oto_child_identity_assignment_rejected_when_child_partially_fills_after_insert(
+    conn, seeded_converted_oto
+):
+    """A `granted_quantity` that exactly covered the child's fully-open
+    quantity at INSERT time must be re-proven still exact at identity-
+    assignment time -- a partial fill landing in between must invalidate a
+    reservation that no longer equals the currently-open quantity."""
+    close_id = seeded_converted_oto.insert_reserved_close()
+    conn.execute(
+        "UPDATE orders SET status='partially_filled', filled_quantity=20.0 "
+        "WHERE client_order_id=?",
+        (seeded_converted_oto.child_client_order_id,),
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id=?, "
+            "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
+            "identity_source_type='oto_expected_child', identity_source_id=? "
+            "WHERE close_reservation_id=?",
+            (
+                seeded_converted_oto.child_client_order_id,
+                seeded_converted_oto.expected_child_spec_id,
+                close_id,
+            ),
+        )
+
+
+NON_IDENTITY_FIELD_MUTATIONS: list[tuple[str, str]] = [
+    ("quantity_scale", "quantity_scale = 9"),
+    ("price_scale", "price_scale = 9"),
+    ("requested_quantity", "requested_quantity = requested_quantity + 1"),
+    (
+        "granted_and_remaining_quantity",
+        # Decreasing both in lockstep (rather than increasing) keeps the
+        # pre-existing `granted_quantity <= requested_quantity` CHECK
+        # satisfied, so a rejection here can only come from the new
+        # identity-only guard, never from that unrelated constraint.
+        "granted_quantity = granted_quantity - 1, remaining_quantity = remaining_quantity - 1",
+    ),
+    (
+        "filled_and_remaining_quantity",
+        "filled_quantity = filled_quantity + 1, remaining_quantity = remaining_quantity - 1",
+    ),
+    (
+        "released_and_remaining_quantity",
+        "released_quantity = released_quantity + 1, remaining_quantity = remaining_quantity - 1",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name,set_fragment",
+    NON_IDENTITY_FIELD_MUTATIONS,
+    ids=[m[0] for m in NON_IDENTITY_FIELD_MUTATIONS],
+)
+def test_v5_identity_assignment_rejected_when_non_identity_field_also_changes(
+    conn, seeded_converted_oto, name, set_fragment
+):
+    """A single UPDATE statement that both assigns identity and mutates any
+    other column must be rejected in full -- identity assignment is
+    identity-only, never a vehicle for smuggling an economic change past
+    the triggers that would otherwise guard it on its own UPDATE OF list."""
+    close_id = seeded_converted_oto.insert_reserved_close()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id=?, "
+            "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
+            "identity_source_type='oto_expected_child', identity_source_id=?, "
+            + set_fragment
+            + " WHERE close_reservation_id=?",
             (
                 seeded_converted_oto.child_client_order_id,
                 seeded_converted_oto.expected_child_spec_id,
