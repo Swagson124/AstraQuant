@@ -1714,10 +1714,17 @@ def test_phase7b_v5_extends_close_identity_without_changing_v1_to_v4():
 
 
 def test_migration_checksum_v5_matches_pinned_value():
-    """Regression pin: `MIGRATION_CHECKSUM_V5` must not silently drift."""
+    """Regression pin: `MIGRATION_CHECKSUM_V5` must not silently drift.
+
+    Task 2 fix round 2 additively strengthened both v5 OTO trigger branches
+    (parent-order/fill/episode-linkage re-derivation, entry-reservation fill
+    coherence, CPA authorized-vs-converted distinction, canonical broker-id
+    character set), which deliberately changes this checksum -- the same
+    kind of intentional, reviewed bump round 1 made to this same pin.
+    """
     assert (
         p.MIGRATION_CHECKSUM_V5
-        == "71aee481cece094748abd31c2025dbbe8e9c614205f18b4adfca34f882ad03b6"
+        == "cf745b14e024b09a515e1d26d0ba0abd4e50ac14d66f98bb474d4b0875a4640a"
     )
 
 
@@ -2046,11 +2053,56 @@ def _seed_converted_oto_chain(
     quantity_scale: int,
     price_scale: int,
     max_quantity: int,
+    parent_order_side: str = "buy",
+    parent_order_strategy_id: str | None = None,
+    parent_order_symbol: str | None = None,
 ) -> None:
     seed_trigger(conn, trigger_key)
     seed_signal_envelope(conn, trigger_key, strategy_id, symbol)
+    # Task 2 fix round 2: the parent BUY order's own `orders`/`fills` rows,
+    # and the entry reservation's own fill columns, are now independently
+    # re-proven by the v5 triggers -- a placeholder quantity=1.0/no-fill/no-
+    # broker-identity parent order (round 1's fixture) no longer satisfies
+    # them, so the parent is seeded already filled for the entry's real
+    # scaled quantity, with a canonical broker identity, a valid average
+    # price, and a matching authoritative `fills` row.
+    #
+    # `parent_order_side`/`parent_order_strategy_id`/`parent_order_symbol`
+    # exist only so a negative test can seed the parent `orders` row wrong
+    # from the start: `trg_order_identity_immutable` (see journal/schema
+    # triggers) forbids changing an order's side/strategy_id/symbol once
+    # inserted, so a mismatch cannot be reached by mutating an
+    # otherwise-valid chain after the fact.
+    real_parent_quantity = max_quantity / (10**quantity_scale)
+    parent_avg_price = 123.45
+    parent_fill_id = f"fill-{parent_order_id}"
     seed_order(
-        conn, parent_order_id, strategy_id, symbol, side="buy", order_type="limit", status="filled"
+        conn,
+        parent_order_id,
+        parent_order_strategy_id if parent_order_strategy_id is not None else strategy_id,
+        parent_order_symbol if parent_order_symbol is not None else symbol,
+        side=parent_order_side,
+        order_type="limit",
+        status="filled",
+        quantity=real_parent_quantity,
+        filled_quantity=real_parent_quantity,
+        broker_order_id=f"brk-{parent_order_id}",
+    )
+    conn.execute(
+        "UPDATE orders SET filled_avg_price=? WHERE client_order_id=?",
+        (parent_avg_price, parent_order_id),
+    )
+    conn.execute(
+        "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, filled_at) "
+        "VALUES (?, ?, ?, 'buy', ?, ?, ?)",
+        (
+            parent_fill_id,
+            parent_order_id,
+            symbol,
+            real_parent_quantity,
+            parent_avg_price,
+            iso_now(),
+        ),
     )
     conn.execute(
         "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
@@ -2083,10 +2135,34 @@ def _seed_converted_oto_chain(
         "WHERE entry_reservation_id=?",
         (parent_order_id, now_epoch_us(), entry_reservation_id),
     )
+    # Task 2 fix round 2: the OTO chain now requires the entry reservation to
+    # be genuinely PARTIALLY_FILLED/FILLED with coherent fill/remaining/
+    # released quantities, not merely CLAIMED -- `trg_entry_reservation_
+    # state_transition` only allows CLAIMED -> SUBMITTED -> FILLED (or ->
+    # PARTIALLY_FILLED -> FILLED), so both hops are driven explicitly.
+    conn.execute(
+        "UPDATE entry_reservations SET state='SUBMITTED' WHERE entry_reservation_id=?",
+        (entry_reservation_id,),
+    )
+    conn.execute(
+        "UPDATE entry_reservations SET state='FILLED', filled_quantity=?, remaining_quantity=0 "
+        "WHERE entry_reservation_id=?",
+        (max_quantity, entry_reservation_id),
+    )
     conn.execute(
         "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
-        "state, max_attributed_quantity_reached, quantity_scale) VALUES (?, ?, ?, ?, 'OPEN', ?, ?)",
-        (episode_id, symbol, strategy_id, iso_now(), max_quantity, quantity_scale),
+        "state, max_attributed_quantity_reached, quantity_scale, opening_entry_reservation_id, "
+        "opening_fill_id) VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?, ?)",
+        (
+            episode_id,
+            symbol,
+            strategy_id,
+            iso_now(),
+            max_quantity,
+            quantity_scale,
+            entry_reservation_id,
+            parent_fill_id,
+        ),
     )
     conn.execute(
         "INSERT INTO contingent_protective_authorizations (contingent_authorization_id, "
@@ -2167,6 +2243,8 @@ class _SeededConvertedOto:
         episode_id: str,
         cpa_id: str,
         expected_child_spec_id: str,
+        parent_client_order_id: str,
+        parent_fill_id: str,
         child_client_order_id: str,
         strategy_id: str,
         symbol: str,
@@ -2180,6 +2258,8 @@ class _SeededConvertedOto:
         self.episode_id = episode_id
         self.cpa_id = cpa_id
         self.expected_child_spec_id = expected_child_spec_id
+        self.parent_client_order_id = parent_client_order_id
+        self.parent_fill_id = parent_fill_id
         self.child_client_order_id = child_client_order_id
         self.strategy_id = strategy_id
         self.symbol = symbol
@@ -2250,6 +2330,8 @@ def seeded_converted_oto(conn) -> _SeededConvertedOto:
         episode_id=kwargs["episode_id"],
         cpa_id=kwargs["cpa_id"],
         expected_child_spec_id=kwargs["expected_child_spec_id"],
+        parent_client_order_id=kwargs["parent_order_id"],
+        parent_fill_id=f"fill-{kwargs['parent_order_id']}",
         child_client_order_id=kwargs["child_order_id"],
         strategy_id=kwargs["strategy_id"],
         symbol=kwargs["symbol"],
@@ -2525,6 +2607,163 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
             (s.episode_id,),
         ),
     ),
+    # -----------------------------------------------------------------
+    # Task 2 fix round 2 RED regressions: the entry reservation's own fill
+    # coherence, the parent BUY order's own `orders` evidence, and the
+    # canonical broker-identity character set are now independently
+    # re-proven -- each entry below is reachable by mutating the otherwise-
+    # coherent `seeded_converted_oto` chain in exactly one dimension.
+    # -----------------------------------------------------------------
+    (
+        "entry_released_quantity_nonzero",
+        lambda conn, s: conn.execute(
+            "UPDATE entry_reservations SET filled_quantity=filled_quantity - 1, "
+            "released_quantity=1 WHERE entry_reservation_id=?",
+            (s.entry_reservation_id,),
+        ),
+    ),
+    (
+        "entry_filled_and_remaining_incoherent",
+        lambda conn, s: conn.execute(
+            "UPDATE entry_reservations SET filled_quantity=0, remaining_quantity=? "
+            "WHERE entry_reservation_id=?",
+            (s.max_quantity, s.entry_reservation_id),
+        ),
+    ),
+    # `parent_side_not_buy`/`parent_strategy_mismatch`/`parent_symbol_
+    # mismatch` are covered separately, below `OTO_CHAIN_VIOLATIONS`, by
+    # `test_v5_oto_child_insert_rejected_when_parent_order_identity_
+    # mismatches`: `trg_order_identity_immutable` forbids changing an
+    # order's side/strategy_id/symbol once inserted, so these mismatches
+    # cannot be reached by mutating an otherwise-valid chain after the fact
+    # -- they must be seeded wrong from the start.
+    (
+        "parent_broker_id_missing",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=NULL WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_broker_id_blank",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id='' WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_broker_id_whitespace",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=' brk-parent ' WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_broker_id_tab",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk\tparent", s.parent_client_order_id),
+        ),
+    ),
+    (
+        "parent_broker_id_newline",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk\nparent", s.parent_client_order_id),
+        ),
+    ),
+    (
+        "parent_broker_id_control_char",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk\x01parent", s.parent_client_order_id),
+        ),
+    ),
+    (
+        "parent_broker_id_too_long",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("b" * 129, s.parent_client_order_id),
+        ),
+    ),
+    (
+        "parent_quantity_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET quantity=quantity + 1 WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_filled_quantity_mismatch",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET filled_quantity=filled_quantity - 1 WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_status_incoherent",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET status='partially_filled' WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_avg_price_null",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET filled_avg_price=NULL WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_avg_price_nonpositive",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET filled_avg_price=0 WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "child_broker_id_tab",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk\tchild", s.child_client_order_id),
+        ),
+    ),
+    (
+        "child_broker_id_newline",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk\nchild", s.child_client_order_id),
+        ),
+    ),
+    (
+        "child_broker_id_control_char",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk\x01child", s.child_client_order_id),
+        ),
+    ),
+    (
+        "child_broker_id_too_long",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("b" * 129, s.child_client_order_id),
+        ),
+    ),
+    # `child_status_submitted_with_nonzero_fill` and `child_status_
+    # partially_filled_at_full_quantity` are intentionally not covered here:
+    # any nonzero child fill necessarily also breaks the pre-existing
+    # `(child_o.quantity - child_o.filled_quantity) = granted_quantity` full-
+    # coverage predicate, so they cannot be reached as an isolated proof of
+    # this round's new submitted/partially_filled fill-coherence predicate
+    # specifically -- adding them would assert coverage this fixture cannot
+    # actually isolate.
+    (
+        "opening_fill_side_not_buy",
+        lambda conn, s: conn.execute(
+            "UPDATE fills SET side='sell' WHERE fill_id=?",
+            (s.parent_fill_id,),
+        ),
+    ),
 ]
 
 
@@ -2557,6 +2796,215 @@ def test_v5_oto_child_identity_assignment_rejected_for_violation(
                 seeded_converted_oto.child_client_order_id,
                 seeded_converted_oto.expected_child_spec_id,
                 close_id,
+            ),
+        )
+
+
+PARENT_ORDER_IDENTITY_MISMATCHES: list[tuple[str, dict]] = [
+    ("parent_side_not_buy", {"parent_order_side": "sell"}),
+    ("parent_strategy_mismatch", {"parent_order_strategy_id": "decoy_strat"}),
+    ("parent_symbol_mismatch", {"parent_order_symbol": "QQQ"}),
+]
+
+
+@pytest.mark.parametrize(
+    "name,overrides",
+    PARENT_ORDER_IDENTITY_MISMATCHES,
+    ids=[c[0] for c in PARENT_ORDER_IDENTITY_MISMATCHES],
+)
+def test_v5_oto_child_insert_rejected_when_parent_order_identity_mismatches(conn, name, overrides):
+    """`orders` rows are immutable once inserted, so a parent BUY order
+    whose own side/strategy_id/symbol disagrees with the entry reservation
+    it is claimed by can only be proven by seeding it wrong from the start,
+    never by mutating an otherwise-valid `seeded_converted_oto` chain."""
+    kwargs = dict(
+        trigger_key=f"trg-{name}",
+        entry_reservation_id=f"er-{name}",
+        episode_id=f"ep-{name}",
+        cpa_id=f"cpa-{name}",
+        parent_order_id=f"co-parent-{name}",
+        child_order_id=f"co-child-{name}",
+        expected_child_spec_id=f"ecs-{name}",
+        strategy_id="spy_oto",
+        symbol="SPY",
+        quantity_scale=6,
+        price_scale=2,
+        max_quantity=100000000,
+    )
+    kwargs.update(overrides)
+    _seed_converted_oto_chain(conn, **kwargs)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+            "position_episode_id, parent_entry_reservation_id, "
+            "originating_contingent_authorization_id, reservation_kind, strategy_id, symbol, "
+            "quantity_scale, price_scale, requested_quantity, granted_quantity, "
+            "remaining_quantity, state, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)",
+            (
+                f"cr-{name}",
+                kwargs["trigger_key"],
+                kwargs["episode_id"],
+                kwargs["entry_reservation_id"],
+                kwargs["cpa_id"],
+                kwargs["strategy_id"],
+                kwargs["symbol"],
+                kwargs["quantity_scale"],
+                kwargs["price_scale"],
+                kwargs["max_quantity"],
+                kwargs["max_quantity"],
+                kwargs["max_quantity"],
+                iso_now(),
+                iso_now(),
+            ),
+        )
+
+
+def test_v5_oto_child_insert_rejected_when_episode_opened_from_different_entry_reservation(conn):
+    """A CPA's `entry_reservation_id` and `position_episode_id` are set
+    independently at insert time -- nothing before this stopped a CPA from
+    naming the *real* entry reservation while pointing at an episode that
+    was actually opened from a *different* one. Two fully independent,
+    validly-FILLED entry-reservation/fill/episode chains ('real' and
+    'decoy', same strategy/symbol) are seeded, then a close reservation is
+    attempted whose parent_entry_reservation_id/CPA name the real entry
+    reservation while its position_episode_id names the decoy's episode --
+    `pe.opening_entry_reservation_id = NEW.parent_entry_reservation_id` must
+    reject it even though every other chain field still lines up."""
+    real = dict(
+        trigger_key="trg-epi-real",
+        entry_reservation_id="er-epi-real",
+        episode_id="ep-epi-real",
+        cpa_id="cpa-epi-real",
+        parent_order_id="co-parent-epi-real",
+        child_order_id="co-child-epi-real",
+        expected_child_spec_id="ecs-epi-real",
+        strategy_id="spy_oto",
+        symbol="SPY",
+        quantity_scale=6,
+        price_scale=2,
+        max_quantity=100000000,
+    )
+    decoy = dict(real)
+    for key in (
+        "trigger_key",
+        "entry_reservation_id",
+        "episode_id",
+        "cpa_id",
+        "parent_order_id",
+        "child_order_id",
+        "expected_child_spec_id",
+    ):
+        decoy[key] = decoy[key].replace("real", "decoy")
+    _seed_converted_oto_chain(conn, **real)
+    _seed_converted_oto_chain(conn, **decoy)
+
+    # `contingent_protective_authorizations.entry_reservation_id` is UNIQUE,
+    # so the real chain's own auto-seeded CPA (and its dependent expected-
+    # child/child rows) must be torn down before a second, deliberately
+    # mismatched CPA can reuse the same real entry_reservation_id.
+    conn.execute(
+        "DELETE FROM oto_children WHERE expected_child_spec_id=?",
+        (real["expected_child_spec_id"],),
+    )
+    conn.execute(
+        "DELETE FROM oto_expected_children WHERE expected_child_spec_id=?",
+        (real["expected_child_spec_id"],),
+    )
+    conn.execute(
+        "DELETE FROM contingent_protective_authorizations WHERE contingent_authorization_id=?",
+        (real["cpa_id"],),
+    )
+    conn.commit()
+
+    mismatch_cpa_id = "cpa-epi-mismatch"
+    mismatch_child_spec_id = "ecs-epi-mismatch"
+    mismatch_child_order_id = "co-child-epi-mismatch"
+    conn.execute(
+        "INSERT INTO contingent_protective_authorizations (contingent_authorization_id, "
+        "entry_reservation_id, position_episode_id, parent_client_order_id, symbol, "
+        "strategy_id, quantity_scale, authorized_quantity, activated_quantity, "
+        "released_quantity, converted_quantity, state, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONVERTED', ?, ?)",
+        (
+            mismatch_cpa_id,
+            real["entry_reservation_id"],
+            decoy["episode_id"],
+            real["parent_order_id"],
+            real["symbol"],
+            real["strategy_id"],
+            real["quantity_scale"],
+            real["max_quantity"],
+            real["max_quantity"],
+            real["max_quantity"],
+            iso_now(),
+            iso_now(),
+        ),
+    )
+    stop_price_scaled = 1000
+    conn.execute(
+        "INSERT INTO oto_expected_children (expected_child_spec_id, parent_client_order_id, "
+        "contingent_authorization_id, symbol, side, max_quantity, quantity_scale, "
+        "stop_price, price_scale, order_type, time_in_force, created_at) "
+        "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, 'stop', 'gtc', ?)",
+        (
+            mismatch_child_spec_id,
+            real["parent_order_id"],
+            mismatch_cpa_id,
+            real["symbol"],
+            real["max_quantity"],
+            real["quantity_scale"],
+            stop_price_scaled,
+            real["price_scale"],
+            iso_now(),
+        ),
+    )
+    real_child_quantity = real["max_quantity"] / (10 ** real["quantity_scale"])
+    real_child_stop_price = stop_price_scaled / (10 ** real["price_scale"])
+    seed_order(
+        conn,
+        mismatch_child_order_id,
+        real["strategy_id"],
+        real["symbol"],
+        side="sell",
+        order_type="stop",
+        status="submitted",
+        time_in_force="gtc",
+        quantity=real_child_quantity,
+        stop_price=real_child_stop_price,
+        broker_order_id=f"brk-{mismatch_child_order_id}",
+        filled_quantity=0.0,
+    )
+    conn.execute(
+        "INSERT INTO oto_children (expected_child_spec_id, child_client_order_id, resolved_at) "
+        "VALUES (?, ?, ?)",
+        (mismatch_child_spec_id, mismatch_child_order_id, iso_now()),
+    )
+    conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+            "position_episode_id, parent_entry_reservation_id, "
+            "originating_contingent_authorization_id, reservation_kind, strategy_id, symbol, "
+            "quantity_scale, price_scale, requested_quantity, granted_quantity, "
+            "remaining_quantity, state, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)",
+            (
+                "cr-epi-mismatch",
+                real["trigger_key"],
+                decoy["episode_id"],
+                real["entry_reservation_id"],
+                mismatch_cpa_id,
+                real["strategy_id"],
+                real["symbol"],
+                real["quantity_scale"],
+                real["price_scale"],
+                real["max_quantity"],
+                real["max_quantity"],
+                real["max_quantity"],
+                iso_now(),
+                iso_now(),
             ),
         )
 

@@ -1687,6 +1687,163 @@ V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
     "                          AND OLD.granted_quantity <= oec.max_quantity",
 )
 
+# ---------------------------------------------------------------------------
+# Task 2 fix round 2: round 1 proved trigger/symbol/strategy/scale/quantity
+# agreement across the OTO chain and that the resolved child order was still
+# economically live, but never independently re-derived the *parent* BUY
+# order's own evidence (side, canonical broker identity, real quantity/fill,
+# status, average price) from `orders`, never distinguished the CPA's
+# "authorized" quantity (the entry reservation's original size) from its
+# "converted" quantity (what actually filled and is now being protected --
+# they previously had to be equal, which silently forbade the ordinary
+# partial-fill case), never required the entry reservation itself to be in a
+# genuinely filled state with coherent released/filled/remaining quantities,
+# never required the OPEN episode's own opening evidence to agree with the
+# entry reservation actually named by *this* close reservation (a CPA can
+# name any entry_reservation_id/position_episode_id pair; nothing before
+# this bound the episode's own `opening_entry_reservation_id`/`opening_
+# fill_id` to it), and only loosely validated broker-assigned order
+# identities (presence and no leading/trailing whitespace, not the full
+# canonical character set or a length ceiling). Every predicate below is
+# proven against the parent order's own `orders`/`fills` rows, the entry
+# reservation's own fill columns, or the episode's own opening-evidence
+# columns -- none weakens or replaces a round 1 predicate still in force.
+# ---------------------------------------------------------------------------
+
+
+def _v5_canonical_broker_order_id_predicate(column: str, indent: str) -> str:
+    """1..128 ASCII printable characters, excluding space and every control
+    character (tab, newline, CR, etc.). `GLOB` character-class ranges are
+    codepoint-order, so `[^!-~]` matches anything outside '!'..'~' (0x21..
+    0x7E) -- any whitespace, control, non-ASCII, or DEL/extended byte."""
+    return f"length({column}) BETWEEN 1 AND 128\n{indent}AND {column} NOT GLOB '*[^!-~]*'"
+
+
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n",
+    "JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n"
+    "             JOIN orders parent_o ON parent_o.client_order_id = er.claimed_client_order_id\n"
+    "             JOIN fills opening_f ON opening_f.fill_id = pe.opening_fill_id\n",
+)
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND er.state IN ('CLAIMED','SUBMITTED','PARTIALLY_FILLED','FILLED')",
+    "AND er.state IN ('PARTIALLY_FILLED','FILLED')\n"
+    "               AND er.released_quantity = 0\n"
+    "               AND er.filled_quantity > 0\n"
+    "               AND ((er.state = 'FILLED' AND er.remaining_quantity = 0)\n"
+    "                    OR (er.state = 'PARTIALLY_FILLED' AND er.remaining_quantity > 0))",
+)
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND cpa.authorized_quantity = cpa.activated_quantity\n"
+    "               AND cpa.activated_quantity = cpa.converted_quantity\n"
+    "               AND cpa.converted_quantity = oec.max_quantity\n",
+    "AND cpa.converted_quantity = er.filled_quantity\n"
+    "               AND cpa.converted_quantity = oec.max_quantity\n",
+)
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND child_o.status IN ('submitted','partially_filled')\n"
+    "               AND child_o.filled_quantity >= 0\n"
+    "               AND child_o.filled_quantity <= child_o.quantity\n"
+    "               AND child_o.broker_order_id IS NOT NULL\n"
+    "               AND length(child_o.broker_order_id) > 0\n"
+    "               AND trim(child_o.broker_order_id) = child_o.broker_order_id\n",
+    "AND ((child_o.status = 'submitted' AND child_o.filled_quantity = 0)\n"
+    "                    OR (child_o.status = 'partially_filled' AND child_o.filled_quantity > 0\n"
+    "                        AND child_o.filled_quantity < child_o.quantity))\n"
+    "               AND "
+    + _v5_canonical_broker_order_id_predicate("child_o.broker_order_id", "               ")
+    + "\n",
+)
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n",
+    "AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n"
+    "               AND pe.strategy_id = NEW.strategy_id AND pe.symbol = NEW.symbol\n"
+    "               AND pe.opening_entry_reservation_id = NEW.parent_entry_reservation_id\n"
+    "               AND opening_f.client_order_id = er.claimed_client_order_id\n"
+    "               AND opening_f.side = 'buy' AND opening_f.symbol = NEW.symbol\n"
+    "               AND parent_o.side = 'buy'\n"
+    "               AND parent_o.strategy_id = NEW.strategy_id AND parent_o.symbol = NEW.symbol\n"
+    "               AND "
+    + _v5_canonical_broker_order_id_predicate("parent_o.broker_order_id", "               ")
+    + "\n"
+    "               AND parent_o.quantity = "
+    "CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n"
+    "               AND parent_o.filled_quantity = "
+    "CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n"
+    "               AND ((er.state = 'FILLED' AND parent_o.status = 'filled')\n"
+    "                    OR (er.state = 'PARTIALLY_FILLED' "
+    "AND parent_o.status = 'partially_filled'))\n"
+    "               AND parent_o.filled_avg_price IS NOT NULL AND parent_o.filled_avg_price > 0\n",
+)
+
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n",
+    "JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n"
+    "                        JOIN orders parent_o ON parent_o.client_order_id = "
+    "er.claimed_client_order_id\n"
+    "                        JOIN fills opening_f ON opening_f.fill_id = pe.opening_fill_id\n",
+)
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "AND er.state IN ('CLAIMED','SUBMITTED','PARTIALLY_FILLED','FILLED')",
+    "AND er.state IN ('PARTIALLY_FILLED','FILLED')\n"
+    "                          AND er.released_quantity = 0\n"
+    "                          AND er.filled_quantity > 0\n"
+    "                          AND ((er.state = 'FILLED' AND er.remaining_quantity = 0)\n"
+    "                               OR (er.state = 'PARTIALLY_FILLED' "
+    "AND er.remaining_quantity > 0))",
+)
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "AND cpa.authorized_quantity = cpa.activated_quantity\n"
+    "                          AND cpa.activated_quantity = cpa.converted_quantity\n"
+    "                          AND cpa.converted_quantity = oec.max_quantity\n",
+    "AND cpa.converted_quantity = er.filled_quantity\n"
+    "                          AND cpa.converted_quantity = oec.max_quantity\n",
+)
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "AND child_o.status IN ('submitted','partially_filled')\n"
+    "                          AND child_o.filled_quantity >= 0\n"
+    "                          AND child_o.filled_quantity <= child_o.quantity\n"
+    "                          AND child_o.broker_order_id IS NOT NULL\n"
+    "                          AND length(child_o.broker_order_id) > 0\n"
+    "                          AND trim(child_o.broker_order_id) = child_o.broker_order_id\n",
+    "AND ((child_o.status = 'submitted' AND child_o.filled_quantity = 0)\n"
+    "                               OR (child_o.status = 'partially_filled' "
+    "AND child_o.filled_quantity > 0\n"
+    "                                   AND child_o.filled_quantity < child_o.quantity))\n"
+    "                          AND "
+    + _v5_canonical_broker_order_id_predicate(
+        "child_o.broker_order_id", "                          "
+    )
+    + "\n",
+)
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n",
+    "AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n"
+    "                          AND pe.strategy_id = OLD.strategy_id AND pe.symbol = OLD.symbol\n"
+    "                          AND pe.opening_entry_reservation_id = "
+    "OLD.parent_entry_reservation_id\n"
+    "                          AND opening_f.client_order_id = er.claimed_client_order_id\n"
+    "                          AND opening_f.side = 'buy' AND opening_f.symbol = OLD.symbol\n"
+    "                          AND parent_o.side = 'buy'\n"
+    "                          AND parent_o.strategy_id = OLD.strategy_id "
+    "AND parent_o.symbol = OLD.symbol\n"
+    "                          AND "
+    + _v5_canonical_broker_order_id_predicate(
+        "parent_o.broker_order_id", "                          "
+    )
+    + "\n"
+    "                          AND parent_o.quantity = "
+    "CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n"
+    "                          AND parent_o.filled_quantity = "
+    "CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n"
+    "                          AND ((er.state = 'FILLED' AND parent_o.status = 'filled')\n"
+    "                               OR (er.state = 'PARTIALLY_FILLED' "
+    "AND parent_o.status = 'partially_filled'))\n"
+    "                          AND parent_o.filled_avg_price IS NOT NULL "
+    "AND parent_o.filled_avg_price > 0\n",
+)
+
+
 # Task 2 fix round 1, IMPORTANT regression: every branch above proves the
 # *identity* columns are being assigned from an exact, live source -- none
 # of them constrain any *other* column. Because this trigger fires on
