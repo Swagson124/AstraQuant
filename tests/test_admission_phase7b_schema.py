@@ -27,6 +27,7 @@ import pytest
 
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission import phase7b_schema as p
+from tradebot.execution.admission import phase7d_schema as phase7d
 from tradebot.execution.admission.schema import init_schema
 
 _PREFLIGHT_PHASE7B_DIR = Path(__file__).parent / "preflight" / "phase7b"
@@ -1750,6 +1751,49 @@ def test_v5_repeat_invocation_is_verified_noop(conn):
     result = p._migrate_v5(conn)
     assert result == "NOOP_ALREADY_APPLIED"
     p.verify_complete_manifest(conn)
+
+
+def _migrate_complete_phase7d(conn: sqlite3.Connection) -> None:
+    assert phase7d.migrate_phase7d_schema(conn) == "APPLIED"
+    assert phase7d.migrate_phase7d_schema_v2(conn) == "APPLIED"
+    assert phase7d.migrate_phase7d_schema_v3(conn) == "APPLIED"
+    assert phase7d.migrate_phase7d_schema_v4(conn) == "APPLIED"
+    assert phase7d.migrate_phase7d_schema_v5(conn) == "APPLIED"
+    assert phase7d.migrate_phase7d_schema_v6(conn) == "APPLIED"
+
+
+def test_v5_repeat_after_complete_phase7d_is_verified_noop(conn):
+    _migrate_complete_phase7d(conn)
+
+    assert p.migrate_phase7b_schema(conn) == "NOOP_ALREADY_APPLIED"
+
+
+def test_v5_repeat_after_phase7d_rejects_post_successor_schema_drift(conn):
+    _migrate_complete_phase7d(conn)
+    conn.execute("DROP TRIGGER trg_attempt_insert_shape")
+    conn.commit()
+
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
+
+
+@pytest.mark.parametrize(
+    "tamper_sql",
+    [
+        "UPDATE schema_migrations SET migration_checksum = 'forged' "
+        "WHERE migration_version = 'phase_7d_v1'",
+        "UPDATE schema_migrations SET schema_fingerprint = 'forged' "
+        "WHERE migration_version = 'phase_7d_v1'",
+        "DELETE FROM schema_migrations WHERE migration_version = 'phase_7d_v1'",
+    ],
+)
+def test_v5_repeat_after_phase7d_rejects_forged_successor_ledger(conn, tamper_sql):
+    _migrate_complete_phase7d(conn)
+    conn.execute(tamper_sql)
+    conn.commit()
+
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
 
 
 def test_v5_cannot_run_before_v4(tmp_path):

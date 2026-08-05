@@ -1461,6 +1461,19 @@ def _migrate_v4(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
 
 MIGRATION_VERSION_V5 = "phase_7b_v5"
 
+# Phase 7D v1 deliberately takes ownership of widening
+# `trigger_integrity_holds`.  That sanctioned rebuild changes the table DDL
+# and drops the six Phase-7B hold triggers, so v5's historical aggregate
+# fingerprint cannot remain live afterward.  These pins describe the one
+# exact successor state that may replace that historical fingerprint; they
+# are verification metadata only and are not inputs to any v1-v5 migration
+# checksum.
+_PHASE7D_V1_TRANSFER_VERSION = "phase_7d_v1"
+_PHASE7D_V1_TRANSFER_CHECKSUM = "d1b3469f6257a39def27b9775ae67d900384ced350aa6e9fd98780fe4c461a4a"
+_PHASE7D_V1_SUCCESSOR_PHASE7B_FINGERPRINT = (
+    "5de7122a79e07642c05d1dbd479656b55a0b1c1a97d6973c9950bfa81648780d"
+)
+
 V5_CLOSE_RESERVATIONS_REBUILD_TABLE = "close_reservations_v5next"
 
 V5_CLOSE_RESERVATIONS_REBUILD_TABLE_DDL: str = (
@@ -2073,6 +2086,61 @@ def _replace_v5_triggers(conn: sqlite3.Connection, *, fail_at: str | None = None
         raise InjectedMigrationFailure("v5_after_identity_assignment_trigger_installed")
 
 
+def _verify_phase7d_v1_ownership_transfer(
+    conn: sqlite3.Connection, current_phase7b_fingerprint: str
+) -> None:
+    """Verify the exact Phase 7D v1 successor before accepting v5 drift.
+
+    Phase 7D v1 legitimately rebuilds a Phase-7B-owned table.  Acceptance
+    therefore requires all three independent facts: the exact successor
+    Phase 7B fingerprint, the pinned Phase 7D v1 source checksum, and a live
+    Phase 7D-owned fingerprint matching its immutable ledger row.  The
+    historical Phase 7B v5 ledger is intentionally read-only.
+    """
+    if current_phase7b_fingerprint != _PHASE7D_V1_SUCCESSOR_PHASE7B_FINGERPRINT:
+        raise MigrationDriftError(
+            f"{MIGRATION_VERSION_V5} owned-schema fingerprint has unsanctioned drift: "
+            f"currently {current_phase7b_fingerprint!r}, expected exact Phase 7D v1 "
+            f"successor {_PHASE7D_V1_SUCCESSOR_PHASE7B_FINGERPRINT!r}"
+        )
+
+    # Local import keeps the predecessor module load independent while making
+    # this explicit successor handoff use Phase 7D's authoritative live-
+    # fingerprint implementation.  phase7d_schema does not import this module.
+    from tradebot.execution.admission import phase7d_schema
+
+    if (
+        phase7d_schema.MIGRATION_VERSION != _PHASE7D_V1_TRANSFER_VERSION
+        or phase7d_schema.MIGRATION_CHECKSUM != _PHASE7D_V1_TRANSFER_CHECKSUM
+    ):
+        raise MigrationDriftError("the sanctioned Phase 7D v1 migration source has drifted")
+
+    phase7d_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (_PHASE7D_V1_TRANSFER_VERSION,),
+    ).fetchone()
+    if phase7d_row is None:
+        raise MigrationDriftError(
+            "Phase 7B schema matches the Phase 7D v1 successor but its migration ledger "
+            "row is missing"
+        )
+    if phase7d_row["migration_checksum"] != _PHASE7D_V1_TRANSFER_CHECKSUM:
+        raise MigrationDriftError(
+            f"schema_migrations row for {_PHASE7D_V1_TRANSFER_VERSION} has checksum "
+            f"{phase7d_row['migration_checksum']!r}, expected "
+            f"{_PHASE7D_V1_TRANSFER_CHECKSUM!r}"
+        )
+
+    live_phase7d_fingerprint = phase7d_schema.compute_owned_schema_fingerprint(conn)
+    if phase7d_row["schema_fingerprint"] != live_phase7d_fingerprint:
+        raise MigrationDriftError(
+            f"{_PHASE7D_V1_TRANSFER_VERSION} ledger fingerprint "
+            f"{phase7d_row['schema_fingerprint']!r} disagrees with live Phase 7D-owned "
+            f"schema fingerprint {live_phase7d_fingerprint!r}"
+        )
+
+
 def _verify_v5_noop(conn: sqlite3.Connection, ledger_row: sqlite3.Row) -> None:
     """Checks both the ledger checksum and current owned-schema fingerprint
     before treating a repeat `phase_7b_v5` call as a no-op."""
@@ -2083,11 +2151,7 @@ def _verify_v5_noop(conn: sqlite3.Connection, ledger_row: sqlite3.Row) -> None:
         )
     current_fingerprint = compute_owned_schema_fingerprint(conn)
     if ledger_row["schema_fingerprint"] != current_fingerprint:
-        raise MigrationDriftError(
-            f"{MIGRATION_VERSION_V5} ledger checksum matches but owned-schema "
-            f"fingerprint has drifted: ledger recorded {ledger_row['schema_fingerprint']!r}, "
-            f"currently {current_fingerprint!r}"
-        )
+        _verify_phase7d_v1_ownership_transfer(conn, current_fingerprint)
 
 
 def _write_v5_ledger(conn: sqlite3.Connection, fingerprint: str) -> None:

@@ -2649,9 +2649,9 @@ def _seed_protected_spy_qqq_position(
     itself what this round's remediation changed or is responsible for
     re-proving. This seed instead writes the terminal, already-consistent
     row shape directly, with phase7b's own triggers temporarily dropped
-    and restored using their own unmodified DDL text (the same
-    established pattern this file already uses for phase7e's
-    admission_verdicts trigger), so this test isolates the resolver's own
+    and restored from the exact installed `sqlite_master.sql` captured
+    before the drop (preserving Phase 7D's ownership transfer and v5's
+    replacement trigger bodies), so this test isolates the resolver's own
     read/validation behavior against realistic durable content, without
     reimplementing Phase 7B/7C's own already-tested write path. The
     table-level CHECK constraints on `entry_reservations`/
@@ -2660,9 +2660,7 @@ def _seed_protected_spy_qqq_position(
     `legacy_migration_v1` (self-referential `identity_source_id` equal to
     the row's own id) -- the same scheme this codebase's real legacy-row
     migration path already uses."""
-    import re
-
-    from tradebot.execution.admission.phase7b_schema import TRIGGER_DDL as PHASE7B_TRIGGER_DDL
+    from tradebot.execution.admission.phase7b_schema import EXPECTED_ACTIVE_TRIGGERS
 
     price_scale = 2
     quantity_scale = 0
@@ -2674,15 +2672,19 @@ def _seed_protected_spy_qqq_position(
     def scaled(value: Decimal, scale: int) -> int:
         return to_scaled_int(value, scale, RoundingDirection.FLOOR)
 
-    phase7b_trigger_names = [
-        match.group(1)
-        for stmt in PHASE7B_TRIGGER_DDL
-        for match in [re.search(r"CREATE TRIGGER (\w+)", stmt)]
-        if match is not None
-    ]
+    phase7b_trigger_names = sorted(EXPECTED_ACTIVE_TRIGGERS)
 
     conn = open_connection(db_path)
     try:
+        placeholders = ",".join("?" * len(phase7b_trigger_names))
+        installed_phase7b_trigger_ddl = [
+            row["sql"]
+            for row in conn.execute(
+                f"SELECT sql FROM sqlite_master WHERE type='trigger' "
+                f"AND name IN ({placeholders}) ORDER BY name",
+                phase7b_trigger_names,
+            ).fetchall()
+        ]
         for name in phase7b_trigger_names:
             conn.execute(f"DROP TRIGGER IF EXISTS {name}")
 
@@ -2957,9 +2959,8 @@ def _seed_protected_spy_qqq_position(
             (expected_child_spec_id, stop_client_order_id, now),
         )
 
-        for stmt in PHASE7B_TRIGGER_DDL:
-            if re.search(r"CREATE TRIGGER (\w+)", stmt) is not None:
-                conn.execute(stmt)
+        for stmt in installed_phase7b_trigger_ddl:
+            conn.execute(stmt)
         conn.commit()
     finally:
         conn.close()
