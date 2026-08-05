@@ -1724,7 +1724,7 @@ def test_migration_checksum_v5_matches_pinned_value():
     """
     assert (
         p.MIGRATION_CHECKSUM_V5
-        == "cf745b14e024b09a515e1d26d0ba0abd4e50ac14d66f98bb474d4b0875a4640a"
+        == "a4fc0ad2bac8ae0d96daf43ac54903466f5aa73a37ca3405b26f11158c51d1bd"
     )
 
 
@@ -2686,6 +2686,32 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
             ("b" * 129, s.parent_client_order_id),
         ),
     ),
+    # Byte-safe broker identity RED regressions: SQLite's TEXT `length()`
+    # and `GLOB` both stop scanning at the first embedded NUL byte, so a
+    # length/GLOB-only predicate silently accepts a broker_order_id with a
+    # NUL anywhere in it as long as the *pre-NUL* prefix (or, for a leading
+    # NUL, the empty prefix) happens to look canonical in isolation.
+    (
+        "parent_broker_id_nul_leading",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("\x00brk-parent", s.parent_client_order_id),
+        ),
+    ),
+    (
+        "parent_broker_id_nul_middle",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk-\x00parent", s.parent_client_order_id),
+        ),
+    ),
+    (
+        "parent_broker_id_nul_trailing",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk-parent\x00", s.parent_client_order_id),
+        ),
+    ),
     (
         "parent_quantity_mismatch",
         lambda conn, s: conn.execute(
@@ -2722,6 +2748,38 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
         ),
     ),
     (
+        "parent_avg_price_bogus",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET filled_avg_price='bogus' WHERE client_order_id=?",
+            (s.parent_client_order_id,),
+        ),
+    ),
+    (
+        "parent_avg_price_infinite",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET filled_avg_price=? WHERE client_order_id=?",
+            (float("inf"), s.parent_client_order_id),
+        ),
+    ),
+    (
+        "opening_fill_quantity_zero",
+        lambda conn, s: conn.execute(
+            "UPDATE fills SET quantity=0 WHERE fill_id=?", (s.parent_fill_id,)
+        ),
+    ),
+    (
+        "opening_fill_price_negative",
+        lambda conn, s: conn.execute(
+            "UPDATE fills SET price=-1 WHERE fill_id=?", (s.parent_fill_id,)
+        ),
+    ),
+    (
+        "opening_fill_price_mismatches_parent_average",
+        lambda conn, s: conn.execute(
+            "UPDATE fills SET price=1 WHERE fill_id=?", (s.parent_fill_id,)
+        ),
+    ),
+    (
         "child_broker_id_tab",
         lambda conn, s: conn.execute(
             "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
@@ -2749,6 +2807,27 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
             ("b" * 129, s.child_client_order_id),
         ),
     ),
+    (
+        "child_broker_id_nul_leading",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("\x00brk-child", s.child_client_order_id),
+        ),
+    ),
+    (
+        "child_broker_id_nul_middle",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk-\x00child", s.child_client_order_id),
+        ),
+    ),
+    (
+        "child_broker_id_nul_trailing",
+        lambda conn, s: conn.execute(
+            "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+            ("brk-child\x00", s.child_client_order_id),
+        ),
+    ),
     # `child_status_submitted_with_nonzero_fill` and `child_status_
     # partially_filled_at_full_quantity` are intentionally not covered here:
     # any nonzero child fill necessarily also breaks the pre-existing
@@ -2765,6 +2844,87 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
         ),
     ),
 ]
+
+
+def _mutate_to_partial_chain_with_noncanonical_cpa(
+    conn: sqlite3.Connection, seeded: _SeededConvertedOto, *, close_id: str | None = None
+) -> None:
+    """Build a coherent 100/40/0/40 CPA shape for defense-in-depth tests.
+
+    The entry transition trigger correctly prevents a live FILLED reservation
+    from moving backwards to PARTIALLY_FILLED.  This raw-SQL adversary removes
+    only that independent history guard, then keeps the current entry, parent
+    order/fill, episode, expected child, child order, and (when present) close
+    reservation evidence mutually exact.  It isolates the CPA accounting
+    invariant: 40 activated + 0 released must not authorize a 100 allocation.
+    """
+    partial_quantity = 40_000_000
+    real_partial_quantity = partial_quantity / (10**seeded.quantity_scale)
+    conn.execute("DROP TRIGGER trg_entry_reservation_state_transition")
+    conn.execute(
+        "UPDATE entry_reservations SET state='PARTIALLY_FILLED', filled_quantity=?, "
+        "remaining_quantity=? WHERE entry_reservation_id=?",
+        (partial_quantity, seeded.max_quantity - partial_quantity, seeded.entry_reservation_id),
+    )
+    conn.execute(
+        "UPDATE orders SET status='partially_filled', filled_quantity=? " "WHERE client_order_id=?",
+        (real_partial_quantity, seeded.parent_client_order_id),
+    )
+    conn.execute(
+        "UPDATE fills SET quantity=? WHERE fill_id=?",
+        (real_partial_quantity, seeded.parent_fill_id),
+    )
+    conn.execute(
+        "UPDATE position_episodes SET max_attributed_quantity_reached=? "
+        "WHERE position_episode_id=?",
+        (partial_quantity, seeded.episode_id),
+    )
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET activated_quantity=?, "
+        "released_quantity=0, converted_quantity=? WHERE contingent_authorization_id=?",
+        (partial_quantity, partial_quantity, seeded.cpa_id),
+    )
+    conn.execute(
+        "UPDATE oto_expected_children SET max_quantity=? WHERE expected_child_spec_id=?",
+        (partial_quantity, seeded.expected_child_spec_id),
+    )
+    conn.execute(
+        "UPDATE orders SET quantity=? WHERE client_order_id=?",
+        (real_partial_quantity, seeded.child_client_order_id),
+    )
+    if close_id is not None:
+        conn.execute(
+            "UPDATE close_reservations SET requested_quantity=?, granted_quantity=?, "
+            "remaining_quantity=? WHERE close_reservation_id=?",
+            (partial_quantity, partial_quantity, partial_quantity, close_id),
+        )
+
+
+def _assign_oto_child_identity(seeded: _SeededConvertedOto, close_id: str) -> None:
+    seeded.conn.execute(
+        "UPDATE close_reservations SET expected_client_order_id=?, "
+        "client_order_id_scheme='oto_child_v1', client_order_id_scheme_version=1, "
+        "identity_source_type='oto_expected_child', identity_source_id=? "
+        "WHERE close_reservation_id=?",
+        (seeded.child_client_order_id, seeded.expected_child_spec_id, close_id),
+    )
+
+
+def test_v5_oto_child_insert_rejects_noncanonical_partial_cpa_shape(conn, seeded_converted_oto):
+    _mutate_to_partial_chain_with_noncanonical_cpa(conn, seeded_converted_oto)
+    conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        seeded_converted_oto.insert_reserved_close(granted_quantity=40_000_000)
+
+
+def test_v5_oto_child_identity_rejects_noncanonical_partial_cpa_shape(conn, seeded_converted_oto):
+    close_id = seeded_converted_oto.insert_reserved_close()
+    _mutate_to_partial_chain_with_noncanonical_cpa(conn, seeded_converted_oto, close_id=close_id)
+    conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        _assign_oto_child_identity(seeded_converted_oto, close_id)
 
 
 @pytest.mark.parametrize(

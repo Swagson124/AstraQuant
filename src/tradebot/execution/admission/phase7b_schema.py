@@ -1712,11 +1712,30 @@ V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
 
 
 def _v5_canonical_broker_order_id_predicate(column: str, indent: str) -> str:
-    """1..128 ASCII printable characters, excluding space and every control
-    character (tab, newline, CR, etc.). `GLOB` character-class ranges are
-    codepoint-order, so `[^!-~]` matches anything outside '!'..'~' (0x21..
-    0x7E) -- any whitespace, control, non-ASCII, or DEL/extended byte."""
-    return f"length({column}) BETWEEN 1 AND 128\n{indent}AND {column} NOT GLOB '*[^!-~]*'"
+    """1..128 BLOB bytes, each byte a printable ASCII character 0x21..0x7E
+    (excluding space, every control character, DEL, and any non-ASCII
+    byte). SQLite's TEXT `length()`/`GLOB` both stop scanning at the first
+    embedded NUL byte, so a NUL anywhere in the value is invisible to a
+    length/GLOB-only predicate on the raw column -- `CAST(... AS BLOB)`
+    makes `length()` count every byte, and walking `hex()` of that blob two
+    hex digits at a time (which can never itself contain a NUL, since hex
+    digits are plain characters) lets each original byte be range-checked
+    safely, including a byte that was NUL."""
+    blob = f"CAST({column} AS BLOB)"
+    hexed = f"hex({blob})"
+    return (
+        f"length({blob}) BETWEEN 1 AND 128\n"
+        f"{indent}AND NOT EXISTS (\n"
+        f"{indent}    WITH RECURSIVE byte_pos(p) AS (\n"
+        f"{indent}        SELECT 1\n"
+        f"{indent}        UNION ALL\n"
+        f"{indent}        SELECT p + 2 FROM byte_pos WHERE p + 2 < length({hexed})\n"
+        f"{indent}    )\n"
+        f"{indent}    SELECT 1 FROM byte_pos\n"
+        f"{indent}    WHERE substr({hexed}, p, 2) GLOB '[018-9A-F]?'\n"
+        f"{indent}       OR substr({hexed}, p, 2) IN ('20','7F')\n"
+        f"{indent})"
+    )
 
 
 V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
@@ -1770,10 +1789,23 @@ V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
     "CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n"
     "               AND parent_o.filled_quantity = "
     "CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n"
+    "               AND typeof(parent_o.quantity) IN ('integer','real')\n"
+    "               AND parent_o.quantity > 0 AND parent_o.quantity < 1.0e308\n"
+    "               AND typeof(parent_o.filled_quantity) IN ('integer','real')\n"
+    "               AND parent_o.filled_quantity > 0\n"
+    "               AND parent_o.filled_quantity <= parent_o.quantity\n"
+    "               AND parent_o.filled_quantity < 1.0e308\n"
     "               AND ((er.state = 'FILLED' AND parent_o.status = 'filled')\n"
     "                    OR (er.state = 'PARTIALLY_FILLED' "
     "AND parent_o.status = 'partially_filled'))\n"
-    "               AND parent_o.filled_avg_price IS NOT NULL AND parent_o.filled_avg_price > 0\n",
+    "               AND typeof(parent_o.filled_avg_price) IN ('integer','real')\n"
+    "               AND parent_o.filled_avg_price > 0 AND parent_o.filled_avg_price < 1.0e308\n"
+    "               AND typeof(opening_f.quantity) IN ('integer','real')\n"
+    "               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n"
+    "               AND opening_f.quantity = parent_o.filled_quantity\n"
+    "               AND typeof(opening_f.price) IN ('integer','real')\n"
+    "               AND opening_f.price > 0 AND opening_f.price < 1.0e308\n"
+    "               AND opening_f.price = parent_o.filled_avg_price\n",
 )
 
 V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
@@ -1836,11 +1868,45 @@ V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
     "CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n"
     "                          AND parent_o.filled_quantity = "
     "CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n"
+    "                          AND typeof(parent_o.quantity) IN ('integer','real')\n"
+    "                          AND parent_o.quantity > 0 AND parent_o.quantity < 1.0e308\n"
+    "                          AND typeof(parent_o.filled_quantity) IN ('integer','real')\n"
+    "                          AND parent_o.filled_quantity > 0\n"
+    "                          AND parent_o.filled_quantity <= parent_o.quantity\n"
+    "                          AND parent_o.filled_quantity < 1.0e308\n"
     "                          AND ((er.state = 'FILLED' AND parent_o.status = 'filled')\n"
     "                               OR (er.state = 'PARTIALLY_FILLED' "
     "AND parent_o.status = 'partially_filled'))\n"
-    "                          AND parent_o.filled_avg_price IS NOT NULL "
-    "AND parent_o.filled_avg_price > 0\n",
+    "                          AND typeof(parent_o.filled_avg_price) IN ('integer','real')\n"
+    "                          AND parent_o.filled_avg_price > 0 "
+    "AND parent_o.filled_avg_price < 1.0e308\n"
+    "                          AND typeof(opening_f.quantity) IN ('integer','real')\n"
+    "                          AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n"
+    "                          AND opening_f.quantity = parent_o.filled_quantity\n"
+    "                          AND typeof(opening_f.price) IN ('integer','real')\n"
+    "                          AND opening_f.price > 0 AND opening_f.price < 1.0e308\n"
+    "                          AND opening_f.price = parent_o.filled_avg_price\n",
+)
+
+# Apply the canonical CPA accounting invariant after every later v5 trigger
+# refinement.  Earlier construction steps replace the same chain fragment;
+# keeping this final hardening here prevents a future replacement from
+# silently removing it from either admission path.
+V5_INSERT_SHAPE_TRIGGER_DDL = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "AND cpa.converted_quantity = er.filled_quantity\n"
+    "               AND cpa.converted_quantity = oec.max_quantity",
+    "AND cpa.activated_quantity + cpa.released_quantity = cpa.authorized_quantity\n"
+    "               AND cpa.converted_quantity = cpa.activated_quantity\n"
+    "               AND cpa.converted_quantity = er.filled_quantity\n"
+    "               AND cpa.converted_quantity = oec.max_quantity",
+)
+V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "AND cpa.converted_quantity = er.filled_quantity\n"
+    "                          AND cpa.converted_quantity = oec.max_quantity",
+    "AND cpa.activated_quantity + cpa.released_quantity = cpa.authorized_quantity\n"
+    "                          AND cpa.converted_quantity = cpa.activated_quantity\n"
+    "                          AND cpa.converted_quantity = er.filled_quantity\n"
+    "                          AND cpa.converted_quantity = oec.max_quantity",
 )
 
 
