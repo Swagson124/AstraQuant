@@ -21,6 +21,9 @@ from tradebot.core.identity import (
     build_expected_client_order_id_for_safety_authorization,
     build_high_water_mark_activity_event_id,
     build_liquidation_batch_id,
+    build_oto_close_reservation_id,
+    build_oto_position_episode_id,
+    build_oto_protective_stop_id,
     build_safety_authorization_id,
     build_trigger_key_for_control_liquidation,
     build_trigger_key_for_protective_stop_breach,
@@ -202,6 +205,38 @@ def test_expected_child_spec_id_differs_per_parent():
     a = build_expected_child_spec_id("tb-parent-abc", "stop_child")
     b = build_expected_child_spec_id("tb-parent-xyz", "stop_child")
     assert a != b
+
+
+def test_oto_lifecycle_ids_are_deterministic_and_domain_separated():
+    parent = "tb-parent-1"
+    spec = build_expected_child_spec_id(parent, "stop_child")
+
+    assert build_oto_position_episode_id(parent) == build_oto_position_episode_id(parent)
+    assert build_oto_close_reservation_id(spec) == build_oto_close_reservation_id(spec)
+    assert build_oto_protective_stop_id(spec) == build_oto_protective_stop_id(spec)
+    assert (
+        len(
+            {
+                build_oto_position_episode_id(parent),
+                build_oto_close_reservation_id(spec),
+                build_oto_protective_stop_id(spec),
+            }
+        )
+        == 3
+    )
+
+
+@pytest.mark.parametrize(
+    "builder,source_id",
+    [
+        (build_oto_position_episode_id, "tb-parent|1"),
+        (build_oto_close_reservation_id, "ecs|1"),
+        (build_oto_protective_stop_id, "ecs|1"),
+    ],
+)
+def test_oto_lifecycle_ids_reject_noncanonical_source_ids(builder, source_id):
+    with pytest.raises(ValueError, match="must not contain"):
+        builder(source_id)
 
 
 def test_control_epoch_id_is_deterministic():

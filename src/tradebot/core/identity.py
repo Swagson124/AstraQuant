@@ -99,6 +99,29 @@ def build_expected_child_spec_id(parent_client_order_id: str, role: str) -> str:
     return f"ecs-{digest[:_HASH_HEX_LENGTH]}"
 
 
+def _build_prefixed_identity(prefix: str, domain: str, source_id: str) -> str:
+    """Build a deterministic domain-separated admission identity."""
+    _require_no_delimiter("source_id", source_id)
+    canonical = _DELIMITER.join([domain, source_id])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"{prefix}-{digest[:_HASH_HEX_LENGTH]}"
+
+
+def build_oto_position_episode_id(parent_client_order_id: str) -> str:
+    """Build the deterministic position-episode identity for an OTO parent."""
+    return _build_prefixed_identity("pe", "oto_position_episode", parent_client_order_id)
+
+
+def build_oto_close_reservation_id(expected_child_spec_id: str) -> str:
+    """Build the deterministic close-reservation identity for an OTO child."""
+    return _build_prefixed_identity("cr", "oto_close_reservation", expected_child_spec_id)
+
+
+def build_oto_protective_stop_id(expected_child_spec_id: str) -> str:
+    """Build the deterministic protective-stop identity for an OTO child."""
+    return _build_prefixed_identity("ps", "oto_protective_stop", expected_child_spec_id)
+
+
 def _bar_timeframe_text(timeframe: Timeframe) -> str:
     return f"{timeframe.amount}{timeframe.unit.value}:{timeframe.anchor.value}"
 
