@@ -2959,14 +2959,17 @@ class TestT2aStopPriceBoundToActualParentLimitClosesSixteenthRoundFinding2:
     against the entry_reservation's own max_limit_price ceiling -- an
     upper AUTHORITY over what the parent's own limit_price is ever
     allowed to be, never a proxy for what it actually IS. The exact
-    accepted legacy repro used a reservation ceiling above the actual
-    parent limit. The production Phase 7B claim now persists the exact
-    claimed parent economics, so this migrated fixture directly proves
-    that a $200.00 protective SELL stop is rejected against the claimed
-    $10.00 BUY limit. Fixed by comparing the stop against the ACTUAL
-    parent entry limit_price (the caller's own validated argument at
-    T2a, the persisted `orders` row's own value at T2b's
-    `_full_chain_mismatch`)."""
+    accepted repro: a BUY parent admitted with a real limit_price of
+    $10.00 (a reservation authorizing up to $250.00) together with a
+    protective SELL stop of $200.00 -- below the $250.00 ceiling, but
+    far above the $10.00 the parent could actually pay to enter,
+    making the "protective" stop economically backwards; RESOLVED and
+    CONVERTED regardless. Fixed by comparing the stop against the
+    ACTUAL parent entry limit_price (the caller's own validated
+    argument at T2a, the persisted `orders` row's own value at T2b's
+    `_full_chain_mismatch`), with the reservation ceiling remaining
+    authority only over the parent's own limit_price, never over this
+    stop/limit relationship."""
 
     def _valid_kwargs(self, store: Phase7BV5AdmissionCase, **overrides) -> dict:
         kwargs = dict(
@@ -2984,14 +2987,48 @@ class TestT2aStopPriceBoundToActualParentLimitClosesSixteenthRoundFinding2:
         kwargs.update(overrides)
         return kwargs
 
-    def test_stop_above_actual_claimed_parent_limit_blocks(self, tmp_path):
+    def test_exact_repro_stop_below_reservation_ceiling_but_above_actual_limit_blocks(
+        self, tmp_path
+    ):
         store = phase7b_v5_admission_case(tmp_path)
-        _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
+        store.admit("trg-1", max_limit_price=25000)
         kwargs = self._valid_kwargs(
             store,
             expected_child=store.expected_child.model_copy(update={"stop_price": 20000}),  # $200.00
         )
-        with pytest.raises(T2aBindingViolationError):
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            # Test-only seam: the current Phase 7B claimer initially persists
+            # the authority ceiling as the parent limit. Preserve the original
+            # AdmissionStore regression by decoupling only this disposable
+            # claimed parent's actual price after the real intake/T1/claim.
+            # No schema guard is disabled: the reservation remains authorized
+            # to $250 while the persisted and caller-asserted actual is $10.
+            conn.execute(
+                "UPDATE orders SET limit_price = ? WHERE client_order_id = ?",
+                (10.00, store.parent_client_order_id),
+            )
+            conn.commit()
+            assert (
+                conn.execute(
+                    "SELECT max_limit_price FROM entry_reservations "
+                    "WHERE entry_reservation_id = ?",
+                    (store.entry_reservation_id,),
+                ).fetchone()["max_limit_price"]
+                == 25000
+            )
+            assert (
+                conn.execute(
+                    "SELECT limit_price FROM orders WHERE client_order_id = ?",
+                    (store.parent_client_order_id,),
+                ).fetchone()["limit_price"]
+                == 10.00
+            )
+        finally:
+            conn.close()
+
+        with pytest.raises(T2aBindingViolationError, match="actual parent entry limit_price 10.0"):
             store.t2a_presubmit_admission(**kwargs)
 
         conn = open_connection(tmp_path / "journal.sqlite3")
