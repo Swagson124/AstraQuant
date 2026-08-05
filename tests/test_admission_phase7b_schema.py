@@ -1777,7 +1777,14 @@ def _open_phase7b_v4_database(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def test_v5_first_apply_rejects_forged_phase7d_v7_successor_and_rolls_back(tmp_path):
+@pytest.mark.parametrize(
+    "delete_transfer_ledgers",
+    [False, True],
+    ids=["transfer-ledgers-present", "only-v2-v6-ledgers-remain"],
+)
+def test_v5_first_apply_rejects_forged_phase7d_v7_successor_and_rolls_back(
+    tmp_path, delete_transfer_ledgers
+):
     conn = _open_phase7b_v4_database(tmp_path / "v5_first_apply_forged_v7.sqlite3")
     _migrate_complete_phase7d(conn)
     conn.execute("DROP TRIGGER trg_hold_state_transition")
@@ -1791,9 +1798,30 @@ def test_v5_first_apply_rejects_forged_phase7d_v7_successor_and_rolls_back(tmp_p
         "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
         (forged_v7_fingerprint, phase7d.MIGRATION_VERSION_V7),
     )
+    if delete_transfer_ledgers:
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE migration_version IN (?, ?)",
+            (phase7d.MIGRATION_VERSION, phase7d.MIGRATION_VERSION_V7),
+        )
     conn.commit()
 
-    assert phase7d.migrate_phase7d_schema_v7(conn) == "NOOP"
+    if not delete_transfer_ledgers:
+        assert phase7d.migrate_phase7d_schema_v7(conn) == "NOOP"
+    else:
+        remaining_phase7d_versions = {
+            row["migration_version"]
+            for row in conn.execute(
+                "SELECT migration_version FROM schema_migrations "
+                "WHERE migration_version LIKE 'phase_7d_v%'"
+            )
+        }
+        assert remaining_phase7d_versions == {
+            "phase_7d_v2",
+            "phase_7d_v3",
+            "phase_7d_v4",
+            "phase_7d_v5",
+            "phase_7d_v6",
+        }
     before_schema = [
         tuple(row)
         for row in conn.execute(

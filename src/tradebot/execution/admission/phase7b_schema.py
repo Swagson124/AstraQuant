@@ -1481,6 +1481,15 @@ _PHASE7D_V7_OWNED_SCHEMA_FINGERPRINT = (
 _PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT = (
     "d01e13ee07cda71381f7944cb0a7c82f096bcfe1f00e1c2e8adc7fab9a8d145b"
 )
+_PHASE7D_TRANSFER_LEDGER_VERSIONS = (
+    _PHASE7D_V1_TRANSFER_VERSION,
+    "phase_7d_v2",
+    "phase_7d_v3",
+    "phase_7d_v4",
+    "phase_7d_v5",
+    "phase_7d_v6",
+    _PHASE7D_V7_TRANSFER_VERSION,
+)
 
 V5_CLOSE_RESERVATIONS_REBUILD_TABLE = "close_reservations_v5next"
 
@@ -2246,8 +2255,9 @@ def _migrate_v5(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
 
         fingerprint = compute_owned_schema_fingerprint(conn)
         phase7d_transfer_started = conn.execute(
-            "SELECT 1 FROM schema_migrations WHERE migration_version IN (?, ?) LIMIT 1",
-            (_PHASE7D_V1_TRANSFER_VERSION, _PHASE7D_V7_TRANSFER_VERSION),
+            "SELECT 1 FROM schema_migrations "
+            "WHERE migration_version IN (?, ?, ?, ?, ?, ?, ?) LIMIT 1",
+            _PHASE7D_TRANSFER_LEDGER_VERSIONS,
         ).fetchone()
         if phase7d_transfer_started is not None:
             _verify_phase7d_v7_ownership_transfer(conn, fingerprint)
