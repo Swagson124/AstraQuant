@@ -11,4 +11,3 @@ Return only schema-valid structured output.
 
 Add or correct a regression test before each production fix. If a finding
 cannot be resolved within the packet, return the structured blocker.
-

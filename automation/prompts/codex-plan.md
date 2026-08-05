@@ -10,4 +10,3 @@ Route routine planning and review to Codex Extra High. Route architecture,
 risk-policy, unresolved safety disputes, Gate A, and Gate B to Codex Ultra.
 Return only the schema-valid manifest or structured human request requested by
 the supervisor.
-

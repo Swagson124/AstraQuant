@@ -10,4 +10,3 @@ Every REVISE finding must have a stable fingerprint, severity, exact
 requirement, path, evidence-based explanation, and objective remediation
 criteria. NEEDS_HUMAN is reserved for a genuine human-only boundary or an
 unresolved consequential safety dispute.
-

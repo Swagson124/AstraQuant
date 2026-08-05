@@ -22,7 +22,10 @@ from tradebot.execution.admission.models import (
 from tradebot.execution.admission.phase7b_entry_reservation_store import (
     Phase7BEntryReservationStore,
 )
-from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+from tradebot.execution.admission.phase7b_schema import (
+    MIGRATION_CHECKSUM_V5,
+    migrate_phase7b_schema,
+)
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore, T2aBindingViolationError
 from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
@@ -74,8 +77,12 @@ class _FakeOtoPort:
         return self._broker_state.get(client_order_id)
 
 
-def _store(tmp_path) -> AdmissionStore:
+def legacy_pre_phase7b_store(tmp_path) -> AdmissionStore:
+    """Builds the deliberately pre-Phase-7B store for legacy compatibility tests."""
     return AdmissionStore(db_path=tmp_path / "journal.sqlite3")
+
+
+_store = legacy_pre_phase7b_store
 
 
 def _admit(store: AdmissionStore, trigger_key="trg-1") -> None:
@@ -271,6 +278,12 @@ def migrated_submitter_case(tmp_path) -> MigratedSubmitterCase:
     try:
         init_schema(conn)
         migrate_phase7b_schema(conn)
+        migration = conn.execute(
+            "SELECT migration_checksum FROM schema_migrations "
+            "WHERE migration_version = 'phase_7b_v5'"
+        ).fetchone()
+        assert migration is not None
+        assert migration["migration_checksum"] == MIGRATION_CHECKSUM_V5
     finally:
         conn.close()
 

@@ -11,4 +11,3 @@ Return only schema-valid structured output.
 
 Use test-driven development: establish a relevant failing test, implement the
 smallest correction, and report only commands actually run.
-

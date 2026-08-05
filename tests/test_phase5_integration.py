@@ -14,7 +14,9 @@ job, deliberately not started here.
 
 from __future__ import annotations
 
+import importlib
 import inspect
+import sys
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -53,6 +55,12 @@ _MEAN_REVERSION_PARAMS = {
     "entry_threshold_sigma": 1.5,
     "exit_target": "mean",
 }
+
+_BUILTIN_STRATEGY_MODULES = (
+    "tradebot.strategies.mean_reversion",
+    "tradebot.strategies.momentum_breakout",
+    "tradebot.strategies.trend_following",
+)
 
 
 # --- Dummy strategy: test-only, never added to src/tradebot/strategies/ ---
@@ -104,11 +112,18 @@ def clean_registry():
     from an empty registry (not the live one) so a dummy registered under
     a real strategy_type string (e.g. "mean_reversion") never collides
     with an actual production strategy module registered at import time."""
-    original = dict(strategy_base._STRATEGY_REGISTRY)
+    original_registry = dict(strategy_base._STRATEGY_REGISTRY)
+    original_modules = {name: sys.modules.get(name) for name in _BUILTIN_STRATEGY_MODULES}
+    for name in _BUILTIN_STRATEGY_MODULES:
+        importlib.import_module(name)
     strategy_base._STRATEGY_REGISTRY.clear()
     yield strategy_base._STRATEGY_REGISTRY
     strategy_base._STRATEGY_REGISTRY.clear()
-    strategy_base._STRATEGY_REGISTRY.update(original)
+    strategy_base._STRATEGY_REGISTRY.update(original_registry)
+    for name in _BUILTIN_STRATEGY_MODULES:
+        sys.modules.pop(name, None)
+        if original_modules[name] is not None:
+            sys.modules[name] = original_modules[name]
 
 
 # --- Fake broker (mirrors tests/test_reconciliation.py's _FakeBroker,

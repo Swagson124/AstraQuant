@@ -8,6 +8,8 @@ strategy_type is looked up in a dict populated purely by the
 @register_strategy decorator.
 """
 
+import importlib
+import sys
 from datetime import UTC, datetime
 
 import pytest
@@ -24,6 +26,12 @@ from tradebot.strategies.base import (
 )
 
 FIFTEEN_MIN = Timeframe.from_config("15min", "equity")
+
+_BUILTIN_STRATEGY_MODULES = (
+    "tradebot.strategies.mean_reversion",
+    "tradebot.strategies.momentum_breakout",
+    "tradebot.strategies.trend_following",
+)
 
 
 class _DummyParameters(BaseModel):
@@ -144,11 +152,18 @@ def clean_registry():
     module-level state Phase 6's real strategy files will also register
     into; a test registering a dummy class under a real strategy_type
     string must never leak into another test or a later real import."""
-    original = dict(strategy_base._STRATEGY_REGISTRY)
+    original_registry = dict(strategy_base._STRATEGY_REGISTRY)
+    original_modules = {name: sys.modules.get(name) for name in _BUILTIN_STRATEGY_MODULES}
+    for name in _BUILTIN_STRATEGY_MODULES:
+        importlib.import_module(name)
     strategy_base._STRATEGY_REGISTRY.clear()
     yield strategy_base._STRATEGY_REGISTRY
     strategy_base._STRATEGY_REGISTRY.clear()
-    strategy_base._STRATEGY_REGISTRY.update(original)
+    strategy_base._STRATEGY_REGISTRY.update(original_registry)
+    for name in _BUILTIN_STRATEGY_MODULES:
+        sys.modules.pop(name, None)
+        if original_modules[name] is not None:
+            sys.modules[name] = original_modules[name]
 
 
 def _write_config_dir(tmp_path, strategy_entries: list[dict]):
