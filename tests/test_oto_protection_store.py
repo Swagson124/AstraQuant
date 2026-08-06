@@ -441,8 +441,116 @@ class OtoRuntimeCase:
                 "UPDATE protective_stops SET state = 'CANCELED' WHERE protective_stop_id = ?",
                 (record.protective_stop_id,),
             )
+        elif mutation == "child_terminal_after_materialization":
+            self.materialize()
+            self.conn.execute(
+                "UPDATE orders SET status = 'canceled' WHERE client_order_id = ?",
+                (self.child_client_order_id,),
+            )
+        elif mutation == "cpa_terminal_after_materialization":
+            self.materialize()
+            self.conn.execute(
+                "UPDATE contingent_protective_authorizations SET state = 'RELEASED' "
+                "WHERE contingent_authorization_id = ?",
+                (self.contingent_authorization_id,),
+            )
         else:
             raise ValueError(f"unknown mutation {mutation!r}")
+        self.conn.commit()
+
+    def prepare_multi_fill_chain(self) -> None:
+        """Run the production admission path with two real BUY fills (4 + 6
+
+        @ $450) summing to the parent's recorded filled quantity, so replay
+        revalidation exercises the true weighted-average aggregate path
+        instead of a single trivially-equal fill.
+        """
+
+        self.run_signal_t1_entry_t2a_t2b()
+        self.journal.record_order(
+            self.filled_parent_order(),
+            build_canonical_identity(self.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+            self.strategy_id,
+        )
+        self.journal.record_fill(
+            Fill(
+                client_order_id=self.parent_client_order_id,
+                fill_id=self.opening_fill_id,
+                symbol=_SYMBOL,
+                side=OrderSide.BUY,
+                quantity=4.0,
+                price=450.0,
+                filled_at=_BAR_END + timedelta(minutes=1),
+            )
+        )
+        self.journal.record_fill(
+            Fill(
+                client_order_id=self.parent_client_order_id,
+                fill_id="fill-parent-2",
+                symbol=_SYMBOL,
+                side=OrderSide.BUY,
+                quantity=6.0,
+                price=450.0,
+                filled_at=_BAR_END + timedelta(minutes=2),
+            )
+        )
+        self.journal.record_order(
+            self.live_child_order(),
+            f"{self.parent_client_order_id}|stop_child",
+            self.strategy_id,
+        )
+
+    def mutate_after_materialization(self, mutation: str) -> None:
+        """Corrupt real durable parent/fill evidence only after a first
+
+        production materialization has already completed, proving replay
+        rechecks the same exact aggregate economics as first materialization
+        rather than trusting a stale ACTIVE record.
+        """
+
+        self.prepare_filled_chain()
+        self.materialize()
+        if mutation == "extra_fill_overfill":
+            self.journal.record_fill(
+                Fill(
+                    client_order_id=self.parent_client_order_id,
+                    fill_id="fill-parent-extra",
+                    symbol=_SYMBOL,
+                    side=OrderSide.BUY,
+                    quantity=2.0,
+                    price=450.0,
+                    filled_at=_BAR_END + timedelta(minutes=3),
+                )
+            )
+            return
+        if mutation == "fill_quantity_underfill":
+            self.conn.execute(
+                "UPDATE fills SET quantity = 6 WHERE fill_id = ?", (self.opening_fill_id,)
+            )
+        elif mutation == "parent_avg_price_disagrees":
+            self.conn.execute(
+                "UPDATE orders SET filled_avg_price = 449 WHERE client_order_id = ?",
+                (self.parent_client_order_id,),
+            )
+        elif mutation == "fill_wrong_side":
+            self.conn.execute(
+                "UPDATE fills SET side = 'sell' WHERE fill_id = ?", (self.opening_fill_id,)
+            )
+        elif mutation == "fill_wrong_symbol":
+            self.conn.execute(
+                "UPDATE fills SET symbol = 'QQQ' WHERE fill_id = ?", (self.opening_fill_id,)
+            )
+        elif mutation == "fill_wrong_parent_anchor":
+            self.conn.execute("PRAGMA foreign_keys = OFF")
+            self.conn.execute(
+                "UPDATE fills SET client_order_id = 'other-parent' WHERE fill_id = ?",
+                (self.opening_fill_id,),
+            )
+            self.conn.commit()
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            return
+        else:
+            raise ValueError(f"unknown post-materialization mutation {mutation!r}")
         self.conn.commit()
 
     def create_competing_strategy_exit(self) -> str:
@@ -640,6 +748,126 @@ def test_materializes_complete_oto_protection_chain_using_production_writers(
     assert case.row("protective_stops", record.protective_stop_id)["state"] == "ACTIVE"
 
 
+def test_materializes_genuine_multi_fill_parent_using_aggregate_not_opening_fill_alone(
+    oto_runtime_case,
+):
+    """Two real BUY fills (4 + 6 @ $450) must materialize; the opening fill
+
+    is a durable anchor, not required to equal the aggregate quantity alone.
+    """
+
+    case = oto_runtime_case
+    case.run_signal_t1_entry_t2a_t2b()
+    case.journal.record_order(
+        case.filled_parent_order(),
+        build_canonical_identity(case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+        case.strategy_id,
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id=case.opening_fill_id,
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=4.0,
+            price=450.0,
+            filled_at=_BAR_END + timedelta(minutes=1),
+        )
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id="fill-parent-2",
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=6.0,
+            price=450.0,
+            filled_at=_BAR_END + timedelta(minutes=2),
+        )
+    )
+    case.journal.record_order(
+        case.live_child_order(),
+        f"{case.parent_client_order_id}|stop_child",
+        case.strategy_id,
+    )
+
+    record = case.materialize()
+
+    assert record.child_client_order_id == case.child_client_order_id
+    episode = case.row("position_episodes", record.position_episode_id)
+    assert episode["opening_fill_id"] == case.opening_fill_id
+    assert episode["max_attributed_quantity_reached"] == 10
+    assert episode["actual_avg_entry_price"] == 45000
+
+
+def test_materializes_genuine_multi_fill_parent_with_unequal_prices_and_integral_weighted_average(
+    oto_runtime_case,
+):
+    """Two real BUY fills at different prices (4 @ $440 + 6 @ $455) whose
+
+    exact weighted average ($449.00) is integral at price scale 2 must
+    materialize using that true weighted average, not either fill's own
+    price alone (and not the opening fill's own $440 price).
+    """
+
+    case = oto_runtime_case
+    case.run_signal_t1_entry_t2a_t2b()
+    case.journal.record_order(
+        Order(
+            client_order_id=case.parent_client_order_id,
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=10.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.FILLED,
+            limit_price=450.0,
+            broker_order_id="broker-parent-1",
+            filled_quantity=10.0,
+            filled_avg_price=449.0,
+            submitted_at=_BAR_END,
+            updated_at=_BAR_END + timedelta(minutes=1),
+        ),
+        build_canonical_identity(case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+        case.strategy_id,
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id=case.opening_fill_id,
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=4.0,
+            price=440.0,
+            filled_at=_BAR_END + timedelta(minutes=1),
+        )
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id="fill-parent-2",
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=6.0,
+            price=455.0,
+            filled_at=_BAR_END + timedelta(minutes=2),
+        )
+    )
+    case.journal.record_order(
+        case.live_child_order(),
+        f"{case.parent_client_order_id}|stop_child",
+        case.strategy_id,
+    )
+
+    record = case.materialize()
+
+    assert record.child_client_order_id == case.child_client_order_id
+    episode = case.row("position_episodes", record.position_episode_id)
+    assert episode["opening_fill_id"] == case.opening_fill_id
+    assert episode["max_attributed_quantity_reached"] == 10
+    assert episode["actual_avg_entry_price"] == 44900
+
+
 def test_production_materialized_chain_resolves_against_matching_broker_snapshot(
     oto_runtime_case,
 ):
@@ -816,6 +1044,73 @@ def test_real_ordinary_exit_obligation_blocks_oto_replay_before_every_write(oto_
     assert case.snapshot_business_tables() == before
 
 
+def test_replay_after_genuine_multi_fill_materialization_returns_same_record_with_zero_writes(
+    oto_runtime_case,
+):
+    """Positive control: an unchanged genuine multi-fill chain must still
+
+    replay to the identical record with zero SQL writes once replay
+    revalidates exact aggregate economics.
+    """
+
+    case = oto_runtime_case
+    case.prepare_multi_fill_chain()
+    first = case.materialize()
+    writes: list[str] = []
+    case.conn.set_trace_callback(
+        lambda sql: (
+            writes.append(sql)
+            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+            else None
+        )
+    )
+
+    second = case.materialize()
+
+    assert second == first
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "extra_fill_overfill",
+        "fill_quantity_underfill",
+        "parent_avg_price_disagrees",
+        "fill_wrong_side",
+        "fill_wrong_symbol",
+        "fill_wrong_parent_anchor",
+    ],
+)
+def test_replay_revalidates_exact_aggregate_economics_and_rejects_corruption(
+    oto_runtime_case, mutation
+):
+    """A replay must recheck the same exact aggregate parent/fill economics
+
+    as first materialization, not just return a stale ACTIVE record: durable
+    evidence corrupted or extended strictly after the first materialization
+    must still fail closed with zero additional writes.
+    """
+
+    case = oto_runtime_case
+    case.mutate_after_materialization(mutation)
+    before = case.snapshot_business_tables()
+    writes: list[str] = []
+    case.conn.set_trace_callback(
+        lambda sql: (
+            writes.append(sql)
+            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+            else None
+        )
+    )
+
+    with pytest.raises(OtoProtectionEvidenceError):
+        case.materialize()
+
+    assert writes == []
+    assert case.snapshot_business_tables() == before
+
+
 @pytest.mark.parametrize("field", ["opening_fill_id", "expires_at"])
 def test_replay_requires_exact_fill_and_expiry(oto_runtime_case, field):
     case = oto_runtime_case
@@ -901,6 +1196,8 @@ def test_materialization_rejects_active_caller_transaction(oto_runtime_case):
         ("child_incomplete_coverage", OtoProtectionEvidenceError),
         ("prior_exit_obligation", OtoProtectionConflictError),
         ("protective_stop_terminal", OtoProtectionStateError),
+        ("child_terminal_after_materialization", OtoProtectionStateError),
+        ("cpa_terminal_after_materialization", OtoProtectionStateError),
     ],
 )
 def test_invalid_evidence_rolls_back_every_write(oto_runtime_case, mutation, error_type):

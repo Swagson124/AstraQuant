@@ -610,3 +610,57 @@ class TestT2aCpaLifecycleRevalidatedClosesSeventeenthRoundFinding1:
             assert cpa["state"] == lifecycle["state"]
         finally:
             conn.close()
+
+
+class TestT2aFreshMigratedAdoptionValidatesCpaLifecycle:
+    """Independent-review remediation, Finding 1 (IMPORTANT): unlike the
+    replay branch just above it in `t2a_presubmit_admission` and the legacy
+    fresh-admission branch below it, the migrated-schema T2a *adoption*
+    branch (a fully migrated `entry_reservation` already CLAIMED by
+    `Phase7BEntryReservationStore.admit_entry_reservation` -- T2a's own
+    first call for it, never a replay) never called
+    `_require_cpa_lifecycle_valid` before returning. The exact accepted
+    repro: `admit_entry_reservation` claims the reservation (CPA CLAIMED,
+    zero quantities), the CPA is then corrupted directly to TERMINAL --
+    strictly before OtoSubmitter.submit is ever called for this parent at
+    all -- and the first-ever submit() call must still fail closed before
+    the broker port is reached, not merely after T2b's own defense-in-
+    depth check."""
+
+    def test_first_submit_after_cpa_corrupted_to_terminal_blocks_before_any_port_call(
+        self, tmp_path
+    ):
+        store = phase7b_v5_admission_case(tmp_path)
+        _admit(store)  # claims the reservation via the migrated authority; CPA is CLAIMED
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            conn.execute(
+                "UPDATE contingent_protective_authorizations SET state = 'TERMINAL' "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        port = _FakeOtoPort()
+        submitter = OtoSubmitter(port=port, store=store)
+        with pytest.raises(T2aBindingViolationError):
+            submitter.submit(**_submit_kwargs(store))
+        assert port.submit_calls == []  # zero broker RPCs
+
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            expected_child_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM oto_expected_children"
+            ).fetchone()["c"]
+            assert expected_child_count == 0  # T2a never wrote its own child spec
+            order_count = conn.execute("SELECT COUNT(*) AS c FROM orders").fetchone()["c"]
+            assert order_count == 1  # the claimed parent remains the only order
+            cpa = conn.execute(
+                "SELECT state FROM contingent_protective_authorizations "
+                "WHERE contingent_authorization_id = 'cpa-er-trg-1'"
+            ).fetchone()
+            assert cpa["state"] == "TERMINAL"  # the corruption is never silently healed
+        finally:
+            conn.close()

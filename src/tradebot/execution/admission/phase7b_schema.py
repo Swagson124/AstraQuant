@@ -696,6 +696,47 @@ def verify_complete_manifest(conn: sqlite3.Connection) -> None:
             "migration ledger checksum does not match source (phase_7b_v3)"
         )
 
+    ledger_v4 = conn.execute(
+        "SELECT migration_version, migration_checksum FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V4,),
+    ).fetchone()
+    if ledger_v4 is None:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger row missing after migration (phase_7b_v4)"
+        )
+    if ledger_v4["migration_checksum"] != MIGRATION_CHECKSUM_V4:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger checksum does not match source (phase_7b_v4)"
+        )
+
+    # v5/v6 are verified through the same immutable pinned-fingerprint
+    # verifiers their own migrations use for replay (`_verify_v5_noop`,
+    # `_verify_v6_ledger_and_fingerprint`) -- never a bare ledger-recorded-
+    # fingerprint-equals-live-fingerprint comparison, which a coordinated
+    # trigger-weakening-plus-ledger-forgery attack could make trivially
+    # agree.
+    ledger_v5 = conn.execute(
+        "SELECT migration_version, migration_checksum, schema_fingerprint "
+        "FROM schema_migrations WHERE migration_version=?",
+        (MIGRATION_VERSION_V5,),
+    ).fetchone()
+    if ledger_v5 is None:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger row missing after migration (phase_7b_v5)"
+        )
+    _verify_v5_noop(conn, ledger_v5)
+
+    ledger_v6 = conn.execute(
+        "SELECT migration_version FROM schema_migrations WHERE migration_version=?",
+        (MIGRATION_VERSION_V6,),
+    ).fetchone()
+    if ledger_v6 is None:
+        raise Phase7BSchemaVerificationError(
+            "migration ledger row missing after migration (phase_7b_v6)"
+        )
+    _verify_v6_ledger_and_fingerprint(conn)
+
 
 # ---------------------------------------------------------------------------
 # Legacy-row migration (upgrade path)
@@ -1461,6 +1502,20 @@ def _migrate_v4(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
 
 MIGRATION_VERSION_V5 = "phase_7b_v5"
 
+# The exact `compute_owned_schema_fingerprint` value a genuine, untampered
+# `phase_7b_v1`-through-`phase_7b_v5` install produces, before Phase 7D's
+# `phase_7d_v1` widens `trigger_integrity_holds` and drops six Phase-7B-owned
+# triggers that `phase_7d_v7` then restores. Pinned independently of any
+# mutable `schema_migrations` row, exactly like
+# `_PHASE7D_V1_OWNED_SCHEMA_FINGERPRINT` and
+# `_PHASE7D_V7_OWNED_SCHEMA_FINGERPRINT` below: `_verify_v5_noop` must never
+# accept a `phase_7b_v5` replay on the strength of the live fingerprint
+# merely matching its own (attacker-forgeable) ledger row -- the live
+# fingerprint must match one of these two independent pins.
+_PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT = (
+    "df93b7499190aca3713d411ec6009bf21d87aed1455a1b16907e2d469d6d75cf"
+)
+
 # Phase 7D v1 deliberately takes ownership of widening
 # `trigger_integrity_holds`, but its rebuild also drops six Phase-7B hold
 # triggers. Phase 7D v7 restores those invariants additively. These pins
@@ -2104,20 +2159,26 @@ def _replace_v5_triggers(conn: sqlite3.Connection, *, fail_at: str | None = None
 
 
 def _verify_phase7d_v7_ownership_transfer(
-    conn: sqlite3.Connection, current_phase7b_fingerprint: str
+    conn: sqlite3.Connection,
+    current_phase7b_fingerprint: str,
+    *,
+    expected_repaired_fingerprint: str = _PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT,
 ) -> None:
     """Verify the exact repaired Phase 7D v7 successor for v5 replay.
 
     Acceptance requires the exact repaired Phase 7B fingerprint plus pinned
     source, ledger, and freshly recomputed fingerprints for both the v1 table
     ownership transfer and v7 invariant restoration. The historical Phase 7B
-    v5 ledger is intentionally read-only.
+    v5 ledger is intentionally read-only. `expected_repaired_fingerprint`
+    defaults to the pre-v6 pin; `_verify_v5_noop`'s v6-successor branch
+    passes the combined v6+Phase-7D-v7 pin instead -- the Phase 7D v1/v7
+    ledger/live-fingerprint checks below are otherwise identical either way.
     """
-    if current_phase7b_fingerprint != _PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT:
+    if current_phase7b_fingerprint != expected_repaired_fingerprint:
         raise MigrationDriftError(
             f"{MIGRATION_VERSION_V5} owned-schema fingerprint has unsanctioned drift: "
             f"currently {current_phase7b_fingerprint!r}, expected exact repaired "
-            f"Phase 7D v7 successor {_PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT!r}"
+            f"Phase 7D v7 successor {expected_repaired_fingerprint!r}"
         )
 
     # Local import keeps the predecessor module load independent while making
@@ -2190,17 +2251,85 @@ def _verify_phase7d_v7_ownership_transfer(
         )
 
 
+def _any_phase7d_ledger_evidence(conn: sqlite3.Connection) -> bool:
+    """True if `schema_migrations` has a row for any Phase 7D transfer-
+    ledger version (`_PHASE7D_TRANSFER_LEDGER_VERSIONS`), regardless of
+    whether that row's own checksum/fingerprint is genuine. Used to force
+    any Phase 7D ledger evidence at all through the exact v1/v7 handoff
+    verifier (`_verify_phase7d_v7_ownership_transfer`) rather than ever
+    accepting a "pure" v5/v6 aggregate-fingerprint pin match -- a fake or
+    partial Phase 7D ledger row never changes the live Phase-7B-owned
+    aggregate fingerprint (Phase 7D tables/triggers are outside its scope),
+    so without this check it would otherwise slip past undetected."""
+    placeholders = ",".join("?" * len(_PHASE7D_TRANSFER_LEDGER_VERSIONS))
+    row = conn.execute(
+        f"SELECT 1 FROM schema_migrations WHERE migration_version IN ({placeholders}) LIMIT 1",
+        _PHASE7D_TRANSFER_LEDGER_VERSIONS,
+    ).fetchone()
+    return row is not None
+
+
 def _verify_v5_noop(conn: sqlite3.Connection, ledger_row: sqlite3.Row) -> None:
-    """Checks both the ledger checksum and current owned-schema fingerprint
-    before treating a repeat `phase_7b_v5` call as a no-op."""
+    """Checks the ledger checksum, then verifies the live owned-schema
+    fingerprint against an immutable, independently pinned value -- never
+    merely against the mutable ledger row's own stored fingerprint. A
+    ledger-vs-live-only comparison is defeatable by a coordinated attacker/
+    corruption that weakens an owned trigger and forges the ledger row's
+    `schema_fingerprint` to match the resulting live value, which would
+    make the two mutable values trivially agree. The live fingerprint must
+    instead match either `_PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT` (genuine,
+    untampered historical fresh-v5, and no Phase 7D ledger evidence at all),
+    via `_verify_phase7d_v7_ownership_transfer`,
+    `_PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT` (the exact sanctioned
+    Phase 7D v7 successor state), or one of the two sanctioned `phase_7b_v6`
+    successor states below (pure v6 with no Phase 7D ledger evidence, or v6
+    combined with that same repaired Phase 7D v7 state) -- v6 is v5's only
+    sanctioned successor migration, so this extends v5's replay trust to it,
+    never a new mutable-ledger==live shortcut. Any Phase 7D ledger evidence
+    at all (even a single exact-checksum row for a migration that was never
+    actually applied to this database's live schema) disqualifies both
+    "pure" pins and routes through the exact v1/v7 handoff verifier
+    instead -- a fake/partial Phase 7D ledger row leaves the Phase-7B-owned
+    aggregate fingerprint unchanged, so it would otherwise silently pass a
+    pure-pin match."""
     if ledger_row["migration_checksum"] != MIGRATION_CHECKSUM_V5:
         raise MigrationDriftError(
             f"schema_migrations row for {MIGRATION_VERSION_V5} has checksum "
             f"{ledger_row['migration_checksum']} but source checksum is {MIGRATION_CHECKSUM_V5}"
         )
     current_fingerprint = compute_owned_schema_fingerprint(conn)
-    if ledger_row["schema_fingerprint"] != current_fingerprint:
+    phase7d_evidence = _any_phase7d_ledger_evidence(conn)
+    if current_fingerprint == _PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT and not phase7d_evidence:
+        if ledger_row["schema_fingerprint"] != current_fingerprint:
+            raise MigrationDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION_V5} has fingerprint "
+                f"{ledger_row['schema_fingerprint']!r} but live fingerprint is "
+                f"{current_fingerprint!r}"
+            )
+        return
+    if current_fingerprint == _PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT:
         _verify_phase7d_v7_ownership_transfer(conn, current_fingerprint)
+        _verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(ledger_row)
+        return
+    if current_fingerprint == _PHASE7B_V6_OWNED_SCHEMA_FINGERPRINT and not phase7d_evidence:
+        _verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(ledger_row)
+        _verify_v6_ledger_and_fingerprint(conn)
+        return
+    if current_fingerprint == _PHASE7D_V7_REPAIRED_PHASE7B_V6_FINGERPRINT:
+        _verify_phase7d_v7_ownership_transfer(
+            conn,
+            current_fingerprint,
+            expected_repaired_fingerprint=_PHASE7D_V7_REPAIRED_PHASE7B_V6_FINGERPRINT,
+        )
+        _verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(ledger_row)
+        _verify_v6_ledger_and_fingerprint(conn)
+        return
+    if phase7d_evidence:
+        _verify_phase7d_v7_ownership_transfer(conn, current_fingerprint)
+    raise MigrationDriftError(
+        f"{MIGRATION_VERSION_V5} owned-schema fingerprint has unsanctioned drift: "
+        f"currently {current_fingerprint!r}, matches no sanctioned successor state"
+    )
 
 
 def _write_v5_ledger(conn: sqlite3.Connection, fingerprint: str) -> None:
@@ -2254,12 +2383,7 @@ def _migrate_v5(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
             raise Phase7BSchemaVerificationError(f"foreign_key_check violations: {violations}")
 
         fingerprint = compute_owned_schema_fingerprint(conn)
-        phase7d_transfer_started = conn.execute(
-            "SELECT 1 FROM schema_migrations "
-            "WHERE migration_version IN (?, ?, ?, ?, ?, ?, ?) LIMIT 1",
-            _PHASE7D_TRANSFER_LEDGER_VERSIONS,
-        ).fetchone()
-        if phase7d_transfer_started is not None:
+        if _any_phase7d_ledger_evidence(conn):
             _verify_phase7d_v7_ownership_transfer(conn, fingerprint)
         _write_v5_ledger(conn, fingerprint)
         if fail_at == "v5_after_ledger_write":
@@ -2274,6 +2398,263 @@ def _migrate_v5(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+# ---------------------------------------------------------------------------
+# phase_7b_v6 (additive) -- closes the multi-fill trigger dependency gap.
+# `trg_close_reservation_insert_shape` and `trg_close_reservation_expected_
+# client_order_id_assignment` (both installed by `phase_7b_v5`) each
+# required the OPEN episode's single `opening_fill_id` row to equal the
+# parent order's own aggregate `filled_quantity`/`filled_avg_price` --
+# correct only when the parent filled in exactly one fill. A genuine
+# multi-fill parent's opening fill is its *first* fill, not its aggregate,
+# so it was wrongly rejected at the trigger layer even though
+# `OtoProtectionLifecycleStore.materialize_from_entry_fill`'s own single
+# `BEGIN IMMEDIATE` writer (`oto_protection_store._load_and_validate_
+# parent_fills`) is already the sole exact-aggregation authority: it sums
+# every real fill's scaled-integer quantity, proves the total exactly
+# equals the parent's filled quantity, computes the true integer-exact
+# weighted-average price, and proves that agrees with the parent's own
+# `filled_avg_price` -- all before any write. V6 removes only the two
+# `opening_f`-vs-`parent_o` equality predicates from each trigger,
+# deriving the new bodies from the exact, byte-identical
+# `V5_INSERT_SHAPE_TRIGGER_DDL`/`V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL`
+# constants via string removal -- neither V5 constant is mutated, so every
+# other predicate (joins/bindings, BUY/symbol, positive/finite scalar
+# checks on `opening_f.quantity`/`opening_f.price` themselves, every
+# parent/order/entry/CPA/episode/child/hold/live/coverage predicate, and
+# every identity-only predicate) survives byte-for-byte. `opening_fill_id`
+# remains a positive, exact, parent-bound anchor; SQLite does not add
+# `SUM`/weighted-average-over-`REAL` here or anywhere else -- exact
+# aggregate authority remains solely the Python writer.
+#
+# Phase 7D owns only its own six hold triggers on `trigger_integrity_
+# holds`/`hold_safety_authorizations`; it never touches either trigger v6
+# replaces, so v6's own narrow owned-schema fingerprint
+# (`compute_owned_schema_fingerprint_v6`, scoped to exactly these two
+# triggers) is stable regardless of whether Phase 7D has been applied --
+# unlike `phase_7b_v5`'s full-aggregate fingerprint, v6's own replay
+# verification (`_verify_v6_ledger_and_fingerprint`) never needs Phase 7D
+# awareness. `_verify_v5_noop` is separately extended (above) to recognize
+# v6 as v5's one sanctioned successor migration, using two new
+# independently pinned *aggregate* fingerprints (pure v6, and v6 combined
+# with the repaired Phase 7D v7 state) alongside the pre-existing pre-v6
+# pins.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V6 = "phase_7b_v6"
+
+V6_REPLACED_TRIGGER_NAMES = V5_REPLACED_TRIGGER_NAMES
+
+V6_INSERT_SHAPE_TRIGGER_DROP_DDL = "DROP TRIGGER trg_close_reservation_insert_shape"
+V6_INSERT_SHAPE_TRIGGER_DDL: str = V5_INSERT_SHAPE_TRIGGER_DDL.replace(
+    "               AND opening_f.quantity = parent_o.filled_quantity\n", ""
+).replace("               AND opening_f.price = parent_o.filled_avg_price\n", "")
+
+V6_IDENTITY_ASSIGNMENT_TRIGGER_DROP_DDL = (
+    "DROP TRIGGER trg_close_reservation_expected_client_order_id_assignment"
+)
+V6_IDENTITY_ASSIGNMENT_TRIGGER_DDL: str = V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL.replace(
+    "                          AND opening_f.quantity = parent_o.filled_quantity\n", ""
+).replace("                          AND opening_f.price = parent_o.filled_avg_price\n", "")
+
+if (
+    V6_INSERT_SHAPE_TRIGGER_DDL == V5_INSERT_SHAPE_TRIGGER_DDL
+    or V6_IDENTITY_ASSIGNMENT_TRIGGER_DDL == V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL
+):
+    raise AssertionError(
+        "phase_7b_v6 must strictly narrow the v5 trigger bodies it replaces -- "
+        "the opening_f-vs-parent_o equality predicates were not found to remove"
+    )
+
+MIGRATION_CHECKSUM_V6: str = hashlib.sha256(
+    "\n".join(
+        [
+            V6_INSERT_SHAPE_TRIGGER_DROP_DDL,
+            V6_INSERT_SHAPE_TRIGGER_DDL,
+            V6_IDENTITY_ASSIGNMENT_TRIGGER_DROP_DDL,
+            V6_IDENTITY_ASSIGNMENT_TRIGGER_DDL,
+        ]
+    ).encode("utf-8")
+).hexdigest()
+
+# The exact `compute_owned_schema_fingerprint_v6` value a genuine,
+# untampered `phase_7b_v1`-through-`phase_7b_v6` install produces --
+# narrow, over exactly the two triggers this migration owns/replaces.
+_PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT = (
+    "94b8b602836532e3d96fbf9d03319c310fbb64e2dc30e221815e15049361c7e8"
+)
+
+# The exact full `compute_owned_schema_fingerprint` (aggregate, matching
+# v5's own scope) values a genuine `phase_7b_v1`-through-`phase_7b_v6`
+# install produces with, and without, Phase 7D fully applied -- the two
+# independent pins `_verify_v5_noop` uses to extend v5's replay trust to
+# its sanctioned v6 successor, exactly like
+# `_PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT`/`_PHASE7D_V7_REPAIRED_PHASE7B_
+# FINGERPRINT` already do for the pre-v6 states. Both are identical
+# regardless of whether v6 or the complete Phase 7D v1-v7 handoff applied
+# first, since each is a pure function of final installed schema content.
+_PHASE7B_V6_OWNED_SCHEMA_FINGERPRINT = (
+    "cd3739574aa60fd4ec3565c00d7c5606fe802e55062223fd0876db621570676b"
+)
+_PHASE7D_V7_REPAIRED_PHASE7B_V6_FINGERPRINT = (
+    "cf9cb310f7b90ee2213051e07abacfea9bea72253f7c8849e489e0c59c15ae0e"
+)
+
+# Historical `phase_7b_v5` ledger rows may only ever have recorded one of
+# these two pre-v6 fingerprints at the moment v5 itself first applied --
+# `phase_7b_v6` cannot exist before `phase_7b_v5`'s own ledger row does (it
+# requires that row as its prerequisite), so no legitimate v5 ledger row
+# can ever have stored a v6-successor fingerprint.
+_V5_LEDGER_SANCTIONED_PRE_V6_FINGERPRINTS = frozenset(
+    {_PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT, _PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT}
+)
+
+
+def _verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(
+    ledger_row: sqlite3.Row,
+) -> None:
+    if ledger_row["schema_fingerprint"] not in _V5_LEDGER_SANCTIONED_PRE_V6_FINGERPRINTS:
+        raise MigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V5} has fingerprint "
+            f"{ledger_row['schema_fingerprint']!r}, which is not a sanctioned pre-v6 "
+            "predecessor fingerprint"
+        )
+
+
+def compute_owned_schema_fingerprint_v6(conn: sqlite3.Connection) -> str:
+    """Hash of exactly the two triggers `phase_7b_v6` replaces -- Phase 7D
+    never touches either one, so this narrow fingerprint is stable
+    regardless of whether Phase 7D has been applied, unlike `phase_7b_v5`'s
+    full-aggregate `compute_owned_schema_fingerprint`."""
+    owned = sorted(V6_REPLACED_TRIGGER_NAMES)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def _verify_v6_ledger_and_fingerprint(conn: sqlite3.Connection) -> None:
+    """Independently re-verify `phase_7b_v6`'s own ledger row and narrow
+    owned-schema fingerprint against its immutable pin -- never merely
+    inferred from the wider aggregate fingerprint matching (mirrors
+    `_verify_phase7d_v7_ownership_transfer`'s own re-verification of Phase
+    7D's v1/v7 ledger rows): catches a deleted or forged `phase_7b_v6`
+    ledger row even when the live installed schema is genuinely v6."""
+    row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V6,),
+    ).fetchone()
+    if row is None:
+        raise MigrationDriftError(f"missing {MIGRATION_VERSION_V6} migration ledger row")
+    if row["migration_checksum"] != MIGRATION_CHECKSUM_V6:
+        raise MigrationDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V6} has checksum "
+            f"{row['migration_checksum']!r} but source checksum is {MIGRATION_CHECKSUM_V6!r}"
+        )
+    live = compute_owned_schema_fingerprint_v6(conn)
+    if not (row["schema_fingerprint"] == live == _PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT):
+        raise MigrationDriftError(
+            f"{MIGRATION_VERSION_V6} narrow owned-schema fingerprint {live!r}, ledger "
+            f"fingerprint {row['schema_fingerprint']!r}, and pinned fingerprint "
+            f"{_PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT!r} must agree"
+        )
+
+
+def _migrate_v6(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
+    """Applies exactly the additive `phase_7b_v6` migration: replaces the
+    two trigger bodies `phase_7b_v5` installed with their narrowed
+    successors (module section docstring above). Requires `phase_7b_v5` to
+    have already been applied.
+
+    Holds exactly one `BEGIN IMMEDIATE` across the entire call -- the exact
+    `phase_7b_v5` ledger row load, its full predecessor verification
+    (`_verify_v5_noop`, the same immutable-pin verifier `_migrate_v5`'s own
+    replay path uses; a static ledger-checksum comparison alone cannot
+    detect a live owned-trigger weakened after `phase_7b_v5` applied, since
+    that checksum is a constant hash of this module's DDL source, never a
+    function of runtime schema state), the `phase_7b_v6` existing-row check
+    and its own no-op verification, trigger replacement, the foreign-key
+    check, the ledger write, and (on a genuine new application) a final
+    re-verification of the same v5 successor state -- now expected to land
+    on one of the sanctioned `phase_7b_v6` aggregate pins -- all before one
+    single `COMMIT`. There is no nested transaction (no `SAVEPOINT`) at any
+    point. This migration only replaces two trigger bodies (no table
+    rebuild), so it never touches `PRAGMA foreign_keys`: the caller's exact
+    FK mode is left untouched throughout.
+
+    Returns 'APPLIED' or 'NOOP_ALREADY_APPLIED'; raises
+    `Phase7BSchemaVerificationError` if no `phase_7b_v5` ledger row exists
+    at all, or `MigrationDriftError` on any predecessor/ledger-row
+    checksum or fingerprint disagreement (see `_verify_v5_noop`,
+    `_verify_v6_ledger_and_fingerprint`). Raises on injected (`fail_at`,
+    test-only) or real failure; the transaction is always rolled back,
+    leaving schema and every ledger row byte-identical to immediately
+    before the call."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        v5_row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V5,),
+        ).fetchone()
+        if v5_row is None:
+            raise Phase7BSchemaVerificationError(
+                f"{MIGRATION_VERSION_V6} requires the exact {MIGRATION_VERSION_V5} ledger"
+            )
+        _verify_v5_noop(conn, v5_row)
+
+        existing = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+            (MIGRATION_VERSION_V6,),
+        ).fetchone()
+        if existing is not None:
+            _verify_v6_ledger_and_fingerprint(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+
+        conn.execute(V6_INSERT_SHAPE_TRIGGER_DROP_DDL)
+        conn.execute(V6_INSERT_SHAPE_TRIGGER_DDL)
+        if fail_at == "v6_after_insert_shape_trigger_replaced":
+            raise InjectedMigrationFailure("v6_after_insert_shape_trigger_replaced")
+
+        conn.execute(V6_IDENTITY_ASSIGNMENT_TRIGGER_DROP_DDL)
+        conn.execute(V6_IDENTITY_ASSIGNMENT_TRIGGER_DDL)
+        if fail_at == "v6_after_identity_assignment_trigger_replaced":
+            raise InjectedMigrationFailure("v6_after_identity_assignment_trigger_replaced")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise Phase7BSchemaVerificationError(f"foreign_key_check violations: {violations}")
+
+        fingerprint = compute_owned_schema_fingerprint_v6(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (MIGRATION_VERSION_V6, MIGRATION_CHECKSUM_V6, fingerprint, now_epoch_us(), "v5.28"),
+        )
+        if fail_at == "v6_after_ledger_write":
+            raise InjectedMigrationFailure("v6_after_ledger_write")
+
+        v5_row_after = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V5,),
+        ).fetchone()
+        _verify_v5_noop(conn, v5_row_after)
+        if fail_at == "v6_after_successor_reverification":
+            raise InjectedMigrationFailure("v6_after_successor_reverification")
+
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = None) -> str:
     """Applies the complete Phase 7B migration against a connection that
     already has the Phase 7A schema (`schema.init_schema()`): `phase_7b_v1`
@@ -2284,20 +2665,23 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
     additive `phase_7b_v3` (`_migrate_v3`, "phase_7b_v3" section above),
     immediately followed by the additive `phase_7b_v4` (`_migrate_v4`,
     "phase_7b_v4" section above), immediately followed by the additive
-    `phase_7b_v5` (`_migrate_v5`, "phase_7b_v5" section above) — each in its
-    own transaction, each independently drift-checked against its own
-    checksum. A fresh install and a genuine `phase_7b_v1`-then-`v2`-then-
-    `v3`-then-`v4`-then-`v5` upgrade both end at this same function call,
-    converging on byte-identical final schema.
+    `phase_7b_v5` (`_migrate_v5`, "phase_7b_v5" section above), immediately
+    followed by the additive `phase_7b_v6` (`_migrate_v6`, "phase_7b_v6"
+    section above) — each in its own transaction, each independently
+    drift-checked against its own checksum. A fresh install and a genuine
+    `phase_7b_v1`-then-`v2`-then-`v3`-then-`v4`-then-`v5`-then-`v6` upgrade
+    both end at this same function call, converging on byte-identical
+    final schema.
 
     Returns 'APPLIED' if any migration actually applied in this call, or
-    'NOOP_ALREADY_APPLIED' if all five were already applied. Raises
+    'NOOP_ALREADY_APPLIED' if all six were already applied. Raises
     `MigrationDriftError` if any existing ledger row's checksum (or, for
-    `phase_7b_v5`, fingerprint) disagrees with this module's current DDL.
-    `fail_at` accepts any migration's own phase names (`_migrate_v1`'s nine,
-    `_migrate_v2`'s five, `_migrate_v3`'s three, `_migrate_v4`'s four, or
-    `_migrate_v5`'s eight, all disjoint) as a test-only injection seam; each
-    later migration is never attempted if an earlier one raises.
+    `phase_7b_v5`/`phase_7b_v6`, fingerprint) disagrees with this module's
+    current DDL. `fail_at` accepts any migration's own phase names
+    (`_migrate_v1`'s nine, `_migrate_v2`'s five, `_migrate_v3`'s three,
+    `_migrate_v4`'s four, `_migrate_v5`'s eight, or `_migrate_v6`'s four,
+    all disjoint) as a test-only injection seam; each later migration is
+    never attempted if an earlier one raises.
 
     Deliberately NOT called from `schema.init_schema()` in this slice —
     callers that need the Phase 7B tables to exist must call this
@@ -2308,6 +2692,7 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
     v3_result = _migrate_v3(conn, fail_at=fail_at)
     v4_result = _migrate_v4(conn, fail_at=fail_at)
     v5_result = _migrate_v5(conn, fail_at=fail_at)
-    if "APPLIED" in (v1_result, v2_result, v3_result, v4_result, v5_result):
+    v6_result = _migrate_v6(conn, fail_at=fail_at)
+    if "APPLIED" in (v1_result, v2_result, v3_result, v4_result, v5_result, v6_result):
         return "APPLIED"
     return "NOOP_ALREADY_APPLIED"

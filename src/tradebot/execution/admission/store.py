@@ -737,6 +737,13 @@ class AdmissionStore:
                     limit_price=limit_price,
                     time_in_force=time_in_force,
                 )
+                # The migrated claimer leaves the CPA CLAIMED; revalidate it
+                # here so authority cannot become terminal before broker I/O.
+                self._require_cpa_lifecycle_valid(
+                    cpa_row,
+                    contingent_authorization_id=contingent_authorization_id,
+                    allowed_states=frozenset({"CLAIMED"}),
+                )
                 self._require_expected_child_binds_to_cpa(
                     reservation,
                     cpa_row,

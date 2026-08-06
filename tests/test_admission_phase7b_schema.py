@@ -571,6 +571,8 @@ def test_v2_injected_failure_rolls_back_completely(tmp_path, fail_at):
     assert result == "APPLIED"
     assert p._migrate_v3(c) == "APPLIED"
     assert p._migrate_v4(c) == "APPLIED"
+    assert p._migrate_v5(c) == "APPLIED"
+    assert p._migrate_v6(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -661,6 +663,122 @@ def test_governing_seven_trigger_set_is_actually_installed(conn):
 def test_verify_complete_manifest_rejects_a_missing_governing_trigger(conn):
     conn.execute("DROP TRIGGER trg_attempt_terminal_row_immutable")
     with pytest.raises(p.Phase7BSchemaVerificationError):
+        p.verify_complete_manifest(conn)
+
+
+# ---------------------------------------------------------------------------
+# verify_complete_manifest must verify the complete v1-v6 ledger chain, not
+# merely v1-v3 -- a deleted or checksum-tampered v4/v5/v6 terminal ledger row
+# must fail closed exactly like the already-covered v1/v2 rows do. For v5/v6
+# specifically, the check must go through the same immutable pinned-
+# fingerprint verifiers (`_verify_v5_noop`/`_verify_v6_ledger_and_
+# fingerprint`) the migrations themselves use for replay -- never merely
+# compare the ledger row's own (mutable) stored fingerprint against the
+# live one, which a coordinated trigger-weakening-plus-ledger-forgery
+# attack could make trivially agree.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "version_attr,expected_exc",
+    [
+        ("MIGRATION_VERSION_V4", "Phase7BSchemaVerificationError"),
+        ("MIGRATION_VERSION_V5", "Phase7BSchemaVerificationError"),
+        # A deleted phase_7b_v6 row is caught by `_verify_v5_noop`'s own
+        # internal delegation to `_verify_v6_ledger_and_fingerprint` (the
+        # live `conn` fixture's aggregate fingerprint is genuinely v6-
+        # shaped, so that pure-v6 branch fires before verify_complete_
+        # manifest's own later, explicit v6-row check is ever reached) --
+        # still fails closed, just as MigrationDriftError rather than
+        # Phase7BSchemaVerificationError.
+        ("MIGRATION_VERSION_V6", "MigrationDriftError"),
+    ],
+)
+def test_verify_complete_manifest_rejects_deleted_terminal_ledger_row(
+    conn, version_attr, expected_exc
+):
+    version = getattr(p, version_attr)
+    conn.execute("DELETE FROM schema_migrations WHERE migration_version=?", (version,))
+    conn.commit()
+    with pytest.raises(getattr(p, expected_exc)):
+        p.verify_complete_manifest(conn)
+
+
+@pytest.mark.parametrize(
+    "version_attr",
+    ["MIGRATION_VERSION_V4", "MIGRATION_VERSION_V5", "MIGRATION_VERSION_V6"],
+)
+def test_verify_complete_manifest_rejects_checksum_tampered_terminal_ledger_row(conn, version_attr):
+    version = getattr(p, version_attr)
+    conn.execute(
+        "UPDATE schema_migrations SET migration_checksum='deadbeef' WHERE migration_version=?",
+        (version,),
+    )
+    conn.commit()
+    with pytest.raises((p.Phase7BSchemaVerificationError, p.MigrationDriftError)):
+        p.verify_complete_manifest(conn)
+
+
+def test_verify_complete_manifest_rejects_v5_ledger_fingerprint_tamper_without_checksum_change(
+    conn,
+):
+    """A fingerprint-only forgery (checksum left untouched) must still be
+    caught -- proving the v5 check is not merely a checksum comparison."""
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint='deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V5,),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p.verify_complete_manifest(conn)
+
+
+def test_verify_complete_manifest_rejects_v6_ledger_fingerprint_tamper_without_checksum_change(
+    conn,
+):
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint='deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p.verify_complete_manifest(conn)
+
+
+def test_verify_complete_manifest_rejects_coordinated_v5_owned_trigger_and_ledger_forgery(conn):
+    """Weakens a v5-owned trigger that is *not* one of v6's narrow two, then
+    forges the v5 ledger row's own `schema_fingerprint` to match the
+    resulting (wrong) live aggregate -- a naive ledger-fingerprint-equals-
+    live-fingerprint check would accept this; the immutable pin comparison
+    inside `_verify_v5_noop` must not."""
+    conn.execute("DROP TRIGGER trg_close_reservation_link_safety_authorization")
+    conn.execute(
+        "CREATE TRIGGER trg_close_reservation_link_safety_authorization "
+        "AFTER INSERT ON close_reservations BEGIN SELECT 1; END"
+    )
+    forged = p.compute_owned_schema_fingerprint(conn)
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged, p.MIGRATION_VERSION_V5),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p.verify_complete_manifest(conn)
+
+
+def test_verify_complete_manifest_rejects_coordinated_v6_owned_trigger_and_ledger_forgery(conn):
+    conn.execute("DROP TRIGGER trg_close_reservation_insert_shape")
+    conn.execute(
+        "CREATE TRIGGER trg_close_reservation_insert_shape "
+        "BEFORE INSERT ON close_reservations BEGIN SELECT 1; END"
+    )
+    forged_narrow = p.compute_owned_schema_fingerprint_v6(conn)
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged_narrow, p.MIGRATION_VERSION_V6),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
         p.verify_complete_manifest(conn)
 
 
@@ -968,6 +1086,8 @@ def test_v2_converts_genuine_v1_upgrade_legacy_text_expired_at(tmp_path):
     assert not violations
     assert p._migrate_v3(c) == "APPLIED"
     assert p._migrate_v4(c) == "APPLIED"
+    assert p._migrate_v5(c) == "APPLIED"
+    assert p._migrate_v6(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -1065,6 +1185,7 @@ def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_p
     assert p._migrate_v3(uc) == "APPLIED"
     assert p._migrate_v4(uc) == "APPLIED"
     assert p._migrate_v5(uc) == "APPLIED"
+    assert p._migrate_v6(uc) == "APPLIED"
     upgrade_fingerprint = p.compute_owned_schema_fingerprint(uc)
     upgrade_ledger = {
         row["migration_version"]: row["migration_checksum"]
@@ -1080,6 +1201,7 @@ def test_fresh_install_and_genuine_v1_upgrade_converge_on_identical_schema(tmp_p
         p.MIGRATION_VERSION_V3: p.MIGRATION_CHECKSUM_V3,
         p.MIGRATION_VERSION_V4: p.MIGRATION_CHECKSUM_V4,
         p.MIGRATION_VERSION_V5: p.MIGRATION_CHECKSUM_V5,
+        p.MIGRATION_VERSION_V6: p.MIGRATION_CHECKSUM_V6,
     }
 
 
@@ -1292,6 +1414,8 @@ def test_v3_preflight_accepts_legacy_positive_risk_amount(tmp_path):
 
     assert p._migrate_v3(c) == "APPLIED"
     assert p._migrate_v4(c) == "APPLIED"
+    assert p._migrate_v5(c) == "APPLIED"
+    assert p._migrate_v6(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -1321,6 +1445,8 @@ def test_v3_injected_failure_rolls_back_completely(tmp_path, fail_at):
     result = p._migrate_v3(c)
     assert result == "APPLIED"
     assert p._migrate_v4(c) == "APPLIED"
+    assert p._migrate_v5(c) == "APPLIED"
+    assert p._migrate_v6(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -1560,6 +1686,8 @@ def test_v4_injected_failure_rolls_back_completely(tmp_path, fail_at):
     # left the connection or database in a poisoned state.
     result = p._migrate_v4(c)
     assert result == "APPLIED"
+    assert p._migrate_v5(c) == "APPLIED"
+    assert p._migrate_v6(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -2031,6 +2159,81 @@ def test_v5_noop_rejects_any_owned_schema_fingerprint_drift(tmp_path):
     c.close()
 
 
+def test_v5_repeat_genuine_fresh_v5_noop_positive_control(tmp_path):
+    """Positive control for the coordinated-forgery regression below: an
+    untampered, genuine fresh v1-v5 install must still verify as a true
+    no-op replay -- the remediation below must not make honest replay
+    fail closed."""
+    c = open_connection(tmp_path / "v5_genuine_fresh_noop.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+    assert p._migrate_v5(c) == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v5_repeat_rejects_coordinated_v5_owned_schema_and_ledger_forgery(tmp_path):
+    """Independent-review IMPORTANT 2 regression: `_verify_v5_noop` must not
+    treat a matching ledger-vs-live `phase_7b_v5` fingerprint comparison
+    alone as proof of a genuine no-op. A coordinated attacker/corruption
+    that both weakens a v5-owned trigger (`trg_hold_insert_shape`, present
+    since `phase_7b_v1` and still owned at v5) and forges the `phase_7b_v5`
+    ledger row's `schema_fingerprint` to match the new live (weakened)
+    aggregate makes the ledger-vs-live comparison trivially match -- both
+    sides are attacker-controlled. Unlike the Phase 7D v1/v7 successor
+    fingerprints (`_PHASE7D_V1_OWNED_SCHEMA_FINGERPRINT`,
+    `_PHASE7D_V7_OWNED_SCHEMA_FINGERPRINT`), historical fresh-v5 previously
+    had no immutable, independently pinned owned-schema fingerprint to
+    check the live aggregate against, so this coordinated forgery replayed
+    as `NOOP_ALREADY_APPLIED` with the weakened trigger left standing.
+    Must raise `MigrationDriftError` with zero mutation to installed schema
+    or `schema_migrations`."""
+    c = open_connection(tmp_path / "v5_coordinated_forgery.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+
+    c.execute("DROP TRIGGER trg_hold_insert_shape")
+    c.execute(
+        "CREATE TRIGGER trg_hold_insert_shape BEFORE INSERT ON trigger_integrity_holds "
+        "WHEN NEW.state != 'ACTIVE' BEGIN SELECT RAISE(ABORT, 'mutated for test'); END"
+    )
+    forged_live_fingerprint = p.compute_owned_schema_fingerprint(c)
+    c.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged_live_fingerprint, p.MIGRATION_VERSION_V5),
+    )
+    c.commit()
+
+    before_schema = [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ]
+    before_ledgers = [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v5(c)
+
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ] == before_schema
+    assert [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+    c.close()
+
+
 def test_v5_rebuild_preserves_existing_safety_authorized_close_reservation_row(tmp_path):
     """The close_reservations table rebuild (SQLite cannot add a CHECK
     constraint via ALTER TABLE) must carry a real existing row -- including
@@ -2079,6 +2282,7 @@ def test_v5_rebuild_preserves_existing_safety_authorized_close_reservation_row(t
         ).fetchone()
     )
     assert post_row == pre_row
+    assert p._migrate_v6(c) == "APPLIED"
     p.verify_complete_manifest(c)
     c.close()
 
@@ -2243,7 +2447,740 @@ def test_v5_injected_failure_rolls_back_completely(tmp_path, fail_at):
 
     result = p._migrate_v5(c)
     assert result == "APPLIED"
+    assert p._migrate_v6(c) == "APPLIED"
     p.verify_complete_manifest(c)
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# phase_7b_v6 (additive) -- closes the multi-fill trigger dependency gap:
+# removes only the two opening_f-vs-parent_o equality predicates from
+# trg_close_reservation_insert_shape and trg_close_reservation_expected_
+# client_order_id_assignment, so a genuine multi-fill parent (whose opening
+# fill is only its first fill, not its aggregate) is no longer rejected at
+# the trigger layer -- the sole exact-aggregation authority remains
+# OtoProtectionLifecycleStore.materialize_from_entry_fill's own writer.
+# phase_7b_v1-v5 DDL/checksums/pins are untouched; Phase 7D's six hold
+# triggers/checksums/fingerprints are untouched (Phase 7D never touches
+# either v6-replaced trigger).
+# ---------------------------------------------------------------------------
+
+
+def test_migration_checksum_v6_matches_pinned_value():
+    """Regression pin: `MIGRATION_CHECKSUM_V6` must not silently drift."""
+    assert (
+        p.MIGRATION_CHECKSUM_V6
+        == "454cd92656a9ad993bb065afe63778b4393d08556df574f29790f85713c6c5b7"
+    )
+
+
+def test_v6_does_not_mutate_v5_constants():
+    """Deriving v6 from v5's exact constants must never mutate them."""
+    assert "AND opening_f.quantity = parent_o.filled_quantity" in p.V5_INSERT_SHAPE_TRIGGER_DDL
+    assert "AND opening_f.price = parent_o.filled_avg_price" in p.V5_INSERT_SHAPE_TRIGGER_DDL
+    assert (
+        "AND opening_f.quantity = parent_o.filled_quantity" in p.V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL
+    )
+    assert "AND opening_f.price = parent_o.filled_avg_price" in p.V5_IDENTITY_ASSIGNMENT_TRIGGER_DDL
+
+
+def test_v6_removes_only_the_two_opening_fill_equality_predicates():
+    """V6's two trigger bodies must differ from v5's only by the removal of
+    the two named equality predicates -- every other line (joins, BUY/
+    symbol, positive/finite scalar checks, parent/order/entry/CPA/episode/
+    child/hold/live/coverage, and every identity-only predicate) must
+    survive byte-for-byte."""
+    assert "AND opening_f.quantity = parent_o.filled_quantity" not in p.V6_INSERT_SHAPE_TRIGGER_DDL
+    assert "AND opening_f.price = parent_o.filled_avg_price" not in p.V6_INSERT_SHAPE_TRIGGER_DDL
+    assert (
+        "AND opening_f.quantity = parent_o.filled_quantity"
+        not in p.V6_IDENTITY_ASSIGNMENT_TRIGGER_DDL
+    )
+    assert (
+        "AND opening_f.price = parent_o.filled_avg_price"
+        not in p.V6_IDENTITY_ASSIGNMENT_TRIGGER_DDL
+    )
+    # Retained predicates: positive/finite typed scalar checks on the same
+    # two columns, and the trigger name itself, must remain untouched.
+    assert "typeof(opening_f.quantity) IN ('integer','real')" in p.V6_INSERT_SHAPE_TRIGGER_DDL
+    assert (
+        "opening_f.quantity > 0 AND opening_f.quantity < 1.0e308" in p.V6_INSERT_SHAPE_TRIGGER_DDL
+    )
+    assert "typeof(opening_f.price) IN ('integer','real')" in p.V6_INSERT_SHAPE_TRIGGER_DDL
+    assert "opening_f.price > 0 AND opening_f.price < 1.0e308" in p.V6_INSERT_SHAPE_TRIGGER_DDL
+    assert "CREATE TRIGGER trg_close_reservation_insert_shape" in p.V6_INSERT_SHAPE_TRIGGER_DDL
+    assert (
+        "CREATE TRIGGER trg_close_reservation_expected_client_order_id_assignment"
+        in p.V6_IDENTITY_ASSIGNMENT_TRIGGER_DDL
+    )
+    # Reconstructing v5's body by re-inserting the two removed lines back
+    # into v6's body must reproduce v5's body exactly -- proving the diff
+    # really is only those two lines, nothing else drifted.
+    reconstructed_insert_shape = p.V6_INSERT_SHAPE_TRIGGER_DDL.replace(
+        "               AND typeof(opening_f.quantity) IN ('integer','real')\n"
+        "               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n"
+        "               AND typeof(opening_f.price) IN ('integer','real')\n",
+        "               AND typeof(opening_f.quantity) IN ('integer','real')\n"
+        "               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n"
+        "               AND opening_f.quantity = parent_o.filled_quantity\n"
+        "               AND typeof(opening_f.price) IN ('integer','real')\n",
+    ).replace(
+        "               AND opening_f.price > 0 AND opening_f.price < 1.0e308\n",
+        "               AND opening_f.price > 0 AND opening_f.price < 1.0e308\n"
+        "               AND opening_f.price = parent_o.filled_avg_price\n",
+    )
+    assert reconstructed_insert_shape == p.V5_INSERT_SHAPE_TRIGGER_DDL
+
+
+def test_v6_replaced_trigger_names_are_exactly_the_two_rebuilt_triggers():
+    assert p.V6_REPLACED_TRIGGER_NAMES == {
+        "trg_close_reservation_insert_shape",
+        "trg_close_reservation_expected_client_order_id_assignment",
+    }
+    assert p.V6_REPLACED_TRIGGER_NAMES == p.V5_REPLACED_TRIGGER_NAMES
+
+
+def test_v6_fresh_install_applies_and_installs_triggers(tmp_path):
+    c = open_connection(tmp_path / "v6_fresh.sqlite3")
+    init_schema(c)
+    result = p.migrate_phase7b_schema(c)
+    assert result == "APPLIED"
+    installed = _trigger_names(c)
+    assert p.V6_REPLACED_TRIGGER_NAMES <= installed
+    p.verify_complete_manifest(c)
+    row = c.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    ).fetchone()
+    assert row["migration_checksum"] == p.MIGRATION_CHECKSUM_V6
+    assert row["schema_fingerprint"] == p.compute_owned_schema_fingerprint_v6(c)
+    c.close()
+
+
+def test_v6_repeat_invocation_is_verified_noop(conn):
+    result = p._migrate_v6(conn)
+    assert result == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(conn)
+
+
+def test_v6_repeat_genuine_fresh_noop_positive_control(tmp_path):
+    c = open_connection(tmp_path / "v6_genuine_fresh_noop.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+    assert p._migrate_v6(c) == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+def test_v6_cannot_run_before_v5(tmp_path):
+    c = open_connection(tmp_path / "v6_no_v5.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+    with pytest.raises(p.Phase7BSchemaVerificationError):
+        p._migrate_v6(c)
+    c.close()
+
+
+def test_v6_checksum_drift_against_existing_ledger_row_fails_closed(conn):
+    conn.execute(
+        "UPDATE schema_migrations SET migration_checksum = 'deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v6(conn)
+
+
+def test_v6_fingerprint_drift_after_checksum_matches_fails_closed(conn):
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint = 'deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v6(conn)
+
+
+def test_v6_noop_rejects_owned_schema_fingerprint_drift(conn):
+    conn.execute("DROP TRIGGER trg_close_reservation_insert_shape")
+    conn.execute(
+        "CREATE TRIGGER trg_close_reservation_insert_shape "
+        "BEFORE INSERT ON close_reservations BEGIN SELECT 1; END"
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v6(conn)
+
+
+def test_v6_repeat_rejects_coordinated_owned_schema_and_ledger_forgery(tmp_path):
+    """Mirrors `test_v5_repeat_rejects_coordinated_v5_owned_schema_and_
+    ledger_forgery`: a coordinated attacker/corruption that both weakens a
+    v6-owned trigger and forges the `phase_7b_v6` ledger row's `schema_
+    fingerprint` to match the new live (weakened) narrow fingerprint must
+    still raise `MigrationDriftError`, never replay as a genuine no-op,
+    because the live narrow fingerprint is checked against the immutable
+    `_PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT` pin, not merely against
+    the ledger's own (attacker-controlled) stored value."""
+    c = open_connection(tmp_path / "v6_coordinated_forgery.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+
+    c.execute("DROP TRIGGER trg_close_reservation_insert_shape")
+    c.execute(
+        "CREATE TRIGGER trg_close_reservation_insert_shape "
+        "BEFORE INSERT ON close_reservations BEGIN SELECT 1; END"
+    )
+    forged_live_fingerprint = p.compute_owned_schema_fingerprint_v6(c)
+    c.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged_live_fingerprint, p.MIGRATION_VERSION_V6),
+    )
+    c.commit()
+
+    before_schema = [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ]
+    before_ledgers = [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v6(c)
+
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ] == before_schema
+    assert [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+    c.close()
+
+
+def test_v6_first_apply_rejects_weakened_unrelated_v5_trigger_with_forged_v5_fingerprint(
+    tmp_path,
+):
+    """`_migrate_v6` must verify the *complete* predecessor v5 aggregate
+    state (via `_verify_v5_noop`) before it touches anything, not merely the
+    static `phase_7b_v5` ledger checksum (a constant hash of DDL source,
+    unaffected by any live schema mutation). Here `trg_close_reservation_
+    link_safety_authorization` -- a v5-owned trigger the rebuild recreates
+    but that is *not* one of the two triggers v6 itself replaces -- is
+    weakened, and the v5 ledger row's own `schema_fingerprint` is forged to
+    `_PHASE7B_V6_OWNED_SCHEMA_FINGERPRINT` (the aggregate a genuine v6
+    application would produce), as if the predecessor state were already a
+    sanctioned successor. The live aggregate fingerprint still matches no
+    sanctioned pin (v6 was never really applied and the hold trigger is
+    weakened), so `_migrate_v6` must raise `MigrationDriftError` before
+    either close-reservation trigger or any `schema_migrations` row
+    changes."""
+    c = open_connection(tmp_path / "v6_weakened_hold_trigger.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+    p._migrate_v5(c)
+    c.commit()
+
+    c.execute("DROP TRIGGER trg_close_reservation_link_safety_authorization")
+    c.execute(
+        "CREATE TRIGGER trg_close_reservation_link_safety_authorization "
+        "AFTER INSERT ON close_reservations BEGIN SELECT 1; END"
+    )
+    c.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (p._PHASE7B_V6_OWNED_SCHEMA_FINGERPRINT, p.MIGRATION_VERSION_V5),
+    )
+    c.commit()
+
+    before_schema = [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ]
+    before_ledgers = [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+
+    with pytest.raises(p.MigrationDriftError):
+        p._migrate_v6(c)
+
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ] == before_schema
+    assert [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+    c.close()
+
+
+def _sql_trace_events(conn: sqlite3.Connection) -> list[str]:
+    events: list[str] = []
+    conn.set_trace_callback(lambda sql: events.append(sql.strip().split()[0].upper()))
+    return events
+
+
+def test_v6_first_apply_uses_exactly_one_begin_immediate_and_no_nested_transaction(tmp_path):
+    c = open_connection(tmp_path / "v6_trace_apply.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+    p._migrate_v5(c)
+    c.commit()
+
+    events = _sql_trace_events(c)
+    result = p._migrate_v6(c)
+    c.set_trace_callback(None)
+
+    assert result == "APPLIED"
+    assert events.count("BEGIN") == 1
+    assert "SAVEPOINT" not in events
+    assert "RELEASE" not in events
+    c.close()
+
+
+def test_v6_noop_uses_exactly_one_begin_immediate_and_no_nested_transaction(conn):
+    events = _sql_trace_events(conn)
+    result = p._migrate_v6(conn)
+    conn.set_trace_callback(None)
+
+    assert result == "NOOP_ALREADY_APPLIED"
+    assert events.count("BEGIN") == 1
+    assert "SAVEPOINT" not in events
+    assert "RELEASE" not in events
+
+
+def test_v6_sequential_upgrade_converges_with_fresh_install(tmp_path):
+    seq_path = tmp_path / "v6_seq.sqlite3"
+    c1 = open_connection(seq_path)
+    init_schema(c1)
+    p._migrate_v1(c1)
+    p._migrate_v2(c1)
+    p._migrate_v3(c1)
+    p._migrate_v4(c1)
+    p._migrate_v5(c1)
+    c1.close()
+
+    c2 = open_connection(seq_path)
+    result = p.migrate_phase7b_schema(c2)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c2)
+    seq_ledger = {
+        row["migration_version"]: row["migration_checksum"]
+        for row in c2.execute("SELECT migration_version, migration_checksum FROM schema_migrations")
+    }
+    seq_fingerprint = p.compute_owned_schema_fingerprint_v6(c2)
+    c2.close()
+
+    fresh_path = tmp_path / "v6_fresh_cmp.sqlite3"
+    c3 = open_connection(fresh_path)
+    init_schema(c3)
+    result = p.migrate_phase7b_schema(c3)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c3)
+    fresh_ledger = {
+        row["migration_version"]: row["migration_checksum"]
+        for row in c3.execute("SELECT migration_version, migration_checksum FROM schema_migrations")
+    }
+    fresh_fingerprint = p.compute_owned_schema_fingerprint_v6(c3)
+    c3.close()
+
+    assert seq_ledger == fresh_ledger
+    assert seq_ledger[p.MIGRATION_VERSION_V6] == p.MIGRATION_CHECKSUM_V6
+    assert seq_fingerprint == fresh_fingerprint
+
+    c4 = open_connection(seq_path)
+    assert p.migrate_phase7b_schema(c4) == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(c4)
+    c4.close()
+
+
+V6_FAIL_AT_PHASES = [
+    "v6_after_insert_shape_trigger_replaced",
+    "v6_after_identity_assignment_trigger_replaced",
+    "v6_after_ledger_write",
+    "v6_after_successor_reverification",
+]
+
+
+@pytest.mark.parametrize("fail_at", V6_FAIL_AT_PHASES)
+def test_v6_injected_failure_rolls_back_completely(tmp_path, fail_at):
+    c = open_connection(tmp_path / f"v6_fail_{fail_at}.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+    p._migrate_v5(c)
+    c.commit()
+
+    pre_fingerprint = p.compute_owned_schema_fingerprint(c)
+    pre_trigger_names = _trigger_names(c)
+    pre_insert_shape_sql = c.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+        ("trg_close_reservation_insert_shape",),
+    ).fetchone()["sql"]
+    pre_identity_sql = c.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+        ("trg_close_reservation_expected_client_order_id_assignment",),
+    ).fetchone()["sql"]
+
+    with pytest.raises(p.InjectedMigrationFailure):
+        p._migrate_v6(c, fail_at=fail_at)
+
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    post_fingerprint = p.compute_owned_schema_fingerprint(c)
+    assert post_fingerprint == pre_fingerprint, (
+        f"owned-schema fingerprint must be identical immediately after a rolled-back "
+        f"phase_7b_v6 attempt ({fail_at}) as it was immediately before"
+    )
+    assert _trigger_names(c) == pre_trigger_names
+    assert (
+        c.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            ("trg_close_reservation_insert_shape",),
+        ).fetchone()["sql"]
+        == pre_insert_shape_sql
+    )
+    assert (
+        c.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            ("trg_close_reservation_expected_client_order_id_assignment",),
+        ).fetchone()["sql"]
+        == pre_identity_sql
+    )
+
+    v6_ledger = c.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V6,)
+    ).fetchone()
+    assert v6_ledger is None, "phase_7b_v6 ledger row must not survive a rolled-back migration"
+
+    v5_ledger = c.execute(
+        "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V5,),
+    ).fetchone()
+    assert v5_ledger["migration_checksum"] == p.MIGRATION_CHECKSUM_V5, (
+        "a rolled-back phase_7b_v6 attempt must never disturb the already-applied phase_7b_v5 "
+        "ledger row"
+    )
+
+    result = p._migrate_v6(c)
+    assert result == "APPLIED"
+    p.verify_complete_manifest(c)
+    c.close()
+
+
+# ---------------------------------------------------------------------------
+# phase_7b_v5 replay trust, extended to its sanctioned phase_7b_v6
+# successor (pure v6, and v6 combined with a complete Phase 7D v1-v7
+# handoff, across both apply orders).
+# ---------------------------------------------------------------------------
+
+
+def test_v5_replay_accepts_pure_v6_successor(conn):
+    """v1-v6 applied, no Phase 7D at all: a later `migrate_phase7b_schema`
+    replay must still verify both v5 and v6 as genuine no-ops."""
+    assert p._migrate_v6(conn) == "NOOP_ALREADY_APPLIED"
+
+    assert p.migrate_phase7b_schema(conn) == "NOOP_ALREADY_APPLIED"
+    p.verify_complete_manifest(conn)
+
+
+@pytest.mark.parametrize(
+    "apply_order", ["v6_then_phase7d", "phase7d_then_v6"], ids=["v6-then-D", "D-then-v6"]
+)
+def test_v5_replay_accepts_v6_plus_complete_phase7d_successor_both_apply_orders(
+    tmp_path, apply_order
+):
+    c = open_connection(tmp_path / f"v6_plus_d7_{apply_order}.sqlite3")
+    init_schema(c)
+    if apply_order == "v6_then_phase7d":
+        assert p.migrate_phase7b_schema(c) == "APPLIED"
+        _migrate_complete_phase7d(c)
+    else:
+        p._migrate_v1(c)
+        p._migrate_v2(c)
+        p._migrate_v3(c)
+        p._migrate_v4(c)
+        _migrate_complete_phase7d(c)
+        assert p.migrate_phase7b_schema(c) == "APPLIED"
+
+    assert p.migrate_phase7b_schema(c) == "NOOP_ALREADY_APPLIED"
+    # verify_complete_manifest is not called here: its EXPECTED_ACTIVE_
+    # TRIGGERS is Phase-7B-owned only and does not enumerate Phase 7D's own
+    # (unrelated) triggers, so it is never meant to run against a database
+    # with Phase 7D fully applied -- exactly as the pre-existing v5-plus-
+    # Phase-7D replay tests above (e.g. test_v5_repeat_after_complete_
+    # phase7d_is_verified_noop) also never call it.
+    v5_row = c.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V5,),
+    ).fetchone()
+    assert v5_row["schema_fingerprint"] in {
+        p._PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT,
+        p._PHASE7D_V7_REPAIRED_PHASE7B_FINGERPRINT,
+    }
+    v6_row = c.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    ).fetchone()
+    assert v6_row["migration_checksum"] == p.MIGRATION_CHECKSUM_V6
+    assert v6_row["schema_fingerprint"] == p.compute_owned_schema_fingerprint_v6(c)
+    c.close()
+
+
+def test_v5_replay_rejects_missing_v6_ledger_with_genuine_v6_schema(conn):
+    """A genuinely v6-shaped schema whose own `phase_7b_v6` ledger row was
+    deleted must still fail closed at v5's replay verification, not merely
+    at v6's own (never-reached, since v5 raises first)."""
+    assert p._migrate_v6(conn) == "NOOP_ALREADY_APPLIED"
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE migration_version=?", (p.MIGRATION_VERSION_V6,)
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
+
+
+def test_v5_replay_rejects_forged_v6_ledger_checksum(conn):
+    assert p._migrate_v6(conn) == "NOOP_ALREADY_APPLIED"
+    conn.execute(
+        "UPDATE schema_migrations SET migration_checksum='deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
+
+
+def test_v5_replay_rejects_forged_v6_ledger_fingerprint(conn):
+    assert p._migrate_v6(conn) == "NOOP_ALREADY_APPLIED"
+    conn.execute(
+        "UPDATE schema_migrations SET schema_fingerprint='deadbeef' WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    )
+    conn.commit()
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
+
+
+@pytest.mark.parametrize("phase7d_state", ["v1_only", "v7_only"])
+def test_v5_replay_rejects_partial_phase7d_evidence_with_v6_present(tmp_path, phase7d_state):
+    c = open_connection(tmp_path / f"v6_partial_d_{phase7d_state}.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+    if phase7d_state == "v1_only":
+        _migrate_phase7d_through_v6(c)
+    else:
+        _migrate_complete_phase7d(c)
+        c.execute(
+            "DELETE FROM schema_migrations WHERE migration_version=?", (phase7d.MIGRATION_VERSION,)
+        )
+        c.commit()
+
+    before_ledgers = [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(c)
+    assert [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+    c.close()
+
+
+@pytest.mark.parametrize(
+    "fake_version_attr,fake_checksum_attr",
+    [
+        ("MIGRATION_VERSION_V2", "MIGRATION_CHECKSUM_V2"),
+        ("MIGRATION_VERSION_V4", "MIGRATION_CHECKSUM_V4"),
+    ],
+    ids=["phase7d-v2-only", "phase7d-v4-only"],
+)
+def test_pure_v6_replay_rejects_fake_middle_version_phase7d_ledger_evidence(
+    conn, fake_version_attr, fake_checksum_attr
+):
+    """A genuinely pure-v6 database (no Phase 7D schema touched at all)
+    whose `schema_migrations` table nonetheless carries one exact-checksum
+    Phase 7D ledger row (an attacker/corruption inserting a real, correctly-
+    checksummed row for a migration that was never actually applied to this
+    database's live schema) must not replay as a verified no-op merely
+    because the live Phase-7B-owned aggregate fingerprint still matches the
+    pure-v6 pin. Any Phase 7D ledger evidence at all must activate the
+    exact v1/v7 handoff verifier, which then fails closed (no genuine v1/v7
+    rows exist) -- with zero writes."""
+    assert p._migrate_v6(conn) == "NOOP_ALREADY_APPLIED"
+    fake_version = getattr(phase7d, fake_version_attr)
+    fake_checksum = getattr(phase7d, fake_checksum_attr)
+    conn.execute(
+        "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+        "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+        (fake_version, fake_checksum, "fake-unapplied-fingerprint", p.now_epoch_us(), "v5.28"),
+    )
+    conn.commit()
+
+    before_ledgers = [
+        tuple(row)
+        for row in conn.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(conn)
+    assert [
+        tuple(row)
+        for row in conn.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+
+
+def test_v5_replay_rejects_coordinated_v6_owned_schema_and_ledger_forgery(tmp_path):
+    """Same coordinated-forgery shape as the pre-v6 regression, proven again
+    for the pure-v6 successor state: weakening a v6-owned trigger and
+    forging both the `phase_7b_v6` ledger row and a matching `phase_7b_v5`
+    ledger row must still fail closed at replay."""
+    c = open_connection(tmp_path / "v5_v6_coordinated_forgery.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+
+    c.execute("DROP TRIGGER trg_close_reservation_insert_shape")
+    c.execute(
+        "CREATE TRIGGER trg_close_reservation_insert_shape "
+        "BEFORE INSERT ON close_reservations BEGIN SELECT 1; END"
+    )
+    forged_narrow_fingerprint = p.compute_owned_schema_fingerprint_v6(c)
+    forged_aggregate_fingerprint = p.compute_owned_schema_fingerprint(c)
+    c.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged_narrow_fingerprint, p.MIGRATION_VERSION_V6),
+    )
+    c.execute(
+        "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+        (forged_aggregate_fingerprint, p.MIGRATION_VERSION_V5),
+    )
+    c.commit()
+
+    before_schema = [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ]
+    before_ledgers = [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ]
+
+    with pytest.raises(p.MigrationDriftError):
+        p.migrate_phase7b_schema(c)
+
+    assert [
+        tuple(row)
+        for row in c.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ] == before_schema
+    assert [
+        tuple(row)
+        for row in c.execute("SELECT * FROM schema_migrations ORDER BY migration_version")
+    ] == before_ledgers
+    c.close()
+
+
+def test_v1_through_v5_and_phase7d_pins_unchanged_by_v6():
+    """v6 is purely additive: every pre-existing pinned checksum must be
+    byte-identical to before this migration existed."""
+    assert p.MIGRATION_CHECKSUM == PINNED_V1
+    assert p.MIGRATION_CHECKSUM_V2 == PINNED_V2
+    assert p.MIGRATION_CHECKSUM_V3 == PINNED_V3
+    assert p.MIGRATION_CHECKSUM_V4 == PINNED_V4
+    assert (
+        p.MIGRATION_CHECKSUM_V5
+        == "e5d9d381c26b8cae6a96214214fb0c9359412a69a12cea89ee64a34f2e4745a3"
+    )
+    assert (
+        phase7d.MIGRATION_CHECKSUM
+        == "d1b3469f6257a39def27b9775ae67d900384ced350aa6e9fd98780fe4c461a4a"
+    )
+    assert (
+        phase7d.MIGRATION_CHECKSUM_V7
+        == "46644844560d3ee712d6bb8227bcf82397f647d381de09028e4584e3b2393650"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wrapper/RiskContext apply-order coverage: v1-v6 then complete Phase 7D,
+# then a wrapper replay; and complete Phase 7D history first, then the
+# Phase 7B wrapper (which must apply v5 and v6 for the first time after
+# Phase 7D already exists). Phase 7E must remain installable afterward.
+# ---------------------------------------------------------------------------
+
+
+def test_wrapper_order_b_then_d_then_replay(tmp_path):
+    c = open_connection(tmp_path / "order_b_then_d.sqlite3")
+    init_schema(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+    _migrate_complete_phase7d(c)
+    assert p.migrate_phase7b_schema(c) == "NOOP_ALREADY_APPLIED"
+
+    from tradebot.execution.admission.phase7e_admission_verdict_schema import (
+        migrate_phase7e_schema,
+    )
+
+    assert migrate_phase7e_schema(c) == "APPLIED"
+    c.close()
+
+
+def test_wrapper_order_d_history_then_complete_d_then_b(tmp_path):
+    c = open_connection(tmp_path / "order_d_then_b.sqlite3")
+    init_schema(c)
+    p._migrate_v1(c)
+    p._migrate_v2(c)
+    p._migrate_v3(c)
+    p._migrate_v4(c)
+    _migrate_complete_phase7d(c)
+    assert p.migrate_phase7b_schema(c) == "APPLIED"
+    v6_row = c.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (p.MIGRATION_VERSION_V6,),
+    ).fetchone()
+    assert v6_row["migration_checksum"] == p.MIGRATION_CHECKSUM_V6
+    assert v6_row["schema_fingerprint"] == p.compute_owned_schema_fingerprint_v6(c)
+
+    from tradebot.execution.admission.phase7e_admission_verdict_schema import (
+        migrate_phase7e_schema,
+    )
+
+    assert migrate_phase7e_schema(c) == "APPLIED"
     c.close()
 
 
@@ -3002,12 +3939,17 @@ OTO_CHAIN_VIOLATIONS: list[tuple[str, object]] = [
             "UPDATE fills SET price=-1 WHERE fill_id=?", (s.parent_fill_id,)
         ),
     ),
-    (
-        "opening_fill_price_mismatches_parent_average",
-        lambda conn, s: conn.execute(
-            "UPDATE fills SET price=1 WHERE fill_id=?", (s.parent_fill_id,)
-        ),
-    ),
+    # `opening_fill_price_mismatches_parent_average` (formerly here) is no
+    # longer a trigger-layer violation as of phase_7b_v6: closing the
+    # multi-fill trigger dependency gap required removing the single-fill-
+    # only `opening_f.price = parent_o.filled_avg_price` equality predicate
+    # from both v5-descended triggers (see the "phase_7b_v6" section above).
+    # The true weighted-average-vs-parent-average agreement is still
+    # exactly enforced -- just by the sole aggregation authority,
+    # `OtoProtectionLifecycleStore.materialize_from_entry_fill`'s own
+    # writer (`oto_protection_store._load_and_validate_parent_fills`), not
+    # by this raw-SQL trigger-only insertion path, which no longer has
+    # enough information (a single fill row) to judge the true aggregate.
     (
         "child_broker_id_tab",
         lambda conn, s: conn.execute(

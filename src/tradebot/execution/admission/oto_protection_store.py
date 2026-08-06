@@ -216,7 +216,8 @@ def _load_existing_record(
                cr.close_reservation_id, ps.protective_stop_id,
                pe.strategy_id, pe.symbol, ps.covered_quantity,
                ps.quantity_scale, ps.stop_price, ps.price_scale, cr.expires_at,
-               ps.state AS protective_stop_state
+               ps.state AS protective_stop_state, cpa.state AS cpa_state,
+               child_order.status AS child_order_status
         FROM entry_reservations AS er
         JOIN position_episodes AS pe
           ON pe.opening_entry_reservation_id = er.entry_reservation_id
@@ -227,6 +228,8 @@ def _load_existing_record(
           ON oec.contingent_authorization_id = cpa.contingent_authorization_id
         JOIN oto_children AS oc
           ON oc.expected_child_spec_id = oec.expected_child_spec_id
+        JOIN orders AS child_order
+          ON child_order.client_order_id = oc.child_client_order_id
         JOIN close_reservations AS cr
           ON cr.position_episode_id = pe.position_episode_id
          AND cr.originating_contingent_authorization_id = cpa.contingent_authorization_id
@@ -243,6 +246,14 @@ def _load_existing_record(
     ).fetchone()
     if row is None:
         return None
+    if row["cpa_state"] != "CONVERTED":
+        raise OtoProtectionStateError(
+            f"materialized contingent authorization is {row['cpa_state']!r}, not CONVERTED"
+        )
+    if row["child_order_status"] not in _LIVE_CHILD_STATUSES:
+        raise OtoProtectionStateError(
+            f"materialized child order is {row['child_order_status']!r}, not live"
+        )
     if row["protective_stop_state"] != "ACTIVE":
         raise OtoProtectionStateError(
             f"materialized protective stop is {row['protective_stop_state']!r}, not ACTIVE"
@@ -411,15 +422,72 @@ def _load_and_validate_parent_fills(
     )
     if expected_average != actual_average:
         raise OtoProtectionEvidenceError("parent average price disagrees with exact fill economics")
-    opening_quantity = _scaled_numeric(
-        "fills.quantity", opening_row["quantity"], quantity_scale, positive=True
-    )
-    opening_price = _scaled_numeric("fills.price", opening_row["price"], price_scale, positive=True)
-    if opening_quantity != total_quantity or opening_price != expected_average:
-        raise OtoProtectionEvidenceError(
-            "opening fill must be the canonical aggregate opening-fill evidence"
-        )
     return [opening_row, *(row for row in rows if row["fill_id"] != opening_fill_id)]
+
+
+def _verify_replay_synchronization(
+    conn: sqlite3.Connection,
+    entry: sqlite3.Row,
+    parent: sqlite3.Row,
+    fills: list[sqlite3.Row],
+    record: OtoProtectionRecord,
+) -> None:
+    """Prove already-persisted entry/episode evidence is still exactly
+
+    synchronized with the freshly revalidated parent/fill aggregate before a
+    replay returns its ACTIVE record. Read-only: issues no DML and never
+    reapplies first-materialization wall-clock expiry freshness.
+    """
+
+    quantity_scale = _require_db_int("entry_reservations.quantity_scale", entry["quantity_scale"])
+    price_scale = _require_db_int("entry_reservations.price_scale", entry["price_scale"])
+    filled = _scaled_numeric(
+        "orders.filled_quantity", parent["filled_quantity"], quantity_scale, positive=True
+    )
+    original = _require_db_int("entry_reservations.original_quantity", entry["original_quantity"])
+    remaining = original - filled
+    expected_state = "FILLED" if remaining == 0 else "PARTIALLY_FILLED"
+    if (
+        entry["state"] != expected_state
+        or _require_db_int("entry_reservations.filled_quantity", entry["filled_quantity"]) != filled
+        or _require_db_int("entry_reservations.remaining_quantity", entry["remaining_quantity"])
+        != remaining
+        or _require_db_int("entry_reservations.released_quantity", entry["released_quantity"]) != 0
+    ):
+        raise OtoProtectionEvidenceError(
+            "persisted entry reservation disagrees with exact fill economics"
+        )
+
+    episode = conn.execute(
+        "SELECT * FROM position_episodes WHERE position_episode_id = ?",
+        (record.position_episode_id,),
+    ).fetchone()
+    if episode is None:
+        raise OtoProtectionEvidenceError("materialized position episode is absent")
+    avg_price = _scaled_numeric(
+        "orders.filled_avg_price", parent["filled_avg_price"], price_scale, positive=True
+    )
+    opening_fill = fills[0]
+    if (
+        episode["state"] != "OPEN"
+        or episode["opening_entry_reservation_id"] != entry["entry_reservation_id"]
+        or episode["opening_fill_id"] != opening_fill["fill_id"]
+        or _require_db_int("position_episodes.quantity_scale", episode["quantity_scale"])
+        != quantity_scale
+        or _require_db_int("position_episodes.price_scale", episode["price_scale"]) != price_scale
+        or _require_db_int(
+            "position_episodes.max_attributed_quantity_reached",
+            episode["max_attributed_quantity_reached"],
+        )
+        != filled
+        or _require_db_int(
+            "position_episodes.actual_avg_entry_price", episode["actual_avg_entry_price"]
+        )
+        != avg_price
+    ):
+        raise OtoProtectionEvidenceError(
+            "materialized position episode disagrees with exact fill economics"
+        )
 
 
 def _synchronize_entry_reservation(
@@ -773,6 +841,15 @@ class OtoProtectionLifecycleStore:
                             close_id=existing.close_reservation_id,
                             stop_id=existing.protective_stop_id,
                         ),
+                    )
+                    replay_entry, replay_parent = _load_and_validate_parent(
+                        conn, parent_client_order_id
+                    )
+                    replay_fills = _load_and_validate_parent_fills(
+                        conn, replay_parent, existing.opening_fill_id
+                    )
+                    _verify_replay_synchronization(
+                        conn, replay_entry, replay_parent, replay_fills, existing
                     )
                     return _verify_exact_replay(existing, opening_fill_id, canonical_expiry)
                 entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
