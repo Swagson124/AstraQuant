@@ -9,15 +9,41 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config
+from tradebot.core.models import (
+    Bar,
+    Fill,
+    Order,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Signal,
+    SignalAction,
+    TimeInForce,
+)
 from tradebot.core.sqlite_util import open_connection
+from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission import phase7d_schema, phase7e_admission_verdict_schema
+from tradebot.execution.admission.models import ExpectedChildSpec, ResolvedChildEvidence
+from tradebot.execution.admission.oto_protection_store import OtoProtectionLifecycleStore
+from tradebot.execution.admission.phase7b_close_reservation_store import (
+    Phase7BCloseReservationStore,
+)
+from tradebot.execution.admission.phase7b_entry_reservation_store import (
+    Phase7BEntryReservationStore,
+)
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+from tradebot.execution.admission.phase7b_signal_intake_models import RiskPolicySnapshotInput
+from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
 from tradebot.execution.admission.phase8_execution_schema import (
+    _HANDOFF_ABORTED_RELEASE_REASON,
+    _HANDOFF_CONFIRMED_RELEASE_REASON,
+    _HANDOFF_FILLED_INSTEAD_RELEASE_REASON,
     INDEX_DDL_V4,
     MIGRATION_CHECKSUM,
     MIGRATION_CHECKSUM_V2,
@@ -49,6 +75,9 @@ from tradebot.execution.admission.phase8_execution_schema import (
     verify_v4_schema_authority,
 )
 from tradebot.execution.admission.schema import init_schema
+from tradebot.execution.admission.store import AdmissionStore
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
+from tradebot.execution.journal import OrderJournal
 
 
 def _migrated_connection(tmp_path):
@@ -1200,6 +1229,8 @@ def _seed_protective_exit_handoff_evidence(
     price_scale: int = 2,
     strategy_id: str = "spy_mean_reversion",
     symbol: str = "SPY",
+    target_order_type: str = "stop",
+    target_limit_price: float | None = None,
 ) -> dict[str, object]:
     """Seeds the minimal, mutually-consistent real Phase 7 rows a PREPARED
     `protective_exit_handoffs` row binds to: one OPEN `position_episodes`
@@ -1269,14 +1300,17 @@ def _seed_protective_exit_handoff_evidence(
     )
     conn.execute(
         "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
-        "quantity, order_type, time_in_force, status, stop_price, broker_order_id, created_at) "
-        "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'day', 'submitted', 20.0, ?, ?)",
+        "quantity, order_type, time_in_force, status, stop_price, limit_price, "
+        "broker_order_id, created_at) "
+        "VALUES (?, ?, ?, ?, 'sell', ?, ?, 'day', 'submitted', 20.0, ?, ?, ?)",
         (
             target_client_order_id,
             f"{strategy_id}|{symbol}|sell|{_HANDOFF_EVIDENCE_ISO}",
             strategy_id,
             symbol,
             quantity_units,
+            target_order_type,
+            target_limit_price,
             target_broker_order_id,
             _HANDOFF_EVIDENCE_ISO,
         ),
@@ -1321,8 +1355,11 @@ def _seed_protective_exit_handoff_evidence(
         "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
         "position_episode_id, parent_entry_reservation_id, reservation_kind, strategy_id, "
         "symbol, quantity_scale, price_scale, requested_quantity, granted_quantity, "
-        "remaining_quantity, state, claimed_client_order_id, created_at, expires_at) "
+        "remaining_quantity, state, claimed_client_order_id, claimed_at, "
+        "expected_client_order_id, client_order_id_scheme, client_order_id_scheme_version, "
+        "identity_source_type, identity_source_id, created_at, expires_at) "
         "VALUES (?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, "
+        "?, 'strategy_signal_v1', 1, 'trigger_signal_envelope', ?, ?, "
         "'2026-08-09T20:00:00+00:00')",
         (
             protective_close_id,
@@ -1337,6 +1374,9 @@ def _seed_protective_exit_handoff_evidence(
             quantity,
             quantity,
             target_client_order_id,
+            _epoch_microseconds(datetime.fromisoformat(_HANDOFF_EVIDENCE_ISO)),
+            target_client_order_id,
+            stop_trigger_key,
             _HANDOFF_EVIDENCE_ISO,
         ),
     )
@@ -1354,8 +1394,11 @@ def _seed_protective_exit_handoff_evidence(
         "position_episode_id, parent_entry_reservation_id, supersedes_close_reservation_id, "
         "reservation_kind, strategy_id, symbol, quantity_scale, price_scale, "
         "requested_quantity, granted_quantity, remaining_quantity, state, "
-        "claimed_client_order_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, "
-        "'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, '2026-08-09T20:00:00+00:00')",
+        "claimed_client_order_id, claimed_at, expected_client_order_id, "
+        "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
+        "identity_source_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, "
+        "'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, ?, 'strategy_signal_v1', 1, "
+        "'trigger_signal_envelope', ?, ?, '2026-08-09T20:00:00+00:00')",
         (
             strategy_exit_close_id,
             exit_trigger_key,
@@ -1370,20 +1413,27 @@ def _seed_protective_exit_handoff_evidence(
             quantity,
             quantity,
             replacement_client_order_id,
+            _epoch_microseconds(datetime.fromisoformat(_HANDOFF_EVIDENCE_ISO)),
+            replacement_client_order_id,
+            exit_trigger_key,
             _HANDOFF_EVIDENCE_ISO,
         ),
     )
     conn.execute("PRAGMA ignore_check_constraints = OFF")
+    stop_limit_price_scaled = (
+        None if target_limit_price is None else round(target_limit_price * (10**price_scale))
+    )
     conn.execute(
         "INSERT INTO protective_stops (protective_stop_id, position_episode_id, "
         "parent_entry_reservation_id, close_reservation_id, protection_mode, state, "
         "stop_price, limit_price, price_scale, covered_quantity, quantity_scale, updated_at) "
-        "VALUES (?, ?, ?, ?, 'oto_stop_attached', 'ACTIVE', 2000, NULL, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, 'oto_stop_attached', 'ACTIVE', 2000, ?, ?, ?, ?, ?)",
         (
             protective_stop_id,
             episode_id,
             entry_reservation_id,
             protective_close_id,
+            stop_limit_price_scaled,
             price_scale,
             quantity,
             quantity_scale,
@@ -1506,8 +1556,11 @@ def _seed_second_strategy_exit_leg(
         "position_episode_id, parent_entry_reservation_id, supersedes_close_reservation_id, "
         "reservation_kind, strategy_id, symbol, quantity_scale, price_scale, "
         "requested_quantity, granted_quantity, remaining_quantity, state, "
-        "claimed_client_order_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, "
-        "'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, '2026-08-09T20:00:00+00:00')",
+        "claimed_client_order_id, claimed_at, expected_client_order_id, "
+        "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
+        "identity_source_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, "
+        "'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, ?, 'strategy_signal_v1', 1, "
+        "'trigger_signal_envelope', ?, ?, '2026-08-09T20:00:00+00:00')",
         (
             strategy_exit_close_id,
             exit_trigger_key,
@@ -1522,6 +1575,9 @@ def _seed_second_strategy_exit_leg(
             quantity,
             quantity,
             replacement_client_order_id,
+            _epoch_microseconds(datetime.fromisoformat(_HANDOFF_EVIDENCE_ISO)),
+            replacement_client_order_id,
+            exit_trigger_key,
             _HANDOFF_EVIDENCE_ISO,
         ),
     )
@@ -1530,6 +1586,158 @@ def _seed_second_strategy_exit_leg(
     second_evidence["strategy_exit_close_reservation_id"] = strategy_exit_close_id
     second_evidence["replacement_client_order_id"] = replacement_client_order_id
     return second_evidence
+
+
+def _seed_second_protective_obligation_same_episode(
+    conn, evidence: dict[str, object], *, suffix: str
+) -> dict[str, object]:
+    """A second, independently real `SUBMITTED` protective-stop close
+    reservation/protective stop/target order and its own `CLAIMED`
+    strategy-exit leg -- a *distinct* old protective obligation
+    (`superseded_close_reservation_id` differs from `evidence`'s own) over
+    the SAME `position_episode_id`, for finding 4's episode-level
+    single-active-owner regression (the first unique index, keyed only on
+    `superseded_close_reservation_id`, would not by itself catch this)."""
+    strategy_id = evidence["strategy_id"]
+    symbol = evidence["symbol"]
+    quantity = evidence["replacement_quantity_scaled"]
+    quantity_scale = evidence["quantity_scale"]
+    price_scale = evidence["price_scale"]
+    quantity_units = quantity / (10**quantity_scale)
+    stop_trigger_key = f"trg-stop-{suffix}"
+    exit_trigger_key = f"trg-exit-{suffix}"
+    protective_close_id = f"cr-stop-{suffix}"
+    protective_stop_id = f"ps-{suffix}"
+    target_client_order_id = f"tb-target-{suffix}"
+    target_broker_order_id = f"broker-target-{suffix}"
+    strategy_exit_close_id = f"cr-exit-{suffix}"
+    replacement_client_order_id = f"tb-replacement-{suffix}"
+
+    for trigger_key in (stop_trigger_key, exit_trigger_key):
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+            "VALUES (?, ?, 'strategy_signal', ?)",
+            (f"trigid-{trigger_key}", trigger_key, _HANDOFF_EVIDENCE_ISO),
+        )
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
+        "quantity, order_type, time_in_force, status, stop_price, broker_order_id, created_at) "
+        "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'day', 'submitted', 20.0, ?, ?)",
+        (
+            target_client_order_id,
+            f"{strategy_id}|{symbol}|sell|{_HANDOFF_EVIDENCE_ISO}",
+            strategy_id,
+            symbol,
+            quantity_units,
+            target_broker_order_id,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
+        "quantity, order_type, time_in_force, status, created_at) "
+        "VALUES (?, ?, ?, ?, 'sell', ?, 'market', 'day', 'pending_submit', ?)",
+        (
+            replacement_client_order_id,
+            f"{strategy_id}|{symbol}|sell|{_HANDOFF_EVIDENCE_ISO}",
+            strategy_id,
+            symbol,
+            quantity_units,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    conn.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, parent_entry_reservation_id, reservation_kind, strategy_id, "
+        "symbol, quantity_scale, price_scale, requested_quantity, granted_quantity, "
+        "remaining_quantity, state, claimed_client_order_id, claimed_at, "
+        "expected_client_order_id, client_order_id_scheme, client_order_id_scheme_version, "
+        "identity_source_type, identity_source_id, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?, ?, ?, "
+        "'strategy_signal_v1', 1, 'trigger_signal_envelope', ?, ?, '2026-08-09T20:00:00+00:00')",
+        (
+            protective_close_id,
+            stop_trigger_key,
+            evidence["position_episode_id"],
+            evidence["entry_reservation_id"],
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            quantity,
+            quantity,
+            quantity,
+            target_client_order_id,
+            _epoch_microseconds(datetime.fromisoformat(_HANDOFF_EVIDENCE_ISO)),
+            target_client_order_id,
+            stop_trigger_key,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, parent_entry_reservation_id, supersedes_close_reservation_id, "
+        "reservation_kind, strategy_id, symbol, quantity_scale, price_scale, "
+        "requested_quantity, granted_quantity, remaining_quantity, state, "
+        "claimed_client_order_id, claimed_at, expected_client_order_id, "
+        "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
+        "identity_source_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, "
+        "'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, ?, 'strategy_signal_v1', 1, "
+        "'trigger_signal_envelope', ?, ?, '2026-08-09T20:00:00+00:00')",
+        (
+            strategy_exit_close_id,
+            exit_trigger_key,
+            evidence["position_episode_id"],
+            evidence["entry_reservation_id"],
+            protective_close_id,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            quantity,
+            quantity,
+            quantity,
+            replacement_client_order_id,
+            _epoch_microseconds(datetime.fromisoformat(_HANDOFF_EVIDENCE_ISO)),
+            replacement_client_order_id,
+            exit_trigger_key,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    conn.execute(
+        "INSERT INTO protective_stops (protective_stop_id, position_episode_id, "
+        "parent_entry_reservation_id, close_reservation_id, protection_mode, state, "
+        "stop_price, limit_price, price_scale, covered_quantity, quantity_scale, updated_at) "
+        "VALUES (?, ?, ?, ?, 'oto_stop_attached', 'ACTIVE', 2000, NULL, ?, ?, ?, ?)",
+        (
+            protective_stop_id,
+            evidence["position_episode_id"],
+            evidence["entry_reservation_id"],
+            protective_close_id,
+            price_scale,
+            quantity,
+            quantity_scale,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    return {
+        "position_episode_id": evidence["position_episode_id"],
+        "entry_reservation_id": evidence["entry_reservation_id"],
+        "parent_entry_client_order_id": evidence["parent_entry_client_order_id"],
+        "protective_close_reservation_id": protective_close_id,
+        "protective_stop_id": protective_stop_id,
+        "target_client_order_id": target_client_order_id,
+        "target_broker_order_id": target_broker_order_id,
+        "strategy_exit_close_reservation_id": strategy_exit_close_id,
+        "replacement_client_order_id": replacement_client_order_id,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "quantity_scale": quantity_scale,
+        "price_scale": price_scale,
+        "replacement_quantity_scaled": quantity,
+    }
 
 
 def _insert_matching_handoff(
@@ -1610,7 +1818,14 @@ class TestPhase8ExecutionSchemaV4Migration:
             conn.close()
 
     @pytest.mark.parametrize(
-        "fail_at", ["after_table", "after_triggers", "after_indexes", "after_ledger"]
+        "fail_at",
+        [
+            "after_close_state_trigger",
+            "after_table",
+            "after_triggers",
+            "after_indexes",
+            "after_ledger",
+        ],
     )
     def test_injected_failure_rolls_back_atomically(self, tmp_path, fail_at):
         conn = _v4_prerequisite_connection(tmp_path, f"rollback-{fail_at}.sqlite3")
@@ -2021,27 +2236,74 @@ class TestProtectiveExitHandoffsOutcomeTransition:
     def _mark_confirmed_evidence(conn, evidence):
         """The real authoritative evidence a CONFIRMED outcome requires: the
         target stop order actually canceled, the replacement actually
-        broker-submitted, and the protective stop actually superseded --
-        never a self-consistent-but-false JSON claim."""
+        broker-submitted (with broker identity, unchanged economics), the
+        protective stop actually superseded at zero covered quantity, and
+        the new strategy-exit close reservation actually advanced to
+        SUBMITTED through the real, still-active Task 5B v3 successor
+        trigger -- never a self-consistent-but-false JSON claim."""
         conn.execute(
             "UPDATE orders SET status='canceled' WHERE client_order_id=?",
             (evidence["target_client_order_id"],),
         )
         conn.execute(
-            "UPDATE orders SET status='submitted' WHERE client_order_id=?",
-            (evidence["replacement_client_order_id"],),
+            "UPDATE orders SET status='submitted', broker_order_id=? WHERE client_order_id=?",
+            (
+                f"broker-{evidence['replacement_client_order_id']}",
+                evidence["replacement_client_order_id"],
+            ),
         )
         conn.execute(
-            "UPDATE protective_stops SET state='SUPERSEDED' WHERE protective_stop_id=?",
+            "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0 "
+            "WHERE protective_stop_id=?",
             (evidence["protective_stop_id"],),
+        )
+        conn.execute(
+            "UPDATE close_reservations SET state='SUBMITTED' WHERE close_reservation_id=?",
+            (evidence["strategy_exit_close_reservation_id"],),
         )
 
     @staticmethod
     def _mark_filled_instead_evidence(conn, evidence):
+        """The real authoritative evidence a FILLED_INSTEAD outcome
+        requires: the target order actually filled (with a real `fills`
+        row), and the complete `ExecutionLifecycleStore`-produced protective
+        close/stop/episode accounting an actual protective-stop fill leaves
+        behind -- the old protective close reservation FILLED at zero
+        remaining, the protective stop SUPERSEDED at zero covered quantity,
+        and the position episode CLOSED."""
         conn.execute(
             "UPDATE orders SET status='filled', filled_quantity=quantity, "
             "filled_avg_price=20.0 WHERE client_order_id=?",
             (evidence["target_client_order_id"],),
+        )
+        conn.execute(
+            "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+            "filled_at) VALUES (?, ?, ?, 'sell', ?, 20.0, ?)",
+            (
+                f"fill-{evidence['target_client_order_id']}",
+                evidence["target_client_order_id"],
+                evidence["symbol"],
+                evidence["replacement_quantity_scaled"] / (10 ** evidence["quantity_scale"]),
+                _HANDOFF_EVIDENCE_ISO,
+            ),
+        )
+        conn.execute(
+            "UPDATE close_reservations SET state='FILLED', "
+            "filled_quantity=?, remaining_quantity=0 WHERE close_reservation_id=?",
+            (
+                evidence["replacement_quantity_scaled"],
+                evidence["protective_close_reservation_id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0 "
+            "WHERE protective_stop_id=?",
+            (evidence["protective_stop_id"],),
+        )
+        conn.execute(
+            "UPDATE position_episodes SET state='CLOSED', closed_at=? "
+            "WHERE position_episode_id=?",
+            (_HANDOFF_EVIDENCE_ISO, evidence["position_episode_id"]),
         )
 
     @pytest.mark.parametrize("state", ["CONFIRMED", "ABORTED", "FILLED_INSTEAD", "AMBIGUOUS"])
@@ -2459,6 +2721,251 @@ class TestProtectiveExitHandoffsTypedOutcomeAuthority:
             conn.close()
 
 
+class TestProtectiveExitHandoffsCloseReservationReleaseAuthority:
+    """Task 5C1 v4 remediation finding 2 (fingerprint 96f8c89...): the
+    narrow handoff-bound close-reservation successor authority -- old
+    protective close `SUBMITTED -> RELEASED` only for a matching
+    `CONFIRMED` handoff, new strategy-exit close `CLAIMED -> RELEASED` only
+    for a matching `ABORTED`/`FILLED_INSTEAD` handoff -- is never
+    caller-issued: the state-specific `AFTER UPDATE` release triggers
+    perform the exact release atomically, in the same statement as the
+    handoff's own terminal transition, so a caller who issues only the
+    terminal handoff UPDATE and commits immediately already observes the
+    complete release. Proven both as a positive control (only the terminal
+    UPDATE, then COMMIT) and as a direct arbitrary-release attack."""
+
+    def _prepare(self, conn, suffix="1"):
+        evidence = _seed_protective_exit_handoff_evidence(conn, suffix=suffix)
+        handoff_id = _insert_matching_handoff(conn, evidence)
+        conn.commit()
+        return evidence, handoff_id
+
+    def test_confirmed_supersession_release_is_automatic_on_handoff_transition(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            # Only the terminal handoff UPDATE, then COMMIT -- no
+            # caller-issued release UPDATE. The release must already be
+            # complete by the time this commits.
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='CONFIRMED', resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, release_reason, released_at, claimed_client_order_id "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["release_reason"] == _HANDOFF_CONFIRMED_RELEASE_REASON
+            assert row["released_at"] == resolved_at
+            assert row["claimed_client_order_id"] == evidence["target_client_order_id"]
+        finally:
+            conn.close()
+
+    def test_confirmed_supersession_release_before_handoff_transition_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            # The handoff is still PREPARED -- releasing directly, before
+            # any handoff transition, must fail: no matching CONFIRMED
+            # handoff exists yet. A direct arbitrary-release attack.
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:05:00+00:00', release_reason=? "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_CONFIRMED_RELEASE_REASON,
+                        evidence["protective_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_arbitrary_confirmed_release_without_matching_handoff_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            # Correct reason/time shape, but no CONFIRMED handoff exists at
+            # all -- a direct arbitrary-release attack.
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:05:00+00:00', release_reason=? "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_CONFIRMED_RELEASE_REASON,
+                        evidence["protective_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_aborted_abandonment_release_is_automatic_on_handoff_transition(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replace rejected, protective stop remains active",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            # Only the terminal handoff UPDATE, then COMMIT -- no
+            # caller-issued release UPDATE.
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='ABORTED', resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, release_reason, released_at FROM close_reservations "
+                "WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["release_reason"] == _HANDOFF_ABORTED_RELEASE_REASON
+            assert row["released_at"] == resolved_at
+        finally:
+            conn.close()
+
+    def test_aborted_abandonment_release_before_handoff_transition_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:05:00+00:00', release_reason=? "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_ABORTED_RELEASE_REASON,
+                        evidence["strategy_exit_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_filled_instead_abandonment_release_is_automatic_on_handoff_transition(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="target already filled",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            # Only the terminal handoff UPDATE, then COMMIT -- no
+            # caller-issued release UPDATE. The abandoned CLAIMED
+            # strategy-exit reservation must already be released so the
+            # stale local replacement order cannot retain closability
+            # authority.
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, release_reason, released_at FROM close_reservations "
+                "WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["release_reason"] == _HANDOFF_FILLED_INSTEAD_RELEASE_REASON
+            assert row["released_at"] == resolved_at
+        finally:
+            conn.close()
+
+    def test_filled_instead_abandonment_release_before_handoff_transition_is_rejected(
+        self, tmp_path
+    ):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:05:00+00:00', release_reason=? "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_FILLED_INSTEAD_RELEASE_REASON,
+                        evidence["strategy_exit_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_filled_instead_rejects_when_strategy_exit_reservation_not_claimed(self, tmp_path):
+        """The complete safe FILLED_INSTEAD abandoned-replacement
+        projection: the transition itself requires the new strategy-exit
+        close reservation to still be `CLAIMED` (about to be released),
+        not merely the old protective reservation's fill accounting."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            conn.execute(
+                "UPDATE close_reservations SET state='SUBMITTED' WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="target already filled",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+
 class TestProtectiveExitHandoffsPreparedEconomicsAndRelationships:
     """Task 5C1 v4 remediation finding 3: both close reservations must bind
     to the same parent entry; target stop price/TIF/quantity/scales/
@@ -2577,6 +3084,469 @@ class TestProtectiveExitHandoffsPreparedEconomicsAndRelationships:
         finally:
             conn.close()
 
+    def test_stop_limit_target_with_matching_limit_price_is_accepted(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn, suffix="1", target_order_type="stop_limit", target_limit_price=19.5
+            )
+            handoff_id = _insert_matching_handoff(conn, evidence)
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+        finally:
+            conn.close()
+
+    def test_stop_limit_target_with_mismatched_limit_price_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn, suffix="1", target_order_type="stop_limit", target_limit_price=19.5
+            )
+            conn.execute(
+                "UPDATE orders SET limit_price=19.0 WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_stop_target_with_leaked_limit_price_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            conn.execute(
+                "UPDATE orders SET limit_price=19.0 WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+_GENUINE_STRATEGY_ID = "spy_protective_exit_genuine"
+_GENUINE_SYMBOL = "SPY"
+_GENUINE_TIMEFRAME = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
+_GENUINE_BAR_START = datetime(2026, 8, 4, 14, 15, tzinfo=UTC)
+_GENUINE_BAR_END = datetime(2026, 8, 4, 14, 30, tzinfo=UTC)
+
+
+def _build_genuine_protective_side(tmp_path):
+    """Builds the protective-stop half of a PREPARED `protective_exit_
+    handoffs` predecessor exclusively through the real, approved Phase 7C/
+    Task 5B production APIs and triggers this brief requires: a genuine
+    signal->T1->T2a->T2b OTO admission, a genuine filled entry + live
+    broker-submitted stop child journaled, `OtoProtectionLifecycleStore.
+    materialize_from_entry_fill` (the real production writer), and the real,
+    still-active `trg_close_reservation_state_transition` successor
+    genuinely advancing the resulting protective close reservation
+    CLAIMED->SUBMITTED -- no raw INSERT and no disabled trigger anywhere in
+    this half. Returns `(conn, db_path, journal, record)`."""
+    db_path = tmp_path / "phase8.sqlite3"
+    conn = open_connection(db_path)
+    init_schema(conn)
+    conn.commit()
+    migrate_phase7b_schema(conn)
+    # `OrderJournal` opens its own raw, unregistered-function connection
+    # for a one-time integrity check at construction -- must happen before
+    # the phase8 v2/v3 migrations below add CHECK constraints referencing
+    # `is_canonical_utc_iso`/`sha256_hex`, mirroring `oto_runtime_case`'s
+    # own fixture ordering.
+    journal = OrderJournal(db_path)
+    phase7d_schema.migrate_phase7d_schema(conn)
+    phase7d_schema.migrate_phase7d_schema_v2(conn)
+    phase7d_schema.migrate_phase7d_schema_v3(conn)
+    phase7d_schema.migrate_phase7d_schema_v4(conn)
+    phase7d_schema.migrate_phase7d_schema_v5(conn)
+    phase7d_schema.migrate_phase7d_schema_v6(conn)
+    phase7d_schema.migrate_phase7d_schema_v7(conn)
+    migrate_phase7b_schema(conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema(conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema_v2(conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema_v3(conn)
+    migrate_phase8_execution_schema(conn, now=datetime(2026, 8, 9, tzinfo=UTC))
+    migrate_phase8_execution_schema_v2(conn)
+    migrate_phase8_execution_schema_v3(conn)
+
+    parent_client_order_id = generate_client_order_id(
+        _GENUINE_STRATEGY_ID, _GENUINE_SYMBOL, OrderSide.BUY, _GENUINE_BAR_END
+    )
+    entry_reservation_id = "er-genuine-1"
+    contingent_authorization_id = "cpa-er-genuine-1"
+    child_client_order_id = "broker-child-genuine-1"
+    opening_fill_id = "fill-parent-genuine-1"
+
+    signal = Signal(
+        strategy_id=_GENUINE_STRATEGY_ID,
+        symbol=_GENUINE_SYMBOL,
+        timeframe=_GENUINE_TIMEFRAME,
+        action=SignalAction.ENTER_LONG,
+        decision_time=_GENUINE_BAR_END,
+        reason="genuine protective-exit-handoff predecessor fixture",
+    )
+    bar = Bar(
+        symbol=_GENUINE_SYMBOL,
+        timeframe=_GENUINE_TIMEFRAME,
+        start=_GENUINE_BAR_START,
+        end=_GENUINE_BAR_END,
+        open=449.0,
+        high=451.0,
+        low=448.0,
+        close=450.0,
+        volume=10_000.0,
+    )
+    intake = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+        signal=signal,
+        source_bar=bar,
+        policy_snapshot=RiskPolicySnapshotInput(
+            evaluator_version=1, policy=load_risk_config(DEFAULT_CONFIG_DIR)
+        ),
+        economic_expiry_at=_GENUINE_BAR_END + timedelta(hours=1),
+    )
+    admission = AdmissionStore(db_path=db_path)
+    admission.t1_decision_and_initial_reservation(
+        trigger_key=intake.trigger_key,
+        trigger_type="strategy_signal",
+        decision_state="ADMITTED",
+        entry_reservation={
+            "entry_reservation_id": entry_reservation_id,
+            "position_episode_id": None,
+            "strategy_id": _GENUINE_STRATEGY_ID,
+            "symbol": _GENUINE_SYMBOL,
+            "quantity_scale": 0,
+            "price_scale": 2,
+            "money_scale": 2,
+            "original_quantity": 10,
+            "max_limit_price": 45_000,
+            "original_notional": 450_000,
+            "original_risk_amount": 5_000,
+            "expires_at": (_GENUINE_BAR_END + timedelta(days=2)).isoformat(),
+        },
+    )
+    Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    admission.t2a_presubmit_admission(
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+        canonical_identity=build_canonical_identity(
+            _GENUINE_STRATEGY_ID, _GENUINE_SYMBOL, OrderSide.BUY, _GENUINE_BAR_END
+        ),
+        strategy_id=_GENUINE_STRATEGY_ID,
+        symbol=_GENUINE_SYMBOL,
+        quantity=10.0,
+        limit_price=450.0,
+        time_in_force="day",
+        expected_child=ExpectedChildSpec(
+            parent_client_order_id=parent_client_order_id,
+            symbol=_GENUINE_SYMBOL,
+            max_quantity=10,
+            quantity_scale=0,
+            stop_price=40_000,
+            price_scale=2,
+            order_type="stop",
+            time_in_force="day",
+        ),
+    )
+    admission.t2b_response_ingestion(
+        parent_client_order_id=parent_client_order_id,
+        parent_broker_order_id="broker-parent-genuine-1",
+        parent_status="accepted",
+        parent_filled_quantity=0.0,
+        children=[
+            ResolvedChildEvidence(
+                child_client_order_id=child_client_order_id,
+                broker_child_order_id="broker-child-genuine-1",
+                symbol=_GENUINE_SYMBOL,
+                side="sell",
+                quantity=10,
+                quantity_scale=0,
+                stop_price=40_000,
+                price_scale=2,
+                order_type="stop",
+                time_in_force="day",
+                status="held",
+                evidence="genuine protective-exit-handoff predecessor fixture",
+            )
+        ],
+    )
+
+    journal.record_order(
+        Order(
+            client_order_id=parent_client_order_id,
+            symbol=_GENUINE_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=10.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.FILLED,
+            limit_price=450.0,
+            broker_order_id="broker-parent-genuine-1",
+            filled_quantity=10.0,
+            filled_avg_price=450.0,
+            submitted_at=_GENUINE_BAR_END,
+            updated_at=_GENUINE_BAR_END + timedelta(minutes=1),
+        ),
+        build_canonical_identity(
+            _GENUINE_STRATEGY_ID, _GENUINE_SYMBOL, OrderSide.BUY, _GENUINE_BAR_END
+        ),
+        _GENUINE_STRATEGY_ID,
+    )
+    journal.record_fill(
+        Fill(
+            client_order_id=parent_client_order_id,
+            fill_id=opening_fill_id,
+            symbol=_GENUINE_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=10.0,
+            price=450.0,
+            filled_at=_GENUINE_BAR_END + timedelta(minutes=1),
+        )
+    )
+    journal.record_order(
+        Order(
+            client_order_id=child_client_order_id,
+            symbol=_GENUINE_SYMBOL,
+            side=OrderSide.SELL,
+            quantity=10.0,
+            order_type=OrderType.STOP,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.SUBMITTED,
+            stop_price=400.0,
+            broker_order_id="broker-child-genuine-1",
+            submitted_at=_GENUINE_BAR_END,
+            updated_at=_GENUINE_BAR_END + timedelta(minutes=1),
+        ),
+        f"{parent_client_order_id}|stop_child",
+        _GENUINE_STRATEGY_ID,
+    )
+
+    record = OtoProtectionLifecycleStore(conn).materialize_from_entry_fill(
+        parent_client_order_id=parent_client_order_id,
+        opening_fill_id=opening_fill_id,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+
+    # The real, still-active Task 5B v3/v4 successor trigger
+    # (`trg_close_reservation_state_transition`) genuinely advances the
+    # materialized protective close reservation CLAIMED->SUBMITTED -- the
+    # real reachable predecessor state a broker-submitted protective stop
+    # leaves behind (not fabricated directly).
+    conn.execute(
+        "UPDATE close_reservations SET state='SUBMITTED' WHERE close_reservation_id=?",
+        (record.close_reservation_id,),
+    )
+    conn.commit()
+    return conn, db_path, journal, entry_reservation_id, parent_client_order_id, record
+
+
+class TestProtectiveExitHandoffsGenuineProductionPredecessor:
+    """Task 5C1 v4 remediation finding 3: at least one genuine positive
+    PREPARED predecessor built through the real approved Phase 7C/Task 5B
+    lifecycle APIs/triggers, replacing the wholly-synthetic trigger-disabled
+    fixture -- not merely the protective-stop half (already proven real by
+    `_seed_protective_exit_handoff_evidence`'s own CLAIMED->SUBMITTED
+    transition), but the strategy-exit half too. Every row this test
+    produces comes from a real production writer/trigger *except* the one
+    relationship the schema itself requires but no production writer can
+    yet legitimately produce: `close_reservations.supersedes_close_
+    reservation_id` and the strategy-exit reservation's own claim against a
+    protective stop's *own already-fully-committed* coverage. Task 5B's
+    general-purpose `Phase7BCloseReservationStore.admit_ordinary_close_
+    reservation` independently recomputes the symbol-wide committed SELL
+    quantity (CRITICAL 2) before every claim -- and a live protective stop
+    order for the *same* shares this handoff's strategy-exit leg must also
+    claim always makes that recomputed available quantity zero, by design
+    (a share can never be simultaneously reserved by two independent close
+    obligations). Bridging exactly that gap -- claiming a strategy-exit
+    reservation that supersedes, rather than competes with, an existing
+    protective obligation -- is precisely what the not-yet-built Task 5C
+    `ProtectiveExitHandoffStore` exists to add; this schema-only packet
+    mints no such writer. The claim/supersession step below is therefore
+    the one deliberately narrow, explicitly-documented raw-SQL step this
+    fixture cannot avoid."""
+
+    def test_genuine_oto_protective_predecessor_accepts_real_evidence(self, tmp_path):
+        (
+            conn,
+            db_path,
+            journal,
+            entry_reservation_id,
+            parent_client_order_id,
+            record,
+        ) = _build_genuine_protective_side(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            replacement_client_order_id = "tb-replacement-genuine-1"
+
+            exit_decision_time = _GENUINE_BAR_END + timedelta(minutes=15)
+            exit_signal = Signal(
+                strategy_id=_GENUINE_STRATEGY_ID,
+                symbol=_GENUINE_SYMBOL,
+                timeframe=_GENUINE_TIMEFRAME,
+                action=SignalAction.EXIT_LONG,
+                decision_time=exit_decision_time,
+                reason="genuine protective-exit-handoff predecessor fixture",
+            )
+            exit_bar = Bar(
+                symbol=_GENUINE_SYMBOL,
+                timeframe=_GENUINE_TIMEFRAME,
+                start=exit_decision_time - timedelta(minutes=15),
+                end=exit_decision_time,
+                open=450.0,
+                high=451.0,
+                low=449.0,
+                close=450.0,
+                volume=10_000.0,
+            )
+            exit_intake = Phase7BSignalIntakeStore(conn).record_strategy_signal(
+                signal=exit_signal,
+                source_bar=exit_bar,
+                policy_snapshot=RiskPolicySnapshotInput(
+                    evaluator_version=1, policy=load_risk_config(DEFAULT_CONFIG_DIR)
+                ),
+                economic_expiry_at=exit_decision_time + timedelta(hours=1),
+            )
+
+            # Real production writer: a genuine RESERVED strategy_exit close
+            # reservation, bound to the same real parent entry reservation.
+            reservation = Phase7BCloseReservationStore(
+                conn, broker=None
+            ).create_strategy_exit_reservation(
+                trigger_key=exit_intake.trigger_key,
+                position_episode_id=record.position_episode_id,
+                strategy_id=_GENUINE_STRATEGY_ID,
+                symbol=_GENUINE_SYMBOL,
+                quantity_scale=record.quantity_scale,
+                granted_quantity=record.covered_quantity,
+                price_scale=record.price_scale,
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                parent_entry_reservation_id=entry_reservation_id,
+            )
+            strategy_exit_close_id = reservation.close_reservation_id
+
+            # No production writer can claim this reservation: Task 5B's
+            # general-purpose admission path (`admit_ordinary_close_
+            # reservation`) independently recomputes symbol-wide committed
+            # SELL exposure (CRITICAL 2) and always finds zero available
+            # while this exact quantity is already fully committed to the
+            # live protective stop it is meant to *supersede* -- exactly the
+            # gap the not-yet-built `ProtectiveExitHandoffStore` fills. This
+            # is the one narrow, documented raw-SQL step this fixture cannot
+            # avoid.
+            # `claimed_at` must fall within the reservation's own real
+            # `created_at`/`expires_at` event-time interval (the real,
+            # still-active Phase 8 v1 event-time trigger enforces this on
+            # every RESERVED->CLAIMED transition) -- the real wall-clock
+            # time this claim genuinely happens at, not the fictional
+            # `exit_decision_time` the signal/bar evidence above uses.
+            real_claim_time = datetime.now(UTC)
+            claimed_at = _epoch_microseconds(real_claim_time)
+            conn.execute(
+                "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+                "side, quantity, order_type, time_in_force, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'sell', ?, 'market', 'day', 'pending_submit', ?)",
+                (
+                    replacement_client_order_id,
+                    f"{_GENUINE_STRATEGY_ID}|{_GENUINE_SYMBOL}|sell|{exit_decision_time.isoformat()}",
+                    _GENUINE_STRATEGY_ID,
+                    _GENUINE_SYMBOL,
+                    record.covered_quantity / (10**record.quantity_scale),
+                    exit_decision_time.isoformat(),
+                ),
+            )
+            # Two separate updates, mirroring `_admit_ordinary_reserved`'s
+            # own real production shape exactly: the real, still-active
+            # `trg_close_reservation_expected_client_order_id_assignment`
+            # trigger requires the expected-identity assignment to happen
+            # alone, while still RESERVED, never combined with the claim's
+            # own state change.
+            conn.execute(
+                "UPDATE close_reservations SET expected_client_order_id=?, "
+                "client_order_id_scheme='strategy_signal_v1', client_order_id_scheme_version=1, "
+                "identity_source_type='trigger_signal_envelope', identity_source_id=? "
+                "WHERE close_reservation_id=?",
+                (replacement_client_order_id, exit_intake.trigger_key, strategy_exit_close_id),
+            )
+            conn.execute(
+                "UPDATE close_reservations SET supersedes_close_reservation_id=?, "
+                "state='CLAIMED', claimed_client_order_id=?, claimed_at=? "
+                "WHERE close_reservation_id=?",
+                (
+                    record.close_reservation_id,
+                    replacement_client_order_id,
+                    claimed_at,
+                    strategy_exit_close_id,
+                ),
+            )
+
+            prepared_at = real_claim_time.astimezone(UTC).isoformat()
+            handoff_id = build_protective_exit_handoff_id(strategy_exit_close_id)
+            canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
+                handoff_id=handoff_id,
+                strategy_exit_close_reservation_id=strategy_exit_close_id,
+                superseded_close_reservation_id=record.close_reservation_id,
+                protective_stop_id=record.protective_stop_id,
+                position_episode_id=record.position_episode_id,
+                parent_entry_client_order_id=parent_client_order_id,
+                strategy_id=_GENUINE_STRATEGY_ID,
+                symbol=_GENUINE_SYMBOL,
+                quantity_scale=record.quantity_scale,
+                price_scale=record.price_scale,
+                replacement_quantity_scaled=record.covered_quantity,
+                target_client_order_id="broker-child-genuine-1",
+                target_broker_order_id="broker-child-genuine-1",
+                replacement_client_order_id=replacement_client_order_id,
+                prepared_at=prepared_at,
+            )
+            conn.execute(
+                "INSERT INTO protective_exit_handoffs (handoff_id, "
+                "strategy_exit_close_reservation_id, superseded_close_reservation_id, "
+                "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
+                "strategy_id, symbol, quantity_scale, price_scale, "
+                "replacement_quantity_scaled, target_client_order_id, "
+                "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, 'PREPARED', ?, ?, ?)",
+                (
+                    handoff_id,
+                    strategy_exit_close_id,
+                    record.close_reservation_id,
+                    record.protective_stop_id,
+                    record.position_episode_id,
+                    parent_client_order_id,
+                    _GENUINE_STRATEGY_ID,
+                    _GENUINE_SYMBOL,
+                    record.quantity_scale,
+                    record.price_scale,
+                    record.covered_quantity,
+                    "broker-child-genuine-1",
+                    "broker-child-genuine-1",
+                    replacement_client_order_id,
+                    prepared_at,
+                    canonical_json,
+                    content_hash,
+                ),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+        finally:
+            conn.close()
+
 
 class TestProtectiveExitHandoffsSingleActiveOwner:
     """Task 5C1 v4 remediation finding 4: one protective close/stop cannot
@@ -2632,6 +3602,31 @@ class TestProtectiveExitHandoffsSingleActiveOwner:
                 (second_handoff_id,),
             ).fetchone()
             assert row["state"] == "PREPARED"
+        finally:
+            conn.close()
+
+    def test_second_prepared_handoff_over_distinct_obligation_same_episode_is_rejected(
+        self, tmp_path
+    ):
+        """Finding 4: unique active-state ownership is enforced for
+        `position_episode_id` too, not merely `superseded_close_
+        reservation_id` -- two distinct old protective obligations over one
+        episode must not create simultaneous PREPARED/AMBIGUOUS rows."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            _insert_matching_handoff(conn, evidence)
+            conn.commit()
+
+            conn.execute("BEGIN IMMEDIATE")
+            second_evidence = _seed_second_protective_obligation_same_episode(
+                conn, evidence, suffix="2"
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_matching_handoff(conn, second_evidence)
+            conn.rollback()
         finally:
             conn.close()
 
@@ -2889,11 +3884,86 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
             ("replacement_client_order_id", "tb-replacement-1\n"),
             ("parent_entry_client_order_id", " tb-entry-1"),
             ("target_broker_order_id", "x" * 129),
+            ("symbol", "SP Y"),
+            ("strategy_id", "strategy\tid"),
+            ("strategy_exit_close_reservation_id", "cr-exit\n1"),
+            ("superseded_close_reservation_id", "cr\tstop-1"),
+            ("protective_stop_id", "ps\x00 1"),
+            ("position_episode_id", "pe " + "x" * 128),
+            ("handoff_id", "peh-cr exit-1"),
         ],
     )
     def test_builder_rejects_noncanonical_identity(self, field, bad_value):
         with pytest.raises(ValueError):
             build_protective_exit_handoff_canonical_content(**self._kwargs(**{field: bad_value}))
+
+    def test_handoff_id_builder_rejects_internal_whitespace(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_id("bad id")
+
+    def test_database_rejects_internal_whitespace_symbol_bypassing_builder(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            handoff_id = build_protective_exit_handoff_id(
+                evidence["strategy_exit_close_reservation_id"]
+            )
+            payload = {
+                "handoff_id": handoff_id,
+                "parent_entry_client_order_id": evidence["parent_entry_client_order_id"],
+                "position_episode_id": evidence["position_episode_id"],
+                "prepared_at": _HANDOFF_EVIDENCE_ISO,
+                "price_scale": evidence["price_scale"],
+                "protective_stop_id": evidence["protective_stop_id"],
+                "quantity_scale": evidence["quantity_scale"],
+                "replacement_client_order_id": evidence["replacement_client_order_id"],
+                "replacement_quantity_scaled": evidence["replacement_quantity_scaled"],
+                "strategy_exit_close_reservation_id": evidence[
+                    "strategy_exit_close_reservation_id"
+                ],
+                "strategy_id": evidence["strategy_id"],
+                "superseded_close_reservation_id": evidence["protective_close_reservation_id"],
+                "symbol": "SP Y",
+                "target_broker_order_id": evidence["target_broker_order_id"],
+                "target_client_order_id": evidence["target_client_order_id"],
+            }
+            canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            content_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO protective_exit_handoffs (handoff_id, "
+                    "strategy_exit_close_reservation_id, superseded_close_reservation_id, "
+                    "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
+                    "strategy_id, symbol, quantity_scale, price_scale, "
+                    "replacement_quantity_scaled, target_client_order_id, "
+                    "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                    "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, 'PREPARED', ?, ?, ?)",
+                    (
+                        handoff_id,
+                        evidence["strategy_exit_close_reservation_id"],
+                        evidence["protective_close_reservation_id"],
+                        evidence["protective_stop_id"],
+                        evidence["position_episode_id"],
+                        evidence["parent_entry_client_order_id"],
+                        evidence["strategy_id"],
+                        "SP Y",
+                        evidence["quantity_scale"],
+                        evidence["price_scale"],
+                        evidence["replacement_quantity_scaled"],
+                        evidence["target_client_order_id"],
+                        evidence["target_broker_order_id"],
+                        evidence["replacement_client_order_id"],
+                        _HANDOFF_EVIDENCE_ISO,
+                        canonical_json,
+                        content_hash,
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
 
     def test_database_rejects_internal_whitespace_broker_identity_bypassing_builder(self, tmp_path):
         conn = _v4_prerequisite_connection(tmp_path)

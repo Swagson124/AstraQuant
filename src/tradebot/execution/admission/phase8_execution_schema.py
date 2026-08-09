@@ -1285,6 +1285,7 @@ MIGRATION_VERSION_V4 = "phase_8_execution_v4"
 _HANDOFF_TABLE = "protective_exit_handoffs"
 _HANDOFF_ID_PREFIX = "peh-"
 _SINGLE_ACTIVE_OWNER_INDEX = "ux_protective_exit_handoffs_single_active_owner"
+_SINGLE_ACTIVE_EPISODE_OWNER_INDEX = "ux_protective_exit_handoffs_single_active_episode_owner"
 
 NEW_TABLE_DDL_V4: list[str] = [
     """
@@ -1292,17 +1293,22 @@ NEW_TABLE_DDL_V4: list[str] = [
         handoff_id TEXT PRIMARY KEY
             CHECK (is_canonical_identifier(handoff_id) = 1),
         strategy_exit_close_reservation_id TEXT NOT NULL UNIQUE
+            CHECK (is_canonical_identifier(strategy_exit_close_reservation_id) = 1)
             REFERENCES close_reservations(close_reservation_id),
         superseded_close_reservation_id TEXT NOT NULL
+            CHECK (is_canonical_identifier(superseded_close_reservation_id) = 1)
             REFERENCES close_reservations(close_reservation_id),
-        protective_stop_id TEXT NOT NULL REFERENCES protective_stops(protective_stop_id),
-        position_episode_id TEXT NOT NULL REFERENCES position_episodes(position_episode_id),
+        protective_stop_id TEXT NOT NULL
+            CHECK (is_canonical_identifier(protective_stop_id) = 1)
+            REFERENCES protective_stops(protective_stop_id),
+        position_episode_id TEXT NOT NULL
+            CHECK (is_canonical_identifier(position_episode_id) = 1)
+            REFERENCES position_episodes(position_episode_id),
         parent_entry_client_order_id TEXT NOT NULL
             CHECK (is_canonical_identifier(parent_entry_client_order_id) = 1)
             REFERENCES orders(client_order_id),
-        strategy_id TEXT NOT NULL
-            CHECK (typeof(strategy_id) = 'text' AND length(strategy_id) > 0),
-        symbol TEXT NOT NULL CHECK (typeof(symbol) = 'text' AND length(symbol) > 0),
+        strategy_id TEXT NOT NULL CHECK (is_canonical_identifier(strategy_id) = 1),
+        symbol TEXT NOT NULL CHECK (is_canonical_identifier(symbol) = 1),
         quantity_scale INTEGER NOT NULL
             CHECK (typeof(quantity_scale) = 'integer' AND quantity_scale BETWEEN 0 AND 8),
         price_scale INTEGER NOT NULL
@@ -1359,6 +1365,11 @@ INDEX_DDL_V4: list[str] = [
     ON protective_exit_handoffs (superseded_close_reservation_id)
     WHERE state IN ('PREPARED', 'AMBIGUOUS')
     """,
+    f"""
+    CREATE UNIQUE INDEX IF NOT EXISTS {_SINGLE_ACTIVE_EPISODE_OWNER_INDEX}
+    ON protective_exit_handoffs (position_episode_id)
+    WHERE state IN ('PREPARED', 'AMBIGUOUS')
+    """,
 ]
 
 _ORDER_STATUS_VALUES: frozenset[str] = frozenset(
@@ -1379,6 +1390,37 @@ _ORDER_STATUS_VALUES_SQL = (
     "'pending_cancel','canceled','rejected','expired')"
 )
 
+# The order-status vocabulary a target protective-stop order may still be in
+# while nothing has yet happened to it -- excludes every terminal status
+# (`filled`/`canceled`/`rejected`/`expired`) as well as `pending_submit`
+# (a protective stop's target order is always already broker-submitted by
+# PREPARE time). Shared by both ABORTED and AMBIGUOUS, whose complete
+# terminal/interim projections are otherwise identical: nothing was ever
+# released or submitted, so the target order is exactly as PREPARE observed
+# it, the old protective close reservation is still SUBMITTED, the
+# protective stop is still ACTIVE at its original covered quantity, and the
+# local-only replacement order is still unsubmitted with no broker identity.
+_LIVE_TARGET_ORDER_STATUS_VALUES: frozenset[str] = frozenset(
+    {"submitted", "held", "partially_filled", "pending_cancel"}
+)
+_LIVE_TARGET_ORDER_STATUS_VALUES_SQL = "('submitted','held','partially_filled','pending_cancel')"
+
+# Finding 2's narrow handoff-bound close-reservation successor authority:
+# the exact release_reason/released_at pair each of the three new close-
+# reservation RELEASED transitions requires, bound to the exact
+# `protective_exit_handoffs` row (and its own `resolved_at`) that
+# authorizes it -- never an arbitrary release.
+_HANDOFF_CONFIRMED_RELEASE_REASON = "protective_exit_handoff_confirmed_supersession"
+_HANDOFF_ABORTED_RELEASE_REASON = "protective_exit_handoff_aborted_abandonment"
+_HANDOFF_FILLED_INSTEAD_RELEASE_REASON = "protective_exit_handoff_filled_instead_abandonment"
+
+_PREPARED_AT_EPOCH_US_SQL = """(
+    (CAST(strftime('%s', NEW.prepared_at) AS INTEGER) * 1000000)
+    + CASE WHEN instr(NEW.prepared_at, '.') = 0 THEN 0
+           ELSE CAST(substr(NEW.prepared_at, instr(NEW.prepared_at, '.') + 1, 6) AS INTEGER)
+      END
+)"""
+
 _PARENT_ENTRY_RESERVATION_SUBQUERY = """(
               SELECT entry_reservation_id FROM entry_reservations
               WHERE claimed_client_order_id = NEW.parent_entry_client_order_id
@@ -1386,6 +1428,34 @@ _PARENT_ENTRY_RESERVATION_SUBQUERY = """(
                 AND symbol = NEW.symbol
                 AND position_episode_id = NEW.position_episode_id
           )"""
+
+
+_UNCHANGED_LIVE_EVIDENCE_SQL = f"""(
+        EXISTS (
+            SELECT 1 FROM orders
+            WHERE client_order_id = NEW.target_client_order_id
+              AND status IN {_LIVE_TARGET_ORDER_STATUS_VALUES_SQL}
+        )
+        AND EXISTS (
+            SELECT 1 FROM orders
+            WHERE client_order_id = NEW.replacement_client_order_id
+              AND status = 'pending_submit'
+              AND broker_order_id IS NULL
+              AND filled_quantity = 0
+              AND filled_avg_price IS NULL
+        )
+        AND EXISTS (
+            SELECT 1 FROM close_reservations
+            WHERE close_reservation_id = NEW.superseded_close_reservation_id
+              AND state = 'SUBMITTED'
+        )
+        AND EXISTS (
+            SELECT 1 FROM protective_stops
+            WHERE protective_stop_id = NEW.protective_stop_id
+              AND state = 'ACTIVE'
+              AND covered_quantity = NEW.replacement_quantity_scaled
+        )
+    )"""
 
 
 def _typed_reconciliation_authority_clause(json_column: str) -> str:
@@ -1454,8 +1524,35 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
                     AND json_extract({j}, '$.replacement_client_order_id') IS NOT NULL
                     AND json_extract({j}, '$.replacement_status') = 'submitted'
                     AND EXISTS (
+                        SELECT 1 FROM orders
+                        WHERE client_order_id = NEW.target_client_order_id AND status = 'canceled'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM orders
+                        WHERE client_order_id = NEW.replacement_client_order_id
+                          AND status = 'submitted'
+                          AND broker_order_id IS NOT NULL
+                          AND is_canonical_identifier(broker_order_id) = 1
+                          AND filled_quantity = 0
+                          AND filled_avg_price IS NULL
+                          AND quantity
+                              = CAST(NEW.replacement_quantity_scaled AS REAL)
+                                / POW(10, NEW.quantity_scale)
+                    )
+                    AND EXISTS (
                         SELECT 1 FROM protective_stops
-                        WHERE protective_stop_id = NEW.protective_stop_id AND state = 'SUPERSEDED'
+                        WHERE protective_stop_id = NEW.protective_stop_id
+                          AND state = 'SUPERSEDED' AND covered_quantity = 0
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
+                          AND state = 'SUBMITTED'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.superseded_close_reservation_id
+                          AND state = 'SUBMITTED'
                     )
                 )
             )
@@ -1464,23 +1561,61 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
                 OR (
                     json_extract({j}, '$.target_status') = 'filled'
                     AND json_extract({j}, '$.replacement_client_order_id') IS NULL
+                    AND EXISTS (
+                        SELECT 1 FROM orders
+                        WHERE client_order_id = NEW.target_client_order_id
+                          AND status = 'filled'
+                          AND filled_avg_price IS NOT NULL
+                          AND filled_quantity
+                              = CAST(NEW.replacement_quantity_scaled AS REAL)
+                                / POW(10, NEW.quantity_scale)
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM fills WHERE client_order_id = NEW.target_client_order_id
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.superseded_close_reservation_id
+                          AND state = 'FILLED'
+                          AND filled_quantity = NEW.replacement_quantity_scaled
+                          AND remaining_quantity = 0
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM protective_stops
+                        WHERE protective_stop_id = NEW.protective_stop_id
+                          AND state = 'SUPERSEDED' AND covered_quantity = 0
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM position_episodes
+                        WHERE position_episode_id = NEW.position_episode_id AND state = 'CLOSED'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
+                          AND state = 'CLAIMED'
+                    )
                 )
             )
             AND (
                 NEW.state != 'ABORTED'
                 OR (
-                    json_extract({j}, '$.target_status') != 'filled'
+                    json_extract({j}, '$.target_status') IN {_LIVE_TARGET_ORDER_STATUS_VALUES_SQL}
                     AND (
                         json_extract({j}, '$.replacement_client_order_id') IS NULL
                         OR json_extract({j}, '$.replacement_status') = 'pending_submit'
                     )
+                    AND {_UNCHANGED_LIVE_EVIDENCE_SQL}
                 )
             )
             AND (
                 NEW.state != 'AMBIGUOUS'
-                OR NOT (
-                    json_extract({j}, '$.target_status') = 'filled'
-                    AND json_extract({j}, '$.replacement_client_order_id') IS NULL
+                OR (
+                    json_extract({j}, '$.target_status') IN {_LIVE_TARGET_ORDER_STATUS_VALUES_SQL}
+                    AND (
+                        json_extract({j}, '$.replacement_client_order_id') IS NULL
+                        OR json_extract({j}, '$.replacement_status') = 'pending_submit'
+                    )
+                    AND {_UNCHANGED_LIVE_EVIDENCE_SQL}
                 )
             )
         )"""
@@ -1531,7 +1666,7 @@ TRIGGER_DDL_V4: list[str] = [
           AND state = 'CLAIMED'
           AND claimed_client_order_id = NEW.replacement_client_order_id
           AND parent_entry_reservation_id = {_PARENT_ENTRY_RESERVATION_SUBQUERY}
-          AND NEW.prepared_at >= created_at
+          AND claimed_at = {_PREPARED_AT_EPOCH_US_SQL}
           AND NEW.prepared_at < expires_at
     ) OR NOT EXISTS (
         SELECT 1 FROM close_reservations
@@ -1578,6 +1713,15 @@ TRIGGER_DDL_V4: list[str] = [
           AND o.filled_avg_price IS NULL
           AND o.quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
           AND o.stop_price = CAST(ps.stop_price AS REAL) / POW(10, ps.price_scale)
+          AND (
+              (o.order_type = 'stop' AND o.limit_price IS NULL AND ps.limit_price IS NULL)
+              OR (
+                  o.order_type = 'stop_limit'
+                  AND o.limit_price IS NOT NULL
+                  AND ps.limit_price IS NOT NULL
+                  AND o.limit_price = CAST(ps.limit_price AS REAL) / POW(10, ps.price_scale)
+              )
+          )
     ) OR NOT EXISTS (
         SELECT 1 FROM orders
         WHERE client_order_id = NEW.replacement_client_order_id
@@ -1675,8 +1819,148 @@ TRIGGER_DDL_V4: list[str] = [
     """,  # noqa: E501
 ]
 
+# Finding 2's narrow handoff-bound close-reservation successor authority:
+# v4 drops and replaces v3's own `trg_close_reservation_state_transition`
+# (already once transferred from Phase 7B's own namespace at v3) with the
+# one sanctioned successor that additionally permits exactly three new
+# relationship-proven transitions, all coupled to the same handoff
+# transaction -- the old protective close reservation's `SUBMITTED ->
+# RELEASED` only for a matching `CONFIRMED` handoff, and the new
+# strategy-exit close reservation's `CLAIMED -> RELEASED` only for a
+# matching `ABORTED` or `FILLED_INSTEAD` handoff -- and preserves every
+# pre-existing legal transition byte-for-byte. This is the same
+# drop/replace/fingerprint ownership-transfer convention v1 already uses
+# for Phase 7B's event-time trigger (`verify_phase7b_successor`) and v3
+# already uses for this exact trigger's own prior transfer
+# (`_verify_v2_authority_under_v3`) -- v4 now transfers ownership of this
+# trigger a second time, from v3's namespace to v4's own. The actual
+# releases are never caller-issued: `trg_protective_exit_handoffs_
+# confirmed_release`/`_aborted_release`/`_filled_instead_release` below
+# perform them atomically, in the same statement/transaction as the
+# handoff's own terminal transition, so no commit boundary can ever
+# observe a terminal handoff without its complete release already applied.
+DROP_CLOSE_STATE_TRANSITION_TRIGGER_DDL_V4 = f"DROP TRIGGER {_CLOSE_STATE_TRIGGER_NAME}"
+
+CLOSE_STATE_TRANSITION_TRIGGER_DDL_V4 = f"""
+CREATE TRIGGER {_CLOSE_STATE_TRIGGER_NAME}
+    BEFORE UPDATE OF state ON close_reservations
+    WHEN NOT (
+        NEW.state = OLD.state
+        OR (OLD.state = 'RESERVED' AND NEW.state = 'CLAIMED')
+        OR (OLD.state = 'RESERVED' AND NEW.state = 'RELEASED'
+            AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL
+            AND NEW.release_reason IN ('parent_hold_resolved_authorization_expired','authorization_expired_before_dispatch','verified_safety_quantity_became_zero','operator_abandonment','migration_anomaly_quarantined'))
+        OR (OLD.state = 'CLAIMED' AND NEW.state = 'SUBMITTED')
+        OR (OLD.state = 'SUBMITTED' AND NEW.state IN ('PARTIALLY_FILLED','FILLED'))
+        OR (OLD.state = 'PARTIALLY_FILLED' AND NEW.state = 'FILLED')
+        OR (OLD.state = 'SUBMITTED' AND NEW.state = 'RELEASED'
+            AND NEW.claimed_client_order_id IS OLD.claimed_client_order_id
+            AND NEW.claimed_at IS OLD.claimed_at
+            AND NEW.release_reason = '{_HANDOFF_CONFIRMED_RELEASE_REASON}'
+            AND NEW.released_at IS NOT NULL
+            AND EXISTS (
+                SELECT 1 FROM protective_exit_handoffs
+                WHERE superseded_close_reservation_id = NEW.close_reservation_id
+                  AND state = 'CONFIRMED'
+                  AND resolved_at = NEW.released_at
+            ))
+        OR (OLD.state = 'CLAIMED' AND NEW.state = 'RELEASED'
+            AND NEW.claimed_client_order_id IS OLD.claimed_client_order_id
+            AND NEW.claimed_at IS OLD.claimed_at
+            AND NEW.release_reason = '{_HANDOFF_ABORTED_RELEASE_REASON}'
+            AND NEW.released_at IS NOT NULL
+            AND EXISTS (
+                SELECT 1 FROM protective_exit_handoffs
+                WHERE strategy_exit_close_reservation_id = NEW.close_reservation_id
+                  AND state = 'ABORTED'
+                  AND resolved_at = NEW.released_at
+            ))
+        OR (OLD.state = 'CLAIMED' AND NEW.state = 'RELEASED'
+            AND NEW.claimed_client_order_id IS OLD.claimed_client_order_id
+            AND NEW.claimed_at IS OLD.claimed_at
+            AND NEW.release_reason = '{_HANDOFF_FILLED_INSTEAD_RELEASE_REASON}'
+            AND NEW.released_at IS NOT NULL
+            AND EXISTS (
+                SELECT 1 FROM protective_exit_handoffs
+                WHERE strategy_exit_close_reservation_id = NEW.close_reservation_id
+                  AND state = 'FILLED_INSTEAD'
+                  AND resolved_at = NEW.released_at
+            ))
+    )
+    BEGIN SELECT RAISE(ABORT, 'illegal close reservation state transition'); END
+"""  # noqa: E501
+
+# Finding 96f8c89's fail-closed, v4-owned atomic release mechanism: rather
+# than relying on any caller to issue a second, separate release UPDATE
+# after the handoff transition (the prior defect this remediates), these
+# three state-specific `AFTER UPDATE OF state` triggers perform the exact
+# release the narrow successor guard above already sanctions, in the same
+# statement as the handoff's own terminal transition -- so a caller who
+# issues only the terminal handoff UPDATE and commits immediately always
+# observes the complete release already applied. Each fires only once,
+# because the handoff's own `trg_protective_exit_handoffs_outcome_
+# transition`/`_ambiguous_reconciliation_transition` triggers already
+# forbid any further `state`-touching UPDATE once a handoff has resolved
+# to a terminal state, so `NEW.state = '<terminal>'` can never recur for
+# the same row. If the referenced close reservation is not in the exact
+# predecessor state the successor guard requires (e.g. already released,
+# or never actually reached `SUBMITTED`/`CLAIMED`), that guard itself
+# raises and aborts the entire statement -- including the handoff's own
+# transition -- so the whole outcome remains fail-closed and atomic.
+TRIGGER_DDL_V4_CLOSE_RESERVATION_RELEASE: list[str] = [
+    f"""
+    CREATE TRIGGER IF NOT EXISTS trg_protective_exit_handoffs_confirmed_release
+    AFTER UPDATE OF state ON protective_exit_handoffs
+    WHEN NEW.state = 'CONFIRMED'
+    BEGIN
+        UPDATE close_reservations
+        SET state = 'RELEASED',
+            release_reason = '{_HANDOFF_CONFIRMED_RELEASE_REASON}',
+            released_at = NEW.resolved_at
+        WHERE close_reservation_id = NEW.superseded_close_reservation_id;
+    END
+    """,
+    f"""
+    CREATE TRIGGER IF NOT EXISTS trg_protective_exit_handoffs_aborted_release
+    AFTER UPDATE OF state ON protective_exit_handoffs
+    WHEN NEW.state = 'ABORTED'
+    BEGIN
+        UPDATE close_reservations
+        SET state = 'RELEASED',
+            release_reason = '{_HANDOFF_ABORTED_RELEASE_REASON}',
+            released_at = NEW.resolved_at
+        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id;
+    END
+    """,
+    f"""
+    CREATE TRIGGER IF NOT EXISTS trg_protective_exit_handoffs_filled_instead_release
+    AFTER UPDATE OF state ON protective_exit_handoffs
+    WHEN NEW.state = 'FILLED_INSTEAD'
+    BEGIN
+        UPDATE close_reservations
+        SET state = 'RELEASED',
+            release_reason = '{_HANDOFF_FILLED_INSTEAD_RELEASE_REASON}',
+            released_at = NEW.resolved_at
+        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id;
+    END
+    """,
+]
+
+# The three release triggers own their own object identities (checked into
+# `EXPECTED_ACTIVE_TRIGGERS_V4`/`compute_owned_schema_fingerprint_v4` below
+# like every other v4-owned trigger) but are executed and checksummed
+# together with the rest of `TRIGGER_DDL_V4` -- appended rather than kept
+# as a second independently-applied list so no separate migration-loop
+# wiring is needed.
+TRIGGER_DDL_V4.extend(TRIGGER_DDL_V4_CLOSE_RESERVATION_RELEASE)
+
 MIGRATION_CHECKSUM_V4: str = hashlib.sha256(
-    "\n".join(NEW_TABLE_DDL_V4 + TRIGGER_DDL_V4 + INDEX_DDL_V4).encode("utf-8")
+    "\n".join(
+        [DROP_CLOSE_STATE_TRANSITION_TRIGGER_DDL_V4, CLOSE_STATE_TRANSITION_TRIGGER_DDL_V4]
+        + NEW_TABLE_DDL_V4
+        + TRIGGER_DDL_V4
+        + INDEX_DDL_V4
+    ).encode("utf-8")
 ).hexdigest()
 
 EXPECTED_NEW_TABLES_V4: set[str] = {_HANDOFF_TABLE}
@@ -1685,9 +1969,24 @@ EXPECTED_ACTIVE_TRIGGERS_V4: set[str] = {
     "trg_protective_exit_handoffs_prepared_shape",
     "trg_protective_exit_handoffs_outcome_transition",
     "trg_protective_exit_handoffs_ambiguous_reconciliation_transition",
+    "trg_protective_exit_handoffs_confirmed_release",
+    "trg_protective_exit_handoffs_aborted_release",
+    "trg_protective_exit_handoffs_filled_instead_release",
+    _CLOSE_STATE_TRIGGER_NAME,
 }
-EXPECTED_NEW_INDEXES_V4: set[str] = {_SINGLE_ACTIVE_OWNER_INDEX}
-OWNED_SCHEMA_FINGERPRINT_V4 = "beb37be927b87b2f92746955d1c907f31eb63fdf215e15dafb58edda35446150"
+EXPECTED_NEW_INDEXES_V4: set[str] = {
+    _SINGLE_ACTIVE_OWNER_INDEX,
+    _SINGLE_ACTIVE_EPISODE_OWNER_INDEX,
+}
+# The set of v4-owned objects that must be verified absent before v4's
+# first APPLY (finding 6) -- excludes `_CLOSE_STATE_TRIGGER_NAME`, which
+# legitimately already exists (owned by v3) before this migration's own
+# verified drop/replace ownership transfer, unlike every other object in
+# `EXPECTED_ACTIVE_TRIGGERS_V4`, which must be genuinely absent.
+_NO_FIRST_APPLY_ADOPTION_CHECK_NAMES: set[str] = (
+    EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4
+) - {_CLOSE_STATE_TRIGGER_NAME}
+OWNED_SCHEMA_FINGERPRINT_V4 = "94cc29a49840d44ec63674a51d97f33edc5598f4b4070946c5211bce36d42092"
 
 _PREREQUISITE_TABLES_V4: tuple[str, ...] = (
     "close_reservations",
@@ -1728,7 +2027,9 @@ def build_protective_exit_handoff_id(strategy_exit_close_reservation_id: str) ->
     single PREPARE of `strategy_exit_close_reservation_id` mints -- keyed
     by that column alone, matching its own `UNIQUE` constraint. A caller
     retrying the same trusted PREPARE always derives the same handoff id."""
-    _require_text("strategy_exit_close_reservation_id", strategy_exit_close_reservation_id)
+    _require_canonical_identifier(
+        "strategy_exit_close_reservation_id", strategy_exit_close_reservation_id
+    )
     return f"{_HANDOFF_ID_PREFIX}{strategy_exit_close_reservation_id}"
 
 
@@ -1757,16 +2058,13 @@ def build_protective_exit_handoff_canonical_content(
     not this content hash. No I/O, no SQLite. Returns
     `(canonical_json, content_hash)`."""
     for name, value in (
+        ("handoff_id", handoff_id),
         ("strategy_exit_close_reservation_id", strategy_exit_close_reservation_id),
         ("superseded_close_reservation_id", superseded_close_reservation_id),
         ("protective_stop_id", protective_stop_id),
         ("position_episode_id", position_episode_id),
         ("strategy_id", strategy_id),
         ("symbol", symbol),
-    ):
-        _require_text(name, value)
-    for name, value in (
-        ("handoff_id", handoff_id),
         ("parent_entry_client_order_id", parent_entry_client_order_id),
         ("target_client_order_id", target_client_order_id),
         ("target_broker_order_id", target_broker_order_id),
@@ -1853,7 +2151,12 @@ def build_protective_exit_reconciliation_content(
 
 def compute_owned_schema_fingerprint_v4(conn: sqlite3.Connection) -> str:
     """Hashes only v4's own owned table/triggers/index -- disjoint from every
-    object v1/v2/v3's own fingerprint functions hash."""
+    object v1/v2's own fingerprint functions hash. Unlike v1/v2, this is
+    *not* disjoint from v3's own `compute_owned_schema_fingerprint_v3`
+    (both enumerate `_CLOSE_STATE_TRIGGER_NAME`) -- that overlap is exactly
+    the ownership transfer finding 2 requires; see `_verify_v3_authority_
+    under_v4`, which is what actually re-verifies v3 correctly once this
+    transfer has happened."""
     owned = sorted(EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4)
     placeholders = ",".join("?" * len(owned))
     rows = conn.execute(
@@ -1865,14 +2168,227 @@ def compute_owned_schema_fingerprint_v4(conn: sqlite3.Connection) -> str:
     ).hexdigest()
 
 
+# Source-pinned predecessor/successor fingerprints for finding 2's
+# ownership transfer of `_CLOSE_STATE_TRIGGER_NAME` from v3's namespace to
+# v4's own -- computed once from the live schema and pinned here, mirroring
+# every other such constant in this module (e.g.
+# `_PREDECESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT`/
+# `_SUCCESSOR_PHASE7B_FINGERPRINT_V3` above).
+_PREDECESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4 = (
+    "50d6e80cd0e257d8e8f6b53f67f076f0702799ffa146d46dac58b9d3e9ad9535"
+)
+_SUCCESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4 = (
+    "65933c43a787cfe1f707b38da20b39e26d2050539b81f233edea2f19374d54d9"
+)
+_SUCCESSOR_V3_FINGERPRINT_UNDER_V4 = (
+    "3525db98cee81cdf674cf140e92c27f6830ae4b5f2deb016ff37275289dda60b"
+)
+
+
+def _compute_v3_fingerprint_excluding_close_state_trigger(conn: sqlite3.Connection) -> str:
+    """v3's own owned-object fingerprint, recomputed over exactly the
+    objects v3 still owns once `_CLOSE_STATE_TRIGGER_NAME` has been
+    transferred to v4 -- `compute_owned_schema_fingerprint_v3` itself is
+    left completely untouched (it still hashes v3's original full set,
+    which now legitimately disagrees with `OWNED_SCHEMA_FINGERPRINT_V3`
+    live once v4 has run, exactly as Phase 7B's own aggregate fingerprint
+    legitimately disagrees with its pre-v3-transfer value)."""
+    owned = sorted(
+        (EXPECTED_NEW_TABLES_V3 | EXPECTED_ACTIVE_TRIGGERS_V3) - {_CLOSE_STATE_TRIGGER_NAME}
+    )
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+_SUCCESSOR_PHASE7B_FINGERPRINT_V4 = (
+    "7de76707ccd3ec60090ffaf3c2415747703b2095af96cb6d819bd1bfe9d1efb1"
+)
+
+
+def _verify_v2_authority_under_v4(conn: sqlite3.Connection) -> None:
+    """Independently re-verifies exactly what `_verify_v2_authority_under_
+    v3` verifies, one further ownership-transfer layer down: Phase 7B's own
+    `compute_owned_schema_fingerprint` enumerates `_CLOSE_STATE_TRIGGER_NAME`
+    by name (not by transferred-ownership tracking), so v4's second
+    transfer of that same trigger changes Phase 7B's live aggregate
+    fingerprint a second time -- `_SUCCESSOR_PHASE7B_FINGERPRINT_V3` no
+    longer agrees with it. This is a deliberate, minimal duplication of
+    `_verify_v2_authority_under_v3`'s body (never a modification of that
+    sealed v3 function or its own pinned constants) with only that one
+    comparison's expected value changed to `_SUCCESSOR_PHASE7B_FINGERPRINT_
+    V4`."""
+    v1_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION,),
+    ).fetchone()
+    if (
+        v1_row is None
+        or v1_row["migration_checksum"] != MIGRATION_CHECKSUM
+        or not (
+            v1_row["schema_fingerprint"]
+            == compute_owned_schema_fingerprint(conn)
+            == _SUCCESSOR_TRIGGER_FINGERPRINT
+        )
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v1 authority has drifted under v4")
+    current_phase7b = phase7b_schema.compute_owned_schema_fingerprint(conn)
+    if current_phase7b != _SUCCESSOR_PHASE7B_FINGERPRINT_V4:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v4 sanctioned Phase 7B aggregate fingerprint has drifted"
+        )
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (phase7b_schema.MIGRATION_VERSION_V5,),
+    ).fetchone()
+    if v5_row is None:
+        raise Phase8ExecutionSchemaV3PrerequisiteError("missing Phase 7B v5 ledger evidence")
+    phase7b_schema._verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(v5_row)
+    phase7b_schema._verify_v6_ledger_and_fingerprint(conn)
+    for version, checksum, fingerprint_fn, source_fingerprint in zip(
+        (
+            phase7d_schema.MIGRATION_VERSION,
+            phase7d_schema.MIGRATION_VERSION_V2,
+            phase7d_schema.MIGRATION_VERSION_V3,
+            phase7d_schema.MIGRATION_VERSION_V4,
+            phase7d_schema.MIGRATION_VERSION_V5,
+            phase7d_schema.MIGRATION_VERSION_V6,
+            phase7d_schema.MIGRATION_VERSION_V7,
+        ),
+        (
+            phase7d_schema.MIGRATION_CHECKSUM,
+            phase7d_schema.MIGRATION_CHECKSUM_V2,
+            phase7d_schema.MIGRATION_CHECKSUM_V3,
+            phase7d_schema.MIGRATION_CHECKSUM_V4,
+            phase7d_schema.MIGRATION_CHECKSUM_V5,
+            phase7d_schema.MIGRATION_CHECKSUM_V6,
+            phase7d_schema.MIGRATION_CHECKSUM_V7,
+        ),
+        (
+            phase7d_schema.compute_owned_schema_fingerprint,
+            phase7d_schema.compute_owned_schema_fingerprint_v2,
+            phase7d_schema.compute_owned_schema_fingerprint_v3,
+            phase7d_schema.compute_owned_schema_fingerprint_v4,
+            phase7d_schema.compute_owned_schema_fingerprint_v5,
+            phase7d_schema.compute_owned_schema_fingerprint_v6,
+            phase7d_schema.compute_owned_schema_fingerprint_v7,
+        ),
+        _PHASE7D_SOURCE_FINGERPRINTS,
+        strict=True,
+    ):
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            row is None
+            or row["migration_checksum"] != checksum
+            or not (row["schema_fingerprint"] == fingerprint_fn(conn) == source_fingerprint)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 7D predecessor {version!r} authority has drifted under v4"
+            )
+    for version, checksum, fingerprint_fn, source_pinned_fingerprint in (
+        (
+            phase7e_schema.MIGRATION_VERSION,
+            phase7e_schema.MIGRATION_CHECKSUM,
+            phase7e_schema.compute_owned_schema_fingerprint,
+            _PHASE7E_V1_FINGERPRINT,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V2,
+            phase7e_schema.MIGRATION_CHECKSUM_V2,
+            phase7e_schema.compute_owned_schema_fingerprint_v2,
+            _PHASE7E_V2_FINGERPRINT,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V3,
+            phase7e_schema.MIGRATION_CHECKSUM_V3,
+            phase7e_schema.compute_owned_schema_fingerprint_v3,
+            _PHASE7E_V3_FINGERPRINT,
+        ),
+    ):
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            row is None
+            or row["migration_checksum"] != checksum
+            or not (row["schema_fingerprint"] == fingerprint_fn(conn) == source_pinned_fingerprint)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 7E predecessor {version!r} authority has drifted under v4"
+            )
+    v2_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    live_v2 = compute_owned_schema_fingerprint_v2(conn)
+    if (
+        v2_row is None
+        or v2_row["migration_checksum"] != MIGRATION_CHECKSUM_V2
+        or not (v2_row["schema_fingerprint"] == live_v2 == OWNED_SCHEMA_FINGERPRINT_V2)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v2 authority has drifted under v4")
+
+
+def _verify_v3_authority_under_v4(conn: sqlite3.Connection) -> None:
+    """Verify v3 (and its full v1/v2/Phase 7B/7D/7E predecessor chain)
+    after v4's sanctioned ownership transfer of `_CLOSE_STATE_TRIGGER_NAME`
+    changed v3's own live aggregate fingerprint (and, transitively, Phase
+    7B's own) -- mirrors `_verify_v2_authority_under_v3`'s exact same
+    pattern one layer up."""
+    _verify_v2_authority_under_v4(conn)
+    v3_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V3,),
+    ).fetchone()
+    if (
+        v3_row is None
+        or v3_row["migration_checksum"] != MIGRATION_CHECKSUM_V3
+        or v3_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V3
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v3 ledger authority has drifted under v4")
+    live_v3_reduced = _compute_v3_fingerprint_excluding_close_state_trigger(conn)
+    if live_v3_reduced != _SUCCESSOR_V3_FINGERPRINT_UNDER_V4:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v3's remaining owned trigger authority has drifted under v4's transfer"
+        )
+    close_state_row = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+        (_CLOSE_STATE_TRIGGER_NAME,),
+    ).fetchone()
+    close_state_material = (
+        "" if close_state_row is None else f"{close_state_row['name']}:{close_state_row['sql']}"
+    )
+    live_close_state_fingerprint = hashlib.sha256(close_state_material.encode("utf-8")).hexdigest()
+    if live_close_state_fingerprint != _SUCCESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v4's sanctioned close-reservation state-transition trigger has drifted"
+        )
+
+
 def verify_v4_schema_authority(conn: sqlite3.Connection) -> None:
     """The one public, SELECT-only verification of Phase 8 execution v4's
     full schema-authority chain, mirroring `verify_v3_schema_authority`.
-    Nothing v4 owns touches any Phase 7B/7D/7E-owned object, so v3's own
-    full chain check (`verify_v3_schema_authority`, which already
-    source-pins Phase 7B under v3's own successor trigger) is v4's complete
-    predecessor gate -- no separate re-derivation is needed here."""
-    verify_v3_schema_authority(conn)
+    Calls `_verify_v3_authority_under_v4` rather than `verify_v3_schema_
+    authority` directly: v4's own sanctioned ownership transfer of
+    `_CLOSE_STATE_TRIGGER_NAME` (finding 2) changed that trigger's live
+    content, which `verify_v3_schema_authority` would otherwise (correctly)
+    treat as drift."""
+    _verify_v3_authority_under_v4(conn)
     v4_row = conn.execute(
         "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
         "WHERE migration_version=?",
@@ -1933,9 +2449,7 @@ def migrate_phase8_execution_schema_v4(
                 f"migrate_phase8_execution_schema_v4 requires v3's full authority chain: {exc}"
             ) from exc
 
-        owned_names = sorted(
-            EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4
-        )
+        owned_names = sorted(_NO_FIRST_APPLY_ADOPTION_CHECK_NAMES)
         placeholders = ",".join("?" * len(owned_names))
         preexisting = conn.execute(
             f"SELECT name FROM sqlite_master WHERE name IN ({placeholders})", owned_names
@@ -1946,6 +2460,24 @@ def migrate_phase8_execution_schema_v4(
                 f"{sorted(r['name'] for r in preexisting)!r} already exist before this "
                 "migration's first APPLY -- refusing to adopt a precreated object"
             )
+
+        predecessor = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            (_CLOSE_STATE_TRIGGER_NAME,),
+        ).fetchone()
+        predecessor_material = (
+            "" if predecessor is None else f"{predecessor['name']}:{predecessor['sql']}"
+        )
+        predecessor_fingerprint = hashlib.sha256(predecessor_material.encode("utf-8")).hexdigest()
+        if predecessor_fingerprint != _PREDECESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4:
+            raise Phase8ExecutionSchemaPrerequisiteError(
+                "unexpected close-reservation state-transition predecessor trigger fingerprint "
+                f"{predecessor_fingerprint!r}"
+            )
+        conn.execute(DROP_CLOSE_STATE_TRANSITION_TRIGGER_DDL_V4)
+        conn.execute(CLOSE_STATE_TRANSITION_TRIGGER_DDL_V4)
+        if fail_at == "after_close_state_trigger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_close_state_trigger")
 
         for stmt in NEW_TABLE_DDL_V4:
             conn.execute(stmt)
