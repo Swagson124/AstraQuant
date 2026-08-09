@@ -12,12 +12,14 @@ state machine.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from tradebot.core.models import Order, OrderStatus
+from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType
 
 
 class ReplacementOutcome(StrEnum):
@@ -148,6 +150,26 @@ class ReplacementResult(BaseModel):
                     "ReplacementResult: replacement_order must not share the target order's "
                     "own client_order_id"
                 )
+            replacement = self.replacement_order
+            if (
+                self.target_order.side is not OrderSide.SELL
+                or self.target_order.order_type not in (OrderType.STOP, OrderType.STOP_LIMIT)
+                or replacement.side is not OrderSide.SELL
+                or replacement.order_type is not OrderType.MARKET
+                or replacement.limit_price is not None
+                or replacement.stop_price is not None
+                or replacement.symbol != self.target_order.symbol
+                or replacement.time_in_force is not self.target_order.time_in_force
+                or type(replacement.quantity) is not float
+                or type(self.target_order.quantity) is not float
+                or not math.isfinite(replacement.quantity)
+                or not math.isfinite(self.target_order.quantity)
+                or Decimal(str(replacement.quantity)) != Decimal(str(self.target_order.quantity))
+            ):
+                raise ValueError(
+                    "ReplacementResult: CONFIRMED requires a protective SELL stop and an "
+                    "exact matching standalone SELL MARKET replacement"
+                )
         elif self.outcome is ReplacementOutcome.FILLED_INSTEAD:
             if self.target_order.status is not OrderStatus.FILLED:
                 raise ValueError(
@@ -172,7 +194,9 @@ class ReplacementResult(BaseModel):
                     f"ReplacementResult: {self.outcome!r} requires replacement_order to remain "
                     "local PENDING_SUBMIT when present"
                 )
-        # AMBIGUOUS may include a FILLED target when a concrete replacement
-        # identity was observed as well.  FILLED_INSTEAD is reserved for the
-        # one-sided race where no replacement order exists.
+        elif self.target_order.status is OrderStatus.FILLED and self.replacement_order is None:
+            raise ValueError(
+                "ReplacementResult: a one-sided filled target with no replacement is "
+                "FILLED_INSTEAD, not AMBIGUOUS"
+            )
         return self

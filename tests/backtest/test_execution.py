@@ -788,6 +788,57 @@ def test_replace_protection_replay_fails_closed_when_internal_index_is_corrupt()
     assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
 
 
+@pytest.mark.parametrize("missing_store", ("weighted", "commission"))
+def test_replace_protection_replay_fails_closed_when_fill_bookkeeping_is_missing(
+    missing_store,
+):
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    store = (
+        handler._weighted_price_numerator_units
+        if missing_store == "weighted"
+        else handler._cumulative_commission_decimal
+    )
+    del store["exit-1"]
+    before = _handler_public_snapshot(handler, (target_id, "exit-1"))
+
+    with pytest.raises(ValueError, match="index"):
+        handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
+
+
+def test_replace_protection_rejects_oto_child_in_wrong_symbol_bucket():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler._orders_by_symbol[SYMBOL].remove(target_id)
+    handler._orders_by_symbol["QQQ"] = [target_id]
+    before = _handler_public_snapshot(handler, (target_id,))
+
+    with pytest.raises(ValueError, match="OTO"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, (target_id,)) == before
+
+
+def test_replace_protection_rejects_oto_child_linked_under_second_parent():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler._children_by_parent["unrelated-parent"] = [target_id]
+    before = _handler_public_snapshot(handler, (target_id,))
+
+    with pytest.raises(ValueError, match="OTO"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, (target_id,)) == before
+
+
 def test_replace_protection_observed_existing_order_wins_over_filled_instead_classification():
     handler = _handler()
     target_id = _open_protective_stop(handler)

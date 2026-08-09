@@ -96,6 +96,51 @@ def test_confirmed_requires_a_replacement_order():
         )
 
 
+@pytest.mark.parametrize(
+    "replacement_overrides",
+    (
+        {"side": OrderSide.BUY},
+        {"symbol": "QQQ"},
+        {"quantity": 9.0},
+        {"time_in_force": TimeInForce.GTC},
+        {"order_type": OrderType.LIMIT, "limit_price": 99.0},
+        {"limit_price": 99.0},
+    ),
+)
+def test_confirmed_rejects_capital_invalid_replacement_shape(replacement_overrides):
+    target = _order("target-1", OrderStatus.CANCELED)
+    shape = {"order_type": OrderType.MARKET, "stop_price": None}
+    shape.update(replacement_overrides)
+    replacement = _order("repl-1", OrderStatus.SUBMITTED, **shape)
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+@pytest.mark.parametrize(
+    "target_overrides",
+    ({"side": OrderSide.BUY}, {"order_type": OrderType.LIMIT, "limit_price": 100.0}),
+)
+def test_confirmed_rejects_non_protective_target_shape(target_overrides):
+    target = _order("target-1", OrderStatus.CANCELED, **target_overrides)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
 def test_filled_instead_requires_filled_target_and_no_replacement():
     target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
     result = ReplacementResult(
@@ -194,6 +239,18 @@ def test_ambiguous_preserves_both_orders_when_target_filled_and_replacement_obse
     )
     assert result.target_order.status is OrderStatus.FILLED
     assert result.replacement_order == replacement
+
+
+def test_ambiguous_rejects_one_sided_filled_target_without_replacement():
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.AMBIGUOUS,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target),
+        )
 
 
 def test_reconciliation_evidence_must_match_observed_orders():

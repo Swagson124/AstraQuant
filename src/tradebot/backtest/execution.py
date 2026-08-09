@@ -661,9 +661,13 @@ class SimulatedExecutionHandler:
             or self._strategy_id_by_client_id.get(parent_id) != oto_record.strategy_id
             or self._submission_order.count(target_client_order_id) != 1
             or self._submission_order.count(parent_id) != 1
+            or self._orders_by_symbol.get(target.symbol, []).count(target_client_order_id) != 1
+            or self._orders_by_symbol.get(target.symbol, []).count(parent_id) != 1
             or sum(ids.count(target_client_order_id) for ids in self._orders_by_symbol.values())
             != 1
             or sum(ids.count(parent_id) for ids in self._orders_by_symbol.values()) != 1
+            or sum(ids.count(target_client_order_id) for ids in self._children_by_parent.values())
+            != 1
         ):
             raise ValueError("replace_protection: stored target disagrees with its OTO authority")
 
@@ -752,6 +756,10 @@ class SimulatedExecutionHandler:
                         for ids in self._orders_by_symbol.values()
                     )
                     != 1
+                    or self._orders_by_symbol.get(replacement.symbol, []).count(
+                        replacement_client_order_id
+                    )
+                    != 1
                     or self._strategy_id_by_client_id.get(replacement_client_order_id)
                     != replacement.strategy_id
                     or self._source_end_by_client_id.get(replacement_client_order_id)
@@ -759,6 +767,9 @@ class SimulatedExecutionHandler:
                     or self._order_quantity_decimal.get(replacement_client_order_id)
                     != quantity_decimal
                     or self._filled_quantity_decimal.get(replacement_client_order_id) != Decimal(0)
+                    or self._weighted_price_numerator_units.get(replacement_client_order_id) != 0
+                    or self._cumulative_commission_decimal.get(replacement_client_order_id)
+                    != Decimal(0)
                 ):
                     raise ValueError(
                         "replace_protection: confirmed replacement internal index is corrupt"
