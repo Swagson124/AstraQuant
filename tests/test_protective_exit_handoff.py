@@ -3643,8 +3643,9 @@ class TestParentCanonicalIdentityAuthority:
 # config/settings.yaml's resolved time_in_force for the symbol -- one single
 # authoritative chain, never a hardcoded 'day' assumption. BTC/USD's
 # config-resolved time_in_force is GTC; a BTC/USD parent must never be
-# blessed at DAY. `parent_entry_broker_order_id=None` isolates these cases
-# from TestParentBrokerOrderIdAuthority's own separate coverage.
+# blessed at DAY. Both cases seed a canonical non-null parent broker order
+# id so they fail on the DAY/GTC time-in-force chain specifically, never on
+# TestParentBrokerOrderIdAuthority's own separate coverage.
 # ---------------------------------------------------------------------------
 
 
@@ -3660,7 +3661,7 @@ class TestParentTimeInForceAuthority:
                 target_order_type="stop_limit",
                 target_time_in_force="gtc",
                 limit_price_scaled=1950,
-                parent_entry_broker_order_id=None,
+                parent_entry_broker_order_id="broker-parent-btcusd-day-blessed",
                 # Deliberately left at the "day" default: target, expected
                 # child, and config all genuinely resolve to GTC for
                 # BTC/USD, but the parent stays DAY -- an inconsistent
@@ -3694,7 +3695,7 @@ class TestParentTimeInForceAuthority:
                 target_time_in_force="gtc",
                 limit_price_scaled=1950,
                 parent_entry_time_in_force="gtc",
-                parent_entry_broker_order_id=None,
+                parent_entry_broker_order_id="broker-parent-btcusd-day-corrupted",
             )
             store = _store(conn, evidence=evidence)
             prepared = store.prepare(**_prepare_kwargs(evidence))
