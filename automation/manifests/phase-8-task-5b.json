@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5b-execution-lifecycle",
+  "objective": "Under strict TDD, add one atomic, idempotent execution-batch ingestion boundary that advances the existing journal, Phase 7 reservations, OTO protection, and position episodes from core Order/Fill evidence only; no gateway, handler, backtest, broker, paper, or live scope.",
+  "baseline_commit": "dda57d8",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5b-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5b.json", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5b-brief.md", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/execution_lifecycle_models.py", "src/tradebot/execution/admission/execution_lifecycle_store.py", "src/tradebot/execution/admission/oto_protection_store.py", "tests/test_phase8_execution_schema.py", "tests/test_execution_lifecycle_store.py", "tests/test_oto_protection_store.py", "tests/test_architecture_boundaries.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/tradebot/brokers/", "src/tradebot/risk/", "src/tradebot/backtest/", "src/tradebot/core/", "src/tradebot/execution/journal.py", "src/tradebot/execution/handler.py", "src/tradebot/execution/admission/phase7b_schema.py", "src/tradebot/execution/admission/phase7d_schema.py", "src/tradebot/execution/admission/phase7e_admission_verdict_schema.py", "src/tradebot/execution/admission/risk_context_service.py", "tests/preflight/"],
+  "gates": [
+    {"name": "task-5b-focused", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_execution_lifecycle_store.py", "tests/test_phase8_execution_schema.py", "tests/test_oto_protection_store.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "task-5b-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_execution_lifecycle_store.py", "tests/test_phase8_execution_schema.py", "tests/test_oto_protection_store.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/execution_lifecycle_models.py", "src/tradebot/execution/admission/execution_lifecycle_store.py", "src/tradebot/execution/admission/oto_protection_store.py", "tests/test_phase8_execution_schema.py", "tests/test_execution_lifecycle_store.py", "tests/test_oto_protection_store.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/execution_lifecycle_models.py", "src/tradebot/execution/admission/execution_lifecycle_store.py", "src/tradebot/execution/admission/oto_protection_store.py", "tests/test_phase8_execution_schema.py", "tests/test_execution_lifecycle_store.py", "tests/test_oto_protection_store.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": [
+    "One BEGIN IMMEDIATE transaction persists the exact order snapshots, new fills, cumulative quantities/weighted averages, reservation progression, OTO materialization, protective coverage, and episode closure or persists none of them.",
+    "Every order must already exist through real Phase 7 admission/OTO resolution; ingestion never creates an unadmitted order and never imports backtest or selects a runtime mode.",
+    "Exact replay is zero-DML and returns the same immutable receipt; a reused batch, fill, or order identity with different evidence fails closed with zero mutation.",
+    "Parent and activated protective child evidence from one bar is applied in lifecycle dependency order even if caller tuples are reversed.",
+    "Approved Phase 8 v1/v2 DDL/checksum/fingerprint and every sealed Phase 7 migration body/checksum remain unchanged; any v3 successor is additive/source-pinned and explicitly sanctions only its owned transition replacement.",
+    "No gateway, exit-handoff, handler, simulator, risk-policy, broker, network, credential, paper, or live surface changes."
+  ],
+  "reviewer_criteria": [
+    "Prove exact cumulative fill quantity and weighted average from authenticated fill rows, with scaled integer comparisons and no binary-float equality shortcut.",
+    "Prove partial/full entry and close state transitions, full-entry OTO episode/protection creation, partial protective coverage, and exact-flat episode closure all share the batch transaction.",
+    "Prove malformed evidence, impossible lifecycle transitions, overfills/oversells, timestamp regressions, and conflicting duplicates roll back every surface; exact retry makes zero writes."
+  ],
+  "cowork_required": false,
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "codex_reviewer": "gpt-5.6-sol", "codex_review_effort": "high"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5b-brief.md", "headings": ["# Phase 8 Task 5B — Atomic execution lifecycle ingestion"], "max_bytes": 18000},
+    {"path": "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "headings": ["### Admission and execution"], "max_bytes": 14000},
+    {"path": "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", "headings": ["#### Task 5B: Atomic execution lifecycle ingestion"], "max_bytes": 10000},
+    {"path": "src/tradebot/execution/admission/phase8_execution_schema.py", "headings": [], "max_bytes": 60000},
+    {"path": "src/tradebot/execution/admission/oto_protection_store.py", "headings": [], "max_bytes": 42000},
+    {"path": "src/tradebot/execution/admission/phase7b_unit_of_work.py", "headings": [], "max_bytes": 10000},
+    {"path": "src/tradebot/execution/journal.py", "headings": [], "max_bytes": 18000},
+    {"path": "src/tradebot/core/models.py", "headings": [], "max_bytes": 24000},
+    {"path": "tests/test_oto_protection_store.py", "headings": [], "max_bytes": 36000},
+    {"path": "tests/test_phase8_execution_schema.py", "headings": [], "max_bytes": 36000},
+    {"path": "tests/test_architecture_boundaries.py", "headings": [], "max_bytes": 18000}
+  ],
+  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 220000},
+  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 140000},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
