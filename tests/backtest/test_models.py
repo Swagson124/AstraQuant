@@ -12,6 +12,21 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+# tradebot.execution.instruction_models is the Task 5C2 rebuild's single
+# neutral AdmittedOrderInstruction home (see task-5c2-rebuild-brief.md, "One
+# exact shared instruction type"): tradebot.backtest.models must re-export
+# the exact same class object, never a copy. Imported defensively (not a
+# bare top-level import) so that a missing module fails each dependent test
+# individually at run time (pytest exit code 1) rather than aborting
+# collection of this entire file (exit code 2) -- this module does not yet
+# exist, which is the required RED for this packet.
+try:
+    from tradebot.execution.instruction_models import (
+        AdmittedOrderInstruction as NeutralAdmittedOrderInstruction,
+    )
+except ImportError:
+    NeutralAdmittedOrderInstruction = None
+
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.models import (
     AdmittedOrderInstruction,
@@ -550,3 +565,64 @@ def test_backtest_models_hostile_decimal_validation_survives_python_optimized_mo
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
+
+
+# --- Task 5C2 rebuild: tradebot.backtest.models.AdmittedOrderInstruction
+# must be the exact same runtime object as
+# tradebot.execution.instruction_models.AdmittedOrderInstruction -- a moved
+# class, re-exported, never a second field-equivalent copy (task-5c2-
+# rebuild-brief.md, "One exact shared instruction type"). ---
+
+
+def test_backtest_models_reexports_the_exact_neutral_instruction_class():
+    assert AdmittedOrderInstruction is NeutralAdmittedOrderInstruction
+
+
+def test_neutral_admitted_order_instruction_constructs_and_validates_identically():
+    instruction = NeutralAdmittedOrderInstruction(**_instruction())
+    assert type(instruction) is AdmittedOrderInstruction
+    with pytest.raises(ValidationError):
+        NeutralAdmittedOrderInstruction(**_instruction(quantity=0))
+
+
+def test_execution_instruction_models_module_defines_no_second_dto():
+    """execution.instruction_models must own AdmittedOrderInstruction's
+    real definition (not merely re-import it from tradebot.backtest), and
+    must not also define a second, field-equivalent instruction class --
+    otherwise the "one exact shared instruction type" requirement is only
+    nominally satisfied."""
+    import ast
+    import inspect
+
+    import tradebot.execution.instruction_models as neutral_module
+
+    source = inspect.getsource(neutral_module)
+    tree = ast.parse(source)
+    class_defs = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+    assert "AdmittedOrderInstruction" in class_defs, (
+        "tradebot.execution.instruction_models must define "
+        "AdmittedOrderInstruction itself, not merely alias it"
+    )
+    instruction_like = {name for name in class_defs if "Instruction" in name}
+    assert instruction_like == {"AdmittedOrderInstruction"}, (
+        f"unexpected extra instruction-shaped class(es) in "
+        f"execution.instruction_models: {instruction_like - {'AdmittedOrderInstruction'}}"
+    )
+
+
+def test_backtest_models_no_longer_defines_admitted_order_instruction_locally():
+    """tradebot.backtest.models must move (not copy) the class body out --
+    a lingering local `class AdmittedOrderInstruction` definition would
+    mean two independent classes happen to share a name, not one moved
+    type re-exported under it."""
+    import ast
+    import inspect
+
+    import tradebot.backtest.models as backtest_models_module
+
+    tree = ast.parse(inspect.getsource(backtest_models_module))
+    local_class_names = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+    assert "AdmittedOrderInstruction" not in local_class_names, (
+        "tradebot.backtest.models must re-export AdmittedOrderInstruction via import, "
+        "not define it locally"
+    )

@@ -21,7 +21,16 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from tradebot.backtest.config import BacktestConfig, CanonicalDecimal
-from tradebot.core.models import Fill, OrderSide, OrderType, TimeInForce
+from tradebot.core.models import Fill, OrderSide
+from tradebot.execution.instruction_models import AdmittedOrderInstruction
+
+__all__ = [
+    "AdmittedOrderInstruction",
+    "BacktestResult",
+    "EquityPoint",
+    "ExecutionResult",
+    "RoundTripTrade",
+]
 
 
 def _require_utc(name: str, value: datetime) -> None:
@@ -43,59 +52,6 @@ def _require_nonnegative_finite_decimal(name: str, value: Decimal) -> None:
 def _require_positive_finite_float(name: str, value: float) -> None:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be positive and finite, got {value!r}")
-
-
-class AdmittedOrderInstruction(BaseModel):
-    """One concrete order instruction to submit to an ExecutionHandler,
-    already approved by Phase 7 admission. An OTO entry + protective-stop
-    pair is two instructions sharing a strategy_id/symbol, the child's
-    parent_instruction_id pointing at the parent's instruction_id — Task 1
-    defines only this shared shape; Task 4/5 own how it is produced and
-    submitted through the real Phase 7 OTO lifecycle."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    instruction_id: str
-    parent_instruction_id: str | None
-    strategy_id: str
-    symbol: str
-    side: OrderSide
-    order_type: OrderType
-    time_in_force: TimeInForce
-    quantity: float
-    limit_price: float | None
-    stop_price: float | None
-    source_bar_end: datetime
-    """The end of the real Phase 7 source bar that triggered admission —
-    the earliest bar this instruction may fill against (never same-bar)."""
-
-    @model_validator(mode="after")
-    def _validate(self) -> AdmittedOrderInstruction:
-        if not self.instruction_id.strip():
-            raise ValueError("AdmittedOrderInstruction.instruction_id must not be empty")
-        if self.parent_instruction_id is not None and not self.parent_instruction_id.strip():
-            raise ValueError(
-                "AdmittedOrderInstruction.parent_instruction_id must not be empty when provided"
-            )
-        if not self.strategy_id.strip():
-            raise ValueError("AdmittedOrderInstruction.strategy_id must not be empty")
-        if not self.symbol.strip():
-            raise ValueError("AdmittedOrderInstruction.symbol must not be empty")
-        _require_positive_finite_float("AdmittedOrderInstruction.quantity", self.quantity)
-        if self.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT) and self.limit_price is None:
-            raise ValueError(
-                f"AdmittedOrderInstruction.limit_price is required for order_type={self.order_type}"
-            )
-        if self.order_type in (OrderType.STOP, OrderType.STOP_LIMIT) and self.stop_price is None:
-            raise ValueError(
-                f"AdmittedOrderInstruction.stop_price is required for order_type={self.order_type}"
-            )
-        if self.limit_price is not None:
-            _require_positive_finite_float("AdmittedOrderInstruction.limit_price", self.limit_price)
-        if self.stop_price is not None:
-            _require_positive_finite_float("AdmittedOrderInstruction.stop_price", self.stop_price)
-        _require_utc("AdmittedOrderInstruction.source_bar_end", self.source_bar_end)
-        return self
 
 
 class ExecutionResult(BaseModel):

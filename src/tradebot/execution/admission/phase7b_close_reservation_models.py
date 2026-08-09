@@ -45,6 +45,7 @@ class CloseReservationRecord(BaseModel):
     released_at: str | None
     release_reason: str | None
     validation_revision: int
+    supersedes_close_reservation_id: str | None
 
 
 class Phase7CCloseReservationError(Exception):
@@ -458,6 +459,23 @@ class NoClosableQuantityForPendingEntryPartialCloseError(Phase7CCloseReservation
     claimed against that same parent — is not strictly positive. Never
     admitted partially or rounded; no reservation is created and no
     existing reservation's remaining_quantity is treated as satisfied."""
+
+
+class ProtectiveSupersessionEvidenceError(Phase7CCloseReservationError):
+    """Raised by the underscore-private Task 5C2 protective-exit
+    supersession composition seam
+    (`_prepare_protective_exit_supersession_on_connection` and its own
+    `_authenticate_protective_supersession_evidence` primitive) when it
+    cannot independently prove, from the caller-owned connection alone,
+    the exact real Phase 7C relationship graph a proposed handoff claims:
+    a SUBMITTED protective close reservation, its ACTIVE protective stop,
+    the parent entry's CONVERTED contingent protective authorization and
+    resolved OTO child, the OPEN position episode, and the parent entry
+    reservation itself, all mutually bound on strategy/symbol/episode/
+    parent/scale/quantity/price identity. Never raised by any public
+    Phase7BCloseReservationStore method, and never satisfied merely
+    because a caller (even ProtectiveExitHandoffStore's own prelude)
+    already checked -- this seam always re-proves it from `conn` itself."""
 
 
 class CloseReservationReleaseConflictError(Phase7CCloseReservationError):

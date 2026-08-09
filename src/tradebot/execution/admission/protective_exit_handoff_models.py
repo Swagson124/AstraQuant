@@ -1,0 +1,113 @@
+"""Typed records and domain errors for
+tradebot.execution.admission.protective_exit_handoff_store (Task 5C2:
+atomic protective-exit handoff preparation).
+
+This module owns `prepare()`/`get()`'s public shapes only — outcome
+resolution and ambiguity reconciliation remain Task 5C3/5C4. The returned
+replacement instruction is always the one neutral
+`tradebot.execution.instruction_models.AdmittedOrderInstruction` (never a
+local lookalike DTO — task-5c2-review-report.md Important 1).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict
+
+from tradebot.execution.instruction_models import AdmittedOrderInstruction
+
+
+class ProtectiveExitHandoffRecord(BaseModel):
+    """Typed mirror of one immutable `protective_exit_handoffs` row, as of
+    the moment it was PREPARED or (on an exact replay) already persisted."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    handoff_id: str
+    strategy_exit_close_reservation_id: str
+    superseded_close_reservation_id: str
+    protective_stop_id: str
+    position_episode_id: str
+    parent_entry_reservation_id: str
+    strategy_id: str
+    symbol: str
+    quantity_scale: int
+    price_scale: int
+    replacement_quantity_scaled: int
+    target_client_order_id: str
+    target_broker_order_id: str
+    replacement_client_order_id: str
+    target_order_type: str
+    target_time_in_force: str
+    target_stop_price_scaled: int
+    target_limit_price_scaled: int | None
+    state: str
+    prepared_at: datetime
+    resolved_at: datetime | None
+    ambiguity_reconciled_at: datetime | None
+    canonical_reconciliation_json: str | None
+    canonical_json: str
+    content_hash: str
+
+
+class PreparedProtectiveExitHandoff(BaseModel):
+    """One successful `ProtectiveExitHandoffStore.prepare()` result: the
+    durable v4 record plus the exact neutral `AdmittedOrderInstruction`
+    (never a local lookalike -- task-5c2-review-report.md Important 1) a
+    caller may later submit as the replacement MARKET SELL."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    record: ProtectiveExitHandoffRecord
+    replacement: AdmittedOrderInstruction
+
+
+class ProtectiveExitHandoffError(Exception):
+    """Base class for every domain exception this module raises. Never
+    raised directly."""
+
+
+class ProtectiveExitHandoffValidationError(ProtectiveExitHandoffError):
+    """Raised when a caller-supplied argument to `prepare()`/`get()` fails
+    hardened, pre-transaction validation: a wrong runtime type, an empty
+    identifier, a naive or non-UTC timestamp, or `expires_at` at or before
+    `evaluated_at`."""
+
+
+class ProtectiveExitHandoffNotFoundError(ProtectiveExitHandoffError):
+    """Raised when `protective_close_reservation_id`, or a durable row it
+    transitively depends on, names no matching row."""
+
+
+class ProtectiveExitHandoffStateError(ProtectiveExitHandoffError):
+    """Raised when the referenced protective close reservation, protective
+    stop, OTO authorization, position episode, or local target order exists
+    but is not in the exact live state this preparation requires."""
+
+
+class ProtectiveExitHandoffRelationshipMismatchError(ProtectiveExitHandoffError):
+    """Raised when two durable rows this preparation binds together
+    disagree on strategy/symbol/episode/parent/scale/quantity/price/order-
+    shape identity."""
+
+
+class ProtectiveExitHandoffTargetEvidenceMismatchError(ProtectiveExitHandoffError):
+    """Raised when the caller-supplied handler-observed `target` Order, the
+    durable local target order row, or the independently re-acquired
+    broker-open target disagree with each other on any identity/economic
+    field -- or when the broker-open target is missing, duplicated, or of
+    the wrong runtime type."""
+
+
+class ProtectiveExitHandoffIncoherentBrokerEvidenceError(ProtectiveExitHandoffError):
+    """Raised when broker evidence acquisition does not stabilize (the
+    bounded double-read retry never observes two consecutive identical
+    reads) before any transaction opens."""
+
+
+class ProtectiveExitHandoffReplayConflictError(ProtectiveExitHandoffError):
+    """Raised when a retried `prepare()` call for the same underlying
+    strategy-exit close reservation (or already-persisted handoff)
+    disagrees with the originally persisted trigger/protective-target/
+    evaluation-time/expiry/relationship evidence."""

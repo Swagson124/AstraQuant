@@ -1723,3 +1723,62 @@ def test_strategy_source_imports_no_handler_or_raw_submission_surface_ast():
         if modules & forbidden_modules:
             offenders.append(str(path.relative_to(SRC_ROOT.parent)))
     assert offenders == [], f"strategies/ importing handler/raw submission surface: {offenders}"
+
+
+# --- Task 5C2 rebuild: the Phase 7C protective-exit supersession seam must
+# be a narrow, underscore-private, module-internal composition primitive --
+# never a public general-purpose exclusion/bypass/callback capability
+# (task-5c2-rebuild-brief.md; task-5c2-review-report.md Important 3, which
+# found the exact-candidate's `prepare_strategy_exit_supersession_on_
+# connection` non-underscored and directly importable). ---
+
+PHASE7B_CLOSE_RESERVATION_STORE_PATH = (
+    SRC_ROOT / "execution" / "admission" / "phase7b_close_reservation_store.py"
+)
+
+
+def _module_level_function_defs(path: Path) -> list[ast.FunctionDef]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+
+
+def test_phase7b_close_reservation_store_has_no_public_exclusion_or_bypass_function():
+    """No module-level function in phase7b_close_reservation_store.py may be
+    public (non-underscore) while accepting an exclusion list, a bypass
+    boolean, or a callback parameter. The only permitted symbol-wide-
+    closability composition seam for the protective-exit handoff (Task
+    5C2) must be underscore-private, never a general capability any caller
+    could import and invoke."""
+    offenders: list[tuple[str, str]] = []
+    for node in _module_level_function_defs(PHASE7B_CLOSE_RESERVATION_STORE_PATH):
+        if node.name.startswith("_"):
+            continue
+        param_names = [
+            arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+        ]
+        for param_name in param_names:
+            lowered = param_name.lower()
+            if "exclude" in lowered or "bypass" in lowered or "callback" in lowered:
+                offenders.append((node.name, param_name))
+    assert offenders == [], (
+        "public module-level function(s) in phase7b_close_reservation_store.py accept an "
+        f"exclusion/bypass/callback parameter: {offenders}"
+    )
+
+
+def test_phase7b_close_reservation_store_supersession_seam_is_underscore_private():
+    """The narrow Task 5C2 protective-exit supersession composition seam
+    (`_prepare_protective_exit_supersession_on_connection`) must exist and
+    be underscore-private, and the exact-candidate's non-underscored,
+    directly-importable `prepare_strategy_exit_supersession_on_connection`
+    name must never reappear."""
+    top_level_function_names = {
+        node.name for node in _module_level_function_defs(PHASE7B_CLOSE_RESERVATION_STORE_PATH)
+    }
+    assert "_prepare_protective_exit_supersession_on_connection" in top_level_function_names, (
+        "phase7b_close_reservation_store.py must define the underscore-private "
+        "_prepare_protective_exit_supersession_on_connection composition seam"
+    )
+    assert (
+        "prepare_strategy_exit_supersession_on_connection" not in top_level_function_names
+    ), "the exact-candidate's non-underscored supersession seam name must not reappear"
