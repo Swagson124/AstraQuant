@@ -37,9 +37,9 @@
 
 **Produces:** `ExecutionCostModel`, `BasisPointSpread`, `BasisPointSlippage`, `CommissionSchedule`, `CompositeCostModel.execution_price(side, reference_price)` and `.commission(quantity, execution_price)`.
 
-- [ ] Write failing tests for adverse buy/sell prices, zero costs, commission minimum, composition, quantization, hostile Decimal context, and invalid values.
-- [ ] Implement context-independent bounded Decimal arithmetic.
-- [ ] Run focused tests normally and with `python -O`, then Ruff/Black; commit `feat(backtest): model pessimistic transaction costs`; push.
+- [x] Write failing tests for adverse buy/sell prices, zero costs, commission minimum, composition, quantization, hostile Decimal context, and invalid values.
+- [x] Implement context-independent bounded Decimal arithmetic.
+- [x] Run focused tests normally and with `python -O`, then Ruff/Black; commit `feat(backtest): model pessimistic transaction costs`; push.
 
 ### Task 3: Portfolio, cash, fill, and FIFO trade accounting
 

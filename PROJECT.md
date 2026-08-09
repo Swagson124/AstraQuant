@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Task 1 is complete and green.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-08 (Phase 8 Task 1 configuration, immutable records, and merged feed implemented under strict TDD.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–2 are complete and green.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-08 (Phase 8 Task 2 pessimistic transaction-cost models implemented under strict TDD.)
 
-> **Current checkpoint:** Task 1 adds strict `BacktestConfig`/`CostConfig`, canonical bounded Decimal-backed records, and streaming deterministic `MergedDataFeed`. A Claude Sonnet High implementation plus focused remediation was independently verified: 478 affected/neighboring tests pass normally, all 227 Task 1 tests pass under `python -O`, and scoped Ruff, Black, import-boundary, and whitespace gates are clean. Task 2 (transaction-cost models) is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
+> **Current checkpoint:** Task 2 adds immutable basis-point spread/slippage and commission models behind a structural `ExecutionCostModel`, composed with exact context-independent arithmetic and pessimistic eight-place boundary rounding. A Claude Sonnet High implementation plus focused remediation was independently verified: 273 affected/neighboring tests pass normally, all 60 Task 2 tests pass under `python -O`, and scoped Ruff, Black, and whitespace gates are clean. Task 3 (portfolio and FIFO accounting) is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1530,3 +1530,26 @@ this intermediate slice because the Phase 7 baseline was already verified and fo
 the changed boundary. No credential, broker, paper, live, or network access occurred. Task 2 is next;
 Phase 9 has not started, and the Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu
 housekeeping.
+
+## 57. Phase 8 Task 2 — pessimistic transaction-cost models (2026-08-08)
+
+**Claude implementation and remediation are complete under strict TDD.** Task 2 adds frozen
+`BasisPointSpread`, `BasisPointSlippage`, `CommissionSchedule`, and `CompositeCostModel` values
+behind the structural `ExecutionCostModel` protocol. Buy prices move adversely upward, sell prices
+move adversely downward, and commission is the greater of the configured minimum or the exact
+per-order plus per-unit charge. The composite preserves exact intermediate composition and rounds
+only its public result at the repository's eight-place scale: buy and commission upward, sell
+downward.
+
+**Decimal behavior is deterministic and fail-closed.** Caller-facing composite prices, quantities,
+and configuration values require exact built-in finite bounded `Decimal` values. Signed and
+hostile-exponent zero canonicalize before arithmetic; float, bool, subclasses, nonfinite values,
+excess scale, overflow, and hostile nonzero exponents are rejected. Cost arithmetic is derived from
+Decimal tuples and Python integers, so low precision, hostile rounding modes, enabled traps, and
+optimized Python do not change decisions or results.
+
+**Focused gates are green.** The Task 2 and neighboring Task 1 boundary passes 273 tests normally;
+all 60 Task 2 tests pass under `python -O` (one expected pytest optimization warning). Scoped Ruff,
+Black, and `git diff --check` are clean. No execution, risk, portfolio, broker, credential, paper,
+live, or network behavior was added or accessed. Task 3 is next; Phase 9 has not started, and the
+Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu housekeeping.
