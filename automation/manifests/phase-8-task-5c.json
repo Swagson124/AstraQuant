@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c-protective-exit-handoff",
+  "objective": "Under strict TDD, implement the durable Phase 7C protective-stop to strategy-exit replacement handoff and atomic simulator replacement semantics without a raw cancel-submit path or arbitrary closability exclusion.",
+  "baseline_commit": "7857a61",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c.json", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-brief.md", "src/tradebot/execution/handler.py", "src/tradebot/execution/replacement_models.py", "src/tradebot/backtest/execution.py", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/backtest/test_execution.py", "tests/test_protective_exit_handoff.py", "tests/test_phase8_execution_schema.py", "tests/test_phase7b_close_reservation_admission.py", "tests/test_oto_protection_store.py", "tests/test_execution_lifecycle_store.py", "tests/test_broker_position_stop_provenance_adapter.py", "tests/test_architecture_boundaries.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/tradebot/brokers/", "src/tradebot/risk/", "src/tradebot/strategies/", "src/tradebot/core/", "src/tradebot/execution/journal.py", "src/tradebot/execution/oto_submitter.py", "src/tradebot/execution/admission/schema.py", "src/tradebot/execution/admission/phase7b_schema.py", "src/tradebot/execution/admission/phase7d_schema.py", "src/tradebot/execution/admission/phase7e_admission_verdict_schema.py", "src/tradebot/execution/admission/risk_context_service.py", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c-protective-exit-handoff/cowork-audit.json", "reports/agent-loop/phase-8-task-5c-protective-exit-handoff/final-result.json"],
+  "gates": [
+    {"name": "task-5c-focused", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase8_execution_schema.py", "tests/test_phase7b_close_reservation_admission.py", "tests/test_oto_protection_store.py", "tests/test_execution_lifecycle_store.py", "tests/test_broker_position_stop_provenance_adapter.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "task-5c-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase8_execution_schema.py", "tests/test_phase7b_close_reservation_admission.py", "tests/test_oto_protection_store.py", "tests/test_execution_lifecycle_store.py", "tests/test_broker_position_stop_provenance_adapter.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/handler.py", "src/tradebot/execution/replacement_models.py", "src/tradebot/backtest/execution.py", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/backtest/test_execution.py", "tests/test_protective_exit_handoff.py", "tests/test_phase8_execution_schema.py", "tests/test_phase7b_close_reservation_admission.py", "tests/test_oto_protection_store.py", "tests/test_execution_lifecycle_store.py", "tests/test_broker_position_stop_provenance_adapter.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/handler.py", "src/tradebot/execution/replacement_models.py", "src/tradebot/backtest/execution.py", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/backtest/test_execution.py", "tests/test_protective_exit_handoff.py", "tests/test_phase8_execution_schema.py", "tests/test_phase7b_close_reservation_admission.py", "tests/test_oto_protection_store.py", "tests/test_execution_lifecycle_store.py", "tests/test_broker_position_stop_provenance_adapter.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": [
+    "PREPARED atomically contains real Phase 7C ordinary admission, its local-only pending-submit replacement order, exact supersession evidence, and the still-live old protection before any handler call.",
+    "The old and new SELL obligations count once only through an exact schema-authenticated handoff; no general or caller-selected closability exclusion exists.",
+    "Simulator replacement is atomic and never cancel-then-submit; ambiguity releases nothing and only reconciliation-scoped evidence may resolve it.",
+    "Every stop-fill race traverses ExecutionLifecycleStore before FILLED_INSTEAD resolution; no backtest-only admission or accounting bypass exists.",
+    "Approved Phase 8 v1/v2/v3 and every sealed Phase 7 migration body/checksum/fingerprint remain unchanged; v4 is additive and source-pinned.",
+    "No gateway, engine, broker, network, credential, paper, live, risk-policy, strategy, metrics, artifact, or Phase 9 surface changes."
+  ],
+  "reviewer_criteria": [
+    "Prove exact scaled identity/economics across episode, protective close/stop/order, strategy exit reservation/order, and handoff evidence with zero mutation on every mismatch.",
+    "Prove PREPARED and each outcome transaction/replay/crash boundary, including REJECTED_NO_CHANGE to ABORTED and reconciliation-only ambiguity resolution.",
+    "Prove raw cancel-submit and arbitrary exclusion paths are absent and ordinary Phase 7C admission remains the only replacement-order authority."
+  ],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-brief.md", "headings": ["# Phase 8 Task 5C — Protective-stop to strategy-exit handoff"], "max_bytes": 30000},
+    {"path": "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "headings": ["### Admission and execution"], "max_bytes": 20000},
+    {"path": "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", "headings": ["#### Task 5C: Protective-stop to strategy-exit handoff"], "max_bytes": 14000},
+    {"path": "src/tradebot/execution/handler.py", "headings": [], "max_bytes": 12000},
+    {"path": "src/tradebot/execution/admission/phase8_execution_schema.py", "headings": [], "max_bytes": 62000},
+    {"path": "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "headings": [], "max_bytes": 65000},
+    {"path": "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "headings": [], "max_bytes": 18000},
+    {"path": "src/tradebot/backtest/execution.py", "headings": [], "max_bytes": 50000},
+    {"path": "src/tradebot/backtest/models.py", "headings": [], "max_bytes": 14000},
+    {"path": "tests/test_phase8_execution_schema.py", "headings": [], "max_bytes": 24000},
+    {"path": "tests/test_phase7b_close_reservation_admission.py", "headings": [], "max_bytes": 24000},
+    {"path": "tests/backtest/test_execution.py", "headings": [], "max_bytes": 24000}
+  ],
+  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 220000},
+  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 140000},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
