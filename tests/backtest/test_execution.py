@@ -522,28 +522,25 @@ def _open_protective_stop(
     handler: SimulatedExecutionHandler,
     *,
     parent_id: str = "entry",
-    child_id: str = "stop",
     quantity: float = 10.0,
     stop_price: float = 90.0,
-) -> None:
+) -> str:
     """Open a long position with a parent-linked protective SELL STOP
     child, then fully fill the parent so the child activates to a live
     SUBMITTED order -- the only state replace_protection may confirm a
     replacement against."""
-    handler.submit(_instruction(instruction_id=parent_id, quantity=quantity, source_bar_end=T0))
-    handler.submit(
-        _instruction(
-            instruction_id=child_id,
-            parent_instruction_id=parent_id,
-            side=OrderSide.SELL,
-            order_type=OrderType.STOP,
-            stop_price=stop_price,
-            quantity=quantity,
-            source_bar_end=T0,
-        )
+    result = handler.submit_oto(
+        client_order_id=parent_id,
+        symbol=SYMBOL,
+        quantity=quantity,
+        limit_price=100.0,
+        time_in_force="day",
+        stop_price=stop_price,
     )
     handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000))
+    child_id = result.child.child_client_order_id
     assert handler.get_order(child_id).status == OrderStatus.SUBMITTED
+    return child_id
 
 
 def _replacement_instruction(**overrides) -> AdmittedOrderInstruction:
@@ -566,16 +563,16 @@ def _replacement_instruction(**overrides) -> AdmittedOrderInstruction:
 
 def test_replace_protection_confirms_atomic_replacement_of_live_protective_stop():
     handler = _handler()
-    _open_protective_stop(handler)
+    target_id = _open_protective_stop(handler)
 
     result = handler.replace_protection(
-        target_client_order_id="stop", replacement=_replacement_instruction()
+        target_client_order_id=target_id, replacement=_replacement_instruction()
     )
 
     assert result.outcome is ReplacementOutcome.CONFIRMED
     assert result.target_order.status == OrderStatus.CANCELED
     assert result.replacement_order.status == OrderStatus.SUBMITTED
-    assert handler.get_order("stop").status == OrderStatus.CANCELED
+    assert handler.get_order(target_id).status == OrderStatus.CANCELED
     assert handler.get_order("exit-1").status == OrderStatus.SUBMITTED
     assert result.reconciliation_evidence.target_status == OrderStatus.CANCELED
     assert result.reconciliation_evidence.replacement_status == OrderStatus.SUBMITTED
@@ -583,27 +580,37 @@ def test_replace_protection_confirms_atomic_replacement_of_live_protective_stop(
 
 def test_replace_protection_exact_replay_returns_already_confirmed_state_without_further_mutation():
     handler = _handler()
-    _open_protective_stop(handler)
+    target_id = _open_protective_stop(handler)
     replacement = _replacement_instruction()
-    first = handler.replace_protection(target_client_order_id="stop", replacement=replacement)
-    before = _handler_public_snapshot(handler, ("stop", "exit-1"))
+    first = handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    before = _handler_public_snapshot(handler, (target_id, "exit-1"))
+    indexes_before = (
+        tuple(handler._submission_order),
+        tuple((key, tuple(value)) for key, value in handler._orders_by_symbol.items()),
+        tuple((key, tuple(value)) for key, value in handler._children_by_parent.items()),
+    )
 
-    second = handler.replace_protection(target_client_order_id="stop", replacement=replacement)
+    second = handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
 
     assert second.outcome is ReplacementOutcome.CONFIRMED
     assert second.target_order == first.target_order
     assert second.replacement_order == first.replacement_order
-    assert _handler_public_snapshot(handler, ("stop", "exit-1")) == before
+    assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
+    assert (
+        tuple(handler._submission_order),
+        tuple((key, tuple(value)) for key, value in handler._orders_by_symbol.items()),
+        tuple((key, tuple(value)) for key, value in handler._children_by_parent.items()),
+    ) == indexes_before
 
 
 def test_replace_protection_reports_filled_instead_when_target_already_filled():
     handler = _handler()
-    _open_protective_stop(handler)
+    target_id = _open_protective_stop(handler)
     handler.on_bar(_bar(start=T1, end=T2, open_=89, high=90, low=88, close=88.5, volume=1000))
-    assert handler.get_order("stop").status == OrderStatus.FILLED
+    assert handler.get_order(target_id).status == OrderStatus.FILLED
 
     result = handler.replace_protection(
-        target_client_order_id="stop", replacement=_replacement_instruction()
+        target_client_order_id=target_id, replacement=_replacement_instruction()
     )
 
     assert result.outcome is ReplacementOutcome.FILLED_INSTEAD
@@ -611,44 +618,55 @@ def test_replace_protection_reports_filled_instead_when_target_already_filled():
     assert handler.get_order("exit-1") is None
 
 
+def test_replace_protection_validates_replacement_before_filled_instead_outcome():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler.on_bar(_bar(start=T1, end=T2, open_=89, high=90, low=88, close=88.5, volume=1000))
+
+    with pytest.raises(ValueError, match="SELL"):
+        handler.replace_protection(
+            target_client_order_id=target_id,
+            replacement=_replacement_instruction(side=OrderSide.BUY),
+        )
+
+    assert handler.get_order("exit-1") is None
+
+
 def test_replace_protection_rejected_no_change_when_target_not_yet_live():
     handler = _handler()
-    handler.submit(_instruction(instruction_id="entry", quantity=10.0, source_bar_end=T0))
-    handler.submit(
-        _instruction(
-            instruction_id="stop",
-            parent_instruction_id="entry",
-            side=OrderSide.SELL,
-            order_type=OrderType.STOP,
-            stop_price=90.0,
-            quantity=10.0,
-            source_bar_end=T0,
-        )
+    result = handler.submit_oto(
+        client_order_id="entry",
+        symbol=SYMBOL,
+        quantity=10.0,
+        limit_price=100.0,
+        time_in_force="day",
+        stop_price=90.0,
     )
-    assert handler.get_order("stop").status == OrderStatus.HELD
+    target_id = result.child.child_client_order_id
+    assert handler.get_order(target_id).status == OrderStatus.HELD
 
     result = handler.replace_protection(
-        target_client_order_id="stop", replacement=_replacement_instruction()
+        target_client_order_id=target_id, replacement=_replacement_instruction()
     )
 
     assert result.outcome is ReplacementOutcome.REJECTED_NO_CHANGE
-    assert handler.get_order("stop").status == OrderStatus.HELD
+    assert handler.get_order(target_id).status == OrderStatus.HELD
     assert handler.get_order("exit-1") is None
 
 
 def test_replace_protection_reports_ambiguous_on_conflicting_replacement_identity():
     handler = _handler()
-    _open_protective_stop(handler)
+    target_id = _open_protective_stop(handler)
     handler.submit(_instruction(instruction_id="exit-1", quantity=1.0, source_bar_end=T1))
 
     result = handler.replace_protection(
-        target_client_order_id="stop", replacement=_replacement_instruction()
+        target_client_order_id=target_id, replacement=_replacement_instruction()
     )
 
     assert result.outcome is ReplacementOutcome.AMBIGUOUS
     assert result.replacement_order == handler.get_order("exit-1")
     assert result.reconciliation_evidence.replacement_status == OrderStatus.SUBMITTED
-    assert handler.get_order("stop").status == OrderStatus.SUBMITTED
+    assert handler.get_order(target_id).status == OrderStatus.SUBMITTED
 
 
 def test_replace_protection_rejects_unknown_target():
@@ -673,85 +691,211 @@ def test_replace_protection_rejects_target_not_owned_by_this_handler():
     assert handler.get_order("exit-1") is None
 
 
+def test_replace_protection_rejects_ordinary_parent_linked_stop_without_oto_record():
+    handler = _handler()
+    handler.submit(_instruction(instruction_id="entry", quantity=10.0, source_bar_end=T0))
+    handler.submit(
+        _instruction(
+            instruction_id="ordinary-stop",
+            parent_instruction_id="entry",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP,
+            stop_price=90.0,
+            quantity=10.0,
+            source_bar_end=T0,
+        )
+    )
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000))
+    before = _handler_public_snapshot(handler, ("entry", "ordinary-stop"))
+
+    with pytest.raises(ValueError, match="OTO"):
+        handler.replace_protection(
+            target_client_order_id="ordinary-stop", replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, ("entry", "ordinary-stop")) == before
+    assert handler.get_order("exit-1") is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("symbol", "QQQ"), ("side", OrderSide.BUY), ("order_type", OrderType.LIMIT)),
+)
+def test_replace_protection_rejects_corrupt_oto_child_identity(field, value):
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler._orders[target_id] = handler._orders[target_id].model_copy(update={field: value})
+    before = _handler_public_snapshot(handler, (target_id,))
+
+    with pytest.raises(ValueError, match="OTO"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, (target_id,)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_same_shape_existing_identity_is_ambiguous_without_index_duplication():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    handler.submit(replacement)
+    before = (
+        _handler_public_snapshot(handler, (target_id, "exit-1")),
+        tuple(handler._submission_order),
+        tuple((key, tuple(value)) for key, value in handler._orders_by_symbol.items()),
+    )
+
+    result = handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert result.outcome is ReplacementOutcome.AMBIGUOUS
+    assert result.replacement_order == handler.get_order("exit-1")
+    assert handler.get_order(target_id).status is OrderStatus.SUBMITTED
+    assert (
+        _handler_public_snapshot(handler, (target_id, "exit-1")),
+        tuple(handler._submission_order),
+        tuple((key, tuple(value)) for key, value in handler._orders_by_symbol.items()),
+    ) == before
+
+
+def test_replace_protection_corrupt_confirmed_replay_is_ambiguous_not_false_confirmation():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    handler._orders["exit-1"] = handler._orders["exit-1"].model_copy(update={"side": OrderSide.BUY})
+    before = _handler_public_snapshot(handler, (target_id, "exit-1"))
+
+    result = handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert result.outcome is ReplacementOutcome.AMBIGUOUS
+    assert result.replacement_order.side is OrderSide.BUY
+    assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
+
+
+def test_replace_protection_replay_fails_closed_when_internal_index_is_corrupt():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    handler._submission_order.remove("exit-1")
+    before = _handler_public_snapshot(handler, (target_id, "exit-1"))
+
+    with pytest.raises(ValueError, match="index"):
+        handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
+
+
+def test_replace_protection_observed_existing_order_wins_over_filled_instead_classification():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler.on_bar(_bar(start=T1, end=T2, open_=89, high=90, low=88, close=88.5, volume=1000))
+    handler.submit(_instruction(instruction_id="exit-1", quantity=1.0, source_bar_end=T2))
+
+    result = handler.replace_protection(
+        target_client_order_id=target_id, replacement=_replacement_instruction()
+    )
+
+    assert result.outcome is ReplacementOutcome.AMBIGUOUS
+    assert result.target_order.status is OrderStatus.FILLED
+    assert result.replacement_order == handler.get_order("exit-1")
+    assert result.reconciliation_evidence.replacement_client_order_id == "exit-1"
+
+
+def test_replace_protection_rejects_malformed_constructed_instruction_before_outcome():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    malformed = _replacement_instruction().model_copy(update={"quantity": float("nan")})
+    before = _handler_public_snapshot(handler, (target_id,))
+
+    with pytest.raises(ValueError):
+        handler.replace_protection(target_client_order_id=target_id, replacement=malformed)
+
+    assert _handler_public_snapshot(handler, (target_id,)) == before
+    assert handler.get_order("exit-1") is None
+
+
 def test_replace_protection_rejects_replacement_with_wrong_side():
     handler = _handler()
-    _open_protective_stop(handler)
-    before = _handler_public_snapshot(handler, ("stop",))
+    target_id = _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, (target_id,))
 
     with pytest.raises(ValueError):
         handler.replace_protection(
-            target_client_order_id="stop",
+            target_client_order_id=target_id,
             replacement=_replacement_instruction(side=OrderSide.BUY),
         )
-    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert _handler_public_snapshot(handler, (target_id,)) == before
     assert handler.get_order("exit-1") is None
 
 
 def test_replace_protection_rejects_replacement_with_wrong_order_type():
     handler = _handler()
-    _open_protective_stop(handler)
-    before = _handler_public_snapshot(handler, ("stop",))
+    target_id = _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, (target_id,))
 
     with pytest.raises(ValueError):
         handler.replace_protection(
-            target_client_order_id="stop",
+            target_client_order_id=target_id,
             replacement=_replacement_instruction(order_type=OrderType.LIMIT, limit_price=95.0),
         )
-    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert _handler_public_snapshot(handler, (target_id,)) == before
     assert handler.get_order("exit-1") is None
 
 
 def test_replace_protection_rejects_replacement_with_mismatched_symbol():
     handler = _handler()
-    _open_protective_stop(handler)
-    before = _handler_public_snapshot(handler, ("stop",))
+    target_id = _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, (target_id,))
 
     with pytest.raises(ValueError):
         handler.replace_protection(
-            target_client_order_id="stop", replacement=_replacement_instruction(symbol="QQQ")
+            target_client_order_id=target_id, replacement=_replacement_instruction(symbol="QQQ")
         )
-    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert _handler_public_snapshot(handler, (target_id,)) == before
     assert handler.get_order("exit-1") is None
 
 
 def test_replace_protection_rejects_replacement_with_mismatched_strategy_id():
     handler = _handler()
-    _open_protective_stop(handler)
-    before = _handler_public_snapshot(handler, ("stop",))
+    target_id = _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, (target_id,))
 
     with pytest.raises(ValueError):
         handler.replace_protection(
-            target_client_order_id="stop",
+            target_client_order_id=target_id,
             replacement=_replacement_instruction(strategy_id="strat-other"),
         )
-    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert _handler_public_snapshot(handler, (target_id,)) == before
     assert handler.get_order("exit-1") is None
 
 
 def test_replace_protection_rejects_replacement_with_mismatched_quantity():
     handler = _handler()
-    _open_protective_stop(handler)
-    before = _handler_public_snapshot(handler, ("stop",))
+    target_id = _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, (target_id,))
 
     with pytest.raises(ValueError):
         handler.replace_protection(
-            target_client_order_id="stop", replacement=_replacement_instruction(quantity=5.0)
+            target_client_order_id=target_id, replacement=_replacement_instruction(quantity=5.0)
         )
-    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert _handler_public_snapshot(handler, (target_id,)) == before
     assert handler.get_order("exit-1") is None
 
 
 def test_replace_protection_rejects_replacement_with_mismatched_time_in_force():
     handler = _handler()
-    _open_protective_stop(handler)
-    before = _handler_public_snapshot(handler, ("stop",))
+    target_id = _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, (target_id,))
 
     with pytest.raises(ValueError, match="time_in_force"):
         handler.replace_protection(
-            target_client_order_id="stop",
+            target_client_order_id=target_id,
             replacement=_replacement_instruction(time_in_force=TimeInForce.GTC),
         )
-    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert _handler_public_snapshot(handler, (target_id,)) == before
     assert handler.get_order("exit-1") is None
 
 

@@ -180,6 +180,22 @@ def test_ambiguous_preserves_a_concrete_observed_replacement_order():
     assert result.replacement_order == replacement
 
 
+def test_ambiguous_preserves_both_orders_when_target_filled_and_replacement_observed():
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    result = ReplacementResult(
+        outcome=ReplacementOutcome.AMBIGUOUS,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    assert result.target_order.status is OrderStatus.FILLED
+    assert result.replacement_order == replacement
+
+
 def test_reconciliation_evidence_must_match_observed_orders():
     target = _order("target-1", OrderStatus.SUBMITTED)
     wrong_evidence = ReplacementReconciliationEvidence(

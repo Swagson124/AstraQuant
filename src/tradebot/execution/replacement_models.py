@@ -172,9 +172,7 @@ class ReplacementResult(BaseModel):
                     f"ReplacementResult: {self.outcome!r} requires replacement_order to remain "
                     "local PENDING_SUBMIT when present"
                 )
-        elif self.target_order.status is OrderStatus.FILLED:
-            raise ValueError(
-                "ReplacementResult: AMBIGUOUS must not report a filled target; "
-                "that is exactly FILLED_INSTEAD"
-            )
+        # AMBIGUOUS may include a FILLED target when a concrete replacement
+        # identity was observed as well.  FILLED_INSTEAD is reserved for the
+        # one-sided race where no replacement order exists.
         return self
