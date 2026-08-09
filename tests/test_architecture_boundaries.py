@@ -1499,3 +1499,202 @@ def test_build_existing_spy_qqq_positions_passes_canonical_broker_open_orders_to
             f"_build_existing_spy_qqq_positions must never open a second broker call or "
             f"transaction; found {forbidden!r}"
         )
+
+
+# --- Phase 8 Task 4: ExecutionHandler / SimulatedExecutionHandler purity ---
+#
+# The shared ExecutionHandler protocol carries no mode flag or branch of any
+# kind (a caller swaps which concrete implementation it constructs instead),
+# and SimulatedExecutionHandler -- Task 4's own implementation -- never
+# imports a broker SDK, the network, SQLite, the filesystem, the
+# environment, or credentials. execution/admission/ and risk/ must never
+# import tradebot.backtest (the reverse dependency direction), and
+# strategies/ must never import tradebot.backtest either, matching its
+# existing broker/execution/portfolio/risk isolation.
+
+EXECUTION_HANDLER_PATH = SRC_ROOT / "execution" / "handler.py"
+SIMULATED_EXECUTION_HANDLER_PATH = SRC_ROOT / "backtest" / "execution.py"
+
+
+def test_execution_handler_protocol_has_no_mode_flag():
+    text = EXECUTION_HANDLER_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(text, filename=str(EXECUTION_HANDLER_PATH))
+    class_node = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "ExecutionHandler"
+    )
+    method_names = {item.name for item in class_node.body if isinstance(item, ast.FunctionDef)}
+    assert method_names == {
+        "on_bar",
+        "submit",
+        "cancel",
+        "get_account",
+        "get_positions",
+        "list_open_orders",
+    }, f"ExecutionHandler must expose exactly this method set, got: {method_names}"
+    arg_names = {
+        arg.arg
+        for node in ast.walk(class_node)
+        if isinstance(node, ast.FunctionDef)
+        for arg in (*node.args.args, *node.args.kwonlyargs)
+    }
+    assert "mode" not in arg_names, "ExecutionHandler must never carry a mode parameter"
+    assert (
+        "\nmode" not in text and "mode:" not in text and "mode=" not in text
+    ), "execution/handler.py must never carry a mode flag/attribute"
+
+
+def test_simulated_execution_handler_has_no_broker_sdk_network_or_io_import():
+    path = SIMULATED_EXECUTION_HANDLER_PATH
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+
+    forbidden_roots = {
+        "alpaca",
+        "tradebot.brokers",
+        "requests",
+        "httpx",
+        "socket",
+        "urllib",
+        "sqlite3",
+        "tradebot.core.sqlite_util",
+        "os",
+        "pathlib",
+    }
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], f"backtest/execution.py imports forbidden surface: {offenders}"
+
+
+def test_simulated_execution_handler_has_no_mode_flag():
+    path = SIMULATED_EXECUTION_HANDLER_PATH
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    class_node = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "SimulatedExecutionHandler"
+    )
+    class_source = ast.get_source_segment(path.read_text(encoding="utf-8"), class_node)
+    assert "self._mode" not in class_source
+    assert "mode=" not in class_source
+    assert "mode:" not in class_source
+
+
+def test_simulated_execution_handler_satisfies_execution_handler_and_broker_oto_ports():
+    from tradebot.backtest.execution import SimulatedExecutionHandler
+    from tradebot.execution.handler import ExecutionHandler
+
+    assert issubclass(SimulatedExecutionHandler, ExecutionHandler)
+    for method_name in ("get_account", "get_positions", "list_open_orders"):
+        assert callable(getattr(SimulatedExecutionHandler, method_name, None))
+    for method_name in ("submit_oto", "recover_oto"):
+        assert callable(getattr(SimulatedExecutionHandler, method_name, None))
+
+
+def test_execution_admission_and_risk_never_import_backtest():
+    admission_files = list((SRC_ROOT / "execution" / "admission").rglob("*.py"))
+    risk_files = list((SRC_ROOT / "risk").rglob("*.py"))
+    offenders = {}
+    for label, files in (("execution/admission", admission_files), ("risk", risk_files)):
+        found = _files_importing_package(files, "backtest")
+        if found:
+            offenders[label] = found
+    assert offenders == {}, f"execution/admission or risk importing tradebot.backtest: {offenders}"
+
+
+def test_strategies_never_import_backtest():
+    py_files = list((SRC_ROOT / "strategies").rglob("*.py"))
+    offenders = _files_importing_package(py_files, "backtest")
+    assert offenders == [], f"strategies/ importing tradebot.backtest: {offenders}"
+
+
+# --- Phase 8 Task 4 remediation (Finding 10): narrow, AST-based (never
+# brittle text-substring) proofs for each of the four required boundaries.
+# These are deliberately independent of, and stricter than, the text-
+# substring checks above -- an AST walk can never be fooled by a
+# coincidental word match inside a comment or docstring. ---
+
+
+def test_execution_handler_and_simulated_handler_never_assign_a_mode_attribute_ast():
+    """AST-only proof (no text-substring check): neither module ever
+    assigns to an attribute or parameter literally named `mode`/`_mode`,
+    anywhere in its syntax tree."""
+    offenders: list[tuple[str, int]] = []
+    for path in (EXECUTION_HANDLER_PATH, SIMULATED_EXECUTION_HANDLER_PATH):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in {"mode", "_mode"}:
+                offenders.append((str(path), node.lineno))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                arg_names = {arg.arg for arg in (*node.args.args, *node.args.kwonlyargs)}
+                if "mode" in arg_names or "_mode" in arg_names:
+                    offenders.append((str(path), node.lineno))
+    assert offenders == [], f"mode attribute/parameter found: {offenders}"
+
+
+def test_simulated_execution_handler_ast_forbids_network_sqlite_filesystem_and_environment_calls():
+    """Complements test_simulated_execution_handler_has_no_broker_sdk_
+    network_or_io_import's import-root check with an AST call-level proof:
+    SimulatedExecutionHandler must never call getenv/environ/socket/open/
+    connect, whether or not a forbidden module happens to be imported."""
+    tree = ast.parse(
+        SIMULATED_EXECUTION_HANDLER_PATH.read_text(encoding="utf-8"),
+        filename=str(SIMULATED_EXECUTION_HANDLER_PATH),
+    )
+    forbidden_names = {"getenv", "environ", "open", "connect", "socket"}
+    offenders = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id in forbidden_names)
+            or (isinstance(node.func, ast.Attribute) and node.func.attr in forbidden_names)
+        )
+    ]
+    assert offenders == [], f"backtest/execution.py makes forbidden calls at lines: {offenders}"
+
+
+def test_execution_admission_and_risk_source_trees_import_no_backtest_ast():
+    """AST-only version of test_execution_admission_and_risk_never_import_
+    backtest above: walks each module's actual import nodes rather than
+    scanning its raw text for a substring."""
+    admission_files = list((SRC_ROOT / "execution" / "admission").rglob("*.py"))
+    risk_files = list((SRC_ROOT / "risk").rglob("*.py"))
+    offenders: dict[str, list[str]] = {}
+    for label, files in (("execution/admission", admission_files), ("risk", risk_files)):
+        found = []
+        for path in files:
+            modules = _imported_module_roots(path)
+            if any(
+                module == "tradebot.backtest" or module.startswith("tradebot.backtest.")
+                for module in modules
+            ):
+                found.append(str(path.relative_to(SRC_ROOT.parent)))
+        if found:
+            offenders[label] = found
+    assert offenders == {}, f"execution/admission or risk importing tradebot.backtest: {offenders}"
+
+
+def test_strategy_source_imports_no_handler_or_raw_submission_surface_ast():
+    """AST-only proof that strategies/ never imports the shared execution
+    handler surface (`tradebot.execution.handler`) or the raw-submission
+    DTO surface (`tradebot.backtest.models`, which defines
+    `AdmittedOrderInstruction`) -- strategies emit Signals only (D2/D3),
+    never a raw order instruction or a handle on the execution layer."""
+    forbidden_modules = {"tradebot.execution.handler", "tradebot.backtest.models"}
+    offenders: list[str] = []
+    for path in sorted((SRC_ROOT / "strategies").rglob("*.py")):
+        modules = _imported_module_roots(path)
+        if modules & forbidden_modules:
+            offenders.append(str(path.relative_to(SRC_ROOT.parent)))
+    assert offenders == [], f"strategies/ importing handler/raw submission surface: {offenders}"

@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–3 are complete and green.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-08 (Phase 8 Task 3 exact portfolio and FIFO accounting implemented under strict TDD.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 are complete and green, with Task 4 exact-candidate review pending.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-08 (Phase 8 Task 4 deterministic simulated execution implemented under strict TDD.)
 
-> **Current checkpoint:** Task 3 adds atomic scaled-integer cash, fill, mark, FIFO-lot, round-trip, account, and position accounting isolated by admitted strategy and symbol. The first Claude pass was rejected after independent probes reproduced post-failure lot mutation, SELL-driven negative cash, and ambient-Decimal dependence; two focused remediations closed those defects plus signed-64-bit cash overflow, incoherent average entry price, invalid identities, and lot-split mark drift. Independent review then found aggregate open quantity could exceed the signed-64-bit snapshot domain; a Codex RED/GREEN fix now rejects same- and cross-strategy symbol overflow atomically and tracks event ordering per symbol without regressing the global clock. The final boundary passes 414 backtest tests normally and all 121 Task 3 tests under `python -O`; scoped Ruff, Black, import-purity, and whitespace gates are clean. Task 4 (simulated execution) is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
+> **Current checkpoint:** Task 4 adds the mode-free shared `ExecutionHandler` protocol and deterministic `SimulatedExecutionHandler`. Orders fill no earlier than the next eligible bar, consume per-symbol volume FIFO, use conservative market/limit/stop prices plus the configured pessimistic costs, and mutate the exact `PortfolioLedger` once before advancing validated order state. Phase 7 OTO parent/held-child identities and coherent broker-shaped evidence are preserved without broker, network, filesystem, paper, or live access. A focused remediation made partial-fill commission cumulative per order, separated fill-open from mark-close timestamps, made post-ledger state advancement infallible, allowed activated stops to be evaluated later in the same bar, and tightened direct-child/OTO/value boundaries. Fresh gates pass 348 focused tests normally and all 79 Task 4 tests under `python -O`; scoped Ruff, Black, architecture, and whitespace gates are clean. The exact committed candidate still requires independent Codex High review before Task 5 begins. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1591,3 +1591,38 @@ an import scan limited to standard-library, backtest config/models, and core mod
 are clean. No execution, risk, broker, credential, network, paper, or live behavior was added or
 accessed. Task 4 is next; Phase 9 has not started, and the Phase 7 portability Minor remains deferred
 to pre-Phase-12 Ubuntu housekeeping.
+
+## 59. Phase 8 Task 4 — deterministic simulated execution (2026-08-08)
+
+**The swappable execution boundary is implemented without a mode branch.** The runtime-checkable
+`ExecutionHandler` protocol exposes bar advancement, admitted-instruction submission, cancellation,
+and broker-shaped account/position/open-order evidence. `SimulatedExecutionHandler` implements that
+surface plus Phase 7's structural broker-evidence and OTO ports using only an injected exact
+`PortfolioLedger`, immutable cost model, authoritative strategy resolver, and immutable symbol-scale
+maps. It imports no broker SDK and performs no network, SQLite, filesystem, environment, credential,
+paper, or live operation.
+
+**Fill behavior is conservative, deterministic, and atomic.** Orders cannot fill on their source
+bar. Eligible orders consume each symbol bar's volume in stable submission order; market orders use
+the open, limits and stops use the documented conservative reference rules, and adverse gaps are
+modeled before spread and slippage. Every fill receives a stable content-derived identity and passes
+the configured cost model and `PortfolioLedger.apply_fill` exactly once. All replacement orders,
+weighted-average quantities/prices, cumulative commission, execution results, and child activations
+are validated before that one fallible ledger call, so a rejected fill advances no execution state.
+
+**Partial fills and contingent protection were hardened in focused remediation.** Commission is
+computed cumulatively per order, preventing per-order minimums from being charged once per partial
+fill. Fill and order-transition time is the eligible bar open while equity marking remains at the
+bar close. A protective child activated by a fully filled parent is evaluated later in the same bar
+against remaining volume, preserving conservative stop behavior. Direct children must exactly match
+a BUY parent's strategy, symbol, and quantity and be SELL STOP orders; OTO submission accepts only
+DAY, requires stop below limit, reconstructs Phase 7 child evidence from injected scales, and rejects
+unbounded or inexact values before mutation. Identical submissions, OTO recovery, and bar replays do
+not duplicate fills, lots, or orders.
+
+**Implementation gates are green; independent approval is pending.** The Task 4 execution,
+portfolio, costs, OTO, and architecture boundary passes 348 tests normally; all 79 execution tests
+pass under `python -O` with the expected pytest optimization warning. Scoped Ruff, Black, and
+`git diff --check` are clean. This records the implementation checkpoint only: an independent Codex
+High capital-sensitive review of the exact commit remains required before Task 5. Phase 9 has not
+started, and the Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu housekeeping.

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-4",
+  "objective": "Implement the shared ExecutionHandler protocol and deterministic SimulatedExecutionHandler with next-bar/volume-aware fills, pessimistic costs, exactly-once PortfolioLedger application, coherent risk evidence, and Phase 7 OTO port behavior under strict TDD; no gateway, engine, broker SDK, paper, or live behavior.",
+  "baseline_commit": "e9602d1362017a407db07336558cf9f86a31bef0",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-4-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-4.json", "PROJECT.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", "src/tradebot/execution/handler.py", "src/tradebot/backtest/execution.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "src/tradebot/brokers/", "src/tradebot/risk/", "src/tradebot/execution/admission/", "src/tradebot/execution/oto_submitter.py", "src/tradebot/core/", "src/tradebot/backtest/config.py", "src/tradebot/backtest/models.py", "src/tradebot/backtest/costs.py", "src/tradebot/backtest/portfolio.py", "tests/preflight/phase7b/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-4/cowork-audit.json", "reports/agent-loop/phase-8-task-4/final-result.json"],
+  "gates": [
+    {"name": "task-4-focused", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_execution.py", "tests/backtest/test_portfolio.py", "tests/backtest/test_costs.py", "tests/test_oto_submitter.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 900, "expected_exit_code": 0},
+    {"name": "task-4-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_execution.py"], "timeout_seconds": 600, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/handler.py", "src/tradebot/backtest/execution.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/handler.py", "src/tradebot/backtest/execution.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": [
+    "ExecutionHandler has no mode branch; only the concrete handler is swapped. SimulatedExecutionHandler imports no broker SDK and satisfies the shared execution, broker-evidence, and OTO structural ports.",
+    "No order fills on its source/submission bar. Market, limit, and stop reference prices use the specified conservative rules; per-bar symbol volume is consumed FIFO and partial state accumulates deterministically.",
+    "Every fill passes the configured pessimistic cost model and PortfolioLedger exactly once before order state advances; rejected arithmetic/accounting changes no order, OTO, execution-history, equity-history, or portfolio state.",
+    "Submission, OTO recovery, bar replay, fill IDs, broker IDs, cancellation, child activation, and terminal transitions are deterministic and idempotent; conflicting replays fail closed.",
+    "Risk evidence account/position/open-order reads are stable broker-shaped views of the same portfolio/order state and support Phase 7's double-read coherence algorithm without constructing any admission or risk DTO.",
+    "OTO strategy identity comes only from an injected authoritative resolver and evidence scales only from injected immutable symbol maps; neither is parsed or guessed from an identifier.",
+    "All decisions and outputs are identical under hostile Decimal contexts and python -O; unsafe models, nonfinite/over-scale values, unsupported orders, and missing evidence fail before mutation."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify next-bar timing, every conservative trigger/reference rule, FIFO volume partials, pessimistic costs, exactly-once portfolio mutation, and stable fill/order identities with adversarial retries.",
+    "Verify OTO parent/child evidence, held-to-active transition, recovery/cancel/terminal behavior, injected strategy/scale authority, and coherent broker-evidence double reads.",
+    "Verify failure atomicity, hostile-context/optimized parity, no mode flag or prohibited imports, and no changes to approved Phase 7 production modules."
+  ],
+  "cowork_required": false,
+  "human_only_actions": ["Evaluate Gate A and Gate B at their roadmap boundaries.", "Authorize any future live-trading transition explicitly in that session.", "Perform the consolidated Cowork/Opus Phase 8 audit only at the exact final candidate."],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-4-brief.md", "headings": ["### Task 4: Simulated execution handler"], "max_bytes": 22000},
+    {"path": "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", "headings": ["### Task 4: Simulated execution handler"], "max_bytes": 12000},
+    {"path": "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "headings": ["### Events and ordering", "### Admission and execution", "### Simulated execution and costs"], "max_bytes": 22000},
+    {"path": "src/tradebot/execution/oto_submitter.py", "headings": [], "max_bytes": 22000},
+    {"path": "src/tradebot/execution/broker_evidence_adapter.py", "headings": [], "max_bytes": 16000},
+    {"path": "src/tradebot/execution/admission/models.py", "headings": [], "max_bytes": 18000},
+    {"path": "src/tradebot/backtest/models.py", "headings": [], "max_bytes": 24000},
+    {"path": "src/tradebot/backtest/costs.py", "headings": [], "max_bytes": 26000},
+    {"path": "src/tradebot/backtest/portfolio.py", "headings": [], "max_bytes": 32000},
+    {"path": "src/tradebot/core/models.py", "headings": [], "max_bytes": 32000},
+    {"path": "src/tradebot/core/scaled_decimal.py", "headings": [], "max_bytes": 22000},
+    {"path": "tests/test_oto_submitter.py", "headings": [], "max_bytes": 26000},
+    {"path": "tests/test_architecture_boundaries.py", "headings": [], "max_bytes": 30000}
+  ],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "50.00", "max_context_bytes": 120000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "25.00", "max_context_bytes": 90000},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}

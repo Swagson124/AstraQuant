@@ -58,11 +58,11 @@
 
 **Produces:** `ExecutionHandler` protocol (`on_bar`, `submit`, `cancel`, and risk evidence methods) and `SimulatedExecutionHandler` implementing it plus Phase 7 broker-evidence/OTO ports.
 
-- [ ] Write failing architecture tests: no mode flag, no simulator broker SDK import, no `backtest` import from risk/admission.
-- [ ] Write failing tests for next-bar market fills, conservative limits, gap/ordinary stops, stable fill IDs, cancel, retry, partial accumulation, unsupported orders, and coherent account/position/open-order evidence.
-- [ ] Implement pending orders keyed by deterministic client ID, bar-clock advancement, cost-adjusted fills, and exactly-once portfolio application.
-- [ ] Add OTO tests proving Phase 7 parent/child identities, held-child activation only after parent fill, and coherent terminal transitions.
-- [ ] Run focused normal/optimized gates and formatting. Obtain Codex High review and remediate capital-sensitive findings with RED/GREEN tests.
+- [x] Write failing architecture tests: no mode flag, no simulator broker SDK import, no `backtest` import from risk/admission.
+- [x] Write failing tests for next-bar market fills, conservative limits, gap/ordinary stops, stable fill IDs, cancel, retry, partial accumulation, unsupported orders, and coherent account/position/open-order evidence.
+- [x] Implement pending orders keyed by deterministic client ID, bar-clock advancement, cost-adjusted fills, and exactly-once portfolio application.
+- [x] Add OTO tests proving Phase 7 parent/child identities, held-child activation only after parent fill, and coherent terminal transitions.
+- [ ] Run focused normal/optimized gates and formatting. Obtain Codex High review and remediate capital-sensitive findings with RED/GREEN tests. (Implementation gates pass; exact-commit review pending.)
 - [ ] Commit `feat(backtest): add simulated execution handler`; push.
 
 ### Task 5: Shared Phase 7 admission/execution gateway
