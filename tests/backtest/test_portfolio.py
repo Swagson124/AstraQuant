@@ -551,6 +551,32 @@ def test_buy_exactly_exhausting_cash_is_accepted():
     assert info.cash == pytest.approx(0.0)
 
 
+@pytest.mark.parametrize("second_strategy", (STRATEGY, "second_strategy_same_symbol"))
+def test_buy_rejects_aggregate_symbol_quantity_overflow_atomically(second_strategy):
+    ledger = PortfolioLedger(_config())
+    ledger.apply_fill(
+        _fill(fill_id="large-1", quantity=50_000_000_000.0, price=0.00000001),
+        Decimal("0"),
+        strategy_id=STRATEGY,
+    )
+    before = _state_snapshot(ledger, NOW + timedelta(minutes=1))
+
+    with pytest.raises(ValueError, match="aggregate open quantity"):
+        ledger.apply_fill(
+            _fill(
+                client_order_id="large-client-2",
+                fill_id="large-2",
+                quantity=50_000_000_000.0,
+                price=0.00000001,
+                filled_at=NOW + timedelta(minutes=1),
+            ),
+            Decimal("0"),
+            strategy_id=second_strategy,
+        )
+
+    assert _state_snapshot(ledger, NOW + timedelta(minutes=1)) == before
+
+
 # --- stable ordering ---
 
 
@@ -653,6 +679,20 @@ def test_mark_rejects_out_of_order_bar_end():
     ledger.mark(_bar("SPY", NOW, close=100.0))
     with pytest.raises(ValueError):
         ledger.mark(_bar("SPY", NOW - timedelta(minutes=1), close=100.0))
+
+
+def test_mark_ordering_is_per_symbol_while_global_clock_does_not_regress():
+    ledger = PortfolioLedger(_config())
+    spy_end = NOW + timedelta(minutes=2)
+    qqq_end = NOW + timedelta(minutes=1)
+
+    ledger.mark(_bar("SPY", spy_end, close=100.0))
+    qqq_point = ledger.mark(_bar("QQQ", qqq_end, close=200.0))
+
+    assert qqq_point.at == qqq_end
+    assert ledger.account_info(spy_end).equity == pytest.approx(100000.0)
+    with pytest.raises(ValueError):
+        ledger.mark(_bar("QQQ", NOW, close=199.0))
 
 
 # --- invalid input ---

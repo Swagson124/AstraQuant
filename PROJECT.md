@@ -3,7 +3,7 @@
 > **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–3 are complete and green.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
 > **Last updated:** 2026-08-08 (Phase 8 Task 3 exact portfolio and FIFO accounting implemented under strict TDD.)
 
-> **Current checkpoint:** Task 3 adds atomic scaled-integer cash, fill, mark, FIFO-lot, round-trip, account, and position accounting isolated by admitted strategy and symbol. The first Claude pass was rejected after independent probes reproduced post-failure lot mutation, SELL-driven negative cash, and ambient-Decimal dependence; two focused remediations closed those defects plus signed-64-bit cash overflow, incoherent average entry price, invalid identities, and lot-split mark drift. The final boundary passes 411 backtest tests normally and all 118 Task 3 tests under `python -O`; scoped Ruff, Black, import-purity, and whitespace gates are clean. Task 4 (simulated execution) is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
+> **Current checkpoint:** Task 3 adds atomic scaled-integer cash, fill, mark, FIFO-lot, round-trip, account, and position accounting isolated by admitted strategy and symbol. The first Claude pass was rejected after independent probes reproduced post-failure lot mutation, SELL-driven negative cash, and ambient-Decimal dependence; two focused remediations closed those defects plus signed-64-bit cash overflow, incoherent average entry price, invalid identities, and lot-split mark drift. Independent review then found aggregate open quantity could exceed the signed-64-bit snapshot domain; a Codex RED/GREEN fix now rejects same- and cross-strategy symbol overflow atomically and tracks event ordering per symbol without regressing the global clock. The final boundary passes 414 backtest tests normally and all 121 Task 3 tests under `python -O`; scoped Ruff, Black, import-purity, and whitespace gates are clean. Task 4 (simulated execution) is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1577,9 +1577,16 @@ enter the ledger. The final focused remediation rejects every invalid fill atomi
 lots, marks, histories, and clock; validates unsafe model instances and canonical identities;
 aggregates marked quantity once per symbol; and bounds every committed cash result.
 
-**Deterministic gates are green.** The complete Phase 8 backtest package passes 411 tests normally;
-all 118 Task 3 tests pass under `python -O` (one expected pytest optimization warning). The directly
-affected portfolio/model/cost boundary passes 272 tests. Scoped Ruff, Black, `git diff --check`, and
+**Independent review remediation is complete.** The first exact-candidate review found that two
+individually bounded BUY fills could aggregate broker-visible symbol quantity beyond signed-64-bit,
+leaving `positions()` unable to produce evidence, and noted that unrelated-symbol marks were coupled
+to the global clock. RED/GREEN tests now reject same- and cross-strategy aggregate symbol overflow
+before any state mutation, order symbol events independently, and retain a non-regressing global
+clock for account/fill coherence.
+
+**Deterministic gates are green.** The complete Phase 8 backtest package passes 414 tests normally;
+all 121 Task 3 tests pass under `python -O` (one expected pytest optimization warning). The directly
+affected portfolio/model/cost boundary passes 275 tests. Scoped Ruff, Black, `git diff --check`, and
 an import scan limited to standard-library, backtest config/models, and core models/scaled-decimal
 are clean. No execution, risk, broker, credential, network, paper, or live behavior was added or
 accessed. Task 4 is next; Phase 9 has not started, and the Phase 7 portability Minor remains deferred

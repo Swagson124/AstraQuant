@@ -203,6 +203,7 @@ class PortfolioLedger:
         )
         self._lots: dict[tuple[str, str], list[_Lot]] = {}
         self._marks: dict[str, int] = {}
+        self._symbol_times: dict[str, datetime] = {}
         self._seen_fill_ids: set[str] = set()
         self._applied_fill_ids: list[str] = []
         self._round_trip_trades: list[RoundTripTrade] = []
@@ -253,6 +254,17 @@ class PortfolioLedger:
             notional_units = _ceil_div(product_units, _UNIT_SCALE)
             cash_after = self._cash - notional_units - commission_units
             _require_cash_in_domain(cash_after, fill.fill_id)
+            aggregate_symbol_quantity = quantity_units + sum(
+                lot.quantity_units
+                for (_existing_strategy, existing_symbol), existing_lots in self._lots.items()
+                if existing_symbol == fill.symbol
+                for lot in existing_lots
+            )
+            if aggregate_symbol_quantity > MAX_SCALED_INT:
+                raise ValueError(
+                    f"apply_fill: aggregate open quantity for symbol {fill.symbol!r} would "
+                    f"exceed the signed 64-bit scaled domain ({aggregate_symbol_quantity!r})"
+                )
             new_lot = _Lot(
                 quantity_units=quantity_units,
                 entry_price_units=price_units,
@@ -296,6 +308,7 @@ class PortfolioLedger:
 
         self._seen_fill_ids.add(fill.fill_id)
         self._applied_fill_ids.append(fill.fill_id)
+        self._symbol_times[fill.symbol] = fill.filled_at
         self._clock = fill.filled_at
         return round_trips
 
@@ -305,8 +318,12 @@ class PortfolioLedger:
         bar = Bar.model_validate(bar.model_dump(warnings=False))
         _require_canonical_string("mark: bar.symbol", bar.symbol)
         _require_utc("mark.bar.end", bar.end)
-        if self._clock is not None and bar.end < self._clock:
-            raise ValueError(f"mark: bar.end {bar.end!r} precedes the ledger clock {self._clock!r}")
+        previous_symbol_time = self._symbol_times.get(bar.symbol)
+        if previous_symbol_time is not None and bar.end < previous_symbol_time:
+            raise ValueError(
+                f"mark: bar.end {bar.end!r} precedes the prior {bar.symbol!r} event "
+                f"{previous_symbol_time!r}"
+            )
         close_units = _float_to_scaled_units("mark.bar.close", bar.close, MAX_SUPPORTED_SCALE)
         equity_units = self._cash + self._unrealized_value_units({bar.symbol: close_units})
         point = EquityPoint(
@@ -315,7 +332,9 @@ class PortfolioLedger:
             equity=from_scaled_int(equity_units, MAX_SUPPORTED_SCALE),
         )
         self._marks[bar.symbol] = close_units
-        self._clock = bar.end
+        self._symbol_times[bar.symbol] = bar.end
+        if self._clock is None or bar.end > self._clock:
+            self._clock = bar.end
         return point
 
     def _unrealized_value_units(self, overrides: dict[str, int] | None = None) -> int:
