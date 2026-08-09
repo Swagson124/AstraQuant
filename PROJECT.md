@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, and 5B are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5B atomic execution lifecycle independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, and Task 5C1's durable v4 schema authority are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-09 (Phase 8 Task 5C1 durable protective-exit handoff schema independently approved.)
 
-> **Current checkpoint:** Task 5B is independently green at exact pushed commit `ffae1e3344286ed2185ce60025b6c36b05d36cbe`: handler-produced core Order/Fill batches now advance the real journal, Phase 7 reservations, OTO protection, and position episodes atomically with authenticated, evolution-aware zero-DML replay. Task 5C protective-stop replacement handoff is next. Phase 9 has not started.
+> **Current checkpoint:** Task 5C1 is independently green at exact pushed commit `d73b00b4186d17394de77de73bbbe766d0a6f04d`: additive Phase 8 v4 now owns the immutable, source-pinned protective-exit handoff state machine, exact target/fill authority, atomic terminal reservation releases, ambiguity blocking/reconciliation, and one-active-episode protection. Task 5C2 atomic preparation and its narrow real Phase 7C seam are next. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1813,3 +1813,35 @@ Minor**. Fresh independent gates pass **233** tests normally and **233** under `
 focused regressions pass in both modes, and Ruff, Black, diff, clean-origin binding, and manifest
 scope checks are green. Task 5C is next. No broker endpoint, credential, network, paper, or live
 operation occurred, and Phase 9 has not started.
+
+## 65. Phase 8 Task 5C1 — durable protective-exit handoff schema authority (2026-08-09)
+
+**The additive v4 authority is sealed.** `protective_exit_handoffs` now persists an immutable,
+canonical JSON/SHA-256-bound PREPARED projection over the exact strategy-exit reservation,
+superseded protective reservation and stop, open position episode, parent entry, scales, quantity,
+target client/broker identity, and immutable STOP/STOP_LIMIT DAY price economics. Partial unique
+indexes permit only one active owner for a protective obligation and episode. First APPLY rejects
+unledgered pre-existing v4 objects/data; APPLY and NOOP source-pin every predecessor and verify the
+owned live fingerprint.
+
+**Terminal and ambiguity authority is fail-closed.** CONFIRMED, ABORTED, and FILLED_INSTEAD bind
+their complete order/accounting projections and atomically release exactly the old or abandoned new
+reservation through v4-owned successor/AFTER triggers; a nested failure rolls back the handoff and
+release together. FILLED_INSTEAD uses a registered exact Python-integer SQLite aggregate equivalent
+to `ExecutionLifecycleStore` fill authority: every fill identity, finite positive exactly-scaled
+quantity/price, aggregate quantity, divisibility, and weighted average must agree. AMBIGUOUS accepts
+real handler-observed conflicting replacement projections without releasing either owner, blocks
+episode reuse, preserves original evidence, and can reach a proven terminal state only through the
+separate reconciliation authority/time.
+
+**Independent review is complete.** Successive exact-candidate reviews reproduced and drove TDD
+closure of unreachable lifecycle fixtures, incomplete terminal projections, missing reservation
+successor authority, event/parent-scale drift, duplicate episode ownership, incomplete identity
+validation, partial terminal commits, real-handler ambiguity incompatibility, mutable target
+economics, false ambiguity over the untouched local order, and malformed fill aggregates. Exact
+pushed commit `d73b00b4186d17394de77de73bbbe766d0a6f04d` received **APPROVE — 0 Critical,
+0 Important, 0 Minor**. Fresh independent gates pass **245** tests normally and **245** under
+`python -O`; Ruff, Black, diff, clean-origin binding, hostile SQLite type/precision/overflow probes,
+rollback, fresh-connection registration, and the complete historical v4 matrix are green. Task 5C2
+atomic preparation and its narrow real Phase 7C supersession seam are next. No credential, network,
+broker mutation, paper/live operation, or Phase 9 work occurred.
