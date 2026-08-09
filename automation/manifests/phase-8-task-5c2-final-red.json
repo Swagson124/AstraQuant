@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-8-task-5c2-final-red-uncapped",
+  "slice_id": "phase-8-task-5c2-final-red-2-uncapped",
   "objective": "Add RED regressions for complete private-seam broker authority and prepare/get v4/canonical authority.",
   "baseline_commit": "362fbd02b55cc050dac1091bddc0c2461404bd81",
   "candidate_commit": null,
   "requirement_sources": ["AGENTS.md", "PROJECT.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-final-red-brief.md"],
   "allowed_paths": ["automation/manifests/phase-8-task-5c2-final-red.json", "tests/test_protective_exit_handoff.py"],
   "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/", "tests/backtest/", "tests/test_phase7b_close_reservation_admission.py", "tests/test_phase8_execution_schema.py", "tests/preflight/"],
-  "artifact_paths": ["reports/agent-loop/phase-8-task-5c2-final-red-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c2-final-red-uncapped/final-result.json"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c2-final-red-2-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c2-final-red-2-uncapped/final-result.json"],
   "gates": [
     {"name": "required-red", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 1800, "expected_exit_code": 1},
     {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 300, "expected_exit_code": 0},
@@ -20,7 +20,7 @@
   "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
   "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
   "context_sources": [
-    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", "headings": ["# Phase 8 Task 5C2 exact-candidate capital-sensitive review"], "max_bytes": 50000},
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", "headings": ["# Phase 8 Task 5C2 rebuilt exact-candidate capital-sensitive review"], "max_bytes": 50000},
     {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-final-red-brief.md", "headings": ["# Phase 8 Task 5C2 — final two-finding tests-only RED stage"], "max_bytes": 20000}
   ],
   "implementation_budget": {"max_turns": null, "max_budget_usd": "30.00", "max_context_bytes": 100000},
