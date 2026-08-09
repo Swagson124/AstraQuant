@@ -2306,6 +2306,29 @@ class TestProtectiveExitHandoffsOutcomeTransition:
             (_HANDOFF_EVIDENCE_ISO, evidence["position_episode_id"]),
         )
 
+    @staticmethod
+    def _mark_ambiguous_evidence(conn, evidence, *, target_status="submitted"):
+        """The real authoritative evidence a genuine `SimulatedExecutionHandler.
+        replace_protection` `AMBIGUOUS` outcome requires: the intended
+        replacement client-order id already names an observed, broker-
+        `submitted` order (the production handler's own `existing_
+        replacement_order is not None` branch) whose economics may
+        legitimately conflict with what PREPARE intended -- never the
+        untouched, local-only `pending_submit` replacement order PREPARE
+        itself observed. `target_status` covers both real reachable cases:
+        still `submitted`, or already `filled`."""
+        conn.execute(
+            "UPDATE orders SET status=? WHERE client_order_id=?",
+            (target_status, evidence["target_client_order_id"]),
+        )
+        conn.execute(
+            "UPDATE orders SET status='submitted', broker_order_id=? " "WHERE client_order_id=?",
+            (
+                f"broker-{evidence['replacement_client_order_id']}",
+                evidence["replacement_client_order_id"],
+            ),
+        )
+
     @pytest.mark.parametrize("state", ["CONFIRMED", "ABORTED", "FILLED_INSTEAD", "AMBIGUOUS"])
     def test_legal_transition_out_of_prepared_is_accepted(self, tmp_path, state):
         conn = _v4_prerequisite_connection(tmp_path, f"outcome-{state}.sqlite3")
@@ -2329,10 +2352,22 @@ class TestProtectiveExitHandoffsOutcomeTransition:
                     target_client_order_id=evidence["target_client_order_id"],
                     target_status="filled",
                 )
+            elif state == "AMBIGUOUS":
+                # The real handler's `replacement_identity_conflict`
+                # projection: the intended replacement client id already
+                # names an observed, broker-`submitted` order.
+                self._mark_ambiguous_evidence(conn, evidence, target_status="submitted")
+                reconciliation_json = build_protective_exit_reconciliation_content(
+                    reason="replacement_identity_conflict",
+                    target_client_order_id=evidence["target_client_order_id"],
+                    target_status="submitted",
+                    replacement_client_order_id=evidence["replacement_client_order_id"],
+                    replacement_status="submitted",
+                )
             else:
-                # ABORTED/AMBIGUOUS: the target order is left exactly as
-                # PREPARE observed it (still live/`submitted`) -- no replace
-                # ever happened.
+                # ABORTED: the target order is left exactly as PREPARE
+                # observed it (still live/`submitted`) -- no replace ever
+                # happened.
                 reconciliation_json = build_protective_exit_reconciliation_content(
                     reason="handler observed outcome",
                     target_client_order_id=evidence["target_client_order_id"],
@@ -2350,7 +2385,12 @@ class TestProtectiveExitHandoffsOutcomeTransition:
             ).fetchone()
             assert row["state"] == state
             assert row["resolved_at"] == resolved_at
-            assert json.loads(row["reconciliation_json"])["reason"] == "handler observed outcome"
+            expected_reason = (
+                "replacement_identity_conflict"
+                if state == "AMBIGUOUS"
+                else "handler observed outcome"
+            )
+            assert json.loads(row["reconciliation_json"])["reason"] == expected_reason
         finally:
             conn.close()
 
@@ -2497,6 +2537,76 @@ class TestProtectiveExitHandoffsOutcomeTransition:
                     "UPDATE protective_exit_handoffs SET state='BOGUS', "
                     "resolved_at='2026-08-09T00:05:00+00:00' WHERE handoff_id=?",
                     (handoff_id,),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_aborted_rejects_partial_fill_target(self, tmp_path):
+        """Task 5C1 v4 remediation Important 1: the reproduced one-unit
+        partial-fill attack -- claiming ABORTED (the real handler's
+        `REJECTED_NO_CHANGE`) while the target order actually shows a
+        positive filled quantity -- must reject, leaving the handoff
+        PREPARED and the new strategy-exit reservation CLAIMED."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET status='partially_filled', filled_quantity=1 "
+                "WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="partially_filled",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+            reservation_row = conn.execute(
+                "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            ).fetchone()
+            assert reservation_row["state"] == "CLAIMED"
+        finally:
+            conn.close()
+
+    def test_aborted_rejects_pending_cancel_target(self, tmp_path):
+        """Important 1: `pending_cancel` (an in-flight mutation) is also
+        never accepted -- ABORTED requires the target to remain exactly
+        the original zero-fill broker-submitted protective order."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET status='pending_cancel' WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="pending_cancel",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
                 )
             conn.rollback()
         finally:
@@ -2717,6 +2827,59 @@ class TestProtectiveExitHandoffsTypedOutcomeAuthority:
             with pytest.raises(sqlite3.IntegrityError, match="illegal"):
                 self._attempt_confirmed(conn, handoff_id, bad_json)
             conn.rollback()
+        finally:
+            conn.close()
+
+    def test_confirmed_rejects_reused_target_broker_id_and_limit_gtc_mutation(self, tmp_path):
+        """Task 5C1 v4 remediation Important 1: the exact reproduced
+        accepted mutation this hardens against -- the replacement is
+        actually submitted as a LIMIT GTC order at limit_price 999,
+        reusing the target's own broker identity -- none of which the
+        prior, narrower CONFIRMED check re-verified. Must reject with zero
+        handoff/release mutation."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET status='canceled' WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.execute(
+                "UPDATE orders SET status='submitted', broker_order_id=?, "
+                "order_type='limit', time_in_force='gtc', limit_price=999 "
+                "WHERE client_order_id=?",
+                (evidence["target_broker_order_id"], evidence["replacement_client_order_id"]),
+            )
+            conn.execute(
+                "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0 "
+                "WHERE protective_stop_id=?",
+                (evidence["protective_stop_id"],),
+            )
+            conn.execute(
+                "UPDATE close_reservations SET state='SUBMITTED' WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                self._attempt_confirmed(conn, handoff_id, reconciliation_json)
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+            target_reservation = conn.execute(
+                "SELECT state, released_at FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert target_reservation["state"] == "SUBMITTED"
+            assert target_reservation["released_at"] is None
         finally:
             conn.close()
 
@@ -3135,6 +3298,92 @@ class TestProtectiveExitHandoffsPreparedEconomicsAndRelationships:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize(
+        "update_sql",
+        [
+            "UPDATE entry_reservations SET quantity_scale=3 WHERE entry_reservation_id=?",
+            "UPDATE entry_reservations SET price_scale=3 WHERE entry_reservation_id=?",
+            "UPDATE entry_reservations SET filled_quantity=99, remaining_quantity=1 "
+            "WHERE entry_reservation_id=?",
+        ],
+    )
+    def test_parent_entry_reservation_scale_or_economics_drift_is_rejected(
+        self, tmp_path, update_sql
+    ):
+        """Important 3: PREPARE must verify the exact parent entry
+        reservation itself agrees on quantity/price scale and exact
+        granted/claimed quantity economics -- a parent scale/economics
+        drift (independent of every other row's own scale) must reject."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            conn.execute(update_sql, (evidence["entry_reservation_id"],))
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_strategy_exit_created_at_one_day_drift_is_rejected(self, tmp_path):
+        """Important 3: the strategy-exit reservation's `created_at` must
+        equal canonical `prepared_at` -- the reproduced one-day
+        created-time drift."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            conn.execute(
+                "UPDATE close_reservations SET created_at='2026-08-10T00:00:00+00:00' "
+                "WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_strategy_exit_claimed_at_one_microsecond_off_is_rejected(self, tmp_path):
+        """Important 3: the strategy-exit reservation's integer `claimed_at`
+        must equal `prepared_at`'s exact epoch microseconds -- the exact
+        microsecond boundary control, one microsecond either side."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            exact = _epoch_microseconds(datetime.fromisoformat(_HANDOFF_EVIDENCE_ISO))
+            conn.execute(
+                "UPDATE close_reservations SET claimed_at=? WHERE close_reservation_id=?",
+                (exact - 1, evidence["strategy_exit_close_reservation_id"]),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_strategy_exit_claimed_at_exact_boundary_is_accepted(self, tmp_path):
+        """The positive control for the microsecond boundary: exactly
+        `prepared_at`'s epoch microseconds (already the fixture's own
+        default) is accepted."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            handoff_id = _insert_matching_handoff(conn, evidence)
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+        finally:
+            conn.close()
+
 
 _GENUINE_STRATEGY_ID = "spy_protective_exit_genuine"
 _GENUINE_SYMBOL = "SPY"
@@ -3445,13 +3694,19 @@ class TestProtectiveExitHandoffsGenuineProductionPredecessor:
             # gap the not-yet-built `ProtectiveExitHandoffStore` fills. This
             # is the one narrow, documented raw-SQL step this fixture cannot
             # avoid.
-            # `claimed_at` must fall within the reservation's own real
-            # `created_at`/`expires_at` event-time interval (the real,
-            # still-active Phase 8 v1 event-time trigger enforces this on
-            # every RESERVED->CLAIMED transition) -- the real wall-clock
-            # time this claim genuinely happens at, not the fictional
-            # `exit_decision_time` the signal/bar evidence above uses.
-            real_claim_time = datetime.now(UTC)
+            # `claimed_at` must equal the reservation's own real
+            # `created_at`'s exact epoch microseconds (finding 3's parent
+            # economics/single-timestamp binding) -- the real, still-active
+            # Phase 8 v1 event-time trigger separately proves this falls
+            # within the reservation's own `created_at`/`expires_at`
+            # interval. Never a fresh, independently-read wall-clock value,
+            # which could never agree byte-for-byte with the row's own
+            # `created_at` the real production writer above already set.
+            created_at_row = conn.execute(
+                "SELECT created_at FROM close_reservations WHERE close_reservation_id=?",
+                (strategy_exit_close_id,),
+            ).fetchone()
+            real_claim_time = datetime.fromisoformat(created_at_row["created_at"])
             claimed_at = _epoch_microseconds(real_claim_time)
             conn.execute(
                 "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
@@ -3631,27 +3886,229 @@ class TestProtectiveExitHandoffsSingleActiveOwner:
             conn.close()
 
 
+class TestProtectiveExitHandoffsAmbiguousProductionEvidence:
+    """Task 5C1 v4 remediation Important 2: valid AMBIGUOUS evidence must
+    accept exactly what the real `SimulatedExecutionHandler.
+    replace_protection` produces via its own `existing_replacement_order
+    is not None` branch -- target still `submitted`, or target already
+    `filled`, while the intended replacement client id already names a
+    conflicting, observed `submitted` order (`reason=
+    'replacement_identity_conflict'`) -- neither of which the prior,
+    zero-fill-only ABORTED/AMBIGUOUS projection could accept."""
+
+    def _prepare(self, conn, suffix="1"):
+        evidence = _seed_protective_exit_handoff_evidence(conn, suffix=suffix)
+        handoff_id = _insert_matching_handoff(conn, evidence)
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        return evidence, handoff_id
+
+    def test_ambiguous_accepts_live_target_with_conflicting_replacement(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            TestProtectiveExitHandoffsOutcomeTransition._mark_ambiguous_evidence(
+                conn, evidence, target_status="submitted"
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replacement_identity_conflict",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "AMBIGUOUS"
+        finally:
+            conn.close()
+
+    def test_ambiguous_accepts_filled_target_with_conflicting_replacement(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            TestProtectiveExitHandoffsOutcomeTransition._mark_ambiguous_evidence(
+                conn, evidence, target_status="filled"
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replacement_identity_conflict",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "AMBIGUOUS"
+        finally:
+            conn.close()
+
+    def test_ambiguous_rejects_unconflicted_replacement(self, tmp_path):
+        """The prior, narrower branch's own still-required invariant: a
+        replacement identity claimed for AMBIGUOUS must genuinely conflict
+        (already `submitted`), never the untouched local `pending_submit`
+        order PREPARE itself observed."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replacement_identity_conflict",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def _assert_ambiguous_with_no_release(self, conn, evidence, handoff_id):
+        row = conn.execute(
+            "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+        ).fetchone()
+        assert row["state"] == "AMBIGUOUS"
+        target_reservation = conn.execute(
+            "SELECT state, released_at FROM close_reservations WHERE close_reservation_id=?",
+            (evidence["protective_close_reservation_id"],),
+        ).fetchone()
+        assert target_reservation["state"] == "SUBMITTED"
+        assert target_reservation["released_at"] is None
+        new_reservation = conn.execute(
+            "SELECT state, released_at FROM close_reservations WHERE close_reservation_id=?",
+            (evidence["strategy_exit_close_reservation_id"],),
+        ).fetchone()
+        assert new_reservation["state"] == "CLAIMED"
+        assert new_reservation["released_at"] is None
+
+    def test_ambiguous_accepts_canceled_target_with_corrupted_replacement_economics(self, tmp_path):
+        """Reproduces the real handler's own `existing_replacement_order is
+        not None` branch, which classifies before target FILLED/not-
+        SUBMITTED status: a previously CONFIRMED target now `canceled` plus
+        a corrupted, economically-conflicting `submitted` replacement (LIMIT
+        GTC at 999, not the intended standalone MARKET DAY order) is a real,
+        reachable AMBIGUOUS projection -- must persist AMBIGUOUS and must
+        release neither reservation."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET status='canceled' WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.execute(
+                "UPDATE orders SET status='submitted', broker_order_id=?, "
+                "order_type='limit', time_in_force='gtc', limit_price=999 "
+                "WHERE client_order_id=?",
+                (
+                    f"broker-{evidence['replacement_client_order_id']}",
+                    evidence["replacement_client_order_id"],
+                ),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replacement_identity_conflict",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            self._assert_ambiguous_with_no_release(conn, evidence, handoff_id)
+        finally:
+            conn.close()
+
+    def test_ambiguous_accepts_held_target_with_conflicting_replacement(self, tmp_path):
+        """The production handler's OTO-child `HELD` status (its own OTO
+        parent not yet FILLED) is likewise a real target status the
+        `existing_replacement_order is not None` branch can observe before
+        any FILLED/not-SUBMITTED classification -- another reachable
+        AMBIGUOUS projection that must persist without releasing either
+        reservation."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            TestProtectiveExitHandoffsOutcomeTransition._mark_ambiguous_evidence(
+                conn, evidence, target_status="held"
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replacement_identity_conflict",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="held",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            self._assert_ambiguous_with_no_release(conn, evidence, handoff_id)
+        finally:
+            conn.close()
+
+
 class TestProtectiveExitHandoffsAmbiguousReconciliation:
     """Task 5C1 v4 remediation finding 5: a minimal fingerprinted schema
     surface permits AMBIGUOUS to reach a reconciled terminal outcome while
     preserving immutable original ambiguity evidence and preventing the
     ordinary resolver from doing so."""
 
-    def _prepare_and_mark_ambiguous(self, conn, suffix="1"):
+    def _prepare_and_mark_ambiguous(
+        self, conn, suffix="1", *, resolved_at="2026-08-09T00:05:00+00:00"
+    ):
         evidence = _seed_protective_exit_handoff_evidence(conn, suffix=suffix)
         handoff_id = _insert_matching_handoff(conn, evidence)
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
+        TestProtectiveExitHandoffsOutcomeTransition._mark_ambiguous_evidence(
+            conn, evidence, target_status="submitted"
+        )
         reconciliation_json = build_protective_exit_reconciliation_content(
-            reason="handler could not determine outcome",
+            reason="replacement_identity_conflict",
             target_client_order_id=evidence["target_client_order_id"],
             target_status="submitted",
+            replacement_client_order_id=evidence["replacement_client_order_id"],
+            replacement_status="submitted",
         )
         conn.execute(
             "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
-            "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
-            "WHERE handoff_id=?",
-            (reconciliation_json, handoff_id),
+            "resolved_at=?, reconciliation_json=? WHERE handoff_id=?",
+            (resolved_at, reconciliation_json, handoff_id),
         )
         conn.commit()
         return evidence, handoff_id, reconciliation_json
@@ -3689,6 +4146,83 @@ class TestProtectiveExitHandoffsAmbiguousReconciliation:
             assert json.loads(row["ambiguity_reconciliation_json"])["reason"] == (
                 "follow-up reconciliation confirmed the replace"
             )
+            # Important 2: the automatic release must use
+            # `ambiguity_reconciled_at` (00:10), not the preserved
+            # original `resolved_at` (00:05).
+            released = conn.execute(
+                "SELECT released_at FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert released["released_at"] == "2026-08-09T00:10:00+00:00"
+        finally:
+            conn.close()
+
+    def test_arbitrary_release_after_ambiguous_reconciliation_still_rejects(self, tmp_path):
+        """A caller-issued release using the new `ambiguity_reconciled_at`
+        timestamp, without ever performing the handoff's own terminal
+        transition, remains a rejected arbitrary release."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id, _ = self._prepare_and_mark_ambiguous(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:10:00+00:00', release_reason=? "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_CONFIRMED_RELEASE_REASON,
+                        evidence["protective_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_ambiguous_reconciliation_rollback_is_atomic_with_no_release(self, tmp_path):
+        """Nested-trigger rollback stays atomic: an ambiguity-reconciliation
+        UPDATE that fails its own typed-evidence guard must leave the
+        superseded close reservation completely untouched -- never a
+        partial release from the `AFTER UPDATE` release trigger that then
+        gets silently orphaned."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id, _ = self._prepare_and_mark_ambiguous(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            # Confirmed evidence is never actually applied -- the target
+            # order is left exactly as the AMBIGUOUS mark left it
+            # (`submitted`), so the claimed `canceled`/`submitted` shape is
+            # false.
+            bad_ambiguity_reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="falsely claims confirmed",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='CONFIRMED', "
+                    "ambiguity_reconciled_at='2026-08-09T00:10:00+00:00', "
+                    "ambiguity_reconciliation_json=? WHERE handoff_id=?",
+                    (bad_ambiguity_reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state, ambiguity_reconciled_at FROM protective_exit_handoffs "
+                "WHERE handoff_id=?",
+                (handoff_id,),
+            ).fetchone()
+            assert row["state"] == "AMBIGUOUS"
+            assert row["ambiguity_reconciled_at"] is None
+            released = conn.execute(
+                "SELECT state, released_at FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert released["state"] == "SUBMITTED"
+            assert released["released_at"] is None
         finally:
             conn.close()
 
@@ -4044,6 +4578,33 @@ class TestBuildProtectiveExitHandoffId:
         with pytest.raises(ValueError):
             build_protective_exit_handoff_id("")
 
+    def test_length_124_is_accepted_and_result_is_128(self):
+        source_id = "x" * 124
+        handoff_id = build_protective_exit_handoff_id(source_id)
+        assert len(handoff_id) == 128
+        assert handoff_id == f"peh-{source_id}"
+
+    def test_length_125_is_rejected(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_id("x" * 125)
+
+    def test_rejects_malformed_internal_whitespace(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_id("cr exit-1")
+
+    def test_rejects_control_character(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_id("cr\x00exit-1")
+
+    def test_rejection_does_not_mutate_module_state(self):
+        before = build_protective_exit_handoff_id("cr-1")
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_id("x" * 125)
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_id("bad id")
+        after = build_protective_exit_handoff_id("cr-1")
+        assert before == after
+
 
 class TestBuildProtectiveExitHandoffCanonicalContent:
     def _kwargs(self, **overrides):
@@ -4238,10 +4799,114 @@ def test_v4_python_dash_o_regression(tmp_path):
         except Exception as exc:
             if type(exc).__name__ != "Phase8ExecutionSchemaDriftError":
                 raise SystemExit(f"expected Phase8ExecutionSchemaDriftError, got {{exc!r}}")
+        conn.close()
+
+        # Important 1/2: the reproduced CONFIRMED mutation attack and the
+        # two real-handler AMBIGUOUS projections must remain fail-closed
+        # (or, for AMBIGUOUS, correctly accepted) even with Python-level
+        # `assert` stripped -- every check above is raw-SQL trigger logic,
+        # never a Python `assert`.
+        import sqlite3 as _sqlite3
+        import test_phase8_execution_schema as t
+
+        # `_migrated_connection` always opens a fixed `phase8.sqlite3`
+        # filename inside its given directory (ignoring any `name`
+        # argument) -- each independent connection below therefore needs
+        # its own subdirectory, not merely a distinct filename.
+        attack_dir = Path(r"{tmp_path}") / "dash_o_attack"
+        attack_dir.mkdir()
+        attack_conn = t._v4_prerequisite_connection(attack_dir)
+        migrate_phase8_execution_schema_v4(attack_conn)
+        evidence = t._seed_protective_exit_handoff_evidence(attack_conn, suffix="1")
+        handoff_id = t._insert_matching_handoff(attack_conn, evidence)
+        attack_conn.commit()
+        attack_conn.execute("BEGIN IMMEDIATE")
+        attack_conn.execute(
+            "UPDATE orders SET status='canceled' WHERE client_order_id=?",
+            (evidence["target_client_order_id"],),
+        )
+        attack_conn.execute(
+            "UPDATE orders SET status='submitted', broker_order_id=?, "
+            "order_type='limit', time_in_force='gtc', limit_price=999 "
+            "WHERE client_order_id=?",
+            (evidence["target_broker_order_id"], evidence["replacement_client_order_id"]),
+        )
+        attack_conn.execute(
+            "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0 "
+            "WHERE protective_stop_id=?",
+            (evidence["protective_stop_id"],),
+        )
+        attack_conn.execute(
+            "UPDATE close_reservations SET state='SUBMITTED' WHERE close_reservation_id=?",
+            (evidence["strategy_exit_close_reservation_id"],),
+        )
+        reconciliation_json = t.build_protective_exit_reconciliation_content(
+            reason="handler observed outcome",
+            target_client_order_id=evidence["target_client_order_id"],
+            target_status="canceled",
+            replacement_client_order_id=evidence["replacement_client_order_id"],
+            replacement_status="submitted",
+        )
+        try:
+            attack_conn.execute(
+                "UPDATE protective_exit_handoffs SET state='CONFIRMED', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            raise SystemExit("expected the reused-broker-id/LIMIT GTC mutation to be rejected")
+        except SystemExit:
+            raise
+        except _sqlite3.IntegrityError:
+            pass
+        attack_conn.rollback()
+        row = attack_conn.execute(
+            "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+        ).fetchone()
+        if row["state"] != "PREPARED":
+            raise SystemExit(f"expected the handoff to remain PREPARED, got {{row['state']!r}}")
+        attack_conn.close()
+
+        for target_status in ("submitted", "filled"):
+            ambiguous_dir = Path(r"{tmp_path}") / f"dash_o_ambiguous_{{target_status}}"
+            ambiguous_dir.mkdir()
+            ambiguous_conn = t._v4_prerequisite_connection(ambiguous_dir)
+            migrate_phase8_execution_schema_v4(ambiguous_conn)
+            evidence = t._seed_protective_exit_handoff_evidence(ambiguous_conn, suffix="1")
+            handoff_id = t._insert_matching_handoff(ambiguous_conn, evidence)
+            ambiguous_conn.commit()
+            ambiguous_conn.execute("BEGIN IMMEDIATE")
+            t.TestProtectiveExitHandoffsOutcomeTransition._mark_ambiguous_evidence(
+                ambiguous_conn, evidence, target_status=target_status
+            )
+            reconciliation_json = t.build_protective_exit_reconciliation_content(
+                reason="replacement_identity_conflict",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status=target_status,
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            ambiguous_conn.execute(
+                "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            ambiguous_conn.commit()
+            row = ambiguous_conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            if row["state"] != "AMBIGUOUS":
+                raise SystemExit(
+                    f"expected AMBIGUOUS for target_status={{target_status!r}}, "
+                    f"got {{row['state']!r}}"
+                )
+            ambiguous_conn.close()
+
         print("OK")
     """)
     child_env = os.environ.copy()
-    child_env["PYTHONPATH"] = str(repo_root / "src")
+    child_env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + str(repo_root / "tests")
     result = subprocess.run(
         [sys.executable, "-O", "-c", script],
         capture_output=True,

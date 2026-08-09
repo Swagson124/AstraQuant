@@ -1390,20 +1390,15 @@ _ORDER_STATUS_VALUES_SQL = (
     "'pending_cancel','canceled','rejected','expired')"
 )
 
-# The order-status vocabulary a target protective-stop order may still be in
-# while nothing has yet happened to it -- excludes every terminal status
-# (`filled`/`canceled`/`rejected`/`expired`) as well as `pending_submit`
-# (a protective stop's target order is always already broker-submitted by
-# PREPARE time). Shared by both ABORTED and AMBIGUOUS, whose complete
-# terminal/interim projections are otherwise identical: nothing was ever
-# released or submitted, so the target order is exactly as PREPARE observed
-# it, the old protective close reservation is still SUBMITTED, the
-# protective stop is still ACTIVE at its original covered quantity, and the
-# local-only replacement order is still unsubmitted with no broker identity.
-_LIVE_TARGET_ORDER_STATUS_VALUES: frozenset[str] = frozenset(
-    {"submitted", "held", "partially_filled", "pending_cancel"}
-)
-_LIVE_TARGET_ORDER_STATUS_VALUES_SQL = "('submitted','held','partially_filled','pending_cancel')"
+# ABORTED means the real handler's `REJECTED_NO_CHANGE`: nothing was ever
+# released, canceled, or submitted, so the target protective order is
+# exactly as PREPARE observed it -- still broker-`submitted`, still
+# zero-fill, still carrying its original stop/limit/TIF economics. Neither
+# `partially_filled` (a positive fill) nor `pending_cancel` (an in-flight
+# mutation) is accepted: both would mean something already happened to the
+# target that PREPARE's own zero-fill, broker-submitted projection no
+# longer holds for.
+_ABORTED_TARGET_ORDER_STATUS = "submitted"
 
 # Finding 2's narrow handoff-bound close-reservation successor authority:
 # the exact release_reason/released_at pair each of the three new close-
@@ -1427,15 +1422,56 @@ _PARENT_ENTRY_RESERVATION_SUBQUERY = """(
                 AND strategy_id = NEW.strategy_id
                 AND symbol = NEW.symbol
                 AND position_episode_id = NEW.position_episode_id
+                AND quantity_scale = NEW.quantity_scale
+                AND price_scale = NEW.price_scale
+                AND original_quantity = NEW.replacement_quantity_scaled
+                AND filled_quantity = NEW.replacement_quantity_scaled
           )"""
 
 
+def _target_order_matches_prepared_economics_sql(status_predicate: str, *, zero_fill: bool) -> str:
+    """Re-verifies a `protective_exit_handoffs` row's target order against
+    its own PREPARE-time economics -- exact client/broker identity,
+    strategy/symbol, SELL STOP/STOP_LIMIT DAY shape, and (when `zero_fill`)
+    still-zero fill accounting -- mirroring `trg_protective_exit_handoffs_
+    prepared_shape`'s own target-order clause exactly, with only the status
+    predicate and zero-fill requirement varying by outcome. Shared by
+    CONFIRMED's canceled-target check and ABORTED's still-live-target
+    check, so neither can silently drift from what PREPARE itself proved."""
+    fill_clause = (
+        "\n          AND o.filled_quantity = 0\n          AND o.filled_avg_price IS NULL"
+        if zero_fill
+        else ""
+    )
+    return f"""EXISTS (
+        SELECT 1 FROM orders o
+        JOIN protective_stops ps ON ps.protective_stop_id = NEW.protective_stop_id
+        WHERE o.client_order_id = NEW.target_client_order_id
+          AND o.broker_order_id = NEW.target_broker_order_id
+          AND o.strategy_id = NEW.strategy_id
+          AND o.symbol = NEW.symbol
+          AND o.side = 'sell'
+          AND o.order_type IN ('stop', 'stop_limit')
+          AND o.time_in_force = 'day'
+          AND {status_predicate}{fill_clause}
+          AND o.quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
+          AND o.stop_price = CAST(ps.stop_price AS REAL) / POW(10, ps.price_scale)
+          AND (
+              (o.order_type = 'stop' AND o.limit_price IS NULL AND ps.limit_price IS NULL)
+              OR (
+                  o.order_type = 'stop_limit'
+                  AND o.limit_price IS NOT NULL
+                  AND ps.limit_price IS NOT NULL
+                  AND o.limit_price = CAST(ps.limit_price AS REAL) / POW(10, ps.price_scale)
+              )
+          )
+    )"""  # noqa: E501
+
+
 _UNCHANGED_LIVE_EVIDENCE_SQL = f"""(
-        EXISTS (
-            SELECT 1 FROM orders
-            WHERE client_order_id = NEW.target_client_order_id
-              AND status IN {_LIVE_TARGET_ORDER_STATUS_VALUES_SQL}
-        )
+        {_target_order_matches_prepared_economics_sql(
+            f"o.status = '{_ABORTED_TARGET_ORDER_STATUS}'", zero_fill=True
+        )}
         AND EXISTS (
             SELECT 1 FROM orders
             WHERE client_order_id = NEW.replacement_client_order_id
@@ -1523,16 +1559,23 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
                     json_extract({j}, '$.target_status') = 'canceled'
                     AND json_extract({j}, '$.replacement_client_order_id') IS NOT NULL
                     AND json_extract({j}, '$.replacement_status') = 'submitted'
-                    AND EXISTS (
-                        SELECT 1 FROM orders
-                        WHERE client_order_id = NEW.target_client_order_id AND status = 'canceled'
-                    )
+                    AND {_target_order_matches_prepared_economics_sql(
+                        "o.status = 'canceled'", zero_fill=True
+                    )}
                     AND EXISTS (
                         SELECT 1 FROM orders
                         WHERE client_order_id = NEW.replacement_client_order_id
                           AND status = 'submitted'
                           AND broker_order_id IS NOT NULL
                           AND is_canonical_identifier(broker_order_id) = 1
+                          AND broker_order_id != NEW.target_broker_order_id
+                          AND strategy_id = NEW.strategy_id
+                          AND symbol = NEW.symbol
+                          AND side = 'sell'
+                          AND order_type = 'market'
+                          AND time_in_force = 'day'
+                          AND limit_price IS NULL
+                          AND stop_price IS NULL
                           AND filled_quantity = 0
                           AND filled_avg_price IS NULL
                           AND quantity
@@ -1599,24 +1642,14 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
             AND (
                 NEW.state != 'ABORTED'
                 OR (
-                    json_extract({j}, '$.target_status') IN {_LIVE_TARGET_ORDER_STATUS_VALUES_SQL}
-                    AND (
-                        json_extract({j}, '$.replacement_client_order_id') IS NULL
-                        OR json_extract({j}, '$.replacement_status') = 'pending_submit'
-                    )
+                    json_extract({j}, '$.target_status') = '{_ABORTED_TARGET_ORDER_STATUS}'
+                    AND json_extract({j}, '$.replacement_client_order_id') IS NULL
                     AND {_UNCHANGED_LIVE_EVIDENCE_SQL}
                 )
             )
             AND (
                 NEW.state != 'AMBIGUOUS'
-                OR (
-                    json_extract({j}, '$.target_status') IN {_LIVE_TARGET_ORDER_STATUS_VALUES_SQL}
-                    AND (
-                        json_extract({j}, '$.replacement_client_order_id') IS NULL
-                        OR json_extract({j}, '$.replacement_status') = 'pending_submit'
-                    )
-                    AND {_UNCHANGED_LIVE_EVIDENCE_SQL}
-                )
+                OR json_extract({j}, '$.replacement_client_order_id') IS NOT NULL
             )
         )"""
 
@@ -1666,6 +1699,7 @@ TRIGGER_DDL_V4: list[str] = [
           AND state = 'CLAIMED'
           AND claimed_client_order_id = NEW.replacement_client_order_id
           AND parent_entry_reservation_id = {_PARENT_ENTRY_RESERVATION_SUBQUERY}
+          AND created_at = NEW.prepared_at
           AND claimed_at = {_PREPARED_AT_EPOCH_US_SQL}
           AND NEW.prepared_at < expires_at
     ) OR NOT EXISTS (
@@ -1862,7 +1896,7 @@ CREATE TRIGGER {_CLOSE_STATE_TRIGGER_NAME}
                 SELECT 1 FROM protective_exit_handoffs
                 WHERE superseded_close_reservation_id = NEW.close_reservation_id
                   AND state = 'CONFIRMED'
-                  AND resolved_at = NEW.released_at
+                  AND COALESCE(ambiguity_reconciled_at, resolved_at) = NEW.released_at
             ))
         OR (OLD.state = 'CLAIMED' AND NEW.state = 'RELEASED'
             AND NEW.claimed_client_order_id IS OLD.claimed_client_order_id
@@ -1873,7 +1907,7 @@ CREATE TRIGGER {_CLOSE_STATE_TRIGGER_NAME}
                 SELECT 1 FROM protective_exit_handoffs
                 WHERE strategy_exit_close_reservation_id = NEW.close_reservation_id
                   AND state = 'ABORTED'
-                  AND resolved_at = NEW.released_at
+                  AND COALESCE(ambiguity_reconciled_at, resolved_at) = NEW.released_at
             ))
         OR (OLD.state = 'CLAIMED' AND NEW.state = 'RELEASED'
             AND NEW.claimed_client_order_id IS OLD.claimed_client_order_id
@@ -1884,7 +1918,7 @@ CREATE TRIGGER {_CLOSE_STATE_TRIGGER_NAME}
                 SELECT 1 FROM protective_exit_handoffs
                 WHERE strategy_exit_close_reservation_id = NEW.close_reservation_id
                   AND state = 'FILLED_INSTEAD'
-                  AND resolved_at = NEW.released_at
+                  AND COALESCE(ambiguity_reconciled_at, resolved_at) = NEW.released_at
             ))
     )
     BEGIN SELECT RAISE(ABORT, 'illegal close reservation state transition'); END
@@ -1916,7 +1950,7 @@ TRIGGER_DDL_V4_CLOSE_RESERVATION_RELEASE: list[str] = [
         UPDATE close_reservations
         SET state = 'RELEASED',
             release_reason = '{_HANDOFF_CONFIRMED_RELEASE_REASON}',
-            released_at = NEW.resolved_at
+            released_at = COALESCE(NEW.ambiguity_reconciled_at, NEW.resolved_at)
         WHERE close_reservation_id = NEW.superseded_close_reservation_id;
     END
     """,
@@ -1928,7 +1962,7 @@ TRIGGER_DDL_V4_CLOSE_RESERVATION_RELEASE: list[str] = [
         UPDATE close_reservations
         SET state = 'RELEASED',
             release_reason = '{_HANDOFF_ABORTED_RELEASE_REASON}',
-            released_at = NEW.resolved_at
+            released_at = COALESCE(NEW.ambiguity_reconciled_at, NEW.resolved_at)
         WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id;
     END
     """,
@@ -1940,7 +1974,7 @@ TRIGGER_DDL_V4_CLOSE_RESERVATION_RELEASE: list[str] = [
         UPDATE close_reservations
         SET state = 'RELEASED',
             release_reason = '{_HANDOFF_FILLED_INSTEAD_RELEASE_REASON}',
-            released_at = NEW.resolved_at
+            released_at = COALESCE(NEW.ambiguity_reconciled_at, NEW.resolved_at)
         WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id;
     END
     """,
@@ -1986,7 +2020,7 @@ EXPECTED_NEW_INDEXES_V4: set[str] = {
 _NO_FIRST_APPLY_ADOPTION_CHECK_NAMES: set[str] = (
     EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4
 ) - {_CLOSE_STATE_TRIGGER_NAME}
-OWNED_SCHEMA_FINGERPRINT_V4 = "94cc29a49840d44ec63674a51d97f33edc5598f4b4070946c5211bce36d42092"
+OWNED_SCHEMA_FINGERPRINT_V4 = "a051bc172417c0a9028abe0ed7e2e5fc155b344688794bdff376360903cf160d"
 
 _PREREQUISITE_TABLES_V4: tuple[str, ...] = (
     "close_reservations",
@@ -2022,14 +2056,29 @@ _HANDOFF_CANONICAL_CONTENT_FIELDS: tuple[str, ...] = (
 )
 
 
+_MAX_SOURCE_ID_LENGTH_FOR_HANDOFF_ID = _MAX_CANONICAL_IDENTIFIER_LENGTH - len(_HANDOFF_ID_PREFIX)
+
+
 def build_protective_exit_handoff_id(strategy_exit_close_reservation_id: str) -> str:
     """Deterministic identity for the one `protective_exit_handoffs` row a
     single PREPARE of `strategy_exit_close_reservation_id` mints -- keyed
     by that column alone, matching its own `UNIQUE` constraint. A caller
-    retrying the same trusted PREPARE always derives the same handoff id."""
+    retrying the same trusted PREPARE always derives the same handoff id.
+    Rejects a `strategy_exit_close_reservation_id` longer than
+    `_MAX_SOURCE_ID_LENGTH_FOR_HANDOFF_ID` characters before returning --
+    otherwise the `{_HANDOFF_ID_PREFIX!r}`-prefixed result could exceed the
+    schema's own 128-character canonical-identifier limit and be rejected
+    by `protective_exit_handoffs.handoff_id`'s own CHECK constraint."""
     _require_canonical_identifier(
         "strategy_exit_close_reservation_id", strategy_exit_close_reservation_id
     )
+    if len(strategy_exit_close_reservation_id) > _MAX_SOURCE_ID_LENGTH_FOR_HANDOFF_ID:
+        raise ValueError(
+            "strategy_exit_close_reservation_id must be at most "
+            f"{_MAX_SOURCE_ID_LENGTH_FOR_HANDOFF_ID} characters so its "
+            f"{_HANDOFF_ID_PREFIX!r}-prefixed derived handoff_id remains a valid canonical "
+            f"identifier, got length {len(strategy_exit_close_reservation_id)!r}"
+        )
     return f"{_HANDOFF_ID_PREFIX}{strategy_exit_close_reservation_id}"
 
 
@@ -2178,7 +2227,7 @@ _PREDECESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4 = (
     "50d6e80cd0e257d8e8f6b53f67f076f0702799ffa146d46dac58b9d3e9ad9535"
 )
 _SUCCESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4 = (
-    "65933c43a787cfe1f707b38da20b39e26d2050539b81f233edea2f19374d54d9"
+    "c055a7b7024446ecf16480fd1b7a626c1cbc4cdde400275dec292c78174a173b"
 )
 _SUCCESSOR_V3_FINGERPRINT_UNDER_V4 = (
     "3525db98cee81cdf674cf140e92c27f6830ae4b5f2deb016ff37275289dda60b"
@@ -2207,7 +2256,7 @@ def _compute_v3_fingerprint_excluding_close_state_trigger(conn: sqlite3.Connecti
 
 
 _SUCCESSOR_PHASE7B_FINGERPRINT_V4 = (
-    "7de76707ccd3ec60090ffaf3c2415747703b2095af96cb6d819bd1bfe9d1efb1"
+    "7a9a40fa3074ab7ca7bc36db6181d1111ceaf27591991a8d22e9cfbc1d6d7fbb"
 )
 
 
