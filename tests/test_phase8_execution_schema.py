@@ -1449,6 +1449,10 @@ def _seed_protective_exit_handoff_evidence(
         "protective_stop_id": protective_stop_id,
         "target_client_order_id": target_client_order_id,
         "target_broker_order_id": target_broker_order_id,
+        "target_order_type": target_order_type,
+        "target_time_in_force": "day",
+        "target_stop_price_scaled": 2000,
+        "target_limit_price_scaled": stop_limit_price_scaled,
         "strategy_exit_close_reservation_id": strategy_exit_close_id,
         "replacement_client_order_id": replacement_client_order_id,
         "strategy_id": strategy_id,
@@ -1730,6 +1734,10 @@ def _seed_second_protective_obligation_same_episode(
         "protective_stop_id": protective_stop_id,
         "target_client_order_id": target_client_order_id,
         "target_broker_order_id": target_broker_order_id,
+        "target_order_type": "stop",
+        "target_time_in_force": "day",
+        "target_stop_price_scaled": 2000,
+        "target_limit_price_scaled": None,
         "strategy_exit_close_reservation_id": strategy_exit_close_id,
         "replacement_client_order_id": replacement_client_order_id,
         "strategy_id": strategy_id,
@@ -1758,6 +1766,10 @@ def _insert_matching_handoff(
         replacement_quantity_scaled=evidence["replacement_quantity_scaled"],
         target_client_order_id=evidence["target_client_order_id"],
         target_broker_order_id=evidence["target_broker_order_id"],
+        target_order_type=evidence["target_order_type"],
+        target_time_in_force=evidence["target_time_in_force"],
+        target_stop_price_scaled=evidence["target_stop_price_scaled"],
+        target_limit_price_scaled=evidence["target_limit_price_scaled"],
         replacement_client_order_id=evidence["replacement_client_order_id"],
         prepared_at=prepared_at,
     )
@@ -1766,8 +1778,10 @@ def _insert_matching_handoff(
         "superseded_close_reservation_id, protective_stop_id, position_episode_id, "
         "parent_entry_client_order_id, strategy_id, symbol, quantity_scale, price_scale, "
         "replacement_quantity_scaled, target_client_order_id, target_broker_order_id, "
-        "replacement_client_order_id, state, prepared_at, canonical_json, content_hash) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
+        "target_order_type, target_time_in_force, target_stop_price_scaled, "
+        "target_limit_price_scaled, replacement_client_order_id, state, prepared_at, "
+        "canonical_json, content_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
         (
             handoff_id,
             evidence["strategy_exit_close_reservation_id"],
@@ -1782,6 +1796,10 @@ def _insert_matching_handoff(
             evidence["replacement_quantity_scaled"],
             evidence["target_client_order_id"],
             evidence["target_broker_order_id"],
+            evidence["target_order_type"],
+            evidence["target_time_in_force"],
+            evidence["target_stop_price_scaled"],
+            evidence["target_limit_price_scaled"],
             evidence["replacement_client_order_id"],
             prepared_at,
             canonical_json,
@@ -1997,6 +2015,10 @@ class TestProtectiveExitHandoffsInsertAndImmutability:
                 replacement_quantity_scaled=evidence["replacement_quantity_scaled"],
                 target_client_order_id=evidence["target_client_order_id"],
                 target_broker_order_id=evidence["target_broker_order_id"],
+                target_order_type=evidence["target_order_type"],
+                target_time_in_force=evidence["target_time_in_force"],
+                target_stop_price_scaled=evidence["target_stop_price_scaled"],
+                target_limit_price_scaled=evidence["target_limit_price_scaled"],
                 replacement_client_order_id=evidence["replacement_client_order_id"],
                 prepared_at=_HANDOFF_EVIDENCE_ISO,
             )
@@ -2014,9 +2036,11 @@ class TestProtectiveExitHandoffsInsertAndImmutability:
                     "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
                     "strategy_id, symbol, quantity_scale, price_scale, "
                     "replacement_quantity_scaled, target_client_order_id, "
-                    "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                    "target_broker_order_id, target_order_type, target_time_in_force, "
+                    "target_stop_price_scaled, target_limit_price_scaled, "
+                    "replacement_client_order_id, state, prepared_at, "
                     "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                    "?, ?, 'PREPARED', ?, ?, ?)",
+                    "?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
                     (
                         row["handoff_id"],
                         evidence["strategy_exit_close_reservation_id"],
@@ -2031,6 +2055,10 @@ class TestProtectiveExitHandoffsInsertAndImmutability:
                         evidence["replacement_quantity_scaled"],
                         evidence["target_client_order_id"],
                         evidence["target_broker_order_id"],
+                        evidence["target_order_type"],
+                        evidence["target_time_in_force"],
+                        evidence["target_stop_price_scaled"],
+                        evidence["target_limit_price_scaled"],
                         evidence["replacement_client_order_id"],
                         row["prepared_at"],
                         row["canonical_json"],
@@ -2187,6 +2215,10 @@ class TestProtectiveExitHandoffsInsertAndImmutability:
                 "symbol": evidence["symbol"],
                 "target_broker_order_id": evidence["target_broker_order_id"],
                 "target_client_order_id": evidence["target_client_order_id"],
+                "target_limit_price_scaled": evidence["target_limit_price_scaled"],
+                "target_order_type": evidence["target_order_type"],
+                "target_stop_price_scaled": evidence["target_stop_price_scaled"],
+                "target_time_in_force": evidence["target_time_in_force"],
             }
             canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
             content_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
@@ -2197,9 +2229,11 @@ class TestProtectiveExitHandoffsInsertAndImmutability:
                     "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
                     "strategy_id, symbol, quantity_scale, price_scale, "
                     "replacement_quantity_scaled, target_client_order_id, "
-                    "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                    "target_broker_order_id, target_order_type, target_time_in_force, "
+                    "target_stop_price_scaled, target_limit_price_scaled, "
+                    "replacement_client_order_id, state, prepared_at, "
                     "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                    "?, ?, 'PREPARED', ?, ?, ?)",
+                    "?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
                     (
                         handoff_id,
                         evidence["strategy_exit_close_reservation_id"],
@@ -2214,7 +2248,96 @@ class TestProtectiveExitHandoffsInsertAndImmutability:
                         evidence["replacement_quantity_scaled"],
                         evidence["target_client_order_id"],
                         evidence["target_broker_order_id"],
+                        evidence["target_order_type"],
+                        evidence["target_time_in_force"],
+                        evidence["target_stop_price_scaled"],
+                        evidence["target_limit_price_scaled"],
                         evidence["target_client_order_id"],
+                        _HANDOFF_EVIDENCE_ISO,
+                        canonical_json,
+                        content_hash,
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "target_order_type,target_limit_price_scaled",
+        [("stop", 1900), ("stop_limit", None)],
+    )
+    def test_database_rejects_target_null_shape_mismatch_bypassing_builder(
+        self, tmp_path, target_order_type, target_limit_price_scaled
+    ):
+        """Task 5C1 v4 remediation Important 1: the table's own CHECK on
+        `target_order_type`/`target_limit_price_scaled`'s canonical NULL
+        shape is fail-closed independently of the Python builder -- a
+        `stop` snapshot must never carry a limit price, and a `stop_limit`
+        snapshot must never omit one."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            handoff_id = build_protective_exit_handoff_id(
+                evidence["strategy_exit_close_reservation_id"]
+            )
+            payload = {
+                "handoff_id": handoff_id,
+                "parent_entry_client_order_id": evidence["parent_entry_client_order_id"],
+                "position_episode_id": evidence["position_episode_id"],
+                "prepared_at": _HANDOFF_EVIDENCE_ISO,
+                "price_scale": evidence["price_scale"],
+                "protective_stop_id": evidence["protective_stop_id"],
+                "quantity_scale": evidence["quantity_scale"],
+                "replacement_client_order_id": evidence["replacement_client_order_id"],
+                "replacement_quantity_scaled": evidence["replacement_quantity_scaled"],
+                "strategy_exit_close_reservation_id": evidence[
+                    "strategy_exit_close_reservation_id"
+                ],
+                "strategy_id": evidence["strategy_id"],
+                "superseded_close_reservation_id": evidence["protective_close_reservation_id"],
+                "symbol": evidence["symbol"],
+                "target_broker_order_id": evidence["target_broker_order_id"],
+                "target_client_order_id": evidence["target_client_order_id"],
+                "target_limit_price_scaled": target_limit_price_scaled,
+                "target_order_type": target_order_type,
+                "target_stop_price_scaled": evidence["target_stop_price_scaled"],
+                "target_time_in_force": evidence["target_time_in_force"],
+            }
+            canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            content_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO protective_exit_handoffs (handoff_id, "
+                    "strategy_exit_close_reservation_id, superseded_close_reservation_id, "
+                    "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
+                    "strategy_id, symbol, quantity_scale, price_scale, "
+                    "replacement_quantity_scaled, target_client_order_id, "
+                    "target_broker_order_id, target_order_type, target_time_in_force, "
+                    "target_stop_price_scaled, target_limit_price_scaled, "
+                    "replacement_client_order_id, state, prepared_at, "
+                    "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
+                    (
+                        handoff_id,
+                        evidence["strategy_exit_close_reservation_id"],
+                        evidence["protective_close_reservation_id"],
+                        evidence["protective_stop_id"],
+                        evidence["position_episode_id"],
+                        evidence["parent_entry_client_order_id"],
+                        evidence["strategy_id"],
+                        evidence["symbol"],
+                        evidence["quantity_scale"],
+                        evidence["price_scale"],
+                        evidence["replacement_quantity_scaled"],
+                        evidence["target_client_order_id"],
+                        evidence["target_broker_order_id"],
+                        target_order_type,
+                        evidence["target_time_in_force"],
+                        evidence["target_stop_price_scaled"],
+                        target_limit_price_scaled,
+                        evidence["replacement_client_order_id"],
                         _HANDOFF_EVIDENCE_ISO,
                         canonical_json,
                         content_hash,
@@ -2612,6 +2735,50 @@ class TestProtectiveExitHandoffsOutcomeTransition:
         finally:
             conn.close()
 
+    def test_aborted_rejects_mutated_stop_price_snapshot(self, tmp_path):
+        """Task 5C1 v4 remediation Important 1: the target order and its
+        protective stop are mutated together, in lockstep, to stop price
+        999.99 (scaled 99999) after PREPARED -- must still reject against
+        the handoff's own immutable snapshot, with zero handoff/release
+        mutation."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET stop_price=999.99 WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.execute(
+                "UPDATE protective_stops SET stop_price=99999 WHERE protective_stop_id=?",
+                (evidence["protective_stop_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+            reservation_row = conn.execute(
+                "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            ).fetchone()
+            assert reservation_row["state"] == "CLAIMED"
+        finally:
+            conn.close()
+
 
 class TestProtectiveExitHandoffsTypedOutcomeAuthority:
     """Task 5C1 v4 remediation finding 2: raw SQL must reject blank,
@@ -2883,6 +3050,97 @@ class TestProtectiveExitHandoffsTypedOutcomeAuthority:
         finally:
             conn.close()
 
+    def test_confirmed_rejects_mutated_stop_price_snapshot(self, tmp_path):
+        """Task 5C1 v4 remediation Important 1: the target order and its
+        protective stop are mutated together, in lockstep, to stop price
+        999.99 (scaled 99999) after PREPARED -- a check that still joined
+        the current, mutable `protective_stops` row would agree with
+        itself. Must still reject against the handoff's own immutable
+        snapshot, with zero handoff/release mutation."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET stop_price=999.99 WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.execute(
+                "UPDATE protective_stops SET stop_price=99999 WHERE protective_stop_id=?",
+                (evidence["protective_stop_id"],),
+            )
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                self._attempt_confirmed(conn, handoff_id, reconciliation_json)
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+            target_reservation = conn.execute(
+                "SELECT state, released_at FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert target_reservation["state"] == "SUBMITTED"
+            assert target_reservation["released_at"] is None
+        finally:
+            conn.close()
+
+    def test_filled_instead_rejects_mutated_target_shape(self, tmp_path):
+        """Task 5C1 v4 remediation Important 1: FILLED_INSTEAD must bind
+        target broker identity, strategy/symbol, SELL side, STOP/STOP_LIMIT
+        type, DAY TIF, and exact snapshot prices/shape -- not merely
+        `status='filled'` plus quantity. Mutating the target to a MARKET
+        GTC order with a NULL stop price and a different broker id, while
+        fabricating otherwise complete fill/close/stop/episode accounting,
+        must still reject."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            conn.execute(
+                "UPDATE orders SET order_type='market', time_in_force='gtc', "
+                "stop_price=NULL, broker_order_id=? WHERE client_order_id=?",
+                (
+                    f"broker-forged-{evidence['target_client_order_id']}",
+                    evidence["target_client_order_id"],
+                ),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+            reservation_row = conn.execute(
+                "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            ).fetchone()
+            assert reservation_row["state"] == "CLAIMED"
+        finally:
+            conn.close()
+
 
 class TestProtectiveExitHandoffsCloseReservationReleaseAuthority:
     """Task 5C1 v4 remediation finding 2 (fingerprint 96f8c89...): the
@@ -2936,6 +3194,47 @@ class TestProtectiveExitHandoffsCloseReservationReleaseAuthority:
             assert row["release_reason"] == _HANDOFF_CONFIRMED_RELEASE_REASON
             assert row["released_at"] == resolved_at
             assert row["claimed_client_order_id"] == evidence["target_client_order_id"]
+        finally:
+            conn.close()
+
+    def test_confirmed_supersession_release_is_automatic_for_stop_limit_target(self, tmp_path):
+        """Task 5C1 v4 remediation Important 1: the positive STOP_LIMIT
+        terminal control -- a genuinely PREPARED STOP_LIMIT target,
+        canceled/superseded/submitted exactly as CONFIRMED requires -- must
+        still be accepted (against its own immutable snapshot) with
+        automatic release, not merely the STOP shape."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn, suffix="1", target_order_type="stop_limit", target_limit_price=19.5
+            )
+            handoff_id = _insert_matching_handoff(conn, evidence)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='CONFIRMED', resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, release_reason, released_at, claimed_client_order_id "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["release_reason"] == _HANDOFF_CONFIRMED_RELEASE_REASON
+            assert row["released_at"] == resolved_at
         finally:
             conn.close()
 
@@ -3762,6 +4061,10 @@ class TestProtectiveExitHandoffsGenuineProductionPredecessor:
                 replacement_quantity_scaled=record.covered_quantity,
                 target_client_order_id="broker-child-genuine-1",
                 target_broker_order_id="broker-child-genuine-1",
+                target_order_type="stop",
+                target_time_in_force="day",
+                target_stop_price_scaled=40_000,
+                target_limit_price_scaled=None,
                 replacement_client_order_id=replacement_client_order_id,
                 prepared_at=prepared_at,
             )
@@ -3771,9 +4074,11 @@ class TestProtectiveExitHandoffsGenuineProductionPredecessor:
                 "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
                 "strategy_id, symbol, quantity_scale, price_scale, "
                 "replacement_quantity_scaled, target_client_order_id, "
-                "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                "target_broker_order_id, target_order_type, target_time_in_force, "
+                "target_stop_price_scaled, target_limit_price_scaled, "
+                "replacement_client_order_id, state, prepared_at, "
                 "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, 'PREPARED', ?, ?, ?)",
+                "?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
                 (
                     handoff_id,
                     strategy_exit_close_id,
@@ -3788,6 +4093,10 @@ class TestProtectiveExitHandoffsGenuineProductionPredecessor:
                     record.covered_quantity,
                     "broker-child-genuine-1",
                     "broker-child-genuine-1",
+                    "stop",
+                    "day",
+                    40_000,
+                    None,
                     replacement_client_order_id,
                     prepared_at,
                     canonical_json,
@@ -3961,15 +4270,53 @@ class TestProtectiveExitHandoffsAmbiguousProductionEvidence:
         finally:
             conn.close()
 
-    def test_ambiguous_rejects_unconflicted_replacement(self, tmp_path):
-        """The prior, narrower branch's own still-required invariant: a
-        replacement identity claimed for AMBIGUOUS must genuinely conflict
-        (already `submitted`), never the untouched local `pending_submit`
-        order PREPARE itself observed."""
+    def test_ambiguous_rejects_truthful_untouched_pending_replacement(self, tmp_path):
+        """Task 5C1 v4 remediation Important 2: a truthful attack, replacing
+        the prior false-status one -- the reconciliation JSON's own claimed
+        `replacement_status` is `pending_submit`, and the replacement order
+        really is the untouched, broker-less local row PREPARE itself
+        created. That is not handler-observed ambiguity and must reject
+        without changing the PREPARED handoff or owners."""
         conn = _v4_prerequisite_connection(tmp_path)
         try:
             migrate_phase8_execution_schema_v4(conn)
             evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replacement_identity_conflict",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="pending_submit",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+        finally:
+            conn.close()
+
+    def test_ambiguous_rejects_brokerless_nonlocal_replacement_status(self, tmp_path):
+        """Important 2 hostile case: the replacement order's status is
+        mutated to a nonlocal value without ever acquiring a genuine broker
+        identity -- not a real handler-observed order (a real broker-
+        submitted order always carries a broker identity), and must
+        reject."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET status='submitted' WHERE client_order_id=?",
+                (evidence["replacement_client_order_id"],),
+            )
             reconciliation_json = build_protective_exit_reconciliation_content(
                 reason="replacement_identity_conflict",
                 target_client_order_id=evidence["target_client_order_id"],
@@ -3985,6 +4332,10 @@ class TestProtectiveExitHandoffsAmbiguousProductionEvidence:
                     (reconciliation_json, handoff_id),
                 )
             conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
         finally:
             conn.close()
 
@@ -4404,6 +4755,10 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
             replacement_quantity_scaled=100,
             target_client_order_id="tb-target-1",
             target_broker_order_id="broker-target-1",
+            target_order_type="stop",
+            target_time_in_force="day",
+            target_stop_price_scaled=2000,
+            target_limit_price_scaled=None,
             replacement_client_order_id="tb-replacement-1",
             prepared_at=_HANDOFF_EVIDENCE_ISO,
         )
@@ -4462,6 +4817,10 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
                 "symbol": "SP Y",
                 "target_broker_order_id": evidence["target_broker_order_id"],
                 "target_client_order_id": evidence["target_client_order_id"],
+                "target_limit_price_scaled": evidence["target_limit_price_scaled"],
+                "target_order_type": evidence["target_order_type"],
+                "target_stop_price_scaled": evidence["target_stop_price_scaled"],
+                "target_time_in_force": evidence["target_time_in_force"],
             }
             canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
             content_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
@@ -4472,9 +4831,11 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
                     "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
                     "strategy_id, symbol, quantity_scale, price_scale, "
                     "replacement_quantity_scaled, target_client_order_id, "
-                    "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                    "target_broker_order_id, target_order_type, target_time_in_force, "
+                    "target_stop_price_scaled, target_limit_price_scaled, "
+                    "replacement_client_order_id, state, prepared_at, "
                     "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                    "?, ?, 'PREPARED', ?, ?, ?)",
+                    "?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
                     (
                         handoff_id,
                         evidence["strategy_exit_close_reservation_id"],
@@ -4489,6 +4850,10 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
                         evidence["replacement_quantity_scaled"],
                         evidence["target_client_order_id"],
                         evidence["target_broker_order_id"],
+                        evidence["target_order_type"],
+                        evidence["target_time_in_force"],
+                        evidence["target_stop_price_scaled"],
+                        evidence["target_limit_price_scaled"],
                         evidence["replacement_client_order_id"],
                         _HANDOFF_EVIDENCE_ISO,
                         canonical_json,
@@ -4526,6 +4891,10 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
                 "symbol": evidence["symbol"],
                 "target_broker_order_id": "broker bad",
                 "target_client_order_id": evidence["target_client_order_id"],
+                "target_limit_price_scaled": evidence["target_limit_price_scaled"],
+                "target_order_type": evidence["target_order_type"],
+                "target_stop_price_scaled": evidence["target_stop_price_scaled"],
+                "target_time_in_force": evidence["target_time_in_force"],
             }
             canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
             content_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
@@ -4536,9 +4905,11 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
                     "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
                     "strategy_id, symbol, quantity_scale, price_scale, "
                     "replacement_quantity_scaled, target_client_order_id, "
-                    "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                    "target_broker_order_id, target_order_type, target_time_in_force, "
+                    "target_stop_price_scaled, target_limit_price_scaled, "
+                    "replacement_client_order_id, state, prepared_at, "
                     "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                    "?, ?, 'PREPARED', ?, ?, ?)",
+                    "?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
                     (
                         handoff_id,
                         evidence["strategy_exit_close_reservation_id"],
@@ -4553,6 +4924,10 @@ class TestProtectiveExitHandoffsCanonicalIdentities:
                         evidence["replacement_quantity_scaled"],
                         evidence["target_client_order_id"],
                         "broker bad",
+                        evidence["target_order_type"],
+                        evidence["target_time_in_force"],
+                        evidence["target_stop_price_scaled"],
+                        evidence["target_limit_price_scaled"],
                         evidence["replacement_client_order_id"],
                         _HANDOFF_EVIDENCE_ISO,
                         canonical_json,
@@ -4622,6 +4997,10 @@ class TestBuildProtectiveExitHandoffCanonicalContent:
             replacement_quantity_scaled=100,
             target_client_order_id="tb-target-1",
             target_broker_order_id="broker-target-1",
+            target_order_type="stop",
+            target_time_in_force="day",
+            target_stop_price_scaled=2000,
+            target_limit_price_scaled=None,
             replacement_client_order_id="tb-replacement-1",
             prepared_at=_HANDOFF_EVIDENCE_ISO,
         )
@@ -4685,6 +5064,70 @@ class TestBuildProtectiveExitHandoffCanonicalContent:
             build_protective_exit_handoff_canonical_content(
                 **self._kwargs(prepared_at="2026-08-09 00:00:00+00:00")
             )
+
+    def test_rejects_unknown_target_order_type(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_order_type="market")
+            )
+
+    def test_rejects_non_day_target_time_in_force(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_time_in_force="gtc")
+            )
+
+    def test_rejects_non_positive_target_stop_price_scaled(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_stop_price_scaled=0)
+            )
+
+    def test_rejects_boolean_target_stop_price_scaled(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_stop_price_scaled=True)
+            )
+
+    def test_rejects_target_stop_price_scaled_above_injective_limit(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_stop_price_scaled=4_503_599_627_370_496)
+            )
+
+    def test_rejects_limit_price_present_for_stop_order_type(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_order_type="stop", target_limit_price_scaled=1900)
+            )
+
+    def test_rejects_missing_limit_price_for_stop_limit_order_type(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_order_type="stop_limit", target_limit_price_scaled=None)
+            )
+
+    def test_rejects_non_positive_limit_price_for_stop_limit_order_type(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_order_type="stop_limit", target_limit_price_scaled=0)
+            )
+
+    def test_accepts_stop_limit_shape(self):
+        canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
+            **self._kwargs(target_order_type="stop_limit", target_limit_price_scaled=1900)
+        )
+        payload = json.loads(canonical_json)
+        assert payload["target_order_type"] == "stop_limit"
+        assert payload["target_limit_price_scaled"] == 1900
+        assert len(content_hash) == 64
+
+    def test_differs_when_target_stop_price_scaled_changes(self):
+        baseline = build_protective_exit_handoff_canonical_content(**self._kwargs())
+        changed = build_protective_exit_handoff_canonical_content(
+            **self._kwargs(target_stop_price_scaled=2001)
+        )
+        assert baseline != changed
 
 
 class TestBuildProtectiveExitReconciliationContent:
@@ -4866,6 +5309,154 @@ def test_v4_python_dash_o_regression(tmp_path):
         if row["state"] != "PREPARED":
             raise SystemExit(f"expected the handoff to remain PREPARED, got {{row['state']!r}}")
         attack_conn.close()
+
+        # Important 1: the target order and its protective stop mutated
+        # together, in lockstep, to stop price 999.99 (scaled 99999) after
+        # PREPARED -- must reject for both CONFIRMED and ABORTED, even with
+        # `assert` stripped.
+        for outcome in ("CONFIRMED", "ABORTED"):
+            price_dir = Path(r"{tmp_path}") / f"dash_o_price_{{outcome}}"
+            price_dir.mkdir()
+            price_conn = t._v4_prerequisite_connection(price_dir)
+            migrate_phase8_execution_schema_v4(price_conn)
+            evidence = t._seed_protective_exit_handoff_evidence(price_conn, suffix="1")
+            handoff_id = t._insert_matching_handoff(price_conn, evidence)
+            price_conn.commit()
+            price_conn.execute("BEGIN IMMEDIATE")
+            price_conn.execute(
+                "UPDATE orders SET stop_price=999.99 WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            price_conn.execute(
+                "UPDATE protective_stops SET stop_price=99999 WHERE protective_stop_id=?",
+                (evidence["protective_stop_id"],),
+            )
+            if outcome == "CONFIRMED":
+                t.TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(
+                    price_conn, evidence
+                )
+                reconciliation_json = t.build_protective_exit_reconciliation_content(
+                    reason="handler observed outcome",
+                    target_client_order_id=evidence["target_client_order_id"],
+                    target_status="canceled",
+                    replacement_client_order_id=evidence["replacement_client_order_id"],
+                    replacement_status="submitted",
+                )
+            else:
+                reconciliation_json = t.build_protective_exit_reconciliation_content(
+                    reason="handler observed outcome",
+                    target_client_order_id=evidence["target_client_order_id"],
+                    target_status="submitted",
+                )
+            try:
+                price_conn.execute(
+                    "UPDATE protective_exit_handoffs SET state=?, "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (outcome, reconciliation_json, handoff_id),
+                )
+                raise SystemExit(f"expected the mutated stop-price snapshot to reject {{outcome}}")
+            except SystemExit:
+                raise
+            except _sqlite3.IntegrityError:
+                pass
+            price_conn.rollback()
+            row = price_conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            if row["state"] != "PREPARED":
+                raise SystemExit(
+                    f"expected the handoff to remain PREPARED for {{outcome}}, got "
+                    f"{{row['state']!r}}"
+                )
+            price_conn.close()
+
+        # Important 1: FILLED_INSTEAD must reject a target mutated to a
+        # MARKET GTC order with a NULL stop price and a different broker
+        # id, even with otherwise complete fabricated fill/close/stop/
+        # episode accounting, even with `assert` stripped.
+        filled_dir = Path(r"{tmp_path}") / "dash_o_filled_instead"
+        filled_dir.mkdir()
+        filled_conn = t._v4_prerequisite_connection(filled_dir)
+        migrate_phase8_execution_schema_v4(filled_conn)
+        evidence = t._seed_protective_exit_handoff_evidence(filled_conn, suffix="1")
+        handoff_id = t._insert_matching_handoff(filled_conn, evidence)
+        filled_conn.commit()
+        filled_conn.execute("BEGIN IMMEDIATE")
+        t.TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+            filled_conn, evidence
+        )
+        filled_conn.execute(
+            "UPDATE orders SET order_type='market', time_in_force='gtc', "
+            "stop_price=NULL, broker_order_id=? WHERE client_order_id=?",
+            (
+                f"broker-forged-{{evidence['target_client_order_id']}}",
+                evidence["target_client_order_id"],
+            ),
+        )
+        reconciliation_json = t.build_protective_exit_reconciliation_content(
+            reason="handler observed outcome",
+            target_client_order_id=evidence["target_client_order_id"],
+            target_status="filled",
+        )
+        try:
+            filled_conn.execute(
+                "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            raise SystemExit("expected the mutated MARKET GTC target shape to be rejected")
+        except SystemExit:
+            raise
+        except _sqlite3.IntegrityError:
+            pass
+        filled_conn.rollback()
+        row = filled_conn.execute(
+            "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+        ).fetchone()
+        if row["state"] != "PREPARED":
+            raise SystemExit(f"expected the handoff to remain PREPARED, got {{row['state']!r}}")
+        filled_conn.close()
+
+        # Important 2: a truthful reconciliation JSON claiming the
+        # untouched, broker-less local pending_submit replacement is not
+        # handler-observed ambiguity -- must reject even with `assert`
+        # stripped.
+        truthful_dir = Path(r"{tmp_path}") / "dash_o_ambiguous_truthful_pending"
+        truthful_dir.mkdir()
+        truthful_conn = t._v4_prerequisite_connection(truthful_dir)
+        migrate_phase8_execution_schema_v4(truthful_conn)
+        evidence = t._seed_protective_exit_handoff_evidence(truthful_conn, suffix="1")
+        handoff_id = t._insert_matching_handoff(truthful_conn, evidence)
+        truthful_conn.commit()
+        truthful_conn.execute("BEGIN IMMEDIATE")
+        reconciliation_json = t.build_protective_exit_reconciliation_content(
+            reason="replacement_identity_conflict",
+            target_client_order_id=evidence["target_client_order_id"],
+            target_status="submitted",
+            replacement_client_order_id=evidence["replacement_client_order_id"],
+            replacement_status="pending_submit",
+        )
+        try:
+            truthful_conn.execute(
+                "UPDATE protective_exit_handoffs SET state='AMBIGUOUS', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            raise SystemExit("expected the truthful untouched pending replacement to reject")
+        except SystemExit:
+            raise
+        except _sqlite3.IntegrityError:
+            pass
+        truthful_conn.rollback()
+        row = truthful_conn.execute(
+            "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+        ).fetchone()
+        if row["state"] != "PREPARED":
+            raise SystemExit(f"expected the handoff to remain PREPARED, got {{row['state']!r}}")
+        truthful_conn.close()
 
         for target_status in ("submitted", "filled"):
             ambiguous_dir = Path(r"{tmp_path}") / f"dash_o_ambiguous_{{target_status}}"

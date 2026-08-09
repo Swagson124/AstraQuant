@@ -1321,6 +1321,19 @@ NEW_TABLE_DDL_V4: list[str] = [
             REFERENCES orders(client_order_id),
         target_broker_order_id TEXT NOT NULL
             CHECK (is_canonical_identifier(target_broker_order_id) = 1),
+        target_order_type TEXT NOT NULL CHECK (target_order_type IN ('stop', 'stop_limit')),
+        target_time_in_force TEXT NOT NULL CHECK (target_time_in_force = 'day'),
+        target_stop_price_scaled INTEGER NOT NULL
+            CHECK (typeof(target_stop_price_scaled) = 'integer'
+                   AND target_stop_price_scaled BETWEEN 1 AND 4503599627370495),
+        target_limit_price_scaled INTEGER CHECK (
+            (target_limit_price_scaled IS NULL AND target_order_type = 'stop')
+            OR (
+                target_order_type = 'stop_limit'
+                AND typeof(target_limit_price_scaled) = 'integer'
+                AND target_limit_price_scaled BETWEEN 1 AND 4503599627370495
+            )
+        ),
         replacement_client_order_id TEXT NOT NULL UNIQUE
             CHECK (is_canonical_identifier(replacement_client_order_id) = 1)
             REFERENCES orders(client_order_id),
@@ -1429,40 +1442,50 @@ _PARENT_ENTRY_RESERVATION_SUBQUERY = """(
           )"""
 
 
-def _target_order_matches_prepared_economics_sql(status_predicate: str, *, zero_fill: bool) -> str:
+def _target_order_matches_prepared_economics_sql(
+    status_predicate: str, *, zero_fill: bool, extra_predicate: str = ""
+) -> str:
     """Re-verifies a `protective_exit_handoffs` row's target order against
-    its own PREPARE-time economics -- exact client/broker identity,
-    strategy/symbol, SELL STOP/STOP_LIMIT DAY shape, and (when `zero_fill`)
-    still-zero fill accounting -- mirroring `trg_protective_exit_handoffs_
-    prepared_shape`'s own target-order clause exactly, with only the status
-    predicate and zero-fill requirement varying by outcome. Shared by
-    CONFIRMED's canceled-target check and ABORTED's still-live-target
-    check, so neither can silently drift from what PREPARE itself proved."""
+    its own immutable, PREPARE-time-bound snapshot columns (`target_order_
+    type`/`target_time_in_force`/`target_stop_price_scaled`/`target_limit_
+    price_scaled`) -- never the current, independently-mutable `protective_
+    stops` row, which can be rewritten in lockstep with the target order
+    after PREPARED and would otherwise let a terminal transition silently
+    re-validate against forged economics instead of what PREPARE itself
+    proved. Binds exact client/broker identity, strategy/symbol, SELL
+    STOP/STOP_LIMIT DAY shape, and (when `zero_fill`) still-zero fill
+    accounting. Shared by CONFIRMED's canceled-target check, ABORTED's
+    still-live-target check, and FILLED_INSTEAD's filled-target check (via
+    `extra_predicate`), so none can silently drift from what PREPARE itself
+    proved or from each other."""
     fill_clause = (
         "\n          AND o.filled_quantity = 0\n          AND o.filled_avg_price IS NULL"
         if zero_fill
         else ""
     )
+    extra_clause = f"\n          AND {extra_predicate}" if extra_predicate else ""
     return f"""EXISTS (
         SELECT 1 FROM orders o
-        JOIN protective_stops ps ON ps.protective_stop_id = NEW.protective_stop_id
         WHERE o.client_order_id = NEW.target_client_order_id
           AND o.broker_order_id = NEW.target_broker_order_id
           AND o.strategy_id = NEW.strategy_id
           AND o.symbol = NEW.symbol
           AND o.side = 'sell'
+          AND o.order_type = NEW.target_order_type
           AND o.order_type IN ('stop', 'stop_limit')
+          AND o.time_in_force = NEW.target_time_in_force
           AND o.time_in_force = 'day'
-          AND {status_predicate}{fill_clause}
+          AND {status_predicate}{fill_clause}{extra_clause}
           AND o.quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
-          AND o.stop_price = CAST(ps.stop_price AS REAL) / POW(10, ps.price_scale)
+          AND o.stop_price = CAST(NEW.target_stop_price_scaled AS REAL) / POW(10, NEW.price_scale)
           AND (
-              (o.order_type = 'stop' AND o.limit_price IS NULL AND ps.limit_price IS NULL)
+              (NEW.target_order_type = 'stop' AND o.limit_price IS NULL
+               AND NEW.target_limit_price_scaled IS NULL)
               OR (
-                  o.order_type = 'stop_limit'
+                  NEW.target_order_type = 'stop_limit'
                   AND o.limit_price IS NOT NULL
-                  AND ps.limit_price IS NOT NULL
-                  AND o.limit_price = CAST(ps.limit_price AS REAL) / POW(10, ps.price_scale)
+                  AND NEW.target_limit_price_scaled IS NOT NULL
+                  AND o.limit_price = CAST(NEW.target_limit_price_scaled AS REAL) / POW(10, NEW.price_scale)
               )
           )
     )"""  # noqa: E501
@@ -1509,7 +1532,15 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
     independently re-verified against the live `orders` row it names --
     never merely internally self-consistent JSON. `CONFIRMED`/
     `FILLED_INSTEAD`/`ABORTED` each additionally require their own
-    authoritative target/replacement/protective-stop lifecycle."""
+    authoritative target/replacement/protective-stop lifecycle, verified
+    against the target's own immutable PREPARE-time snapshot (`target_
+    order_type`/`target_time_in_force`/`target_stop_price_scaled`/`target_
+    limit_price_scaled`) rather than any current, independently-mutable
+    row. `AMBIGUOUS` additionally requires the claimed replacement
+    projection to be compatible with a genuine handler-owned order: a
+    canonical non-NULL broker identity and a live status other than local
+    `pending_submit` -- truthful evidence for the untouched, PREPARE-time
+    local replacement row is never itself observed ambiguity."""
     j = json_column
     return f"""(
             {j} IS NOT NULL
@@ -1604,15 +1635,15 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
                 OR (
                     json_extract({j}, '$.target_status') = 'filled'
                     AND json_extract({j}, '$.replacement_client_order_id') IS NULL
-                    AND EXISTS (
-                        SELECT 1 FROM orders
-                        WHERE client_order_id = NEW.target_client_order_id
-                          AND status = 'filled'
-                          AND filled_avg_price IS NOT NULL
-                          AND filled_quantity
-                              = CAST(NEW.replacement_quantity_scaled AS REAL)
-                                / POW(10, NEW.quantity_scale)
-                    )
+                    AND {_target_order_matches_prepared_economics_sql(
+                        "o.status = 'filled'",
+                        zero_fill=False,
+                        extra_predicate=(
+                            "o.filled_avg_price IS NOT NULL AND o.filled_quantity = "
+                            "CAST(NEW.replacement_quantity_scaled AS REAL) "
+                            "/ POW(10, NEW.quantity_scale)"
+                        ),
+                    )}
                     AND EXISTS (
                         SELECT 1 FROM fills WHERE client_order_id = NEW.target_client_order_id
                     )
@@ -1649,7 +1680,18 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
             )
             AND (
                 NEW.state != 'AMBIGUOUS'
-                OR json_extract({j}, '$.replacement_client_order_id') IS NOT NULL
+                OR (
+                    json_extract({j}, '$.replacement_client_order_id') IS NOT NULL
+                    AND json_extract({j}, '$.replacement_status') != 'pending_submit'
+                    AND EXISTS (
+                        SELECT 1 FROM orders
+                        WHERE client_order_id = NEW.replacement_client_order_id
+                          AND status = json_extract({j}, '$.replacement_status')
+                          AND status != 'pending_submit'
+                          AND broker_order_id IS NOT NULL
+                          AND is_canonical_identifier(broker_order_id) = 1
+                    )
+                )
             )
         )"""
 
@@ -1682,7 +1724,11 @@ TRIGGER_DDL_V4: list[str] = [
         'superseded_close_reservation_id', NEW.superseded_close_reservation_id,
         'symbol', NEW.symbol,
         'target_broker_order_id', NEW.target_broker_order_id,
-        'target_client_order_id', NEW.target_client_order_id
+        'target_client_order_id', NEW.target_client_order_id,
+        'target_limit_price_scaled', NEW.target_limit_price_scaled,
+        'target_order_type', NEW.target_order_type,
+        'target_stop_price_scaled', NEW.target_stop_price_scaled,
+        'target_time_in_force', NEW.target_time_in_force
     )
     OR NEW.content_hash != sha256_hex(NEW.canonical_json)
     OR NOT EXISTS (
@@ -1732,28 +1778,27 @@ TRIGGER_DDL_V4: list[str] = [
           AND symbol = NEW.symbol
           AND state = 'OPEN'
           AND quantity_scale = NEW.quantity_scale
-    ) OR NOT EXISTS (
-        SELECT 1 FROM orders o
-        JOIN protective_stops ps ON ps.protective_stop_id = NEW.protective_stop_id
-        WHERE o.client_order_id = NEW.target_client_order_id
-          AND o.broker_order_id = NEW.target_broker_order_id
-          AND o.strategy_id = NEW.strategy_id
-          AND o.symbol = NEW.symbol
-          AND o.side = 'sell'
-          AND o.order_type IN ('stop', 'stop_limit')
-          AND o.time_in_force = 'day'
-          AND o.status = 'submitted'
-          AND o.filled_quantity = 0
-          AND o.filled_avg_price IS NULL
-          AND o.quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
-          AND o.stop_price = CAST(ps.stop_price AS REAL) / POW(10, ps.price_scale)
+    ) OR NOT {_target_order_matches_prepared_economics_sql("o.status = 'submitted'", zero_fill=True)}
+    OR NOT EXISTS (
+        -- Binds the immutable snapshot's own target_order_type/target_
+        -- time_in_force/target_stop_price_scaled/target_limit_price_scaled
+        -- to the still-live protective_stops row's genuine economics at
+        -- PREPARE time -- proof the snapshot is truthful evidence, never
+        -- an arbitrary caller-supplied value the helper check above could
+        -- not itself detect (it only re-verifies the *order*, not the
+        -- protective stop, against the snapshot).
+        SELECT 1 FROM protective_stops ps
+        WHERE ps.protective_stop_id = NEW.protective_stop_id
+          AND ps.price_scale = NEW.price_scale
+          AND ps.stop_price = NEW.target_stop_price_scaled
           AND (
-              (o.order_type = 'stop' AND o.limit_price IS NULL AND ps.limit_price IS NULL)
+              (NEW.target_order_type = 'stop' AND ps.limit_price IS NULL
+               AND NEW.target_limit_price_scaled IS NULL)
               OR (
-                  o.order_type = 'stop_limit'
-                  AND o.limit_price IS NOT NULL
+                  NEW.target_order_type = 'stop_limit'
                   AND ps.limit_price IS NOT NULL
-                  AND o.limit_price = CAST(ps.limit_price AS REAL) / POW(10, ps.price_scale)
+                  AND NEW.target_limit_price_scaled IS NOT NULL
+                  AND ps.limit_price = NEW.target_limit_price_scaled
               )
           )
     ) OR NOT EXISTS (
@@ -1802,6 +1847,10 @@ TRIGGER_DDL_V4: list[str] = [
         AND NEW.replacement_quantity_scaled = OLD.replacement_quantity_scaled
         AND NEW.target_client_order_id = OLD.target_client_order_id
         AND NEW.target_broker_order_id = OLD.target_broker_order_id
+        AND NEW.target_order_type = OLD.target_order_type
+        AND NEW.target_time_in_force = OLD.target_time_in_force
+        AND NEW.target_stop_price_scaled = OLD.target_stop_price_scaled
+        AND NEW.target_limit_price_scaled IS OLD.target_limit_price_scaled
         AND NEW.replacement_client_order_id = OLD.replacement_client_order_id
         AND NEW.prepared_at = OLD.prepared_at
         AND NEW.canonical_json = OLD.canonical_json
@@ -1834,6 +1883,10 @@ TRIGGER_DDL_V4: list[str] = [
         AND NEW.replacement_quantity_scaled = OLD.replacement_quantity_scaled
         AND NEW.target_client_order_id = OLD.target_client_order_id
         AND NEW.target_broker_order_id = OLD.target_broker_order_id
+        AND NEW.target_order_type = OLD.target_order_type
+        AND NEW.target_time_in_force = OLD.target_time_in_force
+        AND NEW.target_stop_price_scaled = OLD.target_stop_price_scaled
+        AND NEW.target_limit_price_scaled IS OLD.target_limit_price_scaled
         AND NEW.replacement_client_order_id = OLD.replacement_client_order_id
         AND NEW.prepared_at = OLD.prepared_at
         AND NEW.canonical_json = OLD.canonical_json
@@ -2020,7 +2073,7 @@ EXPECTED_NEW_INDEXES_V4: set[str] = {
 _NO_FIRST_APPLY_ADOPTION_CHECK_NAMES: set[str] = (
     EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4
 ) - {_CLOSE_STATE_TRIGGER_NAME}
-OWNED_SCHEMA_FINGERPRINT_V4 = "a051bc172417c0a9028abe0ed7e2e5fc155b344688794bdff376360903cf160d"
+OWNED_SCHEMA_FINGERPRINT_V4 = "716034498f6dce68ffbc76de3ce44e806cead2435bc79164ea3e58cc84c2f269"
 
 _PREREQUISITE_TABLES_V4: tuple[str, ...] = (
     "close_reservations",
@@ -2053,7 +2106,12 @@ _HANDOFF_CANONICAL_CONTENT_FIELDS: tuple[str, ...] = (
     "symbol",
     "target_broker_order_id",
     "target_client_order_id",
+    "target_limit_price_scaled",
+    "target_order_type",
+    "target_stop_price_scaled",
+    "target_time_in_force",
 )
+_TARGET_ORDER_TYPE_VALUES: frozenset[str] = frozenset({"stop", "stop_limit"})
 
 
 _MAX_SOURCE_ID_LENGTH_FOR_HANDOFF_ID = _MAX_CANONICAL_IDENTIFIER_LENGTH - len(_HANDOFF_ID_PREFIX)
@@ -2097,6 +2155,10 @@ def build_protective_exit_handoff_canonical_content(
     replacement_quantity_scaled: int,
     target_client_order_id: str,
     target_broker_order_id: str,
+    target_order_type: str,
+    target_time_in_force: str,
+    target_stop_price_scaled: int,
+    target_limit_price_scaled: int | None,
     replacement_client_order_id: str,
     prepared_at: str,
 ) -> tuple[str, str]:
@@ -2104,8 +2166,12 @@ def build_protective_exit_handoff_canonical_content(
     `protective_exit_handoffs` row's immutable identity/economics -- never
     `state`/`resolved_at`/`reconciliation_json`, which change exactly once
     at resolution and are owned entirely by the outcome-transition trigger,
-    not this content hash. No I/O, no SQLite. Returns
-    `(canonical_json, content_hash)`."""
+    not this content hash. `target_order_type`/`target_time_in_force`/
+    `target_stop_price_scaled`/`target_limit_price_scaled` are the
+    immutable target-order snapshot every terminal/reconciliation branch
+    re-verifies against, independent of the current, mutable `orders`/
+    `protective_stops` rows. No I/O, no SQLite. Returns `(canonical_json,
+    content_hash)`."""
     for name, value in (
         ("handoff_id", handoff_id),
         ("strategy_exit_close_reservation_id", strategy_exit_close_reservation_id),
@@ -2134,6 +2200,31 @@ def build_protective_exit_handoff_canonical_content(
     _require_positive_int("replacement_quantity_scaled", replacement_quantity_scaled)
     if replacement_quantity_scaled > _MAX_INJECTIVE_SCALED_REAL_INTEGER:
         raise ValueError("replacement_quantity_scaled exceeds injective SQLite REAL scaling limit")
+    if target_order_type not in _TARGET_ORDER_TYPE_VALUES:
+        raise ValueError(
+            f"target_order_type must be one of {sorted(_TARGET_ORDER_TYPE_VALUES)!r}, "
+            f"got {target_order_type!r}"
+        )
+    if target_time_in_force != "day":
+        raise ValueError(f"target_time_in_force must be 'day', got {target_time_in_force!r}")
+    _require_positive_int("target_stop_price_scaled", target_stop_price_scaled)
+    if target_stop_price_scaled > _MAX_INJECTIVE_SCALED_REAL_INTEGER:
+        raise ValueError("target_stop_price_scaled exceeds injective SQLite REAL scaling limit")
+    if target_order_type == "stop":
+        if target_limit_price_scaled is not None:
+            raise ValueError(
+                "target_limit_price_scaled must be None when target_order_type is 'stop'"
+            )
+    else:
+        if target_limit_price_scaled is None:
+            raise ValueError(
+                "target_limit_price_scaled is required when target_order_type is 'stop_limit'"
+            )
+        _require_positive_int("target_limit_price_scaled", target_limit_price_scaled)
+        if target_limit_price_scaled > _MAX_INJECTIVE_SCALED_REAL_INTEGER:
+            raise ValueError(
+                "target_limit_price_scaled exceeds injective SQLite REAL scaling limit"
+            )
 
     payload = {
         "handoff_id": handoff_id,
@@ -2151,6 +2242,10 @@ def build_protective_exit_handoff_canonical_content(
         "symbol": symbol,
         "target_broker_order_id": target_broker_order_id,
         "target_client_order_id": target_client_order_id,
+        "target_limit_price_scaled": target_limit_price_scaled,
+        "target_order_type": target_order_type,
+        "target_stop_price_scaled": target_stop_price_scaled,
+        "target_time_in_force": target_time_in_force,
     }
     if list(payload) != sorted(_HANDOFF_CANONICAL_CONTENT_FIELDS):
         raise AssertionError("protective_exit_handoffs canonical payload key set drifted")
