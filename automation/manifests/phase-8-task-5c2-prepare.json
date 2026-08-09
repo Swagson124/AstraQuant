@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c2-prepare-uncapped",
+  "objective": "Under strict TDD, atomically prepare and replay a real Phase 7C protective-exit handoff without releasing existing protection or bypassing closability authority.",
+  "baseline_commit": "d82340afc29e0e82b0ca137a9d10f7c5172abe0b",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "AGENTS.md",
+    "PROJECT.md",
+    ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-prepare-brief.md"
+  ],
+  "allowed_paths": [
+    "automation/manifests/phase-8-task-5c2-prepare.json",
+    "src/tradebot/execution/admission/protective_exit_handoff_models.py",
+    "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+    "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+    "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+    "tests/test_protective_exit_handoff.py",
+    "tests/test_phase7b_close_reservation_admission.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "SPEC.md",
+    "PROJECT.md",
+    "docs/",
+    "src/tradebot/backtest/",
+    "src/tradebot/execution/handler.py",
+    "src/tradebot/execution/replacement_models.py",
+    "src/tradebot/execution/admission/phase8_execution_schema.py",
+    "src/tradebot/execution/admission/execution_lifecycle_store.py",
+    "src/tradebot/execution/admission/risk_context_service.py",
+    "src/tradebot/brokers/",
+    "src/tradebot/risk/",
+    "src/tradebot/strategies/",
+    "src/tradebot/core/models.py",
+    "tests/backtest/",
+    "tests/preflight/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-8-task-5c2-prepare-uncapped/cowork-audit.json",
+    "reports/agent-loop/phase-8-task-5c2-prepare-uncapped/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "handoff-prepare-and-phase7c",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py"],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "handoff-prepare-and-phase7c-optimized",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py"],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "v4-integration",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py"],
+      "timeout_seconds": 1200,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py"],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py"],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "prepare uses one coherent broker acquisition before one SQLite transaction and creates the real Phase 7C reservation, pending order, claim, and v4 PREPARED handoff atomically",
+    "the old protective reservation, stop, and broker-live target remain unchanged and no handler method is called",
+    "closability counts the old/new pair once only through a narrow internally authenticated exact-supersession seam; no public or general exclusion/bypass exists",
+    "exact replay is zero-DML and every failure rolls back all new rows while preserving existing Phase 7C public behavior",
+    "SPY DAY and BTC/USD GTC STOP_LIMIT preparation use the same approved path and no backtest-only risk bypass is introduced"
+  ],
+  "reviewer_criteria": [
+    "Reproduce real SPY DAY and BTC/USD GTC fully migrated PREPARED transactions and prove exact durable projections plus unchanged old protection",
+    "Attack every episode/parent/strategy/symbol/scale/quantity/price/TIF/status/fill/broker/evaluation binding and injected transaction boundary normally and under -O",
+    "Prove exact replay zero-DML, public Phase 7C signatures/behavior unchanged, and no handler/cancel-submit/general-exclusion path exists"
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "credentials or external permissions",
+    "Gate A",
+    "Gate B",
+    "destructive out-of-scope action",
+    "unresolved capital-safety dispute",
+    "live-trading authorization"
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "medium",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-prepare-brief.md",
+      "headings": ["# Phase 8 Task 5C2 — atomic protective-exit handoff preparation"],
+      "max_bytes": 50000
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "50.00",
+    "max_context_bytes": 120000
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": "50.00",
+    "max_context_bytes": 120000
+  },
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
