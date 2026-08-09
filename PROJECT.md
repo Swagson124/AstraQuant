@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, and 5C1 are complete and approved; Task 5C2 atomic handoff preparation is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5C1 all-five-strategy TIF remediation independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1, and 5C2 are complete and approved; shared-handler compatibility remediation and Task 5C3 outcome resolution are next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-09 (Phase 8 Task 5C2 atomic handoff preparation independently approved.)
 
-> **Current checkpoint:** Task 5C1's complete v4 capital/fill/TIF authority is independently approved at `011a31c5e397ba1ed6467c05a1eddda20f57405b`: four configured equities use DAY, BTC/USD uses GTC with STOP_LIMIT protection, and the complete prior adversarial matrix remains green. Task 5C2 has not started. Phase 9 has not started.
+> **Current checkpoint:** Task 5C2's atomic protective-exit handoff preparation and recovery authority are independently approved at `5995fdcd705c79af8fb6851e2f9aa9a97e1a6277`: real Phase 7C admission/supersession is preserved, parent/OTO/episode/order relationships are authenticated exactly, and BTC/USD uses one GTC chain while equities use DAY. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1867,3 +1867,38 @@ received **APPROVE — 0 Critical, 0 Important, 0 Minor** with **269** tests nor
 `python -O`; Ruff, Black, diff, origin binding, and the complete historical v4 matrix are green.
 Task 5C1 is closed and Task 5C2 atomic preparation is authorized. No credential, network, broker
 mutation, paper/live operation, or Phase 9 work occurred.
+
+## 66. Phase 8 Task 5C2 — atomic protective-exit handoff preparation (2026-08-09)
+
+**Atomic preparation is complete.** `ProtectiveExitHandoffStore.prepare()` composes the real Phase
+7C strategy-exit admission/supersession seam with durable v4 PREPARED evidence in one SQLite
+transaction while leaving the existing protection live. It returns the shared exact
+`AdmittedOrderInstruction`; no execution handler, broker mutation, backtest-only risk path, direct
+reservation release, or raw cancel-plus-submit path exists in this boundary. Exact replay is
+select-only and conflict paths are typed and zero-DML.
+
+**Recovery authority is complete.** `get()` verifies v4 source/ledger/live authority, reproduces the
+handoff canonical payload/hash, and authenticates the complete referenced graph: entry and close
+reservations, parent and replacement orders, position episode, OTO authorization/expected child,
+protective stop, exact scales/quantities/economics, canonical identities, event time, and lifecycle
+states. Parent broker identity is required to be canonical provenance but is not incorrectly treated
+as a handoff recovery selector; the target broker identity remains snapshotted exactly. Parent
+decision time is bound to the reservation trigger envelope, fill price must be finite, positive, and
+within the BUY limit, and parent/child/target/config TIF must agree exactly. SPY, QQQ, GLD, and USO
+use DAY; BTC/USD uses GTC.
+
+**Independent review is complete.** Exact pushed commit
+`5995fdcd705c79af8fb6851e2f9aa9a97e1a6277` received **APPROVE — 0 Critical, 0 Important,
+0 Minor**. The signed candidate gate passes **663 tests with 1 skip** normally and **663 with 1
+skip** under `python -O`; v4 passes **269** tests. Independent fully migrated probes accept exact
+BTC GTC replay with zero DML, reject BTC DAY with typed zero-DML failure, and pass the complete
+historical handoff authority matrix (**200 passed, 1 skipped** in each interpreter). Ruff, Black,
+diff, clean-origin binding, and all prior Task 5C2 attacks are green.
+
+**Next boundary.** Before Task 5C3/5C4 and the shared gateway can close all-five-strategy execution,
+focused TDD must remove three already-mapped compatibility blockers: simulated protection
+replacement must accept authenticated STOP_LIMIT GTC, production entry admission must support the
+configured crypto path without bypassing Phase 7 risk, and OTO materialization must preserve the
+protective STOP_LIMIT limit price. Task 5C3 then owns terminal outcome resolution and Task 5C4 owns
+ambiguity/reconciliation. No credential, network, broker endpoint, paper/live operation, or Phase 9
+work occurred.
