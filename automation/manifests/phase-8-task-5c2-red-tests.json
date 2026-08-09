@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c2-red-tests-uncapped",
+  "objective": "Author the complete Task 5C2 hostile and rollback matrix before any production implementation and prove it RED.",
+  "baseline_commit": "25d319a488bed6f0de41a389ee982e51fcb5ef99",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-prepare-brief.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-rebuild-brief.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-red-tests-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c2-red-tests.json", "tests/test_protective_exit_handoff.py", "tests/backtest/test_models.py", "tests/test_architecture_boundaries.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/", "tests/backtest/test_execution.py", "tests/test_phase7b_close_reservation_admission.py", "tests/test_phase8_execution_schema.py", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c2-red-tests-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c2-red-tests-uncapped/final-result.json"],
+  "gates": [
+    {"name": "required-red", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/backtest/test_models.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 1800, "expected_exit_code": 1},
+    {"name": "ruff-tests", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "tests/test_protective_exit_handoff.py", "tests/backtest/test_models.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black-tests", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "tests/test_protective_exit_handoff.py", "tests/backtest/test_models.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": ["only tests change", "focused production behavior is demonstrably RED", "test matrix is exhaustive rather than representative", "style and diff checks are green"],
+  "reviewer_criteria": ["prove no production path changed", "inspect tests for all four prior Important findings and every named mismatch/rollback case", "confirm failure is missing behavior rather than malformed tests"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-prepare-brief.md", "headings": ["# Phase 8 Task 5C2 — atomic protective-exit handoff preparation"], "max_bytes": 50000},
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-rebuild-brief.md", "headings": ["# Phase 8 Task 5C2 — RED-first rebuild after exact-candidate rejection"], "max_bytes": 30000},
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", "headings": ["# Phase 8 Task 5C2 exact-candidate capital-sensitive review"], "max_bytes": 50000},
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-red-tests-brief.md", "headings": ["# Phase 8 Task 5C2 — tests-only RED stage"], "max_bytes": 30000}
+  ],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "40.00", "max_context_bytes": 180000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "40.00", "max_context_bytes": 180000},
+  "max_remediation_passes": 1,
+  "same_finding_limit": 1
+}
