@@ -21,19 +21,28 @@ from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_CHECKSUM,
     MIGRATION_CHECKSUM_V2,
     MIGRATION_CHECKSUM_V3,
+    MIGRATION_CHECKSUM_V4,
     MIGRATION_VERSION,
     MIGRATION_VERSION_V2,
     MIGRATION_VERSION_V3,
+    MIGRATION_VERSION_V4,
     OWNED_SCHEMA_FINGERPRINT_V3,
+    OWNED_SCHEMA_FINGERPRINT_V4,
     InjectedPhase8ExecutionMigrationFailure,
     Phase8ExecutionSchemaDriftError,
     Phase8ExecutionSchemaV2PrerequisiteError,
+    Phase8ExecutionSchemaV4PrerequisiteError,
     build_executable_entry_spec_canonical_content,
     build_executable_entry_spec_id,
+    build_protective_exit_handoff_canonical_content,
+    build_protective_exit_handoff_id,
+    build_protective_exit_reconciliation_content,
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
     migrate_phase8_execution_schema_v3,
+    migrate_phase8_execution_schema_v4,
     verify_v3_schema_authority,
+    verify_v4_schema_authority,
 )
 from tradebot.execution.admission.schema import init_schema
 
@@ -1145,6 +1154,1095 @@ def test_v2_python_dash_o_regression(tmp_path):
         conn.commit()
         try:
             migrate_phase8_execution_schema_v2(conn)
+            raise SystemExit("expected Phase8ExecutionSchemaDriftError")
+        except SystemExit:
+            raise
+        except Exception as exc:
+            if type(exc).__name__ != "Phase8ExecutionSchemaDriftError":
+                raise SystemExit(f"expected Phase8ExecutionSchemaDriftError, got {{exc!r}}")
+        print("OK")
+    """)
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = str(repo_root / "src")
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=repo_root,
+        env=child_env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+# --- Task 5C1: additive `protective_exit_handoffs` (phase_8_execution_v4) ---
+
+
+def _v4_prerequisite_connection(tmp_path, name: str = "phase8_v4.sqlite3"):
+    conn = _v3_prerequisite_connection(tmp_path, name)
+    migrate_phase8_execution_schema_v3(conn)
+    return conn
+
+
+_HANDOFF_EVIDENCE_ISO = "2026-08-09T00:00:00+00:00"
+
+
+def _seed_protective_exit_handoff_evidence(
+    conn,
+    *,
+    suffix: str,
+    quantity: int = 100,
+    quantity_scale: int = 0,
+    price_scale: int = 2,
+    strategy_id: str = "spy_mean_reversion",
+    symbol: str = "SPY",
+) -> dict[str, object]:
+    """Seeds the minimal, mutually-consistent real Phase 7 rows a PREPARED
+    `protective_exit_handoffs` row binds to: one OPEN `position_episodes`
+    row, one FILLED `entry_reservations` row claimed against a filled BUY
+    `orders` row, one ACTIVE `protective_stops` row tied to a CLAIMED
+    `protective_stop` `close_reservations` row whose `claimed_client_order_id`
+    is a broker-`submitted` SELL STOP `orders` row, and one CLAIMED
+    `strategy_exit` `close_reservations` row (naming that protective close as
+    `supersedes_close_reservation_id`) whose `claimed_client_order_id` is a
+    local-only `pending_submit` MARKET SELL `orders` row."""
+    tables = ("position_episodes", "entry_reservations", "close_reservations", "protective_stops")
+    placeholders = ",".join("?" * len(tables))
+    trigger_rows = conn.execute(
+        f"SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name IN ({placeholders})",
+        tables,
+    ).fetchall()
+    for row in trigger_rows:
+        conn.execute(f'DROP TRIGGER "{row["name"]}"')
+
+    episode_id = f"pe-{suffix}"
+    entry_reservation_id = f"er-{suffix}"
+    entry_client_order_id = f"tb-entry-{suffix}"
+    protective_close_id = f"cr-stop-{suffix}"
+    protective_stop_id = f"ps-{suffix}"
+    target_client_order_id = f"tb-target-{suffix}"
+    target_broker_order_id = f"broker-target-{suffix}"
+    strategy_exit_close_id = f"cr-exit-{suffix}"
+    replacement_client_order_id = f"tb-replacement-{suffix}"
+    entry_trigger_key = f"trg-entry-{suffix}"
+    stop_trigger_key = f"trg-stop-{suffix}"
+    exit_trigger_key = f"trg-exit-{suffix}"
+    quantity_units = quantity / (10**quantity_scale)
+
+    for trigger_key in (entry_trigger_key, stop_trigger_key, exit_trigger_key):
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+            "VALUES (?, ?, 'strategy_signal', ?)",
+            (f"trigid-{trigger_key}", trigger_key, _HANDOFF_EVIDENCE_ISO),
+        )
+
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+        "state, quantity_scale) VALUES (?, ?, ?, ?, 'OPEN', ?)",
+        (episode_id, symbol, strategy_id, _HANDOFF_EVIDENCE_ISO, quantity_scale),
+    )
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
+        "quantity, order_type, time_in_force, status, limit_price, filled_quantity, "
+        "filled_avg_price, created_at) VALUES (?, ?, ?, ?, 'buy', ?, 'limit', 'day', 'filled', "
+        "25.0, ?, 25.0, ?)",
+        (
+            entry_client_order_id,
+            f"{strategy_id}|{symbol}|buy|{_HANDOFF_EVIDENCE_ISO}",
+            strategy_id,
+            symbol,
+            quantity_units,
+            quantity_units,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
+        "quantity, order_type, time_in_force, status, stop_price, broker_order_id, created_at) "
+        "VALUES (?, ?, ?, ?, 'sell', ?, 'stop', 'day', 'submitted', 20.0, ?, ?)",
+        (
+            target_client_order_id,
+            f"{strategy_id}|{symbol}|sell|{_HANDOFF_EVIDENCE_ISO}",
+            strategy_id,
+            symbol,
+            quantity_units,
+            target_broker_order_id,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
+        "quantity, order_type, time_in_force, status, created_at) "
+        "VALUES (?, ?, ?, ?, 'sell', ?, 'market', 'day', 'pending_submit', ?)",
+        (
+            replacement_client_order_id,
+            f"{strategy_id}|{symbol}|sell|{_HANDOFF_EVIDENCE_ISO}",
+            strategy_id,
+            symbol,
+            quantity_units,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    conn.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, "
+        "position_episode_id, strategy_id, symbol, quantity_scale, price_scale, money_scale, "
+        "original_quantity, filled_quantity, remaining_quantity, released_quantity, "
+        "max_limit_price, original_notional, original_risk_amount, state, "
+        "claimed_client_order_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 4, ?, ?, "
+        "0, 0, 2500, 250000, 20000, 'FILLED', ?, ?, '2026-08-09T20:00:00+00:00')",
+        (
+            entry_reservation_id,
+            entry_trigger_key,
+            episode_id,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            quantity,
+            quantity,
+            entry_client_order_id,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, parent_entry_reservation_id, reservation_kind, strategy_id, "
+        "symbol, quantity_scale, price_scale, requested_quantity, granted_quantity, "
+        "remaining_quantity, state, claimed_client_order_id, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, "
+        "'2026-08-09T20:00:00+00:00')",
+        (
+            protective_close_id,
+            stop_trigger_key,
+            episode_id,
+            entry_reservation_id,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            quantity,
+            quantity,
+            quantity,
+            target_client_order_id,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, parent_entry_reservation_id, supersedes_close_reservation_id, "
+        "reservation_kind, strategy_id, symbol, quantity_scale, price_scale, "
+        "requested_quantity, granted_quantity, remaining_quantity, state, "
+        "claimed_client_order_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, "
+        "'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, '2026-08-09T20:00:00+00:00')",
+        (
+            strategy_exit_close_id,
+            exit_trigger_key,
+            episode_id,
+            entry_reservation_id,
+            protective_close_id,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            quantity,
+            quantity,
+            quantity,
+            replacement_client_order_id,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    conn.execute(
+        "INSERT INTO protective_stops (protective_stop_id, position_episode_id, "
+        "parent_entry_reservation_id, close_reservation_id, protection_mode, state, "
+        "stop_price, limit_price, price_scale, covered_quantity, quantity_scale, updated_at) "
+        "VALUES (?, ?, ?, ?, 'oto_stop_attached', 'ACTIVE', 2000, NULL, ?, ?, ?, ?)",
+        (
+            protective_stop_id,
+            episode_id,
+            entry_reservation_id,
+            protective_close_id,
+            price_scale,
+            quantity,
+            quantity_scale,
+            _HANDOFF_EVIDENCE_ISO,
+        ),
+    )
+
+    return {
+        "position_episode_id": episode_id,
+        "entry_reservation_id": entry_reservation_id,
+        "parent_entry_client_order_id": entry_client_order_id,
+        "protective_close_reservation_id": protective_close_id,
+        "protective_stop_id": protective_stop_id,
+        "target_client_order_id": target_client_order_id,
+        "target_broker_order_id": target_broker_order_id,
+        "strategy_exit_close_reservation_id": strategy_exit_close_id,
+        "replacement_client_order_id": replacement_client_order_id,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "quantity_scale": quantity_scale,
+        "price_scale": price_scale,
+        "replacement_quantity_scaled": quantity,
+    }
+
+
+def _insert_matching_handoff(
+    conn, evidence: dict[str, object], *, prepared_at: str = _HANDOFF_EVIDENCE_ISO
+) -> str:
+    handoff_id = build_protective_exit_handoff_id(evidence["strategy_exit_close_reservation_id"])
+    canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
+        handoff_id=handoff_id,
+        strategy_exit_close_reservation_id=evidence["strategy_exit_close_reservation_id"],
+        superseded_close_reservation_id=evidence["protective_close_reservation_id"],
+        protective_stop_id=evidence["protective_stop_id"],
+        position_episode_id=evidence["position_episode_id"],
+        parent_entry_client_order_id=evidence["parent_entry_client_order_id"],
+        strategy_id=evidence["strategy_id"],
+        symbol=evidence["symbol"],
+        quantity_scale=evidence["quantity_scale"],
+        price_scale=evidence["price_scale"],
+        replacement_quantity_scaled=evidence["replacement_quantity_scaled"],
+        target_client_order_id=evidence["target_client_order_id"],
+        target_broker_order_id=evidence["target_broker_order_id"],
+        replacement_client_order_id=evidence["replacement_client_order_id"],
+        prepared_at=prepared_at,
+    )
+    conn.execute(
+        "INSERT INTO protective_exit_handoffs (handoff_id, strategy_exit_close_reservation_id, "
+        "superseded_close_reservation_id, protective_stop_id, position_episode_id, "
+        "parent_entry_client_order_id, strategy_id, symbol, quantity_scale, price_scale, "
+        "replacement_quantity_scaled, target_client_order_id, target_broker_order_id, "
+        "replacement_client_order_id, state, prepared_at, canonical_json, content_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)",
+        (
+            handoff_id,
+            evidence["strategy_exit_close_reservation_id"],
+            evidence["protective_close_reservation_id"],
+            evidence["protective_stop_id"],
+            evidence["position_episode_id"],
+            evidence["parent_entry_client_order_id"],
+            evidence["strategy_id"],
+            evidence["symbol"],
+            evidence["quantity_scale"],
+            evidence["price_scale"],
+            evidence["replacement_quantity_scaled"],
+            evidence["target_client_order_id"],
+            evidence["target_broker_order_id"],
+            evidence["replacement_client_order_id"],
+            prepared_at,
+            canonical_json,
+            content_hash,
+        ),
+    )
+    return handoff_id
+
+
+class TestPhase8ExecutionSchemaV4Migration:
+    def test_applies_exact_successor_and_noop_verifies_authority(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            assert migrate_phase8_execution_schema_v4(conn) == "APPLIED"
+            assert migrate_phase8_execution_schema_v4(conn) == "NOOP_ALREADY_APPLIED"
+            row = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            ).fetchone()
+            assert row["migration_checksum"] == MIGRATION_CHECKSUM_V4
+            assert row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V4
+            verify_v4_schema_authority(conn)
+        finally:
+            conn.close()
+
+    def test_rejects_missing_v3(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        migrate_phase8_execution_schema_v2(conn)
+        try:
+            with pytest.raises(Phase8ExecutionSchemaV4PrerequisiteError):
+                migrate_phase8_execution_schema_v4(conn)
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("fail_at", ["after_table", "after_triggers", "after_ledger"])
+    def test_injected_failure_rolls_back_atomically(self, tmp_path, fail_at):
+        conn = _v4_prerequisite_connection(tmp_path, f"rollback-{fail_at}.sqlite3")
+        try:
+            with pytest.raises(InjectedPhase8ExecutionMigrationFailure):
+                migrate_phase8_execution_schema_v4(conn, fail_at=fail_at)
+            assert "protective_exit_handoffs" not in _table_names(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V4,),
+                ).fetchone()
+                is None
+            )
+            assert migrate_phase8_execution_schema_v4(conn) == "APPLIED"
+        finally:
+            conn.close()
+
+    def test_creates_expected_table_and_triggers(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            assert "protective_exit_handoffs" in _table_names(conn)
+            triggers = _trigger_names(conn)
+            assert "trg_protective_exit_handoffs_immutable_delete" in triggers
+            assert "trg_protective_exit_handoffs_prepared_shape" in triggers
+            assert "trg_protective_exit_handoffs_outcome_transition" in triggers
+        finally:
+            conn.close()
+
+    def test_v3_ledger_and_every_sealed_predecessor_are_untouched(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            before = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V3,),
+            ).fetchone()
+            migrate_phase8_execution_schema_v4(conn)
+            after = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V3,),
+            ).fetchone()
+            assert (
+                after["migration_checksum"] == before["migration_checksum"] == MIGRATION_CHECKSUM_V3
+            )
+            assert after["schema_fingerprint"] == before["schema_fingerprint"]
+        finally:
+            conn.close()
+
+    def test_noop_detects_owned_trigger_drift(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("DROP TRIGGER trg_protective_exit_handoffs_immutable_delete")
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v4(conn)
+        finally:
+            conn.close()
+
+    def test_authority_rejects_v3_ledger_checksum_tamper(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum=? WHERE migration_version=?",
+                ("f" * 64, MIGRATION_VERSION_V3),
+            )
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                verify_v4_schema_authority(conn)
+        finally:
+            conn.close()
+
+
+class TestProtectiveExitHandoffsInsertAndImmutability:
+    def test_matching_row_is_accepted_and_reads_back(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            handoff_id = _insert_matching_handoff(conn, evidence)
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+            assert row["resolved_at"] is None
+            assert row["reconciliation_json"] is None
+            assert len(row["content_hash"]) == 64
+            assert json.loads(row["canonical_json"])["handoff_id"] == handoff_id
+        finally:
+            conn.close()
+
+    def test_delete_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            handoff_id = _insert_matching_handoff(conn, evidence)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="never deleted"):
+                conn.execute(
+                    "DELETE FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_update_of_an_immutable_column_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            handoff_id = _insert_matching_handoff(conn, evidence)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET replacement_quantity_scaled=200 "
+                    "WHERE handoff_id=?",
+                    (handoff_id,),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "field,bad_value",
+        [
+            ("handoff_id", "peh-arbitrary"),
+            ("canonical_json", "{}"),
+            ("content_hash", "b" * 64),
+            ("prepared_at", "not-a-time"),
+        ],
+    )
+    def test_identity_content_hash_and_time_are_database_bound(self, tmp_path, field, bad_value):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="bound")
+            handoff_id = build_protective_exit_handoff_id(
+                evidence["strategy_exit_close_reservation_id"]
+            )
+            canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
+                handoff_id=handoff_id,
+                strategy_exit_close_reservation_id=evidence["strategy_exit_close_reservation_id"],
+                superseded_close_reservation_id=evidence["protective_close_reservation_id"],
+                protective_stop_id=evidence["protective_stop_id"],
+                position_episode_id=evidence["position_episode_id"],
+                parent_entry_client_order_id=evidence["parent_entry_client_order_id"],
+                strategy_id=evidence["strategy_id"],
+                symbol=evidence["symbol"],
+                quantity_scale=evidence["quantity_scale"],
+                price_scale=evidence["price_scale"],
+                replacement_quantity_scaled=evidence["replacement_quantity_scaled"],
+                target_client_order_id=evidence["target_client_order_id"],
+                target_broker_order_id=evidence["target_broker_order_id"],
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                prepared_at=_HANDOFF_EVIDENCE_ISO,
+            )
+            row = {
+                "handoff_id": handoff_id,
+                "canonical_json": canonical_json,
+                "content_hash": content_hash,
+                "prepared_at": _HANDOFF_EVIDENCE_ISO,
+            }
+            row[field] = bad_value
+            with pytest.raises((sqlite3.IntegrityError, sqlite3.OperationalError)):
+                conn.execute(
+                    "INSERT INTO protective_exit_handoffs (handoff_id, "
+                    "strategy_exit_close_reservation_id, superseded_close_reservation_id, "
+                    "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
+                    "strategy_id, symbol, quantity_scale, price_scale, "
+                    "replacement_quantity_scaled, target_client_order_id, "
+                    "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                    "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, 'PREPARED', ?, ?, ?)",
+                    (
+                        row["handoff_id"],
+                        evidence["strategy_exit_close_reservation_id"],
+                        evidence["protective_close_reservation_id"],
+                        evidence["protective_stop_id"],
+                        evidence["position_episode_id"],
+                        evidence["parent_entry_client_order_id"],
+                        evidence["strategy_id"],
+                        evidence["symbol"],
+                        evidence["quantity_scale"],
+                        evidence["price_scale"],
+                        evidence["replacement_quantity_scaled"],
+                        evidence["target_client_order_id"],
+                        evidence["target_broker_order_id"],
+                        evidence["replacement_client_order_id"],
+                        row["prepared_at"],
+                        row["canonical_json"],
+                        row["content_hash"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "protective_close_reservation_id",
+            "protective_stop_id",
+            "position_episode_id",
+            "parent_entry_client_order_id",
+            "target_client_order_id",
+            "target_broker_order_id",
+            "replacement_client_order_id",
+        ],
+    )
+    def test_mismatched_relationship_field_is_rejected(self, tmp_path, field):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            tampered = dict(evidence)
+            tampered[field] = str(tampered[field]) + "-tampered"
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, tampered)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("field", ["strategy_id", "symbol"])
+    def test_mismatched_identity_field_is_rejected(self, tmp_path, field):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            tampered = dict(evidence)
+            tampered[field] = tampered[field] + "X"
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, tampered)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_mismatched_quantity_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            tampered = dict(evidence)
+            tampered["replacement_quantity_scaled"] = evidence["replacement_quantity_scaled"] + 1
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, tampered)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_non_active_protective_stop_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            conn.execute(
+                "UPDATE protective_stops SET state='TRIGGERED_UNFILLED' WHERE protective_stop_id=?",
+                (evidence["protective_stop_id"],),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_non_submitted_target_order_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            conn.execute(
+                "UPDATE orders SET status='canceled' WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_replacement_order_with_broker_identity_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            conn.execute(
+                "UPDATE orders SET broker_order_id='broker-leaked' WHERE client_order_id=?",
+                (evidence["replacement_client_order_id"],),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
+                _insert_matching_handoff(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_target_and_replacement_client_order_id_must_differ(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            tampered = dict(evidence)
+            tampered["replacement_client_order_id"] = evidence["target_client_order_id"]
+            with pytest.raises(ValueError, match="must not equal"):
+                _insert_matching_handoff(conn, tampered)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_database_rejects_equal_target_and_replacement_ids_bypassing_the_builder(
+        self, tmp_path
+    ):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
+            handoff_id = build_protective_exit_handoff_id(
+                evidence["strategy_exit_close_reservation_id"]
+            )
+            payload = {
+                "handoff_id": handoff_id,
+                "parent_entry_client_order_id": evidence["parent_entry_client_order_id"],
+                "position_episode_id": evidence["position_episode_id"],
+                "prepared_at": _HANDOFF_EVIDENCE_ISO,
+                "price_scale": evidence["price_scale"],
+                "protective_stop_id": evidence["protective_stop_id"],
+                "quantity_scale": evidence["quantity_scale"],
+                "replacement_client_order_id": evidence["target_client_order_id"],
+                "replacement_quantity_scaled": evidence["replacement_quantity_scaled"],
+                "strategy_exit_close_reservation_id": evidence[
+                    "strategy_exit_close_reservation_id"
+                ],
+                "strategy_id": evidence["strategy_id"],
+                "superseded_close_reservation_id": evidence["protective_close_reservation_id"],
+                "symbol": evidence["symbol"],
+                "target_broker_order_id": evidence["target_broker_order_id"],
+                "target_client_order_id": evidence["target_client_order_id"],
+            }
+            canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            content_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO protective_exit_handoffs (handoff_id, "
+                    "strategy_exit_close_reservation_id, superseded_close_reservation_id, "
+                    "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
+                    "strategy_id, symbol, quantity_scale, price_scale, "
+                    "replacement_quantity_scaled, target_client_order_id, "
+                    "target_broker_order_id, replacement_client_order_id, state, prepared_at, "
+                    "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, 'PREPARED', ?, ?, ?)",
+                    (
+                        handoff_id,
+                        evidence["strategy_exit_close_reservation_id"],
+                        evidence["protective_close_reservation_id"],
+                        evidence["protective_stop_id"],
+                        evidence["position_episode_id"],
+                        evidence["parent_entry_client_order_id"],
+                        evidence["strategy_id"],
+                        evidence["symbol"],
+                        evidence["quantity_scale"],
+                        evidence["price_scale"],
+                        evidence["replacement_quantity_scaled"],
+                        evidence["target_client_order_id"],
+                        evidence["target_broker_order_id"],
+                        evidence["target_client_order_id"],
+                        _HANDOFF_EVIDENCE_ISO,
+                        canonical_json,
+                        content_hash,
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+class TestProtectiveExitHandoffsOutcomeTransition:
+    def _prepare(self, conn, suffix="1"):
+        evidence = _seed_protective_exit_handoff_evidence(conn, suffix=suffix)
+        handoff_id = _insert_matching_handoff(conn, evidence)
+        conn.commit()
+        return evidence, handoff_id
+
+    @pytest.mark.parametrize("state", ["CONFIRMED", "ABORTED", "FILLED_INSTEAD", "AMBIGUOUS"])
+    def test_legal_transition_out_of_prepared_is_accepted(self, tmp_path, state):
+        conn = _v4_prerequisite_connection(tmp_path, f"outcome-{state}.sqlite3")
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state=?, resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (state, resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == state
+            assert row["resolved_at"] == resolved_at
+            assert json.loads(row["reconciliation_json"])["reason"] == "handler observed outcome"
+        finally:
+            conn.close()
+
+    def test_reconciliation_with_only_target_evidence_is_accepted(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="target already filled",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_reprocessing_a_resolved_row_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='CONFIRMED', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:06:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_transition_to_prepared_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='PREPARED' WHERE handoff_id=?",
+                    (handoff_id,),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_missing_reconciliation_evidence_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00' WHERE handoff_id=?",
+                    (handoff_id,),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_resolved_at_before_prepared_at_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='CONFIRMED', "
+                    "resolved_at='2020-01-01T00:00:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_reconciliation_target_identity_must_match_row(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="wrong target",
+                target_client_order_id="some-other-order",
+                target_status="canceled",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_illegal_state_value_is_rejected_before_transition_trigger(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='BOGUS', "
+                    "resolved_at='2026-08-09T00:05:00+00:00' WHERE handoff_id=?",
+                    (handoff_id,),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+class TestBuildProtectiveExitHandoffId:
+    def test_deterministic_for_same_reservation_id(self):
+        assert build_protective_exit_handoff_id("cr-1") == build_protective_exit_handoff_id("cr-1")
+
+    def test_differs_for_different_reservation_id(self):
+        assert build_protective_exit_handoff_id("cr-1") != build_protective_exit_handoff_id("cr-2")
+
+    def test_has_expected_prefix(self):
+        assert build_protective_exit_handoff_id("cr-1").startswith("peh-")
+
+    def test_rejects_empty_reservation_id(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_id("")
+
+
+class TestBuildProtectiveExitHandoffCanonicalContent:
+    def _kwargs(self, **overrides):
+        base = dict(
+            handoff_id="peh-cr-exit-1",
+            strategy_exit_close_reservation_id="cr-exit-1",
+            superseded_close_reservation_id="cr-stop-1",
+            protective_stop_id="ps-1",
+            position_episode_id="pe-1",
+            parent_entry_client_order_id="tb-entry-1",
+            strategy_id="strategy",
+            symbol="SYM",
+            quantity_scale=0,
+            price_scale=2,
+            replacement_quantity_scaled=100,
+            target_client_order_id="tb-target-1",
+            target_broker_order_id="broker-target-1",
+            replacement_client_order_id="tb-replacement-1",
+            prepared_at=_HANDOFF_EVIDENCE_ISO,
+        )
+        base.update(overrides)
+        return base
+
+    def test_returns_valid_json_and_64_char_hash(self):
+        canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
+            **self._kwargs()
+        )
+        assert json.loads(canonical_json)["handoff_id"] == "peh-cr-exit-1"
+        assert len(content_hash) == 64
+
+    def test_deterministic_for_same_inputs(self):
+        first = build_protective_exit_handoff_canonical_content(**self._kwargs())
+        second = build_protective_exit_handoff_canonical_content(**self._kwargs())
+        assert first == second
+
+    def test_differs_when_any_bound_field_changes(self):
+        baseline = build_protective_exit_handoff_canonical_content(**self._kwargs())
+        changed = build_protective_exit_handoff_canonical_content(
+            **self._kwargs(replacement_quantity_scaled=101)
+        )
+        assert baseline != changed
+
+    def test_rejects_mismatched_handoff_id(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(**self._kwargs(handoff_id="peh-wrong"))
+
+    def test_rejects_equal_strategy_exit_and_superseded_ids(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(superseded_close_reservation_id="cr-exit-1")
+            )
+
+    def test_rejects_equal_target_and_replacement_ids(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(replacement_client_order_id="tb-target-1")
+            )
+
+    def test_rejects_non_positive_quantity(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(replacement_quantity_scaled=0)
+            )
+
+    def test_rejects_boolean_quantity(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(replacement_quantity_scaled=True)
+            )
+
+    @pytest.mark.parametrize("field", ["quantity_scale", "price_scale"])
+    def test_rejects_scale_above_schema_limit(self, field):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(**self._kwargs(**{field: 9}))
+
+    def test_rejects_noncanonical_prepared_at(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(prepared_at="2026-08-09 00:00:00+00:00")
+            )
+
+
+class TestBuildProtectiveExitReconciliationContent:
+    def test_returns_valid_json_with_both_replacement_fields_present(self):
+        content = build_protective_exit_reconciliation_content(
+            reason="confirmed",
+            target_client_order_id="tb-target-1",
+            target_status="canceled",
+            replacement_client_order_id="tb-replacement-1",
+            replacement_status="submitted",
+        )
+        payload = json.loads(content)
+        assert payload["reason"] == "confirmed"
+        assert payload["replacement_client_order_id"] == "tb-replacement-1"
+
+    def test_returns_valid_json_with_replacement_fields_absent(self):
+        content = build_protective_exit_reconciliation_content(
+            reason="filled instead",
+            target_client_order_id="tb-target-1",
+            target_status="filled",
+        )
+        payload = json.loads(content)
+        assert payload["replacement_client_order_id"] is None
+        assert payload["replacement_status"] is None
+
+    def test_rejects_only_one_of_the_paired_replacement_fields(self):
+        with pytest.raises(ValueError):
+            build_protective_exit_reconciliation_content(
+                reason="ambiguous",
+                target_client_order_id="tb-target-1",
+                target_status="submitted",
+                replacement_client_order_id="tb-replacement-1",
+            )
+
+    def test_deterministic_for_same_inputs(self):
+        kwargs = dict(
+            reason="confirmed",
+            target_client_order_id="tb-target-1",
+            target_status="canceled",
+            replacement_client_order_id="tb-replacement-1",
+            replacement_status="submitted",
+        )
+        assert build_protective_exit_reconciliation_content(
+            **kwargs
+        ) == build_protective_exit_reconciliation_content(**kwargs)
+
+
+def test_v4_python_dash_o_regression(tmp_path):
+    """No bare `assert` in production code -- proves every fail-closed check
+    in the v4 migration remains active under `python -O` (assertions
+    stripped)."""
+    db_path = tmp_path / "phase8_v4_optimized.sqlite3"
+    repo_root = Path(__file__).resolve().parents[1]
+    script = textwrap.dedent(f"""
+        from datetime import UTC, datetime
+        from pathlib import Path
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.execution.admission import phase7d_schema
+        from tradebot.execution.admission import phase7e_admission_verdict_schema
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.phase8_execution_schema import (
+            migrate_phase8_execution_schema,
+            migrate_phase8_execution_schema_v2,
+            migrate_phase8_execution_schema_v3,
+            migrate_phase8_execution_schema_v4,
+            )
+        import tradebot.execution.admission.phase8_execution_schema as phase8_module
+
+        from tradebot.execution.admission.schema import init_schema
+
+        expected_source = (Path(r"{repo_root}") / "src").resolve()
+        imported_source = Path(phase8_module.__file__).resolve()
+        if not imported_source.is_relative_to(expected_source):
+            raise SystemExit(
+                f"optimized child imported {{imported_source}}, expected {{expected_source}}"
+            )
+
+        conn = open_connection(Path(r"{db_path}"))
+        init_schema(conn)
+        conn.commit()
+        migrate_phase7b_schema(conn)
+        phase7d_schema.migrate_phase7d_schema(conn)
+        phase7d_schema.migrate_phase7d_schema_v2(conn)
+        phase7d_schema.migrate_phase7d_schema_v3(conn)
+        phase7d_schema.migrate_phase7d_schema_v4(conn)
+        phase7d_schema.migrate_phase7d_schema_v5(conn)
+        phase7d_schema.migrate_phase7d_schema_v6(conn)
+        phase7d_schema.migrate_phase7d_schema_v7(conn)
+        migrate_phase7b_schema(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema_v2(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema_v3(conn)
+        migrate_phase8_execution_schema(conn, now=datetime(2026, 8, 9, tzinfo=UTC))
+        migrate_phase8_execution_schema_v2(conn)
+        migrate_phase8_execution_schema_v3(conn)
+
+        first = migrate_phase8_execution_schema_v4(conn)
+        if first != "APPLIED":
+            raise SystemExit(f"expected APPLIED, got {{first!r}}")
+        second = migrate_phase8_execution_schema_v4(conn)
+        if second != "NOOP_ALREADY_APPLIED":
+            raise SystemExit(f"expected NOOP_ALREADY_APPLIED, got {{second!r}}")
+
+        conn.execute("UPDATE schema_migrations SET migration_checksum='x' "
+                     "WHERE migration_version='phase_8_execution_v4'")
+        conn.commit()
+        try:
+            migrate_phase8_execution_schema_v4(conn)
             raise SystemExit("expected Phase8ExecutionSchemaDriftError")
         except SystemExit:
             raise
