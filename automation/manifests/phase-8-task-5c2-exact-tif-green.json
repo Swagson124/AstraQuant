@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c2-exact-tif-green-uncapped",
+  "objective": "Require exact parent/child/handoff/config TIF equality against two fixed RED tests.",
+  "baseline_commit": "125b68e2397a98bbe2c6660de7b44310fa70a9b3",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-exact-tif-green-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c2-exact-tif-green.json", "src/tradebot/execution/admission/protective_exit_handoff_store.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/tradebot/backtest/", "src/tradebot/execution/handler.py", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/risk_context_service.py", "src/tradebot/brokers/", "src/tradebot/risk/", "tests/", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c2-exact-tif-green-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c2-exact-tif-green-uncapped/final-result.json"],
+  "gates": [
+    {"name": "c2-final", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py", "tests/backtest/test_models.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 2400, "expected_exit_code": 0},
+    {"name": "c2-final-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py", "tests/backtest/test_models.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 2400, "expected_exit_code": 0},
+    {"name": "v4", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": ["two fixed RED cases green with tests byte-identical", "exact TIF equality replaces permissive set", "full historical C2 matrix remains green normal and optimized"],
+  "reviewer_criteria": ["replay BTC DAY attack normal and optimized", "diff tests against RED baseline", "verify no unrelated changes"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [{"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-exact-tif-green-brief.md", "headings": ["# Phase 8 Task 5C2 — exact parent TIF GREEN stage"], "max_bytes": 12000}],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "15.00", "max_context_bytes": 30000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "15.00", "max_context_bytes": 30000},
+  "max_remediation_passes": 1,
+  "same_finding_limit": 1
+}
