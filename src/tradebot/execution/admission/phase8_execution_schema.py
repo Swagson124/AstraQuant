@@ -220,7 +220,7 @@ def migrate_phase8_execution_schema(
 
 MIGRATION_VERSION_V2 = "phase_8_execution_v2"
 _ENTRY_SPEC_TABLE = "executable_entry_specs"
-_MAX_EXACT_REAL_INTEGER = 9_007_199_254_740_991
+_MAX_INJECTIVE_SCALED_REAL_INTEGER = 4_503_599_627_370_495
 
 NEW_TABLE_DDL_V2: list[str] = [
     """
@@ -239,26 +239,14 @@ NEW_TABLE_DDL_V2: list[str] = [
         symbol TEXT NOT NULL,
         quantity_scale INTEGER NOT NULL CHECK (typeof(quantity_scale) = 'integer' AND quantity_scale BETWEEN 0 AND 8),
         price_scale INTEGER NOT NULL CHECK (typeof(price_scale) = 'integer' AND price_scale BETWEEN 0 AND 8),
-        entry_quantity_scaled INTEGER NOT NULL CHECK (typeof(entry_quantity_scaled) = 'integer' AND entry_quantity_scaled BETWEEN 1 AND 9007199254740991),
-        entry_limit_price_scaled INTEGER NOT NULL CHECK (typeof(entry_limit_price_scaled) = 'integer' AND entry_limit_price_scaled BETWEEN 1 AND 9007199254740991),
+        entry_quantity_scaled INTEGER NOT NULL CHECK (typeof(entry_quantity_scaled) = 'integer' AND entry_quantity_scaled BETWEEN 1 AND 4503599627370495),
+        entry_limit_price_scaled INTEGER NOT NULL CHECK (typeof(entry_limit_price_scaled) = 'integer' AND entry_limit_price_scaled BETWEEN 1 AND 4503599627370495),
         protective_stop_price_scaled INTEGER NOT NULL
-            CHECK (typeof(protective_stop_price_scaled) = 'integer' AND protective_stop_price_scaled BETWEEN 1 AND 9007199254740991),
+            CHECK (typeof(protective_stop_price_scaled) = 'integer' AND protective_stop_price_scaled BETWEEN 1 AND 4503599627370495),
         time_in_force TEXT NOT NULL CHECK (time_in_force = 'DAY'),
         canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json)),
         spec_hash TEXT NOT NULL CHECK (length(spec_hash) = 64 AND spec_hash NOT GLOB '*[^0-9a-f]*'),
-        created_at TEXT NOT NULL CHECK (
-            strftime('%s', created_at) IS NOT NULL
-            AND substr(created_at, 11, 1) = 'T'
-            AND substr(created_at, -6) = '+00:00'
-            AND (
-                length(created_at) = 25
-                OR (
-                    length(created_at) = 32
-                    AND substr(created_at, 20, 1) = '.'
-                    AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*'
-                )
-            )
-        ),
+        created_at TEXT NOT NULL CHECK (is_canonical_utc_iso(created_at) = 1),
         CHECK (protective_stop_price_scaled < entry_limit_price_scaled)
     )
     """,  # noqa: E501
@@ -365,7 +353,7 @@ EXPECTED_ACTIVE_TRIGGERS_V2: set[str] = {
     "trg_executable_entry_specs_immutable_delete",
     "trg_executable_entry_specs_relationship_shape",
 }
-_OWNED_SCHEMA_FINGERPRINT_V2 = "258ce3aff026ce62374418eb824e2e0e1255a0ff7dc830e4d8d35e8cebd8602a"
+_OWNED_SCHEMA_FINGERPRINT_V2 = "05bf97334aa9b4281b8a25a6b48ac1782be5e05256ac1f89473d086fbb56200c"
 
 _PREREQUISITE_TABLES_V2: tuple[str, ...] = (
     "triggers",
@@ -483,8 +471,8 @@ def build_executable_entry_spec_canonical_content(
         ("entry_limit_price_scaled", entry_limit_price_scaled),
         ("protective_stop_price_scaled", protective_stop_price_scaled),
     ):
-        if value > _MAX_EXACT_REAL_INTEGER:
-            raise ValueError(f"{name} exceeds exact SQLite REAL binding limit")
+        if value > _MAX_INJECTIVE_SCALED_REAL_INTEGER:
+            raise ValueError(f"{name} exceeds injective SQLite REAL scaling limit")
     if protective_stop_price_scaled >= entry_limit_price_scaled:
         raise ValueError(
             "protective_stop_price_scaled must be strictly less than "
@@ -536,10 +524,21 @@ def _sqlite_sha256_hex(value: object) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _sqlite_is_canonical_utc_iso(value: object) -> int:
+    try:
+        _require_canonical_utc_iso("SQLite timestamp", value)
+    except ValueError:
+        return 0
+    return 1
+
+
 def register_phase8_execution_sql_functions(conn: sqlite3.Connection) -> None:
     """Register deterministic functions required by Phase 8 schema triggers."""
 
     conn.create_function("sha256_hex", 1, _sqlite_sha256_hex, deterministic=True)
+    conn.create_function(
+        "is_canonical_utc_iso", 1, _sqlite_is_canonical_utc_iso, deterministic=True
+    )
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:

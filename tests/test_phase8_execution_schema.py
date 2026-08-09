@@ -681,7 +681,17 @@ class TestV2InsertAndImmutability:
         finally:
             conn.close()
 
-    def test_noncanonical_but_parseable_created_at_is_rejected_when_content_matches(self, tmp_path):
+    @pytest.mark.parametrize(
+        "malformed_created_at",
+        [
+            "2026-08-09 00:00:00+00:00",
+            "2026-08-09T00:00:00.000000+00:00",
+            "2026-02-30T00:00:00+00:00",
+        ],
+    )
+    def test_noncanonical_created_at_is_rejected_when_content_matches(
+        self, tmp_path, malformed_created_at
+    ):
         conn = _v2_prerequisite_connection(tmp_path)
         try:
             migrate_phase8_execution_schema_v2(conn)
@@ -707,7 +717,7 @@ class TestV2InsertAndImmutability:
                 created_at=_ADMISSION_EVIDENCE_ISO,
             )
             payload = json.loads(canonical_json)
-            payload["created_at"] = "2026-08-09 00:00:00+00:00"
+            payload["created_at"] = malformed_created_at
             malformed_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
             malformed_hash = hashlib.sha256(malformed_json.encode("utf-8")).hexdigest()
             with pytest.raises(sqlite3.IntegrityError):
@@ -934,6 +944,12 @@ class TestBuildExecutableEntrySpecCanonicalContent:
         with pytest.raises(ValueError, match="REAL"):
             build_executable_entry_spec_canonical_content(
                 **self._kwargs(**{field: 9_007_199_254_740_992})
+            )
+
+    def test_rejects_reviewer_scaled_real_alias_inside_binary64_integer_limit(self):
+        with pytest.raises(ValueError, match="REAL"):
+            build_executable_entry_spec_canonical_content(
+                **self._kwargs(entry_limit_price_scaled=9_007_199_254_739_002)
             )
 
 
