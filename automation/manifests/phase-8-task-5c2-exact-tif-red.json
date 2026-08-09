@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c2-exact-tif-red-uncapped",
+  "objective": "Make the BTC DAY-parent negative tests nonvacuous using canonical broker evidence.",
+  "baseline_commit": "e38c27723c71af2e7c1fe132a33ddee3c78ae9ce",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-exact-tif-red-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c2-exact-tif-red.json", "tests/test_protective_exit_handoff.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/", "tests/backtest/", "tests/test_phase7b_close_reservation_admission.py", "tests/test_phase8_execution_schema.py", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c2-exact-tif-red-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c2-exact-tif-red-uncapped/final-result.json"],
+  "gates": [
+    {"name": "required-red", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 1800, "expected_exit_code": 1},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": ["only tests change", "BTC DAY negatives use canonical non-null parent broker identity", "failures are attributable only to TIF mismatch"],
+  "reviewer_criteria": ["verify nonvacuous failure reason", "verify production unchanged", "preserve full prior matrix"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [{"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-exact-tif-red-brief.md", "headings": ["# Phase 8 Task 5C2 — exact parent TIF tests-only RED stage"], "max_bytes": 12000}],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "20.00", "max_context_bytes": 40000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "20.00", "max_context_bytes": 40000},
+  "max_remediation_passes": 1,
+  "same_finding_limit": 1
+}
