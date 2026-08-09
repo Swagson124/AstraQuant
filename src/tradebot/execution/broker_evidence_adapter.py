@@ -19,7 +19,8 @@ are unchanged.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from tradebot.core.models import AccountInfo, Order, Position
@@ -30,6 +31,19 @@ from tradebot.core.portfolio_snapshot import (
 )
 
 DEFAULT_MAX_SNAPSHOT_RETRIES = 3
+
+
+def _require_clock_datetime(value: object, *, label: str) -> datetime:
+    """Require an exact, timezone-aware UTC ``datetime`` from an injected
+    clock -- never a subclass (e.g. a hostile ``datetime`` whose own
+    comparison/``__str__`` lies), never naive, never a non-UTC offset."""
+    if type(value) is not datetime:
+        raise ValueError(
+            f"{label} must be an exact datetime, got {value!r} ({type(value).__name__})"
+        )
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ValueError(f"{label} must be timezone-aware UTC, got {value!r}")
+    return value
 
 
 class BrokerEvidenceSource(Protocol):
@@ -51,12 +65,15 @@ class BrokerEvidenceAdapter:
         self,
         broker: BrokerEvidenceSource,
         max_retries: int = DEFAULT_MAX_SNAPSHOT_RETRIES,
+        *,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._broker = broker
         self._max_retries = max_retries
+        self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
 
     def acquire(self) -> BrokerOnlyEvidence:
-        started_at = datetime.now(UTC)
+        started_at = _require_clock_datetime(self._clock(), label="clock() assembly_started_at")
         is_coherent = False
         attempt = 0
         account = positions = open_orders = None
@@ -77,7 +94,14 @@ class BrokerEvidenceAdapter:
             # Unstable — retry the whole broker-side sequence from scratch.
             account, positions, open_orders = account_b, positions_b, orders_b
 
-        assembly_completed_at = datetime.now(UTC)
+        assembly_completed_at = _require_clock_datetime(
+            self._clock(), label="clock() assembly_completed_at"
+        )
+        if assembly_completed_at < started_at:
+            raise ValueError(
+                f"clock() assembly_completed_at {assembly_completed_at!r} must not precede "
+                f"assembly_started_at {started_at!r}"
+            )
         broker_open_orders = tuple(open_orders)
         account_snapshot_identity = compute_account_snapshot_identity(
             schema_version=BROKER_SNAPSHOT_EVIDENCE_SCHEMA_VERSION,

@@ -499,6 +499,28 @@ class TestEvaluateAndAdmitEntry:
         assert verdict.candidate_symbol == "GLD"
         assert len(verdict.verdict_hash) == 64
 
+    def test_historical_admission_uses_bootstrap_clock_for_broker_evidence(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        evaluated_at = BAR_END + timedelta(minutes=1)
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(acquired_at=evaluated_at),
+            clock=lambda: evaluated_at,
+        )
+
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=evaluated_at + timedelta(minutes=5),
+            entry_reservation_expires_at=evaluated_at + timedelta(minutes=10),
+            evaluated_at=evaluated_at,
+            ownership_token="historical-owner",
+        )
+
+        assert verdict.outcome == "ADMITTED"
+
     def test_replay_of_same_trigger_key_returns_same_verdict(self, tmp_path):
         db_path = tmp_path / "j.sqlite3"
         _initialize_anchors(db_path)

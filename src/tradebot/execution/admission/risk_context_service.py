@@ -138,6 +138,7 @@ from tradebot.execution.admission.phase7e_admission_verdict_schema import (
     migrate_phase7e_schema_v2,
     migrate_phase7e_schema_v3,
 )
+from tradebot.execution.admission.phase8_execution_schema import migrate_phase8_execution_schema
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.atr_evidence_adapter import AtrEvidenceAdapter, AtrEvidenceSource
@@ -1096,6 +1097,7 @@ class RiskContextService:
         migrate_phase7e_schema(conn)
         migrate_phase7e_schema_v2(conn)
         migrate_phase7e_schema_v3(conn)
+        migrate_phase8_execution_schema(conn)
 
     def _resolve_strategy_parameters(self, strategy_id: str):
         for strategy_config in load_strategy_configs(self._config_dir):
@@ -1186,7 +1188,7 @@ class RiskContextService:
 
         # BrokerEvidenceAdapter.acquire() before any SQLite connection is
         # opened or used (objective 2).
-        broker_evidence = BrokerEvidenceAdapter(self._broker).acquire()
+        broker_evidence = BrokerEvidenceAdapter(self._broker, clock=self._clock).acquire()
         if not broker_evidence.is_coherent:
             raise IncoherentBrokerEvidenceError(
                 f"broker evidence for trigger_key {trigger_key!r} did not stabilize after "

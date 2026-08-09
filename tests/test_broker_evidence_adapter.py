@@ -4,7 +4,7 @@ introduced in core.portfolio_snapshot (Phase 7B Slice 14, Task 2)."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -251,3 +251,100 @@ def test_acquire_exhausts_retries_and_reports_incoherent():
 
 def test_default_max_snapshot_retries_is_used_when_not_specified():
     assert DEFAULT_MAX_SNAPSHOT_RETRIES == 3
+
+
+# --- BrokerEvidenceAdapter clock injection ---
+
+
+def test_acquire_uses_injected_historical_clock_not_wall_time():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+    historical = datetime(2020, 1, 1, tzinfo=UTC)
+    calls: list[datetime] = []
+
+    def clock() -> datetime:
+        calls.append(historical)
+        return historical
+
+    evidence = BrokerEvidenceAdapter(broker, clock=clock).acquire()
+
+    assert evidence.assembly_started_at == historical
+    assert evidence.assembly_completed_at == historical
+    assert len(calls) == 2
+
+
+def test_acquire_default_clock_matches_prior_wall_time_behavior():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+    before = datetime.now(UTC)
+
+    evidence = BrokerEvidenceAdapter(broker).acquire()
+
+    after = datetime.now(UTC)
+    assert before <= evidence.assembly_started_at <= evidence.assembly_completed_at <= after
+
+
+def test_acquire_calls_clock_exactly_twice():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+    call_count = 0
+    base = DECISION_TIME
+
+    def clock() -> datetime:
+        nonlocal call_count
+        call_count += 1
+        return base
+
+    BrokerEvidenceAdapter(broker, clock=clock).acquire()
+
+    assert call_count == 2
+
+
+def test_acquire_rejects_naive_clock_value():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+
+    with pytest.raises(ValueError, match="timezone-aware UTC"):
+        BrokerEvidenceAdapter(broker, clock=lambda: datetime(2020, 1, 1)).acquire()
+
+
+def test_acquire_rejects_non_utc_offset_clock_value():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+    non_utc = datetime(2020, 1, 1, tzinfo=timezone(timedelta(hours=5)))
+
+    with pytest.raises(ValueError, match="timezone-aware UTC"):
+        BrokerEvidenceAdapter(broker, clock=lambda: non_utc).acquire()
+
+
+def test_acquire_rejects_non_datetime_clock_value():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+
+    with pytest.raises(ValueError, match="must be an exact datetime"):
+        BrokerEvidenceAdapter(broker, clock=lambda: "2020-01-01").acquire()
+
+
+def test_acquire_rejects_clock_value_subclass():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+
+    class _HostileDatetime(datetime):
+        pass
+
+    hostile = _HostileDatetime(2020, 1, 1, tzinfo=UTC)
+
+    with pytest.raises(ValueError, match="must be an exact datetime"):
+        BrokerEvidenceAdapter(broker, clock=lambda: hostile).acquire()
+
+
+def test_acquire_rejects_backward_completion_clock():
+    reading = (_account(), [_position()], [_order()])
+    broker = _FakeBroker([reading, reading, reading, reading])
+    values = [DECISION_TIME, DECISION_TIME - timedelta(seconds=1)]
+
+    def clock() -> datetime:
+        return values.pop(0)
+
+    with pytest.raises(ValueError, match="must not precede"):
+        BrokerEvidenceAdapter(broker, clock=clock).acquire()

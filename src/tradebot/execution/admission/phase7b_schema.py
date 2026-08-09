@@ -2298,6 +2298,16 @@ def _verify_v5_noop(conn: sqlite3.Connection, ledger_row: sqlite3.Row) -> None:
             f"{ledger_row['migration_checksum']} but source checksum is {MIGRATION_CHECKSUM_V5}"
         )
     current_fingerprint = compute_owned_schema_fingerprint(conn)
+    phase8_successor = conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version='phase_8_execution_v1'"
+    ).fetchone()
+    if phase8_successor is not None:
+        from tradebot.execution.admission.phase8_execution_schema import (
+            verify_phase7b_successor,
+        )
+
+        verify_phase7b_successor(conn, current_fingerprint, ledger_row)
+        return
     phase7d_evidence = _any_phase7d_ledger_evidence(conn)
     if current_fingerprint == _PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT and not phase7d_evidence:
         if ledger_row["schema_fingerprint"] != current_fingerprint:

@@ -419,6 +419,7 @@ def test_broker_evidence_adapter_has_no_sqlite_import_surface():
 
     assert set(imported_modules) == {
         "__future__",
+        "collections.abc",
         "datetime",
         "typing",
         "tradebot.core.models",

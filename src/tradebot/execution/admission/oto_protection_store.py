@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Literal
@@ -30,7 +31,6 @@ from tradebot.execution.admission.oto_protection_models import (
     OtoProtectionRecord,
     OtoProtectionStateError,
 )
-from tradebot.execution.admission.phase7b_schema import now_epoch_us
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.idempotency import build_canonical_identity
 
@@ -57,6 +57,23 @@ def _canonical_first_materialization_expiry(value: datetime) -> datetime:
             f"expires_at must be an exact timezone-aware UTC datetime, got {value!r}"
         )
     return value.astimezone(UTC)
+
+
+def _canonical_event_at(value: object) -> datetime:
+    """Require the exact UTC event time used by one materialization."""
+
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise OtoProtectionExpiryError(
+            f"clock() must return an exact timezone-aware UTC datetime, got {value!r}"
+        )
+    return value.astimezone(UTC)
+
+
+def _epoch_microseconds(value: datetime) -> int:
+    """Convert a canonical event time without floating-point rounding."""
+
+    delta = value - datetime(1970, 1, 1, tzinfo=UTC)
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
 
 
 def _parse_utc_timestamp(field: str, raw: object) -> datetime:
@@ -687,6 +704,7 @@ def _materialize_close_and_stop(
     episode: sqlite3.Row,
     authority: tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row, sqlite3.Row],
     expires_at: datetime,
+    event_at: datetime,
 ) -> OtoProtectionRecord:
     cpa, expected, child_link, child = authority
     quantity_scale = _require_db_int("expected.quantity_scale", expected["quantity_scale"])
@@ -702,7 +720,7 @@ def _materialize_close_and_stop(
         raise OtoProtectionEvidenceError("resolved child has no remaining protective quantity")
     close_id = build_oto_close_reservation_id(expected["expected_child_spec_id"])
     stop_id = build_oto_protective_stop_id(expected["expected_child_spec_id"])
-    now = datetime.now(UTC).isoformat()
+    event_at_iso = event_at.isoformat()
     conn.execute(
         """
         INSERT INTO close_reservations (
@@ -726,7 +744,7 @@ def _materialize_close_and_stop(
             covered,
             covered,
             covered,
-            now,
+            event_at_iso,
             expires_at.isoformat(),
         ),
     )
@@ -740,7 +758,7 @@ def _materialize_close_and_stop(
     conn.execute(
         "UPDATE close_reservations SET claimed_client_order_id = expected_client_order_id, "
         "claimed_at = ?, state = 'CLAIMED' WHERE close_reservation_id = ?",
-        (now_epoch_us(), close_id),
+        (_epoch_microseconds(event_at), close_id),
     )
     conn.execute(
         """
@@ -759,7 +777,7 @@ def _materialize_close_and_stop(
             price_scale,
             covered,
             quantity_scale,
-            now,
+            event_at_iso,
         ),
     )
     row = conn.execute(
@@ -819,8 +837,14 @@ def _raise_translated_integrity_error(exc: sqlite3.IntegrityError) -> None:
 class OtoProtectionLifecycleStore:
     """Materialize one filled entry's complete OTO protection chain."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._uow = Phase7BUnitOfWork(conn)
+        self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
 
     def materialize_from_entry_fill(
         self,
@@ -854,7 +878,8 @@ class OtoProtectionLifecycleStore:
                     return _verify_exact_replay(existing, opening_fill_id, canonical_expiry)
                 entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
                 ids = _raise_conflict_for_partial_materialization(conn, entry, parent)
-                if canonical_expiry <= datetime.now(UTC):
+                event_at = _canonical_event_at(self._clock())
+                if canonical_expiry <= event_at:
                     raise OtoProtectionExpiryError(
                         "expires_at must be in the future on first materialization"
                     )
@@ -865,7 +890,7 @@ class OtoProtectionLifecycleStore:
                     _raise_conflict_if_competing_close_obligation(conn, ids)
                 authority = _load_and_validate_oto_authority(conn, entry, episode)
                 return _materialize_close_and_stop(
-                    conn, entry, episode, authority, canonical_expiry
+                    conn, entry, episode, authority, canonical_expiry, event_at
                 )
         except sqlite3.IntegrityError as exc:
             _raise_translated_integrity_error(exc)

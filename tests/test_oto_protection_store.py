@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -28,6 +28,7 @@ from tradebot.core.models import (
 )
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+from tradebot.execution.admission import phase7d_schema
 from tradebot.execution.admission.models import ExpectedChildSpec, ResolvedChildEvidence
 from tradebot.execution.admission.oto_protection_models import (
     OtoProtectionConflictError,
@@ -54,6 +55,7 @@ from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase7b_signal_intake_models import RiskPolicySnapshotInput
 from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
 from tradebot.execution.admission.phase7b_unit_of_work import UnitOfWorkAlreadyActiveError
+from tradebot.execution.admission.phase8_execution_schema import migrate_phase8_execution_schema
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.broker_position_stop_provenance_adapter import (
@@ -746,6 +748,92 @@ def test_materializes_complete_oto_protection_chain_using_production_writers(
     assert case.row("position_episodes", record.position_episode_id)["state"] == "OPEN"
     assert case.row("close_reservations", record.close_reservation_id)["state"] == "CLAIMED"
     assert case.row("protective_stops", record.protective_stop_id)["state"] == "ACTIVE"
+
+
+def test_first_materialization_uses_one_injected_historical_event_time(oto_runtime_case):
+    case = oto_runtime_case
+    phase7d_schema.migrate_phase7d_schema(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v2(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v3(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v4(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v5(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v6(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v7(case.conn)
+    migrate_phase7b_schema(case.conn)
+    migrate_phase8_execution_schema(case.conn)
+    case.prepare_filled_chain()
+    event_at = _BAR_END + timedelta(minutes=1)
+    expires_at = event_at + timedelta(hours=1)
+    clock_calls = 0
+
+    def clock() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return event_at
+
+    record = OtoProtectionLifecycleStore(case.conn, clock=clock).materialize_from_entry_fill(
+        parent_client_order_id=case.parent_client_order_id,
+        opening_fill_id=case.opening_fill_id,
+        expires_at=expires_at,
+    )
+
+    close = case.row("close_reservations", record.close_reservation_id)
+    stop = case.row("protective_stops", record.protective_stop_id)
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    event_delta = event_at - epoch
+    expected_epoch_us = (
+        event_delta.days * 86_400_000_000
+        + event_delta.seconds * 1_000_000
+        + event_delta.microseconds
+    )
+    assert clock_calls == 1
+    assert close["created_at"] == event_at.isoformat()
+    assert close["claimed_at"] == expected_epoch_us
+    assert stop["updated_at"] == event_at.isoformat()
+
+
+def test_exact_replay_does_not_consult_clock(oto_runtime_case):
+    case = oto_runtime_case
+    case.prepare_filled_chain()
+    first = case.materialize()
+
+    replay = OtoProtectionLifecycleStore(
+        case.conn,
+        clock=lambda: (_ for _ in ()).throw(AssertionError("replay clock must not be read")),
+    ).materialize_from_entry_fill(
+        parent_client_order_id=case.parent_client_order_id,
+        opening_fill_id=case.opening_fill_id,
+        expires_at=case.expires_at,
+    )
+
+    assert replay == first
+
+
+@pytest.mark.parametrize(
+    "clock_value",
+    [
+        "2026-08-04T14:31:00+00:00",
+        datetime(2026, 8, 4, 14, 31),
+        datetime(2026, 8, 4, 14, 31, tzinfo=timezone(timedelta(hours=1))),
+    ],
+)
+def test_first_materialization_rejects_hostile_clock_without_mutation(
+    oto_runtime_case, clock_value
+):
+    case = oto_runtime_case
+    case.prepare_filled_chain()
+    before = case.snapshot_business_tables()
+
+    with pytest.raises(OtoProtectionExpiryError, match=r"clock\(\)"):
+        OtoProtectionLifecycleStore(
+            case.conn, clock=lambda: clock_value
+        ).materialize_from_entry_fill(
+            parent_client_order_id=case.parent_client_order_id,
+            opening_fill_id=case.opening_fill_id,
+            expires_at=case.expires_at,
+        )
+
+    assert case.snapshot_business_tables() == before
 
 
 def test_materializes_genuine_multi_fill_parent_using_aggregate_not_opening_fill_alone(
