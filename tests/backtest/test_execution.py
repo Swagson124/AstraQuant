@@ -36,6 +36,7 @@ from tradebot.execution.admission.models import ResolvedChildEvidence
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceSource
 from tradebot.execution.handler import ExecutionHandler
 from tradebot.execution.oto_submitter import OtoOrderPort
+from tradebot.execution.replacement_models import ReplacementOutcome
 
 ONE_MIN = Timeframe(amount=1, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR)
 SYMBOL = "SPY"
@@ -512,6 +513,246 @@ def test_cancel_partially_filled_parent_still_cascades_to_held_child():
 
     handler.cancel("entry")
     assert handler.get_order("stop").status == OrderStatus.CANCELED
+
+
+# --- Task 5C: replace_protection atomic protective-stop replacement ---
+
+
+def _open_protective_stop(
+    handler: SimulatedExecutionHandler,
+    *,
+    parent_id: str = "entry",
+    child_id: str = "stop",
+    quantity: float = 10.0,
+    stop_price: float = 90.0,
+) -> None:
+    """Open a long position with a parent-linked protective SELL STOP
+    child, then fully fill the parent so the child activates to a live
+    SUBMITTED order -- the only state replace_protection may confirm a
+    replacement against."""
+    handler.submit(_instruction(instruction_id=parent_id, quantity=quantity, source_bar_end=T0))
+    handler.submit(
+        _instruction(
+            instruction_id=child_id,
+            parent_instruction_id=parent_id,
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP,
+            stop_price=stop_price,
+            quantity=quantity,
+            source_bar_end=T0,
+        )
+    )
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000))
+    assert handler.get_order(child_id).status == OrderStatus.SUBMITTED
+
+
+def _replacement_instruction(**overrides) -> AdmittedOrderInstruction:
+    defaults = dict(
+        instruction_id="exit-1",
+        parent_instruction_id=None,
+        strategy_id=STRATEGY,
+        symbol=SYMBOL,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce.DAY,
+        quantity=10.0,
+        limit_price=None,
+        stop_price=None,
+        source_bar_end=T1,
+    )
+    defaults.update(overrides)
+    return AdmittedOrderInstruction(**defaults)
+
+
+def test_replace_protection_confirms_atomic_replacement_of_live_protective_stop():
+    handler = _handler()
+    _open_protective_stop(handler)
+
+    result = handler.replace_protection(
+        target_client_order_id="stop", replacement=_replacement_instruction()
+    )
+
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert result.target_order.status == OrderStatus.CANCELED
+    assert result.replacement_order.status == OrderStatus.SUBMITTED
+    assert handler.get_order("stop").status == OrderStatus.CANCELED
+    assert handler.get_order("exit-1").status == OrderStatus.SUBMITTED
+    assert result.reconciliation_evidence.target_status == OrderStatus.CANCELED
+    assert result.reconciliation_evidence.replacement_status == OrderStatus.SUBMITTED
+
+
+def test_replace_protection_exact_replay_returns_already_confirmed_state_without_further_mutation():
+    handler = _handler()
+    _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    first = handler.replace_protection(target_client_order_id="stop", replacement=replacement)
+    before = _handler_public_snapshot(handler, ("stop", "exit-1"))
+
+    second = handler.replace_protection(target_client_order_id="stop", replacement=replacement)
+
+    assert second.outcome is ReplacementOutcome.CONFIRMED
+    assert second.target_order == first.target_order
+    assert second.replacement_order == first.replacement_order
+    assert _handler_public_snapshot(handler, ("stop", "exit-1")) == before
+
+
+def test_replace_protection_reports_filled_instead_when_target_already_filled():
+    handler = _handler()
+    _open_protective_stop(handler)
+    handler.on_bar(_bar(start=T1, end=T2, open_=89, high=90, low=88, close=88.5, volume=1000))
+    assert handler.get_order("stop").status == OrderStatus.FILLED
+
+    result = handler.replace_protection(
+        target_client_order_id="stop", replacement=_replacement_instruction()
+    )
+
+    assert result.outcome is ReplacementOutcome.FILLED_INSTEAD
+    assert result.replacement_order is None
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejected_no_change_when_target_not_yet_live():
+    handler = _handler()
+    handler.submit(_instruction(instruction_id="entry", quantity=10.0, source_bar_end=T0))
+    handler.submit(
+        _instruction(
+            instruction_id="stop",
+            parent_instruction_id="entry",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP,
+            stop_price=90.0,
+            quantity=10.0,
+            source_bar_end=T0,
+        )
+    )
+    assert handler.get_order("stop").status == OrderStatus.HELD
+
+    result = handler.replace_protection(
+        target_client_order_id="stop", replacement=_replacement_instruction()
+    )
+
+    assert result.outcome is ReplacementOutcome.REJECTED_NO_CHANGE
+    assert handler.get_order("stop").status == OrderStatus.HELD
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_reports_ambiguous_on_conflicting_replacement_identity():
+    handler = _handler()
+    _open_protective_stop(handler)
+    handler.submit(_instruction(instruction_id="exit-1", quantity=1.0, source_bar_end=T1))
+
+    result = handler.replace_protection(
+        target_client_order_id="stop", replacement=_replacement_instruction()
+    )
+
+    assert result.outcome is ReplacementOutcome.AMBIGUOUS
+    assert result.replacement_order == handler.get_order("exit-1")
+    assert result.reconciliation_evidence.replacement_status == OrderStatus.SUBMITTED
+    assert handler.get_order("stop").status == OrderStatus.SUBMITTED
+
+
+def test_replace_protection_rejects_unknown_target():
+    handler = _handler()
+    with pytest.raises(ValueError):
+        handler.replace_protection(
+            target_client_order_id="nonexistent", replacement=_replacement_instruction()
+        )
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_target_not_owned_by_this_handler():
+    handler = _handler()
+    handler.submit(_instruction(instruction_id="plain-order", quantity=10.0, source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("plain-order",))
+
+    with pytest.raises(ValueError):
+        handler.replace_protection(
+            target_client_order_id="plain-order", replacement=_replacement_instruction()
+        )
+    assert _handler_public_snapshot(handler, ("plain-order",)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_replacement_with_wrong_side():
+    handler = _handler()
+    _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, ("stop",))
+
+    with pytest.raises(ValueError):
+        handler.replace_protection(
+            target_client_order_id="stop",
+            replacement=_replacement_instruction(side=OrderSide.BUY),
+        )
+    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_replacement_with_wrong_order_type():
+    handler = _handler()
+    _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, ("stop",))
+
+    with pytest.raises(ValueError):
+        handler.replace_protection(
+            target_client_order_id="stop",
+            replacement=_replacement_instruction(order_type=OrderType.LIMIT, limit_price=95.0),
+        )
+    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_replacement_with_mismatched_symbol():
+    handler = _handler()
+    _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, ("stop",))
+
+    with pytest.raises(ValueError):
+        handler.replace_protection(
+            target_client_order_id="stop", replacement=_replacement_instruction(symbol="QQQ")
+        )
+    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_replacement_with_mismatched_strategy_id():
+    handler = _handler()
+    _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, ("stop",))
+
+    with pytest.raises(ValueError):
+        handler.replace_protection(
+            target_client_order_id="stop",
+            replacement=_replacement_instruction(strategy_id="strat-other"),
+        )
+    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_replacement_with_mismatched_quantity():
+    handler = _handler()
+    _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, ("stop",))
+
+    with pytest.raises(ValueError):
+        handler.replace_protection(
+            target_client_order_id="stop", replacement=_replacement_instruction(quantity=5.0)
+        )
+    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_replacement_with_mismatched_time_in_force():
+    handler = _handler()
+    _open_protective_stop(handler)
+    before = _handler_public_snapshot(handler, ("stop",))
+
+    with pytest.raises(ValueError, match="time_in_force"):
+        handler.replace_protection(
+            target_client_order_id="stop",
+            replacement=_replacement_instruction(time_in_force=TimeInForce.GTC),
+        )
+    assert _handler_public_snapshot(handler, ("stop",)) == before
+    assert handler.get_order("exit-1") is None
 
 
 # --- exactly-once portfolio accounting / cost application ---

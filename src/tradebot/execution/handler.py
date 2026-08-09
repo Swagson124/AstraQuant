@@ -23,6 +23,7 @@ from typing import Protocol, runtime_checkable
 
 from tradebot.backtest.models import AdmittedOrderInstruction, ExecutionResult
 from tradebot.core.models import AccountInfo, Bar, Order, Position
+from tradebot.execution.replacement_models import ReplacementResult
 
 
 @runtime_checkable
@@ -48,3 +49,17 @@ class ExecutionHandler(Protocol):
     def get_positions(self) -> list[Position]: ...
 
     def list_open_orders(self) -> list[Order]: ...
+
+    def get_order(self, client_order_id: str) -> Order | None: ...
+
+    def replace_protection(
+        self, *, target_client_order_id: str, replacement: AdmittedOrderInstruction
+    ) -> ReplacementResult:
+        """Atomically replaces one still-live protective-stop order
+        (`target_client_order_id`) with an already-admitted `replacement`
+        instruction -- one operation, never a `cancel()` followed by a
+        `submit()`. Reports exactly one of the four `ReplacementOutcome`
+        values via the returned frozen `ReplacementResult`; never mutates
+        anything on `REJECTED_NO_CHANGE`, `FILLED_INSTEAD`, or
+        `AMBIGUOUS`."""
+        ...

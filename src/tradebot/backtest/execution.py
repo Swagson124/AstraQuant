@@ -64,6 +64,11 @@ from tradebot.core.scaled_decimal import (
 )
 from tradebot.execution.admission.models import ResolvedChildEvidence
 from tradebot.execution.oto_submitter import OtoParentSubmissionResult
+from tradebot.execution.replacement_models import (
+    ReplacementOutcome,
+    ReplacementReconciliationEvidence,
+    ReplacementResult,
+)
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 """The handler's own event clock before any bar has ever been processed.
@@ -554,6 +559,238 @@ class SimulatedExecutionHandler:
         for child_id, canceled_child in child_updates.items():
             self._orders[child_id] = canceled_child
         return updated
+
+    def replace_protection(
+        self, *, target_client_order_id: str, replacement: AdmittedOrderInstruction
+    ) -> ReplacementResult:
+        """Phase 8 Task 5C: one atomic in-memory replacement of a still-live
+        protective-stop order -- never a separate cancel step followed by a
+        separate submit step (see the dedicated architecture test). Every
+        field of `replacement` is validated before any mutation, mirroring
+        `submit`'s own hardened shape checks for a non-parent-linked order
+        -- a protective-exit replacement is never itself an OTO child."""
+        target_client_order_id = _require_canonical_string(
+            "replace_protection.target_client_order_id", target_client_order_id
+        )
+        if type(replacement) is not AdmittedOrderInstruction:
+            raise ValueError(
+                "SimulatedExecutionHandler.replace_protection: replacement must be an "
+                f"AdmittedOrderInstruction, got {replacement!r}"
+            )
+        replacement = AdmittedOrderInstruction.model_validate(
+            replacement.model_dump(warnings=False)
+        )
+        if replacement.parent_instruction_id is not None:
+            raise ValueError(
+                "replace_protection: replacement must not itself be an OTO child "
+                "(parent_instruction_id must be None)"
+            )
+        replacement_client_order_id = _require_canonical_string(
+            "AdmittedOrderInstruction.instruction_id", replacement.instruction_id
+        )
+        if replacement_client_order_id == target_client_order_id:
+            raise ValueError(
+                "replace_protection: replacement.instruction_id must differ from "
+                "target_client_order_id"
+            )
+        _require_canonical_string("AdmittedOrderInstruction.strategy_id", replacement.strategy_id)
+        _require_canonical_string("AdmittedOrderInstruction.symbol", replacement.symbol)
+
+        target = self._orders.get(target_client_order_id)
+        if target is None:
+            raise ValueError(
+                f"replace_protection: unknown target_client_order_id {target_client_order_id!r}"
+            )
+        # Binding (Finding 3 of the Task 5C remediation report): a target is
+        # only ever a legitimate protective stop if it is an actual OTO
+        # child this handler itself created (via `_children_by_parent` --
+        # no reverse `_parent_by_child` map exists, so this searches the
+        # forward index), and only SELL STOP/STOP_LIMIT protective shapes
+        # are ever created that way -- checked before any other evidence
+        # lookup or mutation.
+        if not any(
+            target_client_order_id in children for children in self._children_by_parent.values()
+        ):
+            raise ValueError(
+                f"replace_protection: target_client_order_id {target_client_order_id!r} is not "
+                "a protective child order owned by this handler"
+            )
+        if target.side is not OrderSide.SELL:
+            raise ValueError(
+                "replace_protection: target must be a SELL protective order, got side "
+                f"{target.side!r}"
+            )
+        if target.order_type not in (OrderType.STOP, OrderType.STOP_LIMIT):
+            raise ValueError(
+                "replace_protection: target must be a STOP or STOP_LIMIT protective order, got "
+                f"order_type {target.order_type!r}"
+            )
+        now = self._current_clock()
+
+        existing_replacement_order = self._orders.get(replacement_client_order_id)
+        existing_replacement_instruction = self._instructions.get(replacement_client_order_id)
+        if existing_replacement_order is not None:
+            if (
+                existing_replacement_instruction == replacement
+                and target.status is OrderStatus.CANCELED
+                and existing_replacement_order.status is OrderStatus.SUBMITTED
+            ):
+                # Exact replay of an already-CONFIRMED replacement -- return
+                # the already-committed state, mutate nothing further.
+                return ReplacementResult(
+                    outcome=ReplacementOutcome.CONFIRMED,
+                    target_order=target,
+                    replacement_order=existing_replacement_order,
+                    observed_at=now,
+                    reconciliation_evidence=ReplacementReconciliationEvidence(
+                        reason="exact_replay_of_already_confirmed_replacement",
+                        target_client_order_id=target_client_order_id,
+                        target_status=target.status,
+                        replacement_client_order_id=replacement_client_order_id,
+                        replacement_status=existing_replacement_order.status,
+                    ),
+                )
+            if existing_replacement_instruction != replacement:
+                # A pre-existing, differently-shaped order already claims
+                # this replacement identity -- neither side can be safely
+                # claimed here.
+                return ReplacementResult(
+                    outcome=ReplacementOutcome.AMBIGUOUS,
+                    target_order=target,
+                    replacement_order=existing_replacement_order,
+                    observed_at=now,
+                    reconciliation_evidence=ReplacementReconciliationEvidence(
+                        reason="replacement_identity_conflict",
+                        target_client_order_id=target_client_order_id,
+                        target_status=target.status,
+                        replacement_client_order_id=replacement_client_order_id,
+                        replacement_status=existing_replacement_order.status,
+                    ),
+                )
+
+        if target.status is OrderStatus.FILLED:
+            return ReplacementResult(
+                outcome=ReplacementOutcome.FILLED_INSTEAD,
+                target_order=target,
+                replacement_order=None,
+                observed_at=now,
+                reconciliation_evidence=ReplacementReconciliationEvidence(
+                    reason="target_already_filled",
+                    target_client_order_id=target_client_order_id,
+                    target_status=target.status,
+                ),
+            )
+
+        if target.status is not OrderStatus.SUBMITTED:
+            # Not a live, working protective stop (already terminal some
+            # other way, or still HELD/contingent) -- nothing this handler
+            # can confirm changed.
+            return ReplacementResult(
+                outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+                target_order=target,
+                replacement_order=None,
+                observed_at=now,
+                reconciliation_evidence=ReplacementReconciliationEvidence(
+                    reason="target_not_live",
+                    target_client_order_id=target_client_order_id,
+                    target_status=target.status,
+                ),
+            )
+
+        # Binding (Finding 3): a replacement is only ever a legitimate
+        # protective-exit handoff if it is a standalone SELL MARKET
+        # instruction matching its target's own canonical
+        # strategy_id/symbol/exact Decimal quantity -- checked before any
+        # mutation, never trusting the caller's shape.
+        if replacement.side is not OrderSide.SELL:
+            raise ValueError(
+                "replace_protection: replacement must be a standalone SELL exit order, got "
+                f"side {replacement.side!r}"
+            )
+        if replacement.order_type is not OrderType.MARKET:
+            raise ValueError(
+                "replace_protection: replacement must be a standalone SELL MARKET order, got "
+                f"order_type {replacement.order_type!r}"
+            )
+        if replacement.limit_price is not None or replacement.stop_price is not None:
+            raise ValueError(
+                "replace_protection: a MARKET replacement must not carry a limit_price or "
+                "stop_price"
+            )
+        if replacement.symbol != target.symbol:
+            raise ValueError(
+                "replace_protection: replacement must match its target's exact symbol: "
+                f"replacement={replacement.symbol!r} target={target.symbol!r}"
+            )
+        if replacement.time_in_force is not target.time_in_force:
+            raise ValueError(
+                "replace_protection: replacement must match its target's exact time_in_force: "
+                f"replacement={replacement.time_in_force!r} target={target.time_in_force!r}"
+            )
+        target_strategy_id = self._strategy_id_by_client_id[target_client_order_id]
+        if replacement.strategy_id != target_strategy_id:
+            raise ValueError(
+                "replace_protection: replacement must match its target's exact strategy_id: "
+                f"replacement={replacement.strategy_id!r} target={target_strategy_id!r}"
+            )
+
+        quantity_decimal = _positive_float_to_exact_decimal(
+            "AdmittedOrderInstruction.quantity", replacement.quantity
+        )
+        target_quantity_decimal = self._order_quantity_decimal[target_client_order_id]
+        if quantity_decimal != target_quantity_decimal:
+            raise ValueError(
+                "replace_protection: replacement must match its target's exact quantity: "
+                f"replacement={quantity_decimal!r} target={target_quantity_decimal!r}"
+            )
+
+        replacement_order = Order(
+            client_order_id=replacement_client_order_id,
+            symbol=replacement.symbol,
+            side=replacement.side,
+            quantity=replacement.quantity,
+            order_type=replacement.order_type,
+            time_in_force=replacement.time_in_force,
+            status=OrderStatus.SUBMITTED,
+            limit_price=replacement.limit_price,
+            stop_price=replacement.stop_price,
+            broker_order_id=_broker_order_id(replacement_client_order_id),
+            filled_quantity=0.0,
+            submitted_at=now,
+            updated_at=now,
+        )
+        canceled_target = _replace_order(target, status=OrderStatus.CANCELED, updated_at=now)
+
+        # Commit only now, atomically -- never an intermediate
+        # canceled-without-replacement state (module contract, enforced by
+        # the dedicated architecture test).
+        self._orders[target_client_order_id] = canceled_target
+        self._orders[replacement_client_order_id] = replacement_order
+        self._instructions[replacement_client_order_id] = replacement
+        self._strategy_id_by_client_id[replacement_client_order_id] = replacement.strategy_id
+        self._source_end_by_client_id[replacement_client_order_id] = replacement.source_bar_end
+        self._order_quantity_decimal[replacement_client_order_id] = quantity_decimal
+        self._filled_quantity_decimal[replacement_client_order_id] = Decimal(0)
+        self._weighted_price_numerator_units[replacement_client_order_id] = 0
+        self._cumulative_commission_decimal[replacement_client_order_id] = Decimal(0)
+        self._submission_order.append(replacement_client_order_id)
+        self._orders_by_symbol.setdefault(replacement.symbol, []).append(
+            replacement_client_order_id
+        )
+
+        return ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=canceled_target,
+            replacement_order=replacement_order,
+            observed_at=now,
+            reconciliation_evidence=ReplacementReconciliationEvidence(
+                reason="target_canceled_replacement_submitted",
+                target_client_order_id=target_client_order_id,
+                target_status=canceled_target.status,
+                replacement_client_order_id=replacement_client_order_id,
+                replacement_status=replacement_order.status,
+            ),
+        )
 
     # --- OTO submission (OtoOrderPort) ---
 

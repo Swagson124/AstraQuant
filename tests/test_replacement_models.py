@@ -1,0 +1,257 @@
+"""Focused tests for tradebot.execution.replacement -- Phase 8 Task 5C's
+neutral ReplacementOutcome/ReplacementResult records."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+from pydantic import ValidationError
+
+from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
+from tradebot.execution.replacement_models import (
+    ReplacementOutcome,
+    ReplacementReconciliationEvidence,
+    ReplacementResult,
+)
+
+T0 = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
+
+
+def _evidence(target: Order, replacement: Order | None = None) -> ReplacementReconciliationEvidence:
+    return ReplacementReconciliationEvidence(
+        reason="test",
+        target_client_order_id=target.client_order_id,
+        target_status=target.status,
+        replacement_client_order_id=replacement.client_order_id if replacement else None,
+        replacement_status=replacement.status if replacement else None,
+    )
+
+
+def _order(client_order_id: str, status: OrderStatus, **overrides) -> Order:
+    defaults = dict(
+        client_order_id=client_order_id,
+        symbol="SPY",
+        side=OrderSide.SELL,
+        quantity=10.0,
+        order_type=OrderType.STOP,
+        time_in_force=TimeInForce.DAY,
+        status=status,
+        stop_price=100.0,
+    )
+    defaults.update(overrides)
+    return Order(**defaults)
+
+
+def test_replacement_outcome_has_exactly_four_members():
+    assert {member.value for member in ReplacementOutcome} == {
+        "CONFIRMED",
+        "REJECTED_NO_CHANGE",
+        "FILLED_INSTEAD",
+        "AMBIGUOUS",
+    }
+
+
+def test_confirmed_requires_canceled_target_and_submitted_replacement():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    result = ReplacementResult(
+        outcome=ReplacementOutcome.CONFIRMED,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert result.target_order.status is OrderStatus.CANCELED
+    assert result.replacement_order.status is OrderStatus.SUBMITTED
+
+
+def test_confirmed_rejects_still_live_target():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_confirmed_requires_a_replacement_order():
+    target = _order("target-1", OrderStatus.CANCELED)
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target),
+        )
+
+
+def test_filled_instead_requires_filled_target_and_no_replacement():
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    result = ReplacementResult(
+        outcome=ReplacementOutcome.FILLED_INSTEAD,
+        target_order=target,
+        replacement_order=None,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target),
+    )
+    assert result.replacement_order is None
+
+
+def test_filled_instead_rejects_a_replacement_order():
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    replacement = _order(
+        "repl-1", OrderStatus.PENDING_SUBMIT, order_type=OrderType.MARKET, stop_price=None
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.FILLED_INSTEAD,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_rejected_no_change_rejects_filled_target():
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target),
+        )
+
+
+def test_rejected_no_change_allows_still_live_target_and_pending_replacement():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _order(
+        "repl-1", OrderStatus.PENDING_SUBMIT, order_type=OrderType.MARKET, stop_price=None
+    )
+    result = ReplacementResult(
+        outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    assert result.outcome is ReplacementOutcome.REJECTED_NO_CHANGE
+
+
+def test_rejected_no_change_rejects_submitted_replacement():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguous_preserves_a_concrete_observed_replacement_order():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    result = ReplacementResult(
+        outcome=ReplacementOutcome.AMBIGUOUS,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    assert result.replacement_order == replacement
+
+
+def test_reconciliation_evidence_must_match_observed_orders():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    wrong_evidence = ReplacementReconciliationEvidence(
+        reason="test",
+        target_client_order_id=target.client_order_id,
+        target_status=OrderStatus.CANCELED,
+    )
+    with pytest.raises(ValidationError, match="target order"):
+        ReplacementResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence=wrong_evidence,
+        )
+
+
+def test_observed_at_must_be_utc():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=None,
+            observed_at=datetime(2026, 6, 15, 14, 30),
+            reconciliation_evidence=_evidence(target),
+        )
+
+
+def test_reconciliation_evidence_must_be_a_valid_typed_record():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence={},
+        )
+
+
+def test_reconciliation_evidence_is_frozen_and_forbids_extra_fields():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    evidence = _evidence(target)
+    with pytest.raises(ValidationError):
+        evidence.reason = "mutated"
+    with pytest.raises(ValidationError):
+        ReplacementReconciliationEvidence(
+            reason="test",
+            target_client_order_id=target.client_order_id,
+            target_status=target.status,
+            extra_field="nope",
+        )
+
+
+def test_result_is_frozen_and_forbids_extra_fields():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    result = ReplacementResult(
+        outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+        target_order=target,
+        replacement_order=None,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target),
+    )
+    with pytest.raises(ValidationError):
+        result.outcome = ReplacementOutcome.CONFIRMED
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target),
+            extra_field="nope",
+        )

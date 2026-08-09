@@ -1533,6 +1533,8 @@ def test_execution_handler_protocol_has_no_mode_flag():
         "get_account",
         "get_positions",
         "list_open_orders",
+        "get_order",
+        "replace_protection",
     }, f"ExecutionHandler must expose exactly this method set, got: {method_names}"
     arg_names = {
         arg.arg
@@ -1544,6 +1546,28 @@ def test_execution_handler_protocol_has_no_mode_flag():
     assert (
         "\nmode" not in text and "mode:" not in text and "mode=" not in text
     ), "execution/handler.py must never carry a mode flag/attribute"
+
+
+def test_simulated_execution_handler_replace_protection_never_composes_cancel_then_submit():
+    """Phase 8 Task 5C: `replace_protection` must be one atomic operation,
+    never `self.cancel(...)` followed by `self.submit(...)` -- that
+    composition can observably leave the target canceled with no
+    replacement yet live."""
+    path = SIMULATED_EXECUTION_HANDLER_PATH
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    class_node = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "SimulatedExecutionHandler"
+    )
+    method_node = next(
+        item
+        for item in class_node.body
+        if isinstance(item, ast.FunctionDef) and item.name == "replace_protection"
+    )
+    source = ast.get_source_segment(path.read_text(encoding="utf-8"), method_node)
+    assert "self.cancel(" not in source
+    assert "self.submit(" not in source
 
 
 def test_simulated_execution_handler_has_no_broker_sdk_network_or_io_import():

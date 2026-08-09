@@ -1,0 +1,180 @@
+"""Neutral, handler-facing replacement-outcome records for Phase 8 Task 5C's
+protective-stop to strategy-exit handoff.
+
+`ReplacementOutcome`/`ReplacementResult` live under `tradebot.execution` --
+never under `tradebot.backtest` or `tradebot.execution.admission` -- because
+every concrete `ExecutionHandler` implementation (simulated, paper, live)
+reports through this exact same frozen shape; only the durable
+`ProtectiveExitHandoffStore` (Phase 8 execution-schema v4, out of this
+module's scope) maps a `ReplacementResult` onto its own persisted handoff
+state machine.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from tradebot.core.models import Order, OrderStatus
+
+
+class ReplacementOutcome(StrEnum):
+    """Exactly the four outcomes an `ExecutionHandler.replace_protection(...)`
+    call may report -- nothing else exists. Ordinary durable handoff
+    resolution maps `REJECTED_NO_CHANGE` onto handoff state `ABORTED`; the
+    remaining three names map directly onto their identically-named durable
+    handoff states."""
+
+    CONFIRMED = "CONFIRMED"
+    REJECTED_NO_CHANGE = "REJECTED_NO_CHANGE"
+    FILLED_INSTEAD = "FILLED_INSTEAD"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
+def _require_utc(name: str, value: object) -> None:
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ValueError(f"{name} must be an exact timezone-aware UTC datetime, got {value!r}")
+
+
+def _require_canonical(name: str, value: object) -> None:
+    if type(value) is not str or not value:
+        raise ValueError(f"{name} must be a non-empty str, got {value!r}")
+
+
+class ReplacementReconciliationEvidence(BaseModel):
+    """The frozen, typed replacement for the old mutable `dict[str, str]`
+    reconciliation payload -- explicit observed target/replacement
+    identities and statuses, plus the human-readable `reason` a handler
+    reached this outcome. `replacement_client_order_id` and
+    `replacement_status` are either both present (a concrete replacement
+    order was observed, whether or not it is `ReplacementResult.
+    replacement_order` itself -- e.g. a conflicting identity in
+    `AMBIGUOUS`) or both absent (no replacement identity was ever
+    observed)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reason: str
+    target_client_order_id: str
+    target_status: OrderStatus
+    replacement_client_order_id: str | None = None
+    replacement_status: OrderStatus | None = None
+
+    @model_validator(mode="after")
+    def _validate(self) -> ReplacementReconciliationEvidence:
+        _require_canonical("ReplacementReconciliationEvidence.reason", self.reason)
+        _require_canonical(
+            "ReplacementReconciliationEvidence.target_client_order_id",
+            self.target_client_order_id,
+        )
+        if (self.replacement_client_order_id is None) != (self.replacement_status is None):
+            raise ValueError(
+                "ReplacementReconciliationEvidence: replacement_client_order_id and "
+                "replacement_status must both be present or both be absent"
+            )
+        if self.replacement_client_order_id is not None:
+            _require_canonical(
+                "ReplacementReconciliationEvidence.replacement_client_order_id",
+                self.replacement_client_order_id,
+            )
+        return self
+
+
+class ReplacementResult(BaseModel):
+    """The frozen, neutral result of one `ExecutionHandler.replace_protection(
+    ...)` call -- exactly what the handler itself directly observed about
+    the target protective-stop order and, when admitted, its replacement.
+    Carries no durable-store state of its own.
+
+    `target_order` is the exact `Order` the handler observed for
+    `target_client_order_id` at `observed_at` -- `CANCELED` only for
+    `CONFIRMED`, unchanged (still live) for `REJECTED_NO_CHANGE`/
+    `AMBIGUOUS`, and `FILLED` for `FILLED_INSTEAD`. `replacement_order` is
+    present and `SUBMITTED` only for `CONFIRMED`; for every other outcome it
+    is either absent or still exactly local `PENDING_SUBMIT` -- a stale
+    replacement never submits merely because this call observed a race.
+    `reconciliation_evidence` is a frozen, typed `ReplacementReconciliationEvidence`
+    record sufficient to reconstruct what the handler observed -- never
+    free-form, mutable, or omitted.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    outcome: ReplacementOutcome
+    target_order: Order
+    replacement_order: Order | None
+    observed_at: datetime
+    reconciliation_evidence: ReplacementReconciliationEvidence
+
+    @model_validator(mode="after")
+    def _validate(self) -> ReplacementResult:
+        _require_utc("ReplacementResult.observed_at", self.observed_at)
+        evidence = self.reconciliation_evidence
+        if (
+            evidence.target_client_order_id != self.target_order.client_order_id
+            or evidence.target_status is not self.target_order.status
+        ):
+            raise ValueError(
+                "ReplacementResult: reconciliation evidence disagrees with target order"
+            )
+        if self.replacement_order is None:
+            if evidence.replacement_client_order_id is not None:
+                raise ValueError(
+                    "ReplacementResult: reconciliation evidence names an absent replacement order"
+                )
+        elif (
+            evidence.replacement_client_order_id != self.replacement_order.client_order_id
+            or evidence.replacement_status is not self.replacement_order.status
+        ):
+            raise ValueError(
+                "ReplacementResult: reconciliation evidence disagrees with replacement order"
+            )
+
+        if self.outcome is ReplacementOutcome.CONFIRMED:
+            if self.target_order.status is not OrderStatus.CANCELED:
+                raise ValueError(
+                    "ReplacementResult: CONFIRMED requires target_order.status == CANCELED"
+                )
+            if self.replacement_order is None:
+                raise ValueError("ReplacementResult: CONFIRMED requires a replacement_order")
+            if self.replacement_order.status is not OrderStatus.SUBMITTED:
+                raise ValueError(
+                    "ReplacementResult: CONFIRMED requires replacement_order.status == SUBMITTED"
+                )
+            if self.replacement_order.client_order_id == self.target_order.client_order_id:
+                raise ValueError(
+                    "ReplacementResult: replacement_order must not share the target order's "
+                    "own client_order_id"
+                )
+        elif self.outcome is ReplacementOutcome.FILLED_INSTEAD:
+            if self.target_order.status is not OrderStatus.FILLED:
+                raise ValueError(
+                    "ReplacementResult: FILLED_INSTEAD requires target_order.status == FILLED"
+                )
+            if self.replacement_order is not None:
+                raise ValueError(
+                    "ReplacementResult: FILLED_INSTEAD must never carry a replacement_order -- "
+                    "the stale replacement never submits"
+                )
+        elif self.outcome is ReplacementOutcome.REJECTED_NO_CHANGE:
+            if self.target_order.status is OrderStatus.FILLED:
+                raise ValueError(
+                    f"ReplacementResult: {self.outcome!r} must not report target_order.status "
+                    "== FILLED -- that is exactly FILLED_INSTEAD"
+                )
+            if (
+                self.replacement_order is not None
+                and self.replacement_order.status is not OrderStatus.PENDING_SUBMIT
+            ):
+                raise ValueError(
+                    f"ReplacementResult: {self.outcome!r} requires replacement_order to remain "
+                    "local PENDING_SUBMIT when present"
+                )
+        elif self.target_order.status is OrderStatus.FILLED:
+            raise ValueError(
+                "ReplacementResult: AMBIGUOUS must not report a filled target; "
+                "that is exactly FILLED_INSTEAD"
+            )
+        return self
