@@ -32,6 +32,7 @@ from tradebot.backtest.models import AdmittedOrderInstruction
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.core.models import Bar, OrderSide, OrderStatus, OrderType, TimeInForce
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+from tradebot.execution.admission.models import ResolvedChildEvidence
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceSource
 from tradebot.execution.handler import ExecutionHandler
 from tradebot.execution.oto_submitter import OtoOrderPort
@@ -1241,3 +1242,404 @@ def test_on_bar_returns_an_empty_tuple_for_an_identical_bar_replay():
     handler.on_bar(bar)
     replayed_results = handler.on_bar(bar)
     assert replayed_results == ()
+
+
+# --- Review remediation 1: same merged (bar.end, symbol) timestamp across
+# two different symbols must not reject the second symbol's own bar-open
+# fill just because the first symbol's mark already advanced the shared
+# account clock (task-4-review-report.md I1) ---
+
+
+def test_same_start_end_different_symbols_both_fill_at_bar_start():
+    handler = _handler(quantity_scales={SYMBOL: 6, "QQQ": 6}, price_scales={SYMBOL: 2, "QQQ": 2})
+    handler.submit(_instruction(instruction_id="spy-1", symbol=SYMBOL, source_bar_end=T0))
+    handler.submit(_instruction(instruction_id="qqq-1", symbol="QQQ", source_bar_end=T0))
+
+    spy_results = handler.on_bar(
+        _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000, symbol=SYMBOL)
+    )
+    qqq_results = handler.on_bar(
+        _bar(start=T0, end=T1, open_=200, high=201, low=199, close=200.5, volume=1000, symbol="QQQ")
+    )
+
+    assert handler.get_order("spy-1").status == OrderStatus.FILLED
+    assert handler.get_order("qqq-1").status == OrderStatus.FILLED
+    assert spy_results[0].fill.filled_at == T0
+    assert qqq_results[0].fill.filled_at == T0
+    # A non-regressing account clock: reading account_info after both bars
+    # must not raise even though QQQ's own fill/mark timestamps are earlier
+    # than SPY's already-committed mark.
+    handler.get_account()
+
+
+def test_same_start_end_different_symbols_preserve_per_symbol_chronology():
+    handler = _handler(quantity_scales={SYMBOL: 6, "QQQ": 6}, price_scales={SYMBOL: 2, "QQQ": 2})
+    handler.submit(_instruction(instruction_id="spy-1", symbol=SYMBOL, source_bar_end=T0))
+    handler.submit(_instruction(instruction_id="qqq-1", symbol="QQQ", source_bar_end=T0))
+    handler.on_bar(
+        _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000, symbol=SYMBOL)
+    )
+    handler.on_bar(
+        _bar(start=T0, end=T1, open_=200, high=201, low=199, close=200.5, volume=1000, symbol="QQQ")
+    )
+
+    # Per-symbol monotonicity is still enforced: a later SPY bar that does
+    # not advance past SPY's own already-processed bar.end is rejected,
+    # regardless of QQQ's interleaved bar at the same timestamp.
+    with pytest.raises(ValueError):
+        handler.on_bar(
+            _bar(
+                start=T0,
+                end=T1,
+                open_=100,
+                high=101,
+                low=99,
+                close=101.0,
+                volume=1000,
+                symbol=SYMBOL,
+            )
+        )
+
+
+# --- Review remediation 2: a fallible post-fill mark/equity condition must
+# be proven before any fill or mark is committed, leaving every handler and
+# ledger public surface unchanged on rejection (task-4-review-report.md I2)
+# ---
+
+
+def _handler_public_snapshot(handler: SimulatedExecutionHandler, client_order_ids: tuple[str, ...]):
+    return (
+        tuple(handler.get_order(cid) for cid in client_order_ids),
+        handler.execution_results,
+        handler.equity_curve,
+        handler.get_positions(),
+        handler.list_open_orders(),
+        handler.get_account(),
+    )
+
+
+def test_nine_place_close_leaves_every_public_surface_unchanged():
+    handler = _handler()
+    handler.submit(_instruction(source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    bar = _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.123456789, volume=1000)
+    with pytest.raises(ValueError):
+        handler.on_bar(bar)
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+def test_prospective_equity_overflow_after_fill_leaves_every_public_surface_unchanged():
+    # Both the fill's own notional and the bar's own close individually lie
+    # within the signed-64-bit, eight-place domain, but marking this fill's
+    # resulting position at this bar's close would push total equity past
+    # that domain -- a condition that only arises *after* the prospective
+    # fill, not from the ledger's state before it.
+    handler = _handler(ledger=_ledger("92000000000"))
+    handler.submit(_instruction(quantity=9_000_000_000.0, source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    bar = _bar(start=T0, end=T1, open_=1.0, high=11.0, low=1.0, close=11.0, volume=20_000_000_000.0)
+    with pytest.raises(ValueError):
+        handler.on_bar(bar)
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+# --- Review remediation 3: complete fail-closed order/bar/lifecycle
+# validation before any mutation (task-4-review-report.md I3) ---
+
+
+def test_submit_rejects_market_order_carrying_a_limit_price():
+    handler = _handler()
+    instruction = _instruction(order_type=OrderType.MARKET, limit_price=1.0)
+    with pytest.raises(ValueError):
+        handler.submit(instruction)
+    assert handler.get_order("instr-1") is None
+
+
+def test_submit_rejects_market_order_carrying_a_stop_price():
+    handler = _handler()
+    instruction = _instruction(order_type=OrderType.MARKET, stop_price=1.0)
+    with pytest.raises(ValueError):
+        handler.submit(instruction)
+    assert handler.get_order("instr-1") is None
+
+
+def test_submit_rejects_limit_order_carrying_an_extraneous_stop_price():
+    handler = _handler()
+    instruction = _instruction(order_type=OrderType.LIMIT, limit_price=100.0, stop_price=95.0)
+    with pytest.raises(ValueError):
+        handler.submit(instruction)
+    assert handler.get_order("instr-1") is None
+
+
+def test_submit_rejects_stop_order_carrying_an_extraneous_limit_price():
+    handler = _handler()
+    instruction = _instruction(order_type=OrderType.STOP, stop_price=95.0, limit_price=100.0)
+    with pytest.raises(ValueError):
+        handler.submit(instruction)
+    assert handler.get_order("instr-1") is None
+
+
+def test_submit_rejects_unsafe_model_construct_bypass_of_required_limit_price():
+    handler = _handler()
+    unsafe = AdmittedOrderInstruction.model_construct(
+        instruction_id="bad",
+        parent_instruction_id=None,
+        strategy_id=STRATEGY,
+        symbol=SYMBOL,
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        time_in_force=TimeInForce.DAY,
+        quantity=10.0,
+        limit_price=None,
+        stop_price=None,
+        source_bar_end=T0,
+    )
+    with pytest.raises(ValueError):
+        handler.submit(unsafe)
+    assert handler.get_order("bad") is None
+
+
+def test_submit_rejects_a_noncanonical_instruction_id_with_surrounding_whitespace():
+    handler = _handler()
+    instruction = _instruction(instruction_id=" spaced ")
+    with pytest.raises(ValueError):
+        handler.submit(instruction)
+    assert handler.get_order(" spaced ") is None
+    assert handler.get_order("spaced") is None
+    assert handler.list_open_orders() == []
+
+
+def test_submit_rejects_a_noncanonical_parent_instruction_id_with_surrounding_whitespace():
+    handler = _handler()
+    handler.submit(_instruction(instruction_id="parent-1"))
+    instruction = _instruction(
+        instruction_id="child-1",
+        parent_instruction_id=" parent-1 ",
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP,
+        limit_price=None,
+        stop_price=95.0,
+    )
+    with pytest.raises(ValueError):
+        handler.submit(instruction)
+    assert handler.get_order("child-1") is None
+
+
+def test_submit_oto_rejects_a_noncanonical_client_order_id_with_surrounding_whitespace():
+    handler = _handler()
+    with pytest.raises(ValueError):
+        handler.submit_oto(
+            client_order_id=" parent-1 ",
+            symbol=SYMBOL,
+            quantity=10.0,
+            limit_price=100.0,
+            time_in_force="day",
+            stop_price=95.0,
+        )
+    assert handler.get_order(" parent-1 ") is None
+    assert handler.list_open_orders() == []
+
+
+def test_on_bar_rejects_an_over_scale_low_trigger_value_before_any_mutation():
+    handler = _handler()
+    handler.submit(_instruction(order_type=OrderType.LIMIT, limit_price=100.0, source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    bar = _bar(start=T0, end=T1, open_=100.5, high=101, low=99.999999999, close=100.5, volume=1000)
+    with pytest.raises(ValueError):
+        handler.on_bar(bar)
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+@pytest.mark.parametrize(
+    "field",
+    ("open_", "high", "low", "close"),
+)
+def test_on_bar_rejects_any_over_scale_ohlc_field_before_any_mutation(field):
+    handler = _handler()
+    handler.submit(_instruction(source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    kwargs = dict(start=T0, end=T1, open_=100.0, high=105.0, low=95.0, close=100.5, volume=1000)
+    over_scale_values = {
+        "open_": 100.000000001,
+        "high": 105.000000001,
+        "low": 95.000000001,
+        "close": 100.500000001,
+    }
+    kwargs[field] = over_scale_values[field]
+    with pytest.raises(ValueError):
+        handler.on_bar(_bar(**kwargs))
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+def test_on_bar_rejects_an_over_scale_volume_before_any_mutation():
+    handler = _handler()
+    handler.submit(_instruction(source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    bar = _bar(
+        start=T0, end=T1, open_=100.0, high=101.0, low=99.0, close=100.5, volume=1000.000000001
+    )
+    with pytest.raises(ValueError):
+        handler.on_bar(bar)
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+def test_submit_rejects_a_new_child_of_an_already_canceled_parent():
+    handler = _handler()
+    handler.submit(_instruction(instruction_id="parent-1"))
+    handler.cancel("parent-1")
+
+    instruction = _instruction(
+        instruction_id="child-1",
+        parent_instruction_id="parent-1",
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP,
+        limit_price=None,
+        stop_price=95.0,
+    )
+    with pytest.raises(ValueError):
+        handler.submit(instruction)
+    assert handler.get_order("child-1") is None
+    # A CANCELED parent's own state (and its already-canceled status) is
+    # unaffected by the rejected child submission attempt.
+    assert handler.get_order("parent-1").status == OrderStatus.CANCELED
+
+
+# --- Review remediation 4: an OTO submission result must never be the
+# handler's own mutable authority, and recovery/retry must always reflect
+# the parent's *current* actual lifecycle (task-4-review-report.md I4) ---
+
+
+def _submit_test_oto(handler: SimulatedExecutionHandler, client_order_id: str = "parent-1"):
+    return handler.submit_oto(
+        client_order_id=client_order_id,
+        symbol=SYMBOL,
+        quantity=10.0,
+        limit_price=100.0,
+        time_in_force="day",
+        stop_price=90.0,
+    )
+
+
+def test_mutating_the_returned_oto_result_does_not_affect_recover_or_retry():
+    handler = _handler()
+    result = _submit_test_oto(handler)
+
+    result.broker_order_id = "corrupted-broker-id"
+    result.status = "filled"
+    result.filled_quantity = 10.0
+
+    recovered = handler.recover_oto(client_order_id="parent-1")
+    assert recovered.broker_order_id != "corrupted-broker-id"
+    assert recovered.status == "submitted"
+    assert recovered.filled_quantity == 0.0
+
+    retried = _submit_test_oto(handler)
+    assert retried.broker_order_id != "corrupted-broker-id"
+    assert retried.status == "submitted"
+    assert retried.filled_quantity == 0.0
+
+    parent = handler.get_order("parent-1")
+    assert parent.broker_order_id == "sim-broker-parent-1"
+    assert parent.status == OrderStatus.SUBMITTED
+
+
+def test_mutating_the_returned_oto_result_does_not_affect_actual_orders():
+    handler = _handler()
+    result = _submit_test_oto(handler)
+    result.status = "canceled"
+
+    assert handler.get_order("parent-1").status == OrderStatus.SUBMITTED
+    assert handler.get_order(result.child.child_client_order_id).status == OrderStatus.HELD
+
+
+def test_replacing_the_nested_child_wholesale_does_not_affect_recover_or_retry():
+    handler = _handler()
+    result = _submit_test_oto(handler)
+    original_child_broker_id = result.child.broker_child_order_id
+
+    corrupted_child = ResolvedChildEvidence(
+        child_client_order_id=result.child.child_client_order_id,
+        broker_child_order_id="corrupted-broker-child",
+        symbol=SYMBOL,
+        side="sell",
+        quantity=999_999,
+        quantity_scale=6,
+        stop_price=1,
+        price_scale=2,
+        order_type="stop",
+        time_in_force="day",
+        status="filled",
+        evidence="corrupted",
+    )
+    result.child = corrupted_child
+
+    recovered = handler.recover_oto(client_order_id="parent-1")
+    assert recovered.child.broker_child_order_id == original_child_broker_id
+    assert recovered.child.status == "held"
+
+    retried = _submit_test_oto(handler)
+    assert retried.child.broker_child_order_id == original_child_broker_id
+    assert retried.child.status == "held"
+
+
+def test_recover_oto_preserves_the_exact_recorded_submission_pair_after_a_full_fill():
+    handler = _handler()
+    _submit_test_oto(handler)
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000))
+
+    assert handler.get_order("parent-1").status == OrderStatus.FILLED
+    recovered = handler.recover_oto(client_order_id="parent-1")
+    assert recovered.status == "submitted"
+    assert recovered.filled_quantity == 0.0
+
+
+def test_submit_oto_identical_retry_preserves_the_recorded_pair_after_a_full_fill():
+    handler = _handler()
+    _submit_test_oto(handler)
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000))
+
+    assert handler.get_order("parent-1").status == OrderStatus.FILLED
+    retried = _submit_test_oto(handler)
+    assert retried.status == "submitted"
+    assert retried.filled_quantity == 0.0
+
+
+def test_recover_oto_preserves_the_recorded_pair_after_a_partial_fill():
+    handler = _handler()
+    _submit_test_oto(handler)
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=4))
+
+    assert handler.get_order("parent-1").status == OrderStatus.PARTIALLY_FILLED
+    recovered = handler.recover_oto(client_order_id="parent-1")
+    assert recovered.status == "submitted"
+    assert recovered.filled_quantity == 0.0
+
+
+@pytest.mark.parametrize("bad_id", ("parent\n1", "parent\t1", "parent\x001"))
+def test_submit_oto_rejects_internal_whitespace_and_control_characters_in_ids(bad_id):
+    handler = _handler()
+    with pytest.raises(ValueError):
+        _submit_test_oto(handler, client_order_id=bad_id)
+    assert handler.list_open_orders() == []
+
+
+def test_corrupted_internal_parent_order_relationship_fails_closed_on_recovery():
+    handler = _handler()
+    _submit_test_oto(handler)
+    corrupted_parent = handler.get_order("parent-1").model_copy(update={"symbol": "QQQ"})
+    handler._orders["parent-1"] = corrupted_parent  # simulate impossible internal corruption
+
+    with pytest.raises(ValueError):
+        handler.recover_oto(client_order_id="parent-1")
+    with pytest.raises(ValueError):
+        _submit_test_oto(handler)

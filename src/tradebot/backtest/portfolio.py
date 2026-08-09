@@ -64,6 +64,7 @@ exactly as it was.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -235,10 +236,18 @@ class PortfolioLedger:
         _require_utc("apply_fill.fill.filled_at", fill.filled_at)
         if fill.fill_id in self._seen_fill_ids:
             raise ValueError(f"apply_fill: duplicate fill_id {fill.fill_id!r}")
-        if self._clock is not None and fill.filled_at < self._clock:
+        # Per-symbol chronology, exactly like `mark` (Finding 1 remediation):
+        # two symbols' bars ending at the same merged timestamp fill at that
+        # timestamp's own bar-open, which can legitimately precede a mark
+        # already committed for a *different* symbol -- rejecting on the
+        # global high-water clock would wrongly block that valid fill.
+        # `self._clock` itself only ever moves forward (see below) and stays
+        # the account-wide non-regressing clock `account_info` reads.
+        previous_symbol_time = self._symbol_times.get(fill.symbol)
+        if previous_symbol_time is not None and fill.filled_at < previous_symbol_time:
             raise ValueError(
-                f"apply_fill: fill.filled_at {fill.filled_at!r} precedes the ledger clock "
-                f"{self._clock!r}"
+                f"apply_fill: fill.filled_at {fill.filled_at!r} precedes the prior "
+                f"{fill.symbol!r} event {previous_symbol_time!r}"
             )
 
         price_units = _float_to_scaled_units(
@@ -309,8 +318,48 @@ class PortfolioLedger:
         self._seen_fill_ids.add(fill.fill_id)
         self._applied_fill_ids.append(fill.fill_id)
         self._symbol_times[fill.symbol] = fill.filled_at
-        self._clock = fill.filled_at
+        if self._clock is None or fill.filled_at > self._clock:
+            self._clock = fill.filled_at
         return round_trips
+
+    def preflight_bar(self, fills: Sequence[tuple[Fill, Decimal, str]], bar: Bar) -> None:
+        """Read-only: raises exactly what applying `fills` (in this exact
+        order, each an explicit `(fill, commission, strategy_id)` tuple) via
+        `apply_fill`, followed by `mark(bar)`, would raise against this
+        ledger's *current* state -- without mutating this ledger, or
+        anything it has ever returned, in any way. This is what lets a
+        caller (`SimulatedExecutionHandler.on_bar`) prove an entire bar's
+        fill-then-mark sequence -- including any equity-overflow condition
+        that only arises from *this* bar's own prospective fills, not from
+        this ledger's state before them -- will succeed before committing a
+        single fill. Repeating the identical `apply_fill`/`mark` calls for
+        real immediately afterward, against this same still-unmutated
+        ledger, cannot then newly fail: nothing about this ledger's state
+        changes between this call and that repeat in a single-threaded run
+        (see module docstring)."""
+        scratch = self._clone_state()
+        for fill, commission, strategy_id in fills:
+            scratch.apply_fill(fill, commission, strategy_id=strategy_id)
+        scratch.mark(bar)
+
+    def _clone_state(self) -> PortfolioLedger:
+        """A cheap, independent copy of this ledger's own mutable internal
+        state -- every dict/list/set copied one level deep; every value
+        those containers hold (frozen dataclasses/pydantic models, plain
+        ints/strings) is reused by reference since none of them is ever
+        mutated in place -- used only by `preflight_bar`'s scratch run.
+        Mutating the clone can never touch `self`."""
+        clone = object.__new__(PortfolioLedger)
+        clone._currency = self._currency
+        clone._cash = self._cash
+        clone._lots = {key: list(lots) for key, lots in self._lots.items()}
+        clone._marks = dict(self._marks)
+        clone._symbol_times = dict(self._symbol_times)
+        clone._seen_fill_ids = set(self._seen_fill_ids)
+        clone._applied_fill_ids = list(self._applied_fill_ids)
+        clone._round_trip_trades = list(self._round_trip_trades)
+        clone._clock = self._clock
+        return clone
 
     def mark(self, bar: Bar) -> EquityPoint:
         if type(bar) is not Bar:

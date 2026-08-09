@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import MappingProxyType
@@ -78,9 +79,16 @@ def _require_canonical_string(name: str, value: object) -> str:
     """Reject anything but a genuine, non-empty, built-in `str` that is
     already its own stripped form (mirrors
     `tradebot.backtest.portfolio._require_canonical_string`)."""
-    if type(value) is not str or not value or value != value.strip():
+    if (
+        type(value) is not str
+        or not value
+        or value != value.strip()
+        or len(value) > 128
+        or any(character.isspace() or not character.isprintable() for character in value)
+    ):
         raise ValueError(
-            f"{name} must be a non-empty, canonical (unstripped-equal) string, got {value!r}"
+            f"{name} must be a canonical non-empty identifier of at most 128 printable "
+            f"non-whitespace characters, got {value!r}"
         )
     return value
 
@@ -189,6 +197,73 @@ def _reference_price(order: Order, bar: Bar) -> Decimal | None:
     raise ValueError(f"_reference_price: unsupported order_type {order.order_type!r}")
 
 
+def _order_identity_shape(order: Order) -> tuple[object, ...]:
+    """The subset of `Order` fields that can never legitimately change once
+    submitted -- everything except lifecycle (`status`, `filled_quantity`,
+    `filled_avg_price`, `updated_at`). Comparing this shape, not full
+    `Order` equality, is what lets a parent/child progress through its own
+    real lifecycle (e.g. SUBMITTED -> FILLED) between two OTO evidence
+    reconstructions without ever tripping the internal-consistency check
+    below (Finding 4: mutation isolation / replay coherence)."""
+    return (
+        order.client_order_id,
+        order.symbol,
+        order.side,
+        order.order_type,
+        order.time_in_force,
+        order.quantity,
+        order.limit_price,
+        order.stop_price,
+        order.broker_order_id,
+    )
+
+
+@dataclass(frozen=True)
+class _OtoRecord:
+    """This handler's own immutable internal authority for one OTO
+    submission -- never the caller-facing `OtoParentSubmissionResult`
+    itself, which is a plain mutable object (Finding 4). A fresh
+    `OtoParentSubmissionResult` is reconstructed from this record on every
+    return -- initial submission, identical retry, and recovery -- so a
+    caller mutating one returned object can never corrupt this handler's
+    own idempotency/recovery evidence or any other object it has returned
+    or will return."""
+
+    strategy_id: str
+    parent_client_order_id: str
+    child_client_order_id: str
+    parent_broker_order_id: str
+    parent_status: str
+    parent_filled_quantity: float
+    child: ResolvedChildEvidence
+    parent_shape: tuple[object, ...]
+    child_shape: tuple[object, ...]
+
+
+@dataclass(frozen=True)
+class _FillPlan:
+    """The entire precomputed outcome of one order triggering against one
+    bar -- every value already validated/computed from local state only.
+    `on_bar` collects one of these per triggering order, proves the whole
+    batch (every fill plus the bar's own closing mark) via
+    `PortfolioLedger.preflight_bar`, and only then commits every field here
+    for real -- so a failure anywhere in that batch (a later order's
+    rejected fill, or the closing mark itself) leaves every order,
+    execution-result, and ledger surface exactly as it was (Finding 2:
+    atomic bar rejection)."""
+
+    client_order_id: str
+    fill: Fill
+    commission: Decimal
+    strategy_id: str
+    new_order: Order
+    execution_result: ExecutionResult
+    new_cumulative_qty: Decimal
+    new_weighted_numerator_units: int
+    new_cumulative_commission: Decimal
+    activated_children: Mapping[str, Order]
+
+
 def _replace_order(order: Order, **updates: object) -> Order:
     """Ordinary, re-validated `Order` state transition -- never
     `Order.model_copy(update=...)`, which bypasses `Order`'s own
@@ -252,7 +327,7 @@ class SimulatedExecutionHandler:
         self._children_by_parent: dict[str, list[str]] = {}
         self._submission_order: list[str] = []
         self._orders_by_symbol: dict[str, list[str]] = {}
-        self._oto_by_parent: dict[str, tuple[OtoParentSubmissionResult, str]] = {}
+        self._oto_by_parent: dict[str, _OtoRecord] = {}
         self._last_bar_by_symbol: dict[str, Bar] = {}
         self._execution_results: list[ExecutionResult] = []
         self._equity_curve: list[EquityPoint] = []
@@ -302,7 +377,9 @@ class SimulatedExecutionHandler:
         instruction = AdmittedOrderInstruction.model_validate(
             instruction.model_dump(warnings=False)
         )
-        client_order_id = instruction.instruction_id
+        client_order_id = _require_canonical_string(
+            "AdmittedOrderInstruction.instruction_id", instruction.instruction_id
+        )
 
         existing_instruction = self._instructions.get(client_order_id)
         if existing_instruction is not None:
@@ -317,6 +394,26 @@ class SimulatedExecutionHandler:
 
         if instruction.order_type not in _SUPPORTED_ORDER_TYPES:
             raise ValueError(f"submit: unsupported order_type {instruction.order_type!r}")
+
+        # Fail-closed order shape (Finding 3): each supported order_type
+        # permits exactly its own required price field and no other --
+        # never a MARKET carrying a silently-ignored limit_price, nor a
+        # LIMIT/STOP carrying the other type's price field.
+        if instruction.order_type is OrderType.MARKET:
+            if instruction.limit_price is not None or instruction.stop_price is not None:
+                raise ValueError(
+                    "submit: a MARKET order must not carry a limit_price or stop_price"
+                )
+        elif instruction.order_type is OrderType.LIMIT:
+            if instruction.limit_price is None or instruction.stop_price is not None:
+                raise ValueError(
+                    "submit: a LIMIT order requires exactly limit_price and no stop_price"
+                )
+        elif instruction.order_type is OrderType.STOP:
+            if instruction.stop_price is None or instruction.limit_price is not None:
+                raise ValueError(
+                    "submit: a STOP order requires exactly stop_price and no limit_price"
+                )
 
         quantity_decimal = _positive_float_to_exact_decimal(
             "AdmittedOrderInstruction.quantity", instruction.quantity
@@ -345,7 +442,19 @@ class SimulatedExecutionHandler:
             # Direct child binding: a parent-linked child must be an exact
             # protective shape -- BUY parent, SELL STOP child, same
             # strategy/symbol/quantity -- rejected before any mutation
-            # (Finding 5).
+            # (Finding 5). A parent that can no longer ever reach the fill
+            # condition that would activate this child (e.g. already
+            # CANCELED) is an impossible link too -- only a still-viable
+            # BUY lifecycle may receive a new protective child (Finding 3).
+            if parent_order.status not in (
+                OrderStatus.SUBMITTED,
+                OrderStatus.PARTIALLY_FILLED,
+                OrderStatus.FILLED,
+            ):
+                raise ValueError(
+                    "submit: a parent-linked child requires a viable BUY parent lifecycle, got "
+                    f"parent status {parent_order.status!r}"
+                )
             if parent_order.side is not OrderSide.BUY:
                 raise ValueError(
                     "submit: a parent-linked child requires a BUY parent order, got parent "
@@ -482,23 +591,20 @@ class SimulatedExecutionHandler:
 
         existing = self._oto_by_parent.get(client_order_id)
         if existing is not None:
-            existing_result, existing_strategy_id = existing
             replay_matches = (
-                existing_strategy_id == strategy_id
-                and existing_result.child.symbol == symbol
-                and existing_result.child.time_in_force == time_in_force
+                existing.strategy_id == strategy_id
+                and existing.child.symbol == symbol
+                and existing.child.time_in_force == time_in_force
                 and self._order_quantity_decimal[client_order_id] == quantity_decimal
                 and Decimal(str(self._orders[client_order_id].limit_price)) == limit_decimal
-                and Decimal(
-                    str(self._orders[existing_result.child.child_client_order_id].stop_price)
-                )
+                and Decimal(str(self._orders[existing.child_client_order_id].stop_price))
                 == stop_decimal
             )
             if not replay_matches:
                 raise ValueError(
                     f"submit_oto: conflicting retry for client_order_id {client_order_id!r}"
                 )
-            return existing_result
+            return self._reconstruct_oto_result(existing)
 
         if client_order_id in self._orders:
             raise ValueError(
@@ -575,13 +681,6 @@ class SimulatedExecutionHandler:
                 f"client_order_id={client_order_id!r}"
             ),
         )
-        result = OtoParentSubmissionResult(
-            broker_order_id=_broker_order_id(client_order_id),
-            status="submitted",
-            filled_quantity=0.0,
-            child=child_evidence,
-        )
-
         for pending_client_order_id, order in (
             (client_order_id, parent_order),
             (child_client_order_id, child_order),
@@ -597,16 +696,61 @@ class SimulatedExecutionHandler:
             self._orders_by_symbol.setdefault(symbol, []).append(pending_client_order_id)
 
         self._children_by_parent.setdefault(client_order_id, []).append(child_client_order_id)
-        self._oto_by_parent[client_order_id] = (result, strategy_id)
+        record = _OtoRecord(
+            strategy_id=strategy_id,
+            parent_client_order_id=client_order_id,
+            child_client_order_id=child_client_order_id,
+            parent_broker_order_id=_broker_order_id(client_order_id),
+            parent_status="submitted",
+            parent_filled_quantity=0.0,
+            child=child_evidence,
+            parent_shape=_order_identity_shape(parent_order),
+            child_shape=_order_identity_shape(child_order),
+        )
+        self._oto_by_parent[client_order_id] = record
 
-        return result
+        return self._reconstruct_oto_result(record)
+
+    def _reconstruct_oto_result(self, record: _OtoRecord) -> OtoParentSubmissionResult:
+        """Build a brand-new `OtoParentSubmissionResult` from this
+        handler's own immutable `_OtoRecord`, after independently
+        revalidating the record's parent/child identity, broker ID,
+        symbol/side/type/TIF/scales/quantity/stop shape against the
+        *actual* stored `Order`s (Finding 4) -- never returning (or ever
+        having returned) the same object twice, and never trusting a
+        caller-mutable value as this handler's own authority. Conflicting
+        or corrupt internal evidence fails closed here rather than ever
+        silently self-healing.
+
+        Parent lifecycle fields are the immutable broker-response snapshot
+        recorded at submission time. That exact pair is what Phase 7 T2b
+        ingests and must receive again on an idempotent retry, even if later
+        bars have legitimately advanced the simulator's current order state."""
+        actual_parent = self._orders.get(record.parent_client_order_id)
+        actual_child = self._orders.get(record.child_client_order_id)
+        if (
+            actual_parent is None
+            or actual_child is None
+            or _order_identity_shape(actual_parent) != record.parent_shape
+            or _order_identity_shape(actual_child) != record.child_shape
+        ):
+            raise ValueError(
+                "submit_oto: internal OTO evidence for client_order_id "
+                f"{record.parent_client_order_id!r} is inconsistent with its stored orders"
+            )
+        return OtoParentSubmissionResult(
+            broker_order_id=record.parent_broker_order_id,
+            status=record.parent_status,
+            filled_quantity=record.parent_filled_quantity,
+            child=ResolvedChildEvidence.model_validate(record.child.model_dump()),
+        )
 
     def recover_oto(self, *, client_order_id: str) -> OtoParentSubmissionResult | None:
         client_order_id = _require_canonical_string("recover_oto.client_order_id", client_order_id)
         existing = self._oto_by_parent.get(client_order_id)
         if existing is None:
             return None
-        return existing[0]
+        return self._reconstruct_oto_result(existing)
 
     # --- bar advancement (ExecutionHandler) ---
 
@@ -626,24 +770,80 @@ class SimulatedExecutionHandler:
                     f"{prior.end!r}"
                 )
 
+        # Every OHLC value used for a trigger decision, and volume, must
+        # already lie in the signed-64-bit, eight-place bounded domain
+        # before any order is ever evaluated against this bar (Finding 3):
+        # an over-scale low/high/open/close must never silently participate
+        # in a fill decision, and this check runs before any mutation.
+        _positive_float_to_exact_decimal("bar.open", bar.open)
+        _positive_float_to_exact_decimal("bar.high", bar.high)
+        _positive_float_to_exact_decimal("bar.low", bar.low)
+        _positive_float_to_exact_decimal("bar.close", bar.close)
         remaining_volume = _nonnegative_float_to_exact_decimal("bar.volume", bar.volume)
-        results_start_index = len(self._execution_results)
 
-        # Stable raw submission order, re-testing each order's *current*
-        # status at its own position -- never a snapshot filtered before
-        # the loop starts. This is what lets a child a strictly earlier
-        # parent activates mid-loop (HELD -> SUBMITTED) still get
-        # conservatively evaluated later in this same bar, against
-        # whatever volume remains (Finding 4).
+        # Phase 1 -- plan only: every order this bar might fill is
+        # evaluated against a *local* working copy of order state (never
+        # `self._orders` itself), so a strictly earlier parent's
+        # activation of a HELD child mid-loop (Finding 4) is visible to
+        # later iterations without mutating this handler. Nothing here
+        # calls the ledger, and nothing here is committed yet (Finding 2:
+        # atomic bar rejection).
+        pending_orders = dict(self._orders)
+        pending_filled_quantity = dict(self._filled_quantity_decimal)
+        pending_weighted_numerator_units = dict(self._weighted_price_numerator_units)
+        pending_cumulative_commission = dict(self._cumulative_commission_decimal)
+        fill_plans: list[_FillPlan] = []
+
         for client_order_id in self._orders_by_symbol.get(bar.symbol, []):
             if remaining_volume <= 0:
                 break
-            current_status = self._orders[client_order_id].status
+            current_status = pending_orders[client_order_id].status
             if current_status not in (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED):
                 continue
-            filled = self._try_fill_one(client_order_id, bar, remaining_volume)
-            if filled > 0:
+            plan, filled = self._plan_fill_one(
+                client_order_id,
+                bar,
+                remaining_volume,
+                pending_orders=pending_orders,
+                pending_filled_quantity=pending_filled_quantity,
+                pending_weighted_numerator_units=pending_weighted_numerator_units,
+                pending_cumulative_commission=pending_cumulative_commission,
+            )
+            if plan is not None:
+                fill_plans.append(plan)
+                pending_orders[client_order_id] = plan.new_order
+                pending_filled_quantity[client_order_id] = plan.new_cumulative_qty
+                pending_weighted_numerator_units[client_order_id] = (
+                    plan.new_weighted_numerator_units
+                )
+                pending_cumulative_commission[client_order_id] = plan.new_cumulative_commission
+                for child_id, activated_order in plan.activated_children.items():
+                    pending_orders[child_id] = activated_order
                 remaining_volume = _exact_difference(remaining_volume, filled)
+
+        # Phase 2 -- prove the whole batch, then commit. `preflight_bar`
+        # replays every planned fill plus this bar's own closing mark
+        # against a scratch copy of the ledger's current state; if any of
+        # that would fail (oversell/cash/overflow on any fill, or the mark
+        # itself, including equity overflow that only arises from these
+        # fills), this raises here with nothing below ever having run.
+        self._ledger.preflight_bar(
+            [(plan.fill, plan.commission, plan.strategy_id) for plan in fill_plans], bar
+        )
+
+        for plan in fill_plans:
+            self._ledger.apply_fill(plan.fill, plan.commission, strategy_id=plan.strategy_id)
+            self._filled_quantity_decimal[plan.client_order_id] = plan.new_cumulative_qty
+            self._weighted_price_numerator_units[plan.client_order_id] = (
+                plan.new_weighted_numerator_units
+            )
+            self._cumulative_commission_decimal[plan.client_order_id] = (
+                plan.new_cumulative_commission
+            )
+            self._orders[plan.client_order_id] = plan.new_order
+            self._execution_results.append(plan.execution_result)
+            for child_id, activated_order in plan.activated_children.items():
+                self._orders[child_id] = activated_order
 
         equity_point = self._ledger.mark(bar)
         self._equity_curve.append(equity_point)
@@ -651,41 +851,47 @@ class SimulatedExecutionHandler:
         if self._clock is None or bar.end > self._clock:
             self._clock = bar.end
 
-        return tuple(self._execution_results[results_start_index:])
+        return tuple(plan.execution_result for plan in fill_plans)
 
-    def _try_fill_one(self, client_order_id: str, bar: Bar, remaining_volume: Decimal) -> Decimal:
+    def _plan_fill_one(
+        self,
+        client_order_id: str,
+        bar: Bar,
+        remaining_volume: Decimal,
+        *,
+        pending_orders: dict[str, Order],
+        pending_filled_quantity: dict[str, Decimal],
+        pending_weighted_numerator_units: dict[str, int],
+        pending_cumulative_commission: dict[str, Decimal],
+    ) -> tuple[_FillPlan | None, Decimal]:
         """Evaluate one pending order against `bar`; if it triggers and
-        `remaining_volume` allows it, precompute the entire updated plan
+        `remaining_volume` allows it, compute the entire prospective plan
         -- Fill/ExecutionResult, cumulative quantity/commission/weighted-
         price-numerator, the fully reconstructed and re-validated `Order`,
-        and any child activation this fill causes -- from local values
-        only, then make the *one* fallible call, `PortfolioLedger.
-        apply_fill`. Every value committed afterward is already known-
-        good: no fallible arithmetic or model construction remains
-        between that call's success and the plain dict/list assignments
-        that follow (docs/superpowers/sdd/2026-08-08-phase-8-backtesting/
-        task-4-brief.md, Finding 3). Returns the quantity filled
-        (`Decimal(0)` if it did not trigger, had nothing left to fill, or
-        no volume was available -- never a partial mutation on
-        rejection)."""
-        order = self._orders[client_order_id]
+        and any child activation this fill would cause -- from local and
+        `pending_*` values only. Touches no ledger and mutates nothing on
+        `self`; `on_bar` proves every such plan for the whole bar via
+        `PortfolioLedger.preflight_bar` before committing any of them
+        (Finding 2). Returns `(None, Decimal(0))` if this order did not
+        trigger, had nothing left to fill, or no volume was available."""
+        order = pending_orders[client_order_id]
         source_end = self._source_end_by_client_id[client_order_id]
         if not (bar.start >= source_end and bar.end > source_end):
-            return Decimal(0)
+            return None, Decimal(0)
 
         reference_price = _reference_price(order, bar)
         if reference_price is None:
-            return Decimal(0)
+            return None, Decimal(0)
 
         remaining_order_qty = _exact_difference(
             self._order_quantity_decimal[client_order_id],
-            self._filled_quantity_decimal[client_order_id],
+            pending_filled_quantity[client_order_id],
         )
         if remaining_order_qty <= 0:
-            return Decimal(0)
+            return None, Decimal(0)
         fillable_qty = min(remaining_order_qty, remaining_volume)
         if fillable_qty <= 0:
-            return Decimal(0)
+            return None, Decimal(0)
 
         execution_price = self._cost_model.execution_price(order.side, reference_price)
 
@@ -696,10 +902,8 @@ class SimulatedExecutionHandler:
         # incremental charge is exact and the sum across every partial
         # fill of one order always equals that order's own one-shot
         # commission at its full quantity.
-        new_cumulative_qty = _exact_sum(
-            (self._filled_quantity_decimal[client_order_id], fillable_qty)
-        )
-        prior_commission = self._cumulative_commission_decimal[client_order_id]
+        new_cumulative_qty = _exact_sum((pending_filled_quantity[client_order_id], fillable_qty))
+        prior_commission = pending_cumulative_commission[client_order_id]
         new_cumulative_commission = self._cost_model.commission(new_cumulative_qty, execution_price)
         incremental_commission = _exact_difference(new_cumulative_commission, prior_commission)
 
@@ -734,7 +938,7 @@ class SimulatedExecutionHandler:
             fillable_qty, MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR
         )
         new_weighted_numerator_units = (
-            self._weighted_price_numerator_units[client_order_id] + price_units * fillable_qty_units
+            pending_weighted_numerator_units[client_order_id] + price_units * fillable_qty_units
         )
         new_cumulative_qty_units = to_scaled_int(
             new_cumulative_qty, MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR
@@ -755,23 +959,22 @@ class SimulatedExecutionHandler:
         activated_children: dict[str, Order] = {}
         if is_fully_filled:
             for child_id in self._children_by_parent.get(client_order_id, ()):
-                child = self._orders[child_id]
+                child = pending_orders[child_id]
                 if child.status is OrderStatus.HELD:
                     activated_children[child_id] = _replace_order(
                         child, status=OrderStatus.SUBMITTED, updated_at=bar.start
                     )
 
-        # The one fallible portfolio call -- everything above is already
-        # validated; everything below is a plain, infallible assignment
-        # (Finding 3).
-        self._ledger.apply_fill(fill, incremental_commission, strategy_id=strategy_id)
-
-        self._filled_quantity_decimal[client_order_id] = new_cumulative_qty
-        self._weighted_price_numerator_units[client_order_id] = new_weighted_numerator_units
-        self._cumulative_commission_decimal[client_order_id] = new_cumulative_commission
-        self._orders[client_order_id] = new_order
-        self._execution_results.append(execution_result)
-        for child_id, activated_order in activated_children.items():
-            self._orders[child_id] = activated_order
-
-        return fillable_qty
+        plan = _FillPlan(
+            client_order_id=client_order_id,
+            fill=fill,
+            commission=incremental_commission,
+            strategy_id=strategy_id,
+            new_order=new_order,
+            execution_result=execution_result,
+            new_cumulative_qty=new_cumulative_qty,
+            new_weighted_numerator_units=new_weighted_numerator_units,
+            new_cumulative_commission=new_cumulative_commission,
+            activated_children=activated_children,
+        )
+        return plan, fillable_qty

@@ -1789,6 +1789,145 @@ def test_round_trip_trades_never_cross_strategies_for_the_same_symbol():
 
 
 # =====================================================================
+# Task 4 remediation, Finding 1: per-symbol fill chronology, not a global
+# clock -- a fill for one symbol must never be rejected merely because a
+# *different* symbol was already marked at a later timestamp.
+# =====================================================================
+
+
+def test_apply_fill_for_a_different_symbol_at_an_earlier_timestamp_than_the_global_clock_succeeds():
+    ledger = PortfolioLedger(_config())
+    later = NOW + timedelta(minutes=1)
+    ledger.mark(_bar("SPY", later, close=100.0))
+
+    trades = ledger.apply_fill(
+        _fill(fill_id="qqq-fill", symbol="QQQ", filled_at=NOW), Decimal("0"), strategy_id=STRATEGY
+    )
+
+    assert trades == ()
+    assert ledger.applied_fill_ids == ("qqq-fill",)
+    positions = {position.symbol: position for position in ledger.positions()}
+    assert positions["QQQ"].quantity == pytest.approx(10.0)
+
+
+def test_apply_fill_still_rejects_out_of_order_fills_for_the_same_symbol_after_the_fix():
+    ledger = PortfolioLedger(_config())
+    ledger.apply_fill(_fill(fill_id="first", filled_at=NOW), Decimal("0"), strategy_id=STRATEGY)
+    with pytest.raises(ValueError):
+        ledger.apply_fill(
+            _fill(fill_id="second", symbol="SPY", filled_at=NOW - timedelta(minutes=1)),
+            Decimal("0"),
+            strategy_id=STRATEGY,
+        )
+
+
+# =====================================================================
+# Task 4 remediation, Finding 2: `preflight_bar` -- read-only proof that an
+# entire bar's fill-then-mark sequence will succeed, before any of it is
+# ever committed.
+# =====================================================================
+
+
+def test_preflight_bar_validates_an_ordinary_fill_and_mark_without_mutating_the_ledger():
+    ledger = PortfolioLedger(_config())
+    before = _state_snapshot(ledger, NOW)
+    bar = _bar("SPY", NOW + timedelta(minutes=1), close=100.0)
+    fill = _fill(fill_id="entry", filled_at=NOW)
+
+    ledger.preflight_bar([(fill, Decimal("0"), STRATEGY)], bar)
+
+    after = _state_snapshot(ledger, NOW)
+    assert before == after
+    assert ledger.applied_fill_ids == ()
+    assert ledger.positions() == ()
+
+
+def test_preflight_bar_rejects_an_out_of_scale_bar_close_and_mutates_nothing():
+    ledger = PortfolioLedger(_config())
+    before = _state_snapshot(ledger, NOW)
+    fill = _fill(fill_id="entry", filled_at=NOW)
+    bad_bar = _bar("SPY", NOW + timedelta(minutes=1), close=100.123456789)
+
+    with pytest.raises(ValueError):
+        ledger.preflight_bar([(fill, Decimal("0"), STRATEGY)], bad_bar)
+
+    after = _state_snapshot(ledger, NOW)
+    assert before == after
+    assert ledger.applied_fill_ids == ()
+
+
+def test_preflight_bar_rejects_a_fill_that_would_drive_cash_negative_and_mutates_nothing():
+    ledger = PortfolioLedger(_config("100"))
+    before = _state_snapshot(ledger, NOW)
+    fill = _fill(fill_id="entry", quantity=10.0, price=1000.0, filled_at=NOW)
+    bar = _bar("SPY", NOW + timedelta(minutes=1), close=1000.0)
+
+    with pytest.raises(ValueError):
+        ledger.preflight_bar([(fill, Decimal("0"), STRATEGY)], bar)
+
+    after = _state_snapshot(ledger, NOW)
+    assert before == after
+    assert ledger.applied_fill_ids == ()
+
+
+def test_preflight_bar_rejects_equity_overflow_that_only_arises_after_the_prospective_fill():
+    """The nine-place-close reproduction is a shallow check; this is the
+    deeper Finding 2 requirement: an equity-domain overflow that exists
+    *only* once the bar's own prospective fill is accounted for -- not
+    before it -- must still be caught before any fill is committed."""
+    starting_cash = Decimal("20000000")
+    bar = _bar("SPY", NOW + timedelta(minutes=1), close=100.0)
+
+    # Without the fill below, mark() alone succeeds against this same bar:
+    # equity == cash, comfortably within the signed-64-bit domain.
+    baseline_ledger = PortfolioLedger(_config(str(starting_cash)))
+    baseline_ledger.mark(bar)
+
+    ledger = PortfolioLedger(_config(str(starting_cash)))
+    before = _state_snapshot(ledger, NOW)
+    huge_fill = _fill(fill_id="huge-buy", quantity=1_000_000_000.0, price=0.01, filled_at=NOW)
+
+    with pytest.raises(ValueError):
+        ledger.preflight_bar([(huge_fill, Decimal("0"), STRATEGY)], bar)
+
+    after = _state_snapshot(ledger, NOW)
+    assert before == after
+    assert ledger.applied_fill_ids == ()
+
+
+def test_preflight_bar_success_is_repeatable_for_real_against_the_same_unmutated_ledger():
+    ledger = PortfolioLedger(_config())
+    bar = _bar("SPY", NOW + timedelta(minutes=1), close=100.0)
+    fill = _fill(fill_id="entry", filled_at=NOW)
+
+    ledger.preflight_bar([(fill, Decimal("0"), STRATEGY)], bar)
+    # Preflight must not have mutated anything -- the identical real
+    # sequence below succeeds exactly as preflight proved it would.
+    ledger.apply_fill(fill, Decimal("0"), strategy_id=STRATEGY)
+    point = ledger.mark(bar)
+
+    assert ledger.applied_fill_ids == ("entry",)
+    assert point.equity == pytest.approx(100000.0)
+
+
+def test_preflight_bar_proves_a_multi_order_sequence_atomically():
+    ledger = PortfolioLedger(_config("1005"))
+    before = _state_snapshot(ledger, NOW)
+    bar = _bar("SPY", NOW + timedelta(minutes=1), close=100.0)
+    first = _fill(fill_id="first", quantity=10.0, price=100.0, filled_at=NOW)
+    second = _fill(fill_id="second", quantity=10.0, price=100.0, filled_at=NOW)
+
+    with pytest.raises(ValueError):
+        ledger.preflight_bar(
+            [(first, Decimal("0"), STRATEGY), (second, Decimal("0"), STRATEGY)], bar
+        )
+
+    after = _state_snapshot(ledger, NOW)
+    assert before == after
+    assert ledger.applied_fill_ids == ()
+
+
+# =====================================================================
 # python -O parity
 # =====================================================================
 

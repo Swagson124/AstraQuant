@@ -3,7 +3,7 @@
 > **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 are complete and green, with Task 4 exact-candidate review pending.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
 > **Last updated:** 2026-08-08 (Phase 8 Task 4 deterministic simulated execution implemented under strict TDD.)
 
-> **Current checkpoint:** Task 4 adds the mode-free shared `ExecutionHandler` protocol and deterministic `SimulatedExecutionHandler`. Orders fill no earlier than the next eligible bar, consume per-symbol volume FIFO, use conservative market/limit/stop prices plus the configured pessimistic costs, and mutate the exact `PortfolioLedger` once before advancing validated order state. Phase 7 OTO parent/held-child identities and coherent broker-shaped evidence are preserved without broker, network, filesystem, paper, or live access. A focused remediation made partial-fill commission cumulative per order, separated fill-open from mark-close timestamps, made post-ledger state advancement infallible, allowed activated stops to be evaluated later in the same bar, and tightened direct-child/OTO/value boundaries. Fresh gates pass 348 focused tests normally and all 79 Task 4 tests under `python -O`; scoped Ruff, Black, architecture, and whitespace gates are clean. The exact committed candidate still requires independent Codex High review before Task 5 begins. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
+> **Current checkpoint:** Task 4 adds the mode-free shared `ExecutionHandler` protocol and deterministic `SimulatedExecutionHandler`. The first exact-candidate Codex High review rejected four Important defects despite green gates: cross-symbol same-close fills conflicted with a global ledger clock, a late mark rejection leaked an applied fill, ambiguous ordinary shapes/identities failed open, and caller-mutated OTO results corrupted recovery evidence. Strict RED/GREEN remediation now uses per-symbol ledger chronology with a non-regressing account clock, scratch-ledger whole-bar preflight before any real fill, exact order/bar/lifecycle validation, and immutable recorded OTO evidence reconstructed freshly for callers. Fresh gates pass 385 focused tests and 237 execution/portfolio tests under `python -O`; scoped Ruff, Black, architecture, and whitespace gates are clean. The remediated exact commit still requires independent Codex High re-review before Task 5 begins. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1626,3 +1626,26 @@ pass under `python -O` with the expected pytest optimization warning. Scoped Ruf
 `git diff --check` are clean. This records the implementation checkpoint only: an independent Codex
 High capital-sensitive review of the exact commit remains required before Task 5. Phase 9 has not
 started, and the Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu housekeeping.
+
+**First exact-candidate review rejected four Important defects; all now have RED/GREEN
+remediations.** The reviewer reproduced a normal merged-feed sequence where the first symbol's close
+mark advanced the ledger's global clock past a second symbol's valid same-timestamp open fill; a
+nine-place close that failed only after its fill and order state had committed; ambiguous
+MARKET/LIMIT/STOP shapes, noncanonical identities, over-scale trigger values, and a child attached to
+a canceled parent; and caller mutation of the exact OTO result object retained as recovery authority.
+The ledger now orders fills and marks per symbol while retaining a non-regressing account-wide clock,
+and `preflight_bar` replays the complete prospective fill sequence plus close mark against an
+independent scratch ledger before any real state changes. The simulator plans the whole bar locally,
+validates exact order shapes and every OHLC/volume decision input, rejects impossible parent
+lifecycle and nonprintable/whitespace identities, stores OTO authority in a frozen internal record,
+and returns a fresh parent/child evidence snapshot on every submission retry or recovery.
+
+**Remediation gates are green; re-review remains pending.** The expanded Task 4 boundary passes 385
+tests normally; all 237 execution and portfolio tests pass under `python -O` with the expected pytest
+optimization warning. Scoped Ruff, Black, and `git diff --check` are clean. One Claude remediation
+call reached its process ceiling after implementing the ledger/bar plan but before adding all
+execution regressions; the second focused call completed the tests and lifecycle hardening. A final
+Codex RED/GREEN contract correction preserves Phase 7 T2b's immutable original submission evidence
+across later fills while keeping caller mutation isolated, and rejects internal whitespace/control
+identifiers. This remediated implementation is not yet independently approved and Task 5 remains
+paused. No Phase 7 production, credential, broker, network, paper, or live path was changed or used.
