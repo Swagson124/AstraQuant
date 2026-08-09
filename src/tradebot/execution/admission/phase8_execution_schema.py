@@ -35,6 +35,18 @@ class InjectedPhase8ExecutionMigrationFailure(Phase8ExecutionSchemaError):
 
 
 DROP_PREDECESSOR_TRIGGER_DDL = f"DROP TRIGGER {_TRIGGER_NAME}"
+_CREATED_AT_EPOCH_US_SQL = """(
+    (CAST(strftime('%s', NEW.created_at) AS INTEGER) * 1000000)
+    + CASE WHEN instr(NEW.created_at, '.') = 0 THEN 0
+           ELSE CAST(substr(NEW.created_at, instr(NEW.created_at, '.') + 1, 6) AS INTEGER)
+      END
+)"""
+_EXPIRES_AT_EPOCH_US_SQL = """(
+    (CAST(strftime('%s', NEW.expires_at) AS INTEGER) * 1000000)
+    + CASE WHEN instr(NEW.expires_at, '.') = 0 THEN 0
+           ELSE CAST(substr(NEW.expires_at, instr(NEW.expires_at, '.') + 1, 6) AS INTEGER)
+      END
+)"""
 EVENT_TIME_CLAIM_TRIGGER_DDL = f"""
 CREATE TRIGGER {_TRIGGER_NAME}
 BEFORE UPDATE OF state ON close_reservations
@@ -42,8 +54,14 @@ WHEN NEW.state = 'CLAIMED' AND OLD.state = 'RESERVED'
   AND (
       strftime('%s', NEW.created_at) IS NULL
       OR strftime('%s', NEW.expires_at) IS NULL
-      OR NEW.claimed_at < (CAST(strftime('%s', NEW.created_at) AS INTEGER) * 1000000)
-      OR NEW.claimed_at >= ((CAST(strftime('%s', NEW.expires_at) AS INTEGER) + 1) * 1000000)
+      OR substr(NEW.created_at, -6) != '+00:00'
+      OR substr(NEW.expires_at, -6) != '+00:00'
+      OR (instr(NEW.created_at, '.') > 0
+          AND instr(NEW.created_at, '+') - instr(NEW.created_at, '.') - 1 != 6)
+      OR (instr(NEW.expires_at, '.') > 0
+          AND instr(NEW.expires_at, '+') - instr(NEW.expires_at, '.') - 1 != 6)
+      OR NEW.claimed_at < {_CREATED_AT_EPOCH_US_SQL}
+      OR NEW.claimed_at >= {_EXPIRES_AT_EPOCH_US_SQL}
   )
 BEGIN
     SELECT RAISE(ABORT, 'claimed_at must fall within the reservation event-time interval');
@@ -57,8 +75,8 @@ MIGRATION_CHECKSUM = hashlib.sha256(
 _PREDECESSOR_PHASE7B_FINGERPRINT = (
     "cf9cb310f7b90ee2213051e07abacfea9bea72253f7c8849e489e0c59c15ae0e"
 )
-_SUCCESSOR_TRIGGER_FINGERPRINT = "b2f5d1f7b44c77d7c56f93a100c725a58fe83ed5f07cdc79f44a333666f7b3c6"
-_SUCCESSOR_PHASE7B_FINGERPRINT = "890656de5f1328c250bb9c197b3397038af9478e5f598ddff3d39f784d074044"
+_SUCCESSOR_TRIGGER_FINGERPRINT = "08f9e1e42774a4d96a4d671d22cbd187a82b23d354911a3a1bb5073f52a3381e"
+_SUCCESSOR_PHASE7B_FINGERPRINT = "f6b57e59680cd9fcdd9b8967efec557d952d5aec587051cf992ec42cd8521d27"
 
 
 def _exact_epoch_microseconds(value: datetime) -> int:

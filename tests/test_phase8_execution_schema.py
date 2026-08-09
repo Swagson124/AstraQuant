@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 
 import pytest
@@ -35,6 +36,34 @@ def _migrated_connection(tmp_path):
     return conn
 
 
+def _epoch_microseconds(value: datetime) -> int:
+    delta = value - datetime(1970, 1, 1, tzinfo=UTC)
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
+def _seed_isolated_claim_boundary(conn, *, created_at: datetime, expires_at: datetime) -> None:
+    target = "trg_close_reservation_claimed_at_not_materially_skewed"
+    names = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='close_reservations'"
+    ).fetchall()
+    for row in names:
+        if row["name"] != target:
+            conn.execute(f'DROP TRIGGER "{row["name"]}"')
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, reservation_kind, strategy_id, symbol, quantity_scale, "
+        "price_scale, requested_quantity, granted_quantity, remaining_quantity, state, "
+        "created_at, expires_at, expected_client_order_id, client_order_id_scheme, "
+        "client_order_id_scheme_version, identity_source_type, identity_source_id) "
+        "VALUES ('cr-boundary', 'trg-boundary', 'pe-boundary', 'strategy_exit', "
+        "'strategy', 'SPY', 0, 2, 1, 1, 1, 'RESERVED', ?, ?, 'order-boundary', "
+        "'strategy_signal_v1', 1, 'trigger_signal_envelope', 'trg-boundary')",
+        (created_at.isoformat(), expires_at.isoformat()),
+    )
+
+
 def test_migration_replaces_wall_clock_guard_and_is_idempotent(tmp_path):
     conn = _migrated_connection(tmp_path)
     try:
@@ -66,6 +95,44 @@ def test_noop_detects_replaced_trigger_drift(tmp_path):
         conn.execute("DROP TRIGGER trg_close_reservation_claimed_at_not_materially_skewed")
         with pytest.raises(Phase8ExecutionSchemaDriftError):
             migrate_phase8_execution_schema(conn)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "claimed_at,should_allow",
+    [
+        (datetime(2026, 8, 9, 12, 0, 0, 899999, tzinfo=UTC), False),
+        (datetime(2026, 8, 9, 12, 0, 0, 900000, tzinfo=UTC), True),
+        (datetime(2026, 8, 9, 12, 0, 1, 99999, tzinfo=UTC), True),
+        (datetime(2026, 8, 9, 12, 0, 1, 100000, tzinfo=UTC), False),
+        (datetime(2026, 8, 9, 12, 0, 1, 900000, tzinfo=UTC), False),
+    ],
+)
+def test_claim_trigger_enforces_exact_microsecond_interval(tmp_path, claimed_at, should_allow):
+    conn = _migrated_connection(tmp_path)
+    try:
+        migrate_phase8_execution_schema(conn)
+        _seed_isolated_claim_boundary(
+            conn,
+            created_at=datetime(2026, 8, 9, 12, 0, 0, 900000, tzinfo=UTC),
+            expires_at=datetime(2026, 8, 9, 12, 0, 1, 100000, tzinfo=UTC),
+        )
+        update = (
+            "UPDATE close_reservations SET claimed_client_order_id=expected_client_order_id, "
+            "claimed_at=?, state='CLAIMED' WHERE close_reservation_id='cr-boundary'"
+        )
+        if should_allow:
+            conn.execute(update, (_epoch_microseconds(claimed_at),))
+            assert (
+                conn.execute(
+                    "SELECT state FROM close_reservations WHERE close_reservation_id='cr-boundary'"
+                ).fetchone()["state"]
+                == "CLAIMED"
+            )
+        else:
+            with pytest.raises(sqlite3.IntegrityError, match="event-time interval"):
+                conn.execute(update, (_epoch_microseconds(claimed_at),))
     finally:
         conn.close()
 
