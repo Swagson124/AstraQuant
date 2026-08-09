@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c2-get-graph-red-uncapped",
+  "objective": "Add RED regressions for complete get() referenced-graph authority.",
+  "baseline_commit": "70f2b90cd2a795b8028f7bab7c783b8adb2c5ba7",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-get-graph-red-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c2-get-graph-red.json", "tests/test_protective_exit_handoff.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/", "tests/backtest/", "tests/test_phase7b_close_reservation_admission.py", "tests/test_phase8_execution_schema.py", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c2-get-graph-red-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c2-get-graph-red-uncapped/final-result.json"],
+  "gates": [
+    {"name": "required-red", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 1800, "expected_exit_code": 1},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "tests/test_protective_exit_handoff.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": ["only the focused test file changes", "every referenced graph edge/projection has a RED drift test", "v4 authority remains valid and zero-DML assertions are nonvacuous"],
+  "reviewer_criteria": ["compare with the latest High finding", "reject representative subsets", "verify production is unchanged"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", "headings": ["# Phase 8 Task 5C2 rebuilt exact-candidate capital-sensitive review"], "max_bytes": 50000},
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-get-graph-red-brief.md", "headings": ["# Phase 8 Task 5C2 — get graph-authority tests-only RED stage"], "max_bytes": 20000}
+  ],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "35.00", "max_context_bytes": 100000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "35.00", "max_context_bytes": 100000},
+  "max_remediation_passes": 1,
+  "same_finding_limit": 1
+}
