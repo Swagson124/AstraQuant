@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c2-rebuild-uncapped",
+  "objective": "Rebuild Task 5C2 under observable strict TDD with one neutral shared instruction type, exact broker authority, and a self-authenticating private supersession seam.",
+  "baseline_commit": "629722c10c145823b24e58ed1d85f434b9e2dea6",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-prepare-brief.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-rebuild-brief.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c2-rebuild.json", "src/tradebot/execution/instruction_models.py", "src/tradebot/backtest/models.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/backtest/test_models.py", "tests/test_architecture_boundaries.py", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/tradebot/backtest/execution.py", "src/tradebot/execution/handler.py", "src/tradebot/execution/replacement_models.py", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/execution_lifecycle_store.py", "src/tradebot/execution/admission/risk_context_service.py", "src/tradebot/brokers/", "src/tradebot/risk/", "src/tradebot/strategies/", "src/tradebot/core/models.py", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c2-rebuild-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c2-rebuild-uncapped/final-result.json"],
+  "gates": [
+    {"name": "c2-shared-boundary", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py", "tests/backtest/test_models.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 2400, "expected_exit_code": 0},
+    {"name": "c2-shared-boundary-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py", "tests/backtest/test_models.py", "tests/backtest/test_execution.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 2400, "expected_exit_code": 0},
+    {"name": "v4-integration", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/instruction_models.py", "src/tradebot/backtest/models.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/backtest/test_models.py", "tests/test_architecture_boundaries.py", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/instruction_models.py", "src/tradebot/backtest/models.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "tests/backtest/test_models.py", "tests/test_architecture_boundaries.py", "tests/test_protective_exit_handoff.py", "tests/test_phase7b_close_reservation_admission.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": ["one exact neutral AdmittedOrderInstruction class crosses admission and handlers", "broker target and private supersession authority independently authenticate every risk-relevant projection before any exclusion", "full original C2 mismatch/rollback matrix is proven from fresh RED tests under normal and optimized Python", "exact replay is zero-DML and old protection remains unchanged"],
+  "reviewer_criteria": ["replay all four prior Important findings and the complete original matrix", "attack the private seam directly without broker/stop/OTO evidence", "prove exact shared runtime instruction identity reaches SimulatedExecutionHandler", "verify fresh RED transcript precedes production implementation"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-prepare-brief.md", "headings": ["# Phase 8 Task 5C2 — atomic protective-exit handoff preparation"], "max_bytes": 50000},
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-rebuild-brief.md", "headings": ["# Phase 8 Task 5C2 — RED-first rebuild after exact-candidate rejection"], "max_bytes": 30000},
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c2-review-report.md", "headings": ["# Phase 8 Task 5C2 exact-candidate capital-sensitive review"], "max_bytes": 50000}
+  ],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "75.00", "max_context_bytes": 160000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "75.00", "max_context_bytes": 160000},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
