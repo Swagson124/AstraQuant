@@ -2513,3 +2513,565 @@ class TestV4SchemaAndCanonicalAuthority:
                 store.get(handoff_id)
         finally:
             conn.close()
+
+
+# ---------------------------------------------------------------------------
+# RED 5: get() must authenticate the *complete* durable relationship graph
+# it read at prepare() time -- not merely the referenced protective stop's
+# price/scale and its own canonical self-consistency
+# (task-5c2-review-report.md Important, task-5c2-get-graph-red-brief.md).
+# Every scenario below independently mutates one referenced row/field --
+# using the same drop-triggers/mutate/restore-verbatim technique
+# `_mutate_immutable_field` already uses elsewhere -- *after* a real
+# `prepare()` has durably persisted the handoff, then proves `get()` still
+# returns the now-untrustworthy record instead of raising.
+# ---------------------------------------------------------------------------
+
+_GRAPH_DRIFT_SCENARIOS = [
+    # -- target order (orders, via target_client_order_id) ----------------
+    (
+        "target-quantity",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "quantity = quantity + 1",
+    ),
+    (
+        "target-order-type",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "order_type = 'stop_limit', limit_price = 1.0",
+    ),
+    (
+        "target-time-in-force",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "time_in_force = 'gtc'",
+    ),
+    (
+        "target-stop-price",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "stop_price = stop_price + 1",
+    ),
+    ("target-status", "orders", "client_order_id", "target_client_order_id", "status = 'filled'"),
+    (
+        "target-filled-quantity",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "filled_quantity = 1.0",
+    ),
+    (
+        "target-filled-avg-price",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "filled_avg_price = 25.5",
+    ),
+    (
+        "target-broker-order-id",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "broker_order_id = 'broker-forged'",
+    ),
+    (
+        "target-strategy",
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "strategy_id = 'someone_else'",
+    ),
+    ("target-symbol", "orders", "client_order_id", "target_client_order_id", "symbol = 'QQQ'"),
+    ("target-side", "orders", "client_order_id", "target_client_order_id", "side = 'buy'"),
+    # -- replacement order (orders, via replacement_client_order_id) ------
+    (
+        "replacement-quantity",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "quantity = 1.0",
+    ),
+    (
+        "replacement-strategy",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "strategy_id = 'someone_else'",
+    ),
+    (
+        "replacement-symbol",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "symbol = 'QQQ'",
+    ),
+    (
+        "replacement-side",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "side = 'buy'",
+    ),
+    (
+        "replacement-order-type",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "order_type = 'limit'",
+    ),
+    (
+        "replacement-time-in-force",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "time_in_force = 'gtc'",
+    ),
+    (
+        "replacement-status",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "status = 'filled'",
+    ),
+    (
+        "replacement-broker-order-id",
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "broker_order_id = 'broker-forged'",
+    ),
+    # -- strategy-exit close reservation ----------------------------------
+    (
+        "exit-strategy",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "strategy_id = 'someone_else'",
+    ),
+    (
+        "exit-symbol",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "symbol = 'QQQ'",
+    ),
+    (
+        "exit-kind",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "reservation_kind = 'daily_loss_liquidation'",
+    ),
+    (
+        "exit-episode",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "position_episode_id = 'pe-forged'",
+    ),
+    (
+        "exit-parent",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "parent_entry_reservation_id = 'er-forged'",
+    ),
+    (
+        "exit-supersedes",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "supersedes_close_reservation_id = 'cr-forged'",
+    ),
+    (
+        "exit-quantity-scale",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "quantity_scale = 4",
+    ),
+    (
+        "exit-price-scale",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "price_scale = 4",
+    ),
+    (
+        "exit-claimed-client-order-id",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "claimed_client_order_id = 'tb-replacement-forged', "
+        "expected_client_order_id = 'tb-replacement-forged'",
+    ),
+    (
+        "exit-state",
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "state = 'RELEASED'",
+    ),
+    # -- superseded protective close reservation --------------------------
+    (
+        "superseded-strategy",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "strategy_id = 'someone_else'",
+    ),
+    (
+        "superseded-symbol",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "symbol = 'QQQ'",
+    ),
+    (
+        "superseded-state",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "state = 'RELEASED'",
+    ),
+    (
+        "superseded-episode",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "position_episode_id = 'pe-forged'",
+    ),
+    (
+        "superseded-parent",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "parent_entry_reservation_id = 'er-forged'",
+    ),
+    (
+        "superseded-quantity-scale",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "quantity_scale = 4",
+    ),
+    (
+        "superseded-price-scale",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "price_scale = 4",
+    ),
+    (
+        "superseded-claimed-client-order-id",
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "claimed_client_order_id = 'tb-target-forged', "
+        "expected_client_order_id = 'tb-target-forged'",
+    ),
+    # -- protective stop (beyond the existing stop_price coverage) --------
+    (
+        "stop-episode",
+        "protective_stops",
+        "protective_stop_id",
+        "protective_stop_id",
+        "position_episode_id = 'pe-forged'",
+    ),
+    (
+        "stop-parent",
+        "protective_stops",
+        "protective_stop_id",
+        "protective_stop_id",
+        "parent_entry_reservation_id = 'er-forged'",
+    ),
+    (
+        "stop-close-reservation",
+        "protective_stops",
+        "protective_stop_id",
+        "protective_stop_id",
+        "close_reservation_id = 'cr-forged'",
+    ),
+    (
+        "stop-covered-quantity",
+        "protective_stops",
+        "protective_stop_id",
+        "protective_stop_id",
+        "covered_quantity = covered_quantity + 1",
+    ),
+    (
+        "stop-state",
+        "protective_stops",
+        "protective_stop_id",
+        "protective_stop_id",
+        "state = 'SUPERSEDED'",
+    ),
+    # protective_stops.quantity_scale/price_scale/stop_price/limit_price are
+    # already authenticated by _verify_handoff_row_integrity() against this
+    # row's own immutable target-order snapshot -- not included here since
+    # they are not part of the missing-coverage gap this suite proves.
+    # -- OPEN episode -------------------------------------------------------
+    (
+        "episode-strategy",
+        "position_episodes",
+        "position_episode_id",
+        "position_episode_id",
+        "strategy_id = 'someone_else'",
+    ),
+    (
+        "episode-symbol",
+        "position_episodes",
+        "position_episode_id",
+        "position_episode_id",
+        "symbol = 'QQQ'",
+    ),
+    (
+        "episode-quantity-scale",
+        "position_episodes",
+        "position_episode_id",
+        "position_episode_id",
+        "quantity_scale = 4",
+    ),
+    (
+        "episode-state",
+        "position_episodes",
+        "position_episode_id",
+        "position_episode_id",
+        "state = 'CLOSED'",
+    ),
+    # -- parent entry reservation -------------------------------------------
+    (
+        "parent-reservation-strategy",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "strategy_id = 'someone_else'",
+    ),
+    (
+        "parent-reservation-symbol",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "symbol = 'QQQ'",
+    ),
+    (
+        "parent-reservation-quantity-scale",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "quantity_scale = 4",
+    ),
+    (
+        "parent-reservation-state",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "state = 'RESERVED', claimed_client_order_id = NULL, claimed_at = NULL",
+    ),
+    # -- parent entry order (orders, via parent_entry_client_order_id) ----
+    (
+        "parent-order-strategy",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "strategy_id = 'someone_else'",
+    ),
+    (
+        "parent-order-symbol",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "symbol = 'QQQ'",
+    ),
+    (
+        "parent-order-side",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "side = 'sell'",
+    ),
+    (
+        "parent-order-status",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "status = 'canceled'",
+    ),
+    (
+        "parent-order-quantity",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "quantity = quantity + 1",
+    ),
+    # -- converted OTO authorization ----------------------------------------
+    (
+        "oto-authorization-state",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "state = 'TERMINAL'",
+    ),
+    (
+        "oto-authorization-strategy",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "strategy_id = 'someone_else'",
+    ),
+    (
+        "oto-authorization-symbol",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "symbol = 'QQQ'",
+    ),
+    (
+        "oto-authorization-quantity-scale",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "quantity_scale = 4",
+    ),
+    (
+        "oto-authorization-parent-order",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "parent_client_order_id = 'tb-entry-forged'",
+    ),
+]
+
+
+class TestGetReferencedGraphAuthority:
+    """`get()` replayed later against an already-durable `PREPARED` handoff
+    must authenticate the entire referenced relationship graph it read at
+    `prepare()` time, not just the protective stop's price/scale and its
+    own canonical self-consistency -- because a caller can call `get()` at
+    any later point, long after `prepare()`'s own referenced-row checks ran
+    exactly once (task-5c2-review-report.md Important). Every scenario is
+    an independent, real-SQLite, exact v4-schema-authority-preserving
+    mutation of one referenced row/field made strictly *after* a real
+    `prepare()` durably persisted the handoff -- proving `get()` currently
+    still returns the now-untrustworthy record instead of raising."""
+
+    @staticmethod
+    def _seed_and_prepare(conn, suffix):
+        evidence = _seed_baseline(conn, suffix=suffix)
+        store = _store(conn, evidence=evidence)
+        prepared = store.prepare(**_prepare_kwargs(evidence))
+        return evidence, store, prepared
+
+    @staticmethod
+    def _ids(evidence, prepared):
+        return {
+            "target_client_order_id": evidence["target_client_order_id"],
+            "replacement_client_order_id": prepared.record.replacement_client_order_id,
+            "strategy_exit_close_reservation_id": (
+                prepared.record.strategy_exit_close_reservation_id
+            ),
+            "protective_close_reservation_id": evidence["protective_close_reservation_id"],
+            "protective_stop_id": evidence["protective_stop_id"],
+            "position_episode_id": evidence["position_episode_id"],
+            "entry_reservation_id": evidence["entry_reservation_id"],
+            "parent_entry_client_order_id": evidence["parent_entry_client_order_id"],
+            "contingent_authorization_id": evidence["contingent_authorization_id"],
+        }
+
+    @pytest.mark.parametrize(
+        "case_id, table, pk_column, id_key, set_clause",
+        _GRAPH_DRIFT_SCENARIOS,
+        ids=[case[0] for case in _GRAPH_DRIFT_SCENARIOS],
+    )
+    def test_get_rejects_referenced_row_drift(
+        self, tmp_path, case_id, table, pk_column, id_key, set_clause
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(conn, f"get-graph-{case_id}")
+            ids = self._ids(evidence, prepared)
+            _mutate_immutable_field(
+                conn,
+                table=table,
+                set_clause=set_clause,
+                where_clause=f"{pk_column} = ?",
+                params=(ids[id_key],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    # -- converted OTO child (oto_expected_children / oto_children) -------
+
+    def test_get_rejects_when_oto_child_identity_link_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(conn, "get-graph-oto-child-identity")
+            _mutate_immutable_field(
+                conn,
+                table="oto_children",
+                set_clause="child_client_order_id = 'tb-target-forged'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_authorization_link_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-authorization"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="contingent_authorization_id = 'cpa-forged'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_order_type_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-order-type"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="order_type = 'stop_limit'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()

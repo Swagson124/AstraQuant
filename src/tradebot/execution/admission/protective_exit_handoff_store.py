@@ -285,6 +285,267 @@ def _verify_handoff_row_integrity(conn: sqlite3.Connection, row: sqlite3.Row) ->
         )
 
 
+def _require_row(
+    conn: sqlite3.Connection, sql: str, params: tuple, description: str
+) -> sqlite3.Row:
+    row = conn.execute(sql, params).fetchone()
+    if row is None:
+        raise ProtectiveExitHandoffNotFoundError(
+            f"protective_exit_handoffs referenced {description} with no matching row"
+        )
+    return row
+
+
+def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+    """`get()`'s own proof that every durable row the persisted
+    `protective_exit_handoffs` row's snapshot transitively depends on --
+    the parent entry order/reservation, the OPEN episode, the superseded
+    protective and newly-claimed strategy-exit close reservations, the
+    ACTIVE protective stop, the target and replacement orders, and the
+    CONVERTED OTO authorization/resolved child -- still mutually agrees
+    with that snapshot, not merely that the row is internally
+    self-consistent (`_verify_handoff_row_integrity`) (task-5c2-review-
+    report.md Important: 'get() still does not verify the complete
+    referenced relationship graph'). Never trusts a referenced row's
+    identity/economics because the row it points at happens to exist;
+    every field this preparation itself bound together at `prepare()`
+    time is re-authenticated here, using the exact live states Task 5C2's
+    own narrow scope (prepare/get only, no outcome resolution) leaves
+    every referenced row in."""
+    handoff_id = row["handoff_id"]
+    quantity_scale = row["quantity_scale"]
+    price_scale = row["price_scale"]
+    expected_quantity_units = float(
+        from_scaled_int(row["replacement_quantity_scaled"], quantity_scale)
+    )
+
+    parent_order_row = _require_row(
+        conn,
+        "SELECT * FROM orders WHERE client_order_id = ?",
+        (row["parent_entry_client_order_id"],),
+        f"parent_entry_client_order_id {row['parent_entry_client_order_id']!r} in orders",
+    )
+    if (
+        parent_order_row["strategy_id"] != row["strategy_id"]
+        or parent_order_row["symbol"] != row["symbol"]
+        or parent_order_row["side"] != "buy"
+        or parent_order_row["status"] != "filled"
+        or parent_order_row["quantity"] != expected_quantity_units
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"parent entry order {row['parent_entry_client_order_id']!r} disagrees with "
+            f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+
+    parent_reservation_row = _require_row(
+        conn,
+        "SELECT * FROM entry_reservations WHERE claimed_client_order_id = ?",
+        (row["parent_entry_client_order_id"],),
+        f"parent_entry_client_order_id {row['parent_entry_client_order_id']!r} in "
+        "entry_reservations",
+    )
+    if (
+        parent_reservation_row["strategy_id"] != row["strategy_id"]
+        or parent_reservation_row["symbol"] != row["symbol"]
+        or parent_reservation_row["quantity_scale"] != quantity_scale
+        or parent_reservation_row["state"] != "FILLED"
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"entry_reservations row claimed by {row['parent_entry_client_order_id']!r} "
+            f"disagrees with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+    parent_entry_reservation_id = parent_reservation_row["entry_reservation_id"]
+
+    episode_row = _require_row(
+        conn,
+        "SELECT * FROM position_episodes WHERE position_episode_id = ?",
+        (row["position_episode_id"],),
+        f"position_episode_id {row['position_episode_id']!r} in position_episodes",
+    )
+    if (
+        episode_row["strategy_id"] != row["strategy_id"]
+        or episode_row["symbol"] != row["symbol"]
+        or episode_row["quantity_scale"] != quantity_scale
+        or episode_row["state"] != "OPEN"
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"position_episode {row['position_episode_id']!r} disagrees with "
+            f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+
+    superseded_row = _require_row(
+        conn,
+        "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+        (row["superseded_close_reservation_id"],),
+        f"superseded_close_reservation_id {row['superseded_close_reservation_id']!r} in "
+        "close_reservations",
+    )
+    if (
+        superseded_row["reservation_kind"] != "protective_stop"
+        or superseded_row["strategy_id"] != row["strategy_id"]
+        or superseded_row["symbol"] != row["symbol"]
+        or superseded_row["quantity_scale"] != quantity_scale
+        or superseded_row["price_scale"] != price_scale
+        or superseded_row["position_episode_id"] != row["position_episode_id"]
+        or superseded_row["parent_entry_reservation_id"] != parent_entry_reservation_id
+        or superseded_row["claimed_client_order_id"] != row["target_client_order_id"]
+        or superseded_row["granted_quantity"] != row["replacement_quantity_scaled"]
+        or superseded_row["state"] != "SUBMITTED"
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"superseded close_reservation {row['superseded_close_reservation_id']!r} disagrees "
+            f"with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+
+    exit_row = _require_row(
+        conn,
+        "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+        (row["strategy_exit_close_reservation_id"],),
+        f"strategy_exit_close_reservation_id {row['strategy_exit_close_reservation_id']!r} in "
+        "close_reservations",
+    )
+    if (
+        exit_row["reservation_kind"] != "strategy_exit"
+        or exit_row["strategy_id"] != row["strategy_id"]
+        or exit_row["symbol"] != row["symbol"]
+        or exit_row["quantity_scale"] != quantity_scale
+        or exit_row["price_scale"] != price_scale
+        or exit_row["position_episode_id"] != row["position_episode_id"]
+        or exit_row["parent_entry_reservation_id"] != parent_entry_reservation_id
+        or exit_row["supersedes_close_reservation_id"] != row["superseded_close_reservation_id"]
+        or exit_row["claimed_client_order_id"] != row["replacement_client_order_id"]
+        or exit_row["granted_quantity"] != row["replacement_quantity_scaled"]
+        or exit_row["state"] != "CLAIMED"
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"strategy-exit close_reservation {row['strategy_exit_close_reservation_id']!r} "
+            f"disagrees with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+
+    stop_row = _require_row(
+        conn,
+        "SELECT * FROM protective_stops WHERE protective_stop_id = ?",
+        (row["protective_stop_id"],),
+        f"protective_stop_id {row['protective_stop_id']!r} in protective_stops",
+    )
+    if (
+        stop_row["position_episode_id"] != row["position_episode_id"]
+        or stop_row["parent_entry_reservation_id"] != parent_entry_reservation_id
+        or stop_row["close_reservation_id"] != row["superseded_close_reservation_id"]
+        or stop_row["covered_quantity"] != row["replacement_quantity_scaled"]
+        or stop_row["state"] != "ACTIVE"
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"protective_stops {row['protective_stop_id']!r} disagrees with "
+            f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+
+    target_row = _require_row(
+        conn,
+        "SELECT * FROM orders WHERE client_order_id = ?",
+        (row["target_client_order_id"],),
+        f"target_client_order_id {row['target_client_order_id']!r} in orders",
+    )
+    expected_target_limit_price = (
+        None
+        if row["target_limit_price_scaled"] is None
+        else float(from_scaled_int(row["target_limit_price_scaled"], price_scale))
+    )
+    expected_target = {
+        "strategy_id": row["strategy_id"],
+        "symbol": row["symbol"],
+        "side": "sell",
+        "quantity": expected_quantity_units,
+        "order_type": row["target_order_type"],
+        "time_in_force": row["target_time_in_force"],
+        "status": "submitted",
+        "stop_price": float(from_scaled_int(row["target_stop_price_scaled"], price_scale)),
+        "limit_price": expected_target_limit_price,
+        "broker_order_id": row["target_broker_order_id"],
+        "filled_quantity": 0.0,
+        "filled_avg_price": None,
+    }
+    target_mismatches = {
+        field: (target_row[field], expected)
+        for field, expected in expected_target.items()
+        if target_row[field] != expected
+    }
+    if target_mismatches:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"target order {row['target_client_order_id']!r} disagrees with "
+            f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot on: "
+            f"{target_mismatches!r}"
+        )
+
+    replacement_row = _require_row(
+        conn,
+        "SELECT * FROM orders WHERE client_order_id = ?",
+        (row["replacement_client_order_id"],),
+        f"replacement_client_order_id {row['replacement_client_order_id']!r} in orders",
+    )
+    expected_replacement = {
+        "strategy_id": row["strategy_id"],
+        "symbol": row["symbol"],
+        "side": "sell",
+        "quantity": expected_quantity_units,
+        "order_type": "market",
+        "time_in_force": row["target_time_in_force"],
+        "status": "pending_submit",
+        "limit_price": None,
+        "stop_price": None,
+        "broker_order_id": None,
+        "filled_quantity": 0.0,
+        "filled_avg_price": None,
+    }
+    replacement_mismatches = {
+        field: (replacement_row[field], expected)
+        for field, expected in expected_replacement.items()
+        if replacement_row[field] != expected
+    }
+    if replacement_mismatches:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"replacement order {row['replacement_client_order_id']!r} disagrees with "
+            f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot on: "
+            f"{replacement_mismatches!r}"
+        )
+
+    oto_row = _require_row(
+        conn,
+        "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
+        (parent_entry_reservation_id,),
+        f"parent_entry_reservation_id {parent_entry_reservation_id!r} in "
+        "contingent_protective_authorizations",
+    )
+    if (
+        oto_row["state"] != "CONVERTED"
+        or oto_row["strategy_id"] != row["strategy_id"]
+        or oto_row["symbol"] != row["symbol"]
+        or oto_row["quantity_scale"] != quantity_scale
+        or oto_row["parent_client_order_id"] != row["parent_entry_client_order_id"]
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"contingent_protective_authorizations {oto_row['contingent_authorization_id']!r} "
+            f"disagrees with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+
+    child_row = conn.execute(
+        "SELECT oec.* FROM oto_children oc "
+        "JOIN oto_expected_children oec "
+        "ON oec.expected_child_spec_id = oc.expected_child_spec_id "
+        "WHERE oc.child_client_order_id = ?",
+        (row["target_client_order_id"],),
+    ).fetchone()
+    if (
+        child_row is None
+        or child_row["contingent_authorization_id"] != oto_row["contingent_authorization_id"]
+        or child_row["order_type"] != target_row["order_type"]
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"resolved OTO child for target order {row['target_client_order_id']!r} disagrees "
+            f"with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+
+
 def _row_to_handoff_record(
     conn: sqlite3.Connection, row: sqlite3.Row
 ) -> ProtectiveExitHandoffRecord:
@@ -372,6 +633,7 @@ class ProtectiveExitHandoffStore:
         if row is None:
             return None
         _verify_handoff_row_integrity(self._conn, row)
+        _verify_referenced_graph_authority(self._conn, row)
         return _row_to_handoff_record(self._conn, row)
 
     def prepare(
