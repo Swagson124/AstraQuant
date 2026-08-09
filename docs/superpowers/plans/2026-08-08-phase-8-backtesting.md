@@ -47,10 +47,10 @@
 
 **Produces:** `PortfolioLedger.apply_fill(fill, commission)`, `.mark(bar)`, `.account_info(at)`, and `.positions()`.
 
-- [ ] Write failing tests for entry debit, exit credit, both-leg costs, FIFO partial/multi-lot exits, realized/unrealized P&L, equity, duplicate fills, oversells, negative cash, and stable ordering.
-- [ ] Implement an append-only fill-ID set, FIFO lots by strategy/symbol, exact cash, and broker-shaped snapshots. Convert Decimal to float only at existing core-model boundaries.
-- [ ] Add conservation tests for `equity = starting_cash + realized + unrealized - costs`.
-- [ ] Run focused normal/optimized tests and formatting; commit `feat(backtest): add exact portfolio accounting`; push.
+- [x] Write failing tests for entry debit, exit credit, both-leg costs, FIFO partial/multi-lot exits, realized/unrealized P&L, equity, duplicate fills, oversells, negative cash, and stable ordering.
+- [x] Implement an append-only fill-ID set, FIFO lots by strategy/symbol, exact cash, and broker-shaped snapshots. Convert Decimal to float only at existing core-model boundaries.
+- [x] Add conservation tests for `equity = starting_cash + realized + unrealized - costs`.
+- [x] Run focused normal/optimized tests and formatting; commit `feat(backtest): add exact portfolio accounting`; push.
 
 ### Task 4: Simulated execution handler
 
