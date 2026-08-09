@@ -14,6 +14,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from tradebot.execution.admission import phase7b_schema
+from tradebot.execution.admission import phase7e_admission_verdict_schema as phase7e_schema
 
 MIGRATION_VERSION = "phase_8_execution_v1"
 _TRIGGER_NAME = "trg_close_reservation_claimed_at_not_materially_skewed"
@@ -219,7 +220,7 @@ def migrate_phase8_execution_schema(
 
 MIGRATION_VERSION_V2 = "phase_8_execution_v2"
 _ENTRY_SPEC_TABLE = "executable_entry_specs"
-_ENTRY_SPEC_ID_HASH_HEX_LENGTH = 32
+_MAX_EXACT_REAL_INTEGER = 9_007_199_254_740_991
 
 NEW_TABLE_DDL_V2: list[str] = [
     """
@@ -238,14 +239,26 @@ NEW_TABLE_DDL_V2: list[str] = [
         symbol TEXT NOT NULL,
         quantity_scale INTEGER NOT NULL CHECK (typeof(quantity_scale) = 'integer' AND quantity_scale BETWEEN 0 AND 8),
         price_scale INTEGER NOT NULL CHECK (typeof(price_scale) = 'integer' AND price_scale BETWEEN 0 AND 8),
-        entry_quantity_scaled INTEGER NOT NULL CHECK (typeof(entry_quantity_scaled) = 'integer' AND entry_quantity_scaled > 0),
-        entry_limit_price_scaled INTEGER NOT NULL CHECK (typeof(entry_limit_price_scaled) = 'integer' AND entry_limit_price_scaled > 0),
+        entry_quantity_scaled INTEGER NOT NULL CHECK (typeof(entry_quantity_scaled) = 'integer' AND entry_quantity_scaled BETWEEN 1 AND 9007199254740991),
+        entry_limit_price_scaled INTEGER NOT NULL CHECK (typeof(entry_limit_price_scaled) = 'integer' AND entry_limit_price_scaled BETWEEN 1 AND 9007199254740991),
         protective_stop_price_scaled INTEGER NOT NULL
-            CHECK (typeof(protective_stop_price_scaled) = 'integer' AND protective_stop_price_scaled > 0),
+            CHECK (typeof(protective_stop_price_scaled) = 'integer' AND protective_stop_price_scaled BETWEEN 1 AND 9007199254740991),
         time_in_force TEXT NOT NULL CHECK (time_in_force = 'DAY'),
         canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json)),
         spec_hash TEXT NOT NULL CHECK (length(spec_hash) = 64 AND spec_hash NOT GLOB '*[^0-9a-f]*'),
-        created_at TEXT NOT NULL,
+        created_at TEXT NOT NULL CHECK (
+            strftime('%s', created_at) IS NOT NULL
+            AND substr(created_at, 11, 1) = 'T'
+            AND substr(created_at, -6) = '+00:00'
+            AND (
+                length(created_at) = 25
+                OR (
+                    length(created_at) = 32
+                    AND substr(created_at, 20, 1) = '.'
+                    AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*'
+                )
+            )
+        ),
         CHECK (protective_stop_price_scaled < entry_limit_price_scaled)
     )
     """,  # noqa: E501
@@ -269,7 +282,28 @@ TRIGGER_DDL_V2: list[str] = [
     """
     CREATE TRIGGER IF NOT EXISTS trg_executable_entry_specs_relationship_shape
     BEFORE INSERT ON executable_entry_specs
-    WHEN NOT EXISTS (
+    WHEN NEW.spec_id != ('xes-' || NEW.trigger_key)
+    OR NEW.canonical_json IS NOT json_object(
+        'canonical_identity', NEW.canonical_identity,
+        'contingent_authorization_id', NEW.contingent_authorization_id,
+        'created_at', NEW.created_at,
+        'entry_limit_price_scaled', NEW.entry_limit_price_scaled,
+        'entry_quantity_scaled', NEW.entry_quantity_scaled,
+        'entry_reservation_id', NEW.entry_reservation_id,
+        'parent_client_order_id', NEW.parent_client_order_id,
+        'price_scale', NEW.price_scale,
+        'protective_stop_price_scaled', NEW.protective_stop_price_scaled,
+        'quantity_scale', NEW.quantity_scale,
+        'spec_id', NEW.spec_id,
+        'strategy_id', NEW.strategy_id,
+        'symbol', NEW.symbol,
+        'time_in_force', NEW.time_in_force,
+        'trigger_key', NEW.trigger_key,
+        'verdict_hash', NEW.verdict_hash,
+        'verdict_id', NEW.verdict_id
+    )
+    OR NEW.spec_hash != sha256_hex(NEW.canonical_json)
+    OR NOT EXISTS (
         SELECT 1 FROM entry_reservations
         WHERE entry_reservation_id = NEW.entry_reservation_id
           AND trigger_key = NEW.trigger_key
@@ -331,7 +365,7 @@ EXPECTED_ACTIVE_TRIGGERS_V2: set[str] = {
     "trg_executable_entry_specs_immutable_delete",
     "trg_executable_entry_specs_relationship_shape",
 }
-_OWNED_SCHEMA_FINGERPRINT_V2 = "647c9092153ba42f60e74b284215555f0490de07e4dffb6de1852e1ffe0be5a9"
+_OWNED_SCHEMA_FINGERPRINT_V2 = "258ce3aff026ce62374418eb824e2e0e1255a0ff7dc830e4d8d35e8cebd8602a"
 
 _PREREQUISITE_TABLES_V2: tuple[str, ...] = (
     "triggers",
@@ -387,9 +421,7 @@ def build_executable_entry_spec_id(trigger_key: str) -> str:
     same trusted admission unit always derives the same spec id rather than
     a fresh random one."""
     _require_no_delimiter("trigger_key", trigger_key)
-    canonical = _ENTRY_SPEC_DELIMITER.join(["executable_entry_spec", trigger_key])
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return f"xes-{digest[:_ENTRY_SPEC_ID_HASH_HEX_LENGTH]}"
+    return f"xes-{trigger_key}"
 
 
 def build_executable_entry_spec_canonical_content(
@@ -409,6 +441,7 @@ def build_executable_entry_spec_canonical_content(
     entry_quantity_scaled: int,
     entry_limit_price_scaled: int,
     protective_stop_price_scaled: int,
+    created_at: str,
     time_in_force: str = "DAY",
 ) -> tuple[str, str]:
     """Pure canonical-JSON + SHA-256 content binding for one executable
@@ -429,6 +462,9 @@ def build_executable_entry_spec_canonical_content(
     ):
         _require_no_delimiter(name, value)
     _require_text("canonical_identity", canonical_identity)
+    _require_canonical_utc_iso("created_at", created_at)
+    if spec_id != build_executable_entry_spec_id(trigger_key):
+        raise ValueError("spec_id must match the deterministic trigger-derived identity")
     if (
         type(verdict_hash) is not str
         or len(verdict_hash) != 64
@@ -442,6 +478,13 @@ def build_executable_entry_spec_canonical_content(
     _require_positive_int("entry_quantity_scaled", entry_quantity_scaled)
     _require_positive_int("entry_limit_price_scaled", entry_limit_price_scaled)
     _require_positive_int("protective_stop_price_scaled", protective_stop_price_scaled)
+    for name, value in (
+        ("entry_quantity_scaled", entry_quantity_scaled),
+        ("entry_limit_price_scaled", entry_limit_price_scaled),
+        ("protective_stop_price_scaled", protective_stop_price_scaled),
+    ):
+        if value > _MAX_EXACT_REAL_INTEGER:
+            raise ValueError(f"{name} exceeds exact SQLite REAL binding limit")
     if protective_stop_price_scaled >= entry_limit_price_scaled:
         raise ValueError(
             "protective_stop_price_scaled must be strictly less than "
@@ -456,6 +499,7 @@ def build_executable_entry_spec_canonical_content(
         "verdict_hash": verdict_hash,
         "entry_reservation_id": entry_reservation_id,
         "contingent_authorization_id": contingent_authorization_id,
+        "created_at": created_at,
         "parent_client_order_id": parent_client_order_id,
         "canonical_identity": canonical_identity,
         "strategy_id": strategy_id,
@@ -470,6 +514,32 @@ def build_executable_entry_spec_canonical_content(
     canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     spec_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
     return canonical_json, spec_hash
+
+
+def _require_canonical_utc_iso(name: str, value: object) -> None:
+    _require_text(name, value)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be canonical UTC ISO-8601") from exc
+    if (
+        parsed.tzinfo is None
+        or parsed.utcoffset() != timedelta(0)
+        or parsed.astimezone(UTC).isoformat() != value
+    ):
+        raise ValueError(f"{name} must be canonical UTC ISO-8601")
+
+
+def _sqlite_sha256_hex(value: object) -> str:
+    if type(value) is not str:
+        raise ValueError("sha256_hex accepts only exact text")
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def register_phase8_execution_sql_functions(conn: sqlite3.Connection) -> None:
+    """Register deterministic functions required by Phase 8 schema triggers."""
+
+    conn.create_function("sha256_hex", 1, _sqlite_sha256_hex, deterministic=True)
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -518,6 +588,7 @@ def migrate_phase8_execution_schema_v2(
     caller.
     """
     applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+    register_phase8_execution_sql_functions(conn)
 
     missing = [t for t in _PREREQUISITE_TABLES_V2 if not _table_exists(conn, t)]
     if missing:
@@ -552,6 +623,36 @@ def migrate_phase8_execution_schema_v2(
         verify_phase7b_successor(
             conn, phase7b_schema.compute_owned_schema_fingerprint(conn), v5_row
         )
+        for version, checksum, fingerprint in (
+            (
+                phase7e_schema.MIGRATION_VERSION,
+                phase7e_schema.MIGRATION_CHECKSUM,
+                phase7e_schema.compute_owned_schema_fingerprint,
+            ),
+            (
+                phase7e_schema.MIGRATION_VERSION_V2,
+                phase7e_schema.MIGRATION_CHECKSUM_V2,
+                phase7e_schema.compute_owned_schema_fingerprint_v2,
+            ),
+            (
+                phase7e_schema.MIGRATION_VERSION_V3,
+                phase7e_schema.MIGRATION_CHECKSUM_V3,
+                phase7e_schema.compute_owned_schema_fingerprint_v3,
+            ),
+        ):
+            predecessor = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (version,),
+            ).fetchone()
+            if (
+                predecessor is None
+                or predecessor["migration_checksum"] != checksum
+                or predecessor["schema_fingerprint"] != fingerprint(conn)
+            ):
+                raise Phase8ExecutionSchemaDriftError(
+                    f"Phase 7E predecessor {version!r} ledger/live authority has drifted"
+                )
 
         existing = conn.execute(
             "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
