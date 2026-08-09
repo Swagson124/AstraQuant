@@ -269,6 +269,9 @@ def _account_info(**overrides) -> AccountInfo:
 # ---------------------------------------------------------------------------
 
 
+_UNSET_PARENT_ENTRY_BROKER_ORDER_ID = object()
+
+
 def _seed_baseline(
     conn,
     *,
@@ -292,7 +295,13 @@ def _seed_baseline(
     target_status: str = "submitted",
     target_filled_quantity: float = 0.0,
     parent_entry_time_in_force: str = "day",
-    parent_entry_broker_order_id: str | None = None,
+    # Task 5C2 authority corrections: a real FILLED parent entry order always
+    # carries its own non-null, canonical broker_order_id (Phase 7 v5
+    # reality) -- broker_order_id is historical provenance, never a handoff
+    # recovery selector/economic input. The sentinel default (rather than a
+    # literal `None`) lets negative tests still explicitly seed a genuinely
+    # null/empty/whitespace/noncanonical value to prove those are rejected.
+    parent_entry_broker_order_id: object = _UNSET_PARENT_ENTRY_BROKER_ORDER_ID,
     parent_entry_filled_avg_price: float | None = None,
     parent_entry_decision_time_iso: str | None = None,
 ) -> dict[str, object]:
@@ -331,6 +340,11 @@ def _seed_baseline(
     parent_entry_filled_avg = (
         25.0 if parent_entry_filled_avg_price is None else parent_entry_filled_avg_price
     )
+    resolved_parent_entry_broker_order_id = (
+        f"broker-parent-{suffix}"
+        if parent_entry_broker_order_id is _UNSET_PARENT_ENTRY_BROKER_ORDER_ID
+        else parent_entry_broker_order_id
+    )
 
     try:
         conn.execute("PRAGMA ignore_check_constraints = ON")
@@ -365,6 +379,25 @@ def _seed_baseline(
                 now_iso,
             ),
         )
+        # The real BUY-side envelope backing the parent entry reservation's
+        # own trigger_key -- the sole durable, authoritative source for the
+        # parent entry order's canonical-identity decision time (never its
+        # own created_at, and never reconstructible from it alone).
+        conn.execute(
+            "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
+            "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
+            "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
+            "VALUES (?, 1, ?, ?, 'enter_long', ?, '15Min', 'bar-0', '{}', 'hash', ?, ?, ?)",
+            (
+                entry_trigger_key,
+                strategy_id,
+                symbol,
+                parent_entry_identity_time,
+                policy_hash,
+                economic_expiry_iso,
+                now_iso,
+            ),
+        )
 
         conn.execute(
             "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
@@ -385,7 +418,7 @@ def _seed_baseline(
                 parent_entry_time_in_force,
                 quantity_units,
                 parent_entry_filled_avg,
-                parent_entry_broker_order_id,
+                resolved_parent_entry_broker_order_id,
                 now_iso,
             ),
         )
@@ -3007,13 +3040,15 @@ _GRAPH_DRIFT_SCENARIOS = [
         "parent_entry_client_order_id",
         "filled_avg_price = filled_avg_price + 5",
     ),
-    (
-        "parent-order-broker-order-id",
-        "orders",
-        "client_order_id",
-        "parent_entry_client_order_id",
-        "broker_order_id = 'broker-forged-parent'",
-    ),
+    # parent-order-broker-order-id is deliberately absent: Independent High
+    # architecture ruling (task-5c2-authority-corrections-red-brief.md #1)
+    # -- the parent entry order's broker_order_id is historical provenance,
+    # never a handoff recovery selector/economic input, so one canonical
+    # non-null value drifting to another canonical non-null value after
+    # PREPARED must never itself be treated as a rejectable relationship
+    # mismatch. See TestParentBrokerOrderIdAuthority for the real coverage
+    # this replaces: a realistic canonical non-null parent broker_order_id
+    # is accepted, and null/empty/whitespace/noncanonical values reject.
     # -- converted OTO authorization ----------------------------------------
     (
         "oto-authorization-state",
@@ -3519,6 +3554,202 @@ class TestGetRealisticParentEvidence:
             fetched = store.get(prepared.record.handoff_id)
 
             assert fetched == prepared.record
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-authority-corrections-red-brief.md #1: the parent entry order's
+# own broker_order_id is historical provenance, not a handoff recovery
+# selector/economic input -- but a real FILLED parent order still always
+# carries its own non-null, canonical (printable, non-space ASCII)
+# broker_order_id. This replaces the obsolete _GRAPH_DRIFT_SCENARIOS
+# "parent-order-broker-order-id" case, which wrongly required one canonical
+# non-null value drifting to another after PREPARED to be detected.
+# ---------------------------------------------------------------------------
+
+
+class TestParentBrokerOrderIdAuthority:
+    @pytest.mark.parametrize(
+        "invalid_parent_broker_order_id",
+        [None, "", "   ", "broker parent 1"],
+        ids=["null", "empty", "whitespace", "noncanonical-embedded-space"],
+    )
+    def test_rejects_invalid_parent_broker_order_id(self, tmp_path, invalid_parent_broker_order_id):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="parent-broker-id-invalid",
+                parent_entry_broker_order_id=invalid_parent_broker_order_id,
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-authority-corrections-red-brief.md #2: the parent entry order's
+# own canonical_identity decision time must exactly equal the parent entry
+# reservation's trigger_key -> trigger_signal_envelopes.decision_time -- the
+# sole durable, authoritative source -- never merely a value self-consistent
+# with the parent order's own created_at. An earlier-but-canonical
+# coordinated forgery of both fields together must still reject.
+# `parent_entry_broker_order_id=None` below isolates this attack from
+# TestParentBrokerOrderIdAuthority's own separate coverage.
+# ---------------------------------------------------------------------------
+
+
+class TestParentCanonicalIdentityAuthority:
+    def test_rejects_coordinated_earlier_but_canonical_identity_time(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="parent-identity-coordinated-earlier",
+                parent_entry_broker_order_id=None,
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            earlier_iso = "2026-08-09T14:45:00+00:00"
+            forged_identity = f"{evidence['strategy_id']}|{evidence['symbol']}|buy|{earlier_iso}"
+            _mutate_immutable_field(
+                conn,
+                table="orders",
+                set_clause="created_at = ?, canonical_identity = ?",
+                where_clause="client_order_id = ?",
+                params=(earlier_iso, forged_identity, evidence["parent_entry_client_order_id"]),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-authority-corrections-red-brief.md #3: the parent entry order's
+# own time_in_force must agree with the expected protective child's
+# time_in_force, the handoff's own persisted target_time_in_force, and
+# config/settings.yaml's resolved time_in_force for the symbol -- one single
+# authoritative chain, never a hardcoded 'day' assumption. BTC/USD's
+# config-resolved time_in_force is GTC; a BTC/USD parent must never be
+# blessed at DAY. `parent_entry_broker_order_id=None` isolates these cases
+# from TestParentBrokerOrderIdAuthority's own separate coverage.
+# ---------------------------------------------------------------------------
+
+
+class TestParentTimeInForceAuthority:
+    def test_rejects_btc_usd_parent_day_time_in_force_inconsistent_with_gtc_chain(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="tif-btc-parent-day-blessed",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                limit_price_scaled=1950,
+                parent_entry_broker_order_id=None,
+                # Deliberately left at the "day" default: target, expected
+                # child, and config all genuinely resolve to GTC for
+                # BTC/USD, but the parent stays DAY -- an inconsistent
+                # chain that must never be blessed.
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_rejects_post_prepare_corruption_of_btc_usd_parent_time_in_force_to_day(self, tmp_path):
+        """A BTC/USD handoff genuinely PREPARED with a correct GTC parent,
+        later corrupted so the parent's time_in_force reads DAY -- proving
+        get() must authenticate the parent's time_in_force against the real
+        config-resolved chain on every replay, not merely against a
+        hardcoded 'day' literal that a DAY corruption would otherwise
+        satisfy."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="tif-btc-parent-day-corrupted",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                limit_price_scaled=1950,
+                parent_entry_time_in_force="gtc",
+                parent_entry_broker_order_id=None,
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            _mutate_immutable_field(
+                conn,
+                table="orders",
+                set_clause="time_in_force = 'day'",
+                where_clause="client_order_id = ?",
+                params=(evidence["parent_entry_client_order_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-authority-corrections-red-brief.md #4: the parent entry order's
+# own filled_avg_price must remain a real fill price -- positive, finite,
+# and no greater than its own BUY limit_price (valid price improvement,
+# already proven accepted by
+# TestGetRealisticParentEvidence.test_accepts_price_improvement_between_
+# filled_avg_price_and_limit_price). Zero, negative, NaN, and infinite
+# values are never a real fill and must reject.
+# ---------------------------------------------------------------------------
+
+
+class TestParentFillPriceAuthority:
+    @pytest.mark.parametrize(
+        "invalid_filled_avg_price",
+        [0.0, -1.0, float("nan"), float("inf"), float("-inf")],
+        ids=["zero", "negative", "nan", "positive-infinity", "negative-infinity"],
+    )
+    def test_rejects_non_finite_or_non_positive_parent_fill_price(
+        self, tmp_path, invalid_filled_avg_price
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="parent-fill-price-invalid",
+                parent_entry_broker_order_id=None,
+                parent_entry_filled_avg_price=invalid_filled_avg_price,
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
         finally:
             conn.close()
 
