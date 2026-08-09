@@ -1,7 +1,7 @@
 # PROJECT.md — Permanent Project Memory
 
 > **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5 architecture corrected before implementation.)
+> **Last updated:** 2026-08-09 (Phase 8 Task 5A2a executable-entry schema independently approved.)
 
 > **Current checkpoint:** Tasks 1–4 are independently green. Before Task 5 implementation, a read-only Phase 7 API map and independent Ultra architecture review found that the draft `route() -> ExecutionResult` contract could not represent delayed fills and that historical wall-clock admission, caller-reconstructed stops, non-atomic fill journaling, and raw protective-stop cancellation would be unsafe. The approved revision makes the shared gateway own one handler, separates route receipts from later durable execution batches, persists exact risk-approved executable terms, adds atomic fill lifecycle ingestion, and requires a durable four-outcome protection-replacement handoff. A hash-bound successor schema is required, but sealed Phase 7 migration bodies remain immutable. Task 5A strict TDD is next; Phase 9 has not started.
 
@@ -1728,3 +1728,30 @@ under `python -O` with the expected warning; Ruff, Black, diff, clean-worktree, 
 checksum/fingerprint, and migration replay probes are green. Task 5A's executable-entry-evidence
 work remains next. Phase 9 has not started, and no broker, network, credential, paper, or live action
 occurred.
+
+## 62. Phase 8 Task 5A2a — immutable executable-entry schema authority (2026-08-09)
+
+**Exact executable entry terms now have an additive persistence boundary.** Phase 8 v2 adds the
+append-only `executable_entry_specs` authority for the trigger, verdict ID/hash, entry reservation,
+contingent authorization, parent order, canonical strategy/symbol identity, exact scaled quantity,
+limit and protective stop, scales, DAY time-in-force, canonical creation time, canonical JSON, and
+SHA-256. Database triggers bind every row to its Phase 7 admission evidence and deterministic ID;
+UPDATE and DELETE fail closed. The migration verifies the complete Phase 7B and Phase 7E ledger/live
+predecessor authority on apply and replay and leaves every sealed Phase 7 migration unchanged.
+
+**Two review rounds hardened representation boundaries.** The first review found unbound JSON/hash/
+ID/time fields, lossy REAL economics, incomplete Phase 7E verification, and an optimized subprocess
+that imported the primary worktree. The first remediation closed three findings, but re-review found
+scaled values below `2^53` could still alias after decimal-scale division and SQLite accepted
+timestamps rejected by Python. The final schema caps scaled values at the injective `2^52 - 1`
+boundary for every supported scale 0–8 and registers the exact same canonical UTC validator at the
+SQLite boundary. Independent raw-SQLite probes prove adjacent maximum values remain distinct,
+maximum-plus-one rejects, the original scaled alias rejects, and zero-fraction/impossible-date rows
+reject under normal and optimized Python.
+
+Exact pushed commit `976b6192ca3933164161de2e1818fc22671d0094` received **APPROVE — 0
+Critical, 0 Important, 0 Minor**. Fresh independent gates pass **64** tests normally and **64** under
+`python -O`; Ruff, Black, diff, clean-worktree, origin binding, candidate-source binding, predecessor
+drift, and all original adversarial probes are green. Task 5A2b must now persist and resolve this
+evidence in the same real `RiskContextService` transaction; no gateway, fill lifecycle, exit handoff,
+broker, paper, or live work has started. Phase 9 has not started.
