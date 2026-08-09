@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5A2a executable-entry schema independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 and Task 5A are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-09 (Phase 8 Task 5A exact executable-entry evidence independently approved.)
 
-> **Current checkpoint:** Tasks 1–4 are independently green. Before Task 5 implementation, a read-only Phase 7 API map and independent Ultra architecture review found that the draft `route() -> ExecutionResult` contract could not represent delayed fills and that historical wall-clock admission, caller-reconstructed stops, non-atomic fill journaling, and raw protective-stop cancellation would be unsafe. The approved revision makes the shared gateway own one handler, separates route receipts from later durable execution batches, persists exact risk-approved executable terms, adds atomic fill lifecycle ingestion, and requires a durable four-outcome protection-replacement handoff. A hash-bound successor schema is required, but sealed Phase 7 migration bodies remain immutable. Task 5A strict TDD is next; Phase 9 has not started.
+> **Current checkpoint:** Task 5A is independently green at exact pushed commit `6dfe53ce6d32298dfcb9031acc04f21159c773ed`: historical event time drives real admission, and exact risk-approved entry quantity/limit/protective stop are persisted and resolved from one immutable, source-pinned RiskContext transaction. Task 5B atomic execution-lifecycle ingestion is next. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1755,3 +1755,34 @@ Critical, 0 Important, 0 Minor**. Fresh independent gates pass **64** tests norm
 drift, and all original adversarial probes are green. Task 5A2b must now persist and resolve this
 evidence in the same real `RiskContextService` transaction; no gateway, fill lifecycle, exit handoff,
 broker, paper, or live work has started. Phase 9 has not started.
+
+## 63. Phase 8 Task 5A2b — RiskContext executable evidence and replay (2026-08-09)
+
+**The real admission transaction now owns executable terms.** Every first ADMITTED
+`RiskContextService` evaluation persists one immutable executable-entry specification after its
+canonical verdict write and before attempt finalization, on the same caller-owned transaction.
+Quantity and buy limit use the existing conservative floor operations; the protective stop is the
+capital-conservative ceiling of the exact approved `candidate.stop_price`, never reconstructed from
+rounded notional or risk totals. Any later failure rolls back verdict, reservation, authorization,
+order, specification, and attempt together.
+
+**Replay is persisted-only and fail-closed.** The frozen public resolver accepts only database path
+and trigger key, performs SELECT-only bottom-up reconstruction, and consults no broker, ATR, clock,
+caller economics, or backtest path. It verifies canonical JSON/hash/ID/time, exact scaled economics,
+the complete stable verdict/reservation/authorization/order linkage, deterministic parent identity
+and provenance, and source-pinned Phase 7B, Phase 7E v1/v2/v3, and Phase 8 v1/v2 schema authority.
+Missing legacy evidence, process-restart conflict, coordinated ledger/live drift, mutable order
+economics, timestamp substitution, or missing reservation parent provenance fails closed with zero
+mutation; legitimate later order/reservation lifecycle state remains resolvable.
+
+**Independent review is complete.** The first exact review rejected two grouped Important gaps:
+verdict time and reservation parent provenance were not re-bound, and Phase 7E predecessor checks
+were ledger/live-consistent but not source-pinned. Strict RED/GREEN remediation added the exact
+bindings and immutable Phase 8-owned predecessor expectations without changing sealed Phase 7 or
+approved Phase 8 DDL/checksum/fingerprint bytes. Exact pushed commit
+`6dfe53ce6d32298dfcb9031acc04f21159c773ed` received **APPROVE — 0 Critical, 0 Important, 0
+Minor**. Fresh independent focused gates pass **211** tests normally and **211** under `python -O`;
+the broader Task 5A migration/RiskContext/entry-reservation/OTO/historical-clock boundary passes
+**376** in both modes. Ruff, Black, diff, clean-origin binding, rollback, restart replay, and
+lifecycle positive controls are green. Task 5A is complete; Task 5B is next. No broker endpoint,
+credential, network, paper, or live operation occurred, and Phase 9 has not started.
