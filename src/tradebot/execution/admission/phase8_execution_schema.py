@@ -819,3 +819,343 @@ def migrate_phase8_execution_schema_v2(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+# --- v3: close-reservation fill-progression trigger successor plus the
+# append-only execution_batches replay ledger (Task 5B). Phase 7B's own
+# `trg_close_reservation_state_transition` permits only RESERVED->CLAIMED
+# and RESERVED->RELEASED -- no close reservation could ever progress
+# through a broker fill. This is the one sanctioned successor: it drops and
+# replaces exactly that trigger, adding CLAIMED->SUBMITTED,
+# SUBMITTED->PARTIALLY_FILLED|FILLED, and PARTIALLY_FILLED->FILLED --
+# mirroring entry_reservations' own `trg_entry_reservation_state_transition`
+# -- and touches nothing else. `execution_batches` is a genuinely new,
+# disjoint, append-only table storing `ExecutionLifecycleStore.
+# ingest_execution_batch`'s own deterministic content-bound receipts for
+# zero-DML exact replay, mirroring `executable_entry_specs`'s v2 append-only
+# convention. Every sealed Phase 7 migration body/checksum and Phase 8
+# v1/v2 DDL/checksum/fingerprint are left completely untouched.
+
+MIGRATION_VERSION_V3 = "phase_8_execution_v3"
+_CLOSE_STATE_TRIGGER_NAME = "trg_close_reservation_state_transition"
+_EXECUTION_BATCHES_TABLE = "execution_batches"
+
+DROP_CLOSE_STATE_TRANSITION_TRIGGER_DDL = f"DROP TRIGGER {_CLOSE_STATE_TRIGGER_NAME}"
+
+CLOSE_STATE_TRANSITION_TRIGGER_DDL_V3 = f"""
+CREATE TRIGGER {_CLOSE_STATE_TRIGGER_NAME}
+    BEFORE UPDATE OF state ON close_reservations
+    WHEN NOT (
+        NEW.state = OLD.state
+        OR (OLD.state = 'RESERVED' AND NEW.state = 'CLAIMED')
+        OR (OLD.state = 'RESERVED' AND NEW.state = 'RELEASED'
+            AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL
+            AND NEW.release_reason IN ('parent_hold_resolved_authorization_expired','authorization_expired_before_dispatch','verified_safety_quantity_became_zero','operator_abandonment','migration_anomaly_quarantined'))
+        OR (OLD.state = 'CLAIMED' AND NEW.state = 'SUBMITTED')
+        OR (OLD.state = 'SUBMITTED' AND NEW.state IN ('PARTIALLY_FILLED','FILLED'))
+        OR (OLD.state = 'PARTIALLY_FILLED' AND NEW.state = 'FILLED')
+    )
+    BEGIN SELECT RAISE(ABORT, 'illegal close reservation state transition'); END
+"""  # noqa: E501
+
+NEW_TABLE_DDL_V3: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS execution_batches (
+        batch_id TEXT PRIMARY KEY CHECK (length(batch_id) = 64 AND batch_id NOT GLOB '*[^0-9a-f]*'),
+        input_fingerprint TEXT NOT NULL UNIQUE
+            CHECK (length(input_fingerprint) = 64 AND input_fingerprint NOT GLOB '*[^0-9a-f]*'),
+        canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json)),
+        event_at TEXT NOT NULL CHECK (is_canonical_utc_iso(event_at) = 1),
+        protection_expires_at TEXT NOT NULL CHECK (is_canonical_utc_iso(protection_expires_at) = 1),
+        accepted_order_ids_json TEXT NOT NULL CHECK (json_valid(accepted_order_ids_json)),
+        accepted_fill_ids_json TEXT NOT NULL CHECK (json_valid(accepted_fill_ids_json)),
+        newly_applied_fill_ids_json TEXT NOT NULL CHECK (json_valid(newly_applied_fill_ids_json)),
+        materialized_episode_ids_json TEXT NOT NULL CHECK (json_valid(materialized_episode_ids_json)),
+        materialized_protective_stop_ids_json TEXT NOT NULL
+            CHECK (json_valid(materialized_protective_stop_ids_json)),
+        closed_episode_ids_json TEXT NOT NULL CHECK (json_valid(closed_episode_ids_json)),
+        created_at TEXT NOT NULL CHECK (is_canonical_utc_iso(created_at) = 1)
+    )
+    """,  # noqa: E501
+]
+
+TRIGGER_DDL_V3: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_execution_batches_immutable_update
+    BEFORE UPDATE ON execution_batches
+    BEGIN
+        SELECT RAISE(ABORT, 'execution_batches is append-only: UPDATE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_execution_batches_immutable_delete
+    BEFORE DELETE ON execution_batches
+    BEGIN
+        SELECT RAISE(ABORT, 'execution_batches is append-only: DELETE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_execution_batches_content_binding
+    BEFORE INSERT ON execution_batches
+    WHEN NEW.batch_id != sha256_hex(NEW.canonical_json)
+    OR NEW.canonical_json IS NOT json_object(
+        'accepted_fill_ids', json(NEW.accepted_fill_ids_json),
+        'accepted_order_ids', json(NEW.accepted_order_ids_json),
+        'closed_episode_ids', json(NEW.closed_episode_ids_json),
+        'created_at', NEW.created_at,
+        'event_at', NEW.event_at,
+        'input_fingerprint', NEW.input_fingerprint,
+        'materialized_episode_ids', json(NEW.materialized_episode_ids_json),
+        'materialized_protective_stop_ids', json(NEW.materialized_protective_stop_ids_json),
+        'newly_applied_fill_ids', json(NEW.newly_applied_fill_ids_json),
+        'protection_expires_at', NEW.protection_expires_at
+    )
+    BEGIN
+        SELECT RAISE(ABORT,
+            'execution_batches row does not match its own independently-recomputed content hash');
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V3: str = hashlib.sha256(
+    "\n".join(
+        [DROP_CLOSE_STATE_TRANSITION_TRIGGER_DDL, CLOSE_STATE_TRANSITION_TRIGGER_DDL_V3]
+        + NEW_TABLE_DDL_V3
+        + TRIGGER_DDL_V3
+    ).encode("utf-8")
+).hexdigest()
+
+EXPECTED_NEW_TABLES_V3: set[str] = {_EXECUTION_BATCHES_TABLE}
+EXPECTED_ACTIVE_TRIGGERS_V3: set[str] = {
+    _CLOSE_STATE_TRIGGER_NAME,
+    "trg_execution_batches_immutable_update",
+    "trg_execution_batches_immutable_delete",
+    "trg_execution_batches_content_binding",
+}
+
+# Source-pinned predecessor/successor fingerprints, computed once from the
+# live schema and pinned here so a future drift (someone editing the DDL
+# above, or the live database, without updating this constant) fails closed
+# rather than silently re-pinning itself.
+_PREDECESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT = (
+    "703acb218c499d80d54dcb86cd250fac006e25f5c838513ebb85bab820c11a93"
+)
+_SUCCESSOR_PHASE7B_FINGERPRINT_V3 = (
+    "0e1a0397504a5d5d0550b368e39039b3f5547bfd3c46e4fa2719a9a0595acd96"
+)
+OWNED_SCHEMA_FINGERPRINT_V3 = "a9971b81c224651a39d9ad66422debe07b09e47664d77dc4b44955a65deafd86"
+
+
+class Phase8ExecutionSchemaV3PrerequisiteError(Phase8ExecutionSchemaError):
+    """Raised when `migrate_phase8_execution_schema_v3` runs before its
+    required v1/v2 predecessors (or their full Phase 7B/7E authority chain)
+    have already applied on this connection."""
+
+
+def _verify_v2_authority_under_v3(conn: sqlite3.Connection) -> None:
+    """Verify v2 and its immutable predecessors after v3's sanctioned
+    replacement changed Phase 7B's aggregate fingerprint."""
+
+    v1_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION,),
+    ).fetchone()
+    if (
+        v1_row is None
+        or v1_row["migration_checksum"] != MIGRATION_CHECKSUM
+        or not (
+            v1_row["schema_fingerprint"]
+            == compute_owned_schema_fingerprint(conn)
+            == _SUCCESSOR_TRIGGER_FINGERPRINT
+        )
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v1 authority has drifted under v3")
+    current_phase7b = phase7b_schema.compute_owned_schema_fingerprint(conn)
+    if current_phase7b != _SUCCESSOR_PHASE7B_FINGERPRINT_V3:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v3 sanctioned Phase 7B aggregate fingerprint has drifted"
+        )
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (phase7b_schema.MIGRATION_VERSION_V5,),
+    ).fetchone()
+    if v5_row is None:
+        raise Phase8ExecutionSchemaV3PrerequisiteError("missing Phase 7B v5 ledger evidence")
+    phase7b_schema._verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(v5_row)
+    phase7b_schema._verify_v6_ledger_and_fingerprint(conn)
+    for version, checksum, fingerprint_fn, source_pinned_fingerprint in (
+        (
+            phase7e_schema.MIGRATION_VERSION,
+            phase7e_schema.MIGRATION_CHECKSUM,
+            phase7e_schema.compute_owned_schema_fingerprint,
+            _PHASE7E_V1_FINGERPRINT,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V2,
+            phase7e_schema.MIGRATION_CHECKSUM_V2,
+            phase7e_schema.compute_owned_schema_fingerprint_v2,
+            _PHASE7E_V2_FINGERPRINT,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V3,
+            phase7e_schema.MIGRATION_CHECKSUM_V3,
+            phase7e_schema.compute_owned_schema_fingerprint_v3,
+            _PHASE7E_V3_FINGERPRINT,
+        ),
+    ):
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            row is None
+            or row["migration_checksum"] != checksum
+            or not (row["schema_fingerprint"] == fingerprint_fn(conn) == source_pinned_fingerprint)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 7E predecessor {version!r} authority has drifted under v3"
+            )
+    v2_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    live_v2 = compute_owned_schema_fingerprint_v2(conn)
+    if (
+        v2_row is None
+        or v2_row["migration_checksum"] != MIGRATION_CHECKSUM_V2
+        or not (v2_row["schema_fingerprint"] == live_v2 == OWNED_SCHEMA_FINGERPRINT_V2)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v2 authority has drifted under v3")
+
+
+def compute_owned_schema_fingerprint_v3(conn: sqlite3.Connection) -> str:
+    """Hashes only v3's own owned trigger/table/triggers -- disjoint from
+    every object v1/v2's own fingerprint functions hash."""
+    owned = sorted(EXPECTED_NEW_TABLES_V3 | EXPECTED_ACTIVE_TRIGGERS_V3)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def verify_v3_schema_authority(conn: sqlite3.Connection) -> None:
+    """The one public, SELECT-only verification of Phase 8 execution v3's
+    full schema-authority chain, mirroring `verify_v2_schema_authority`."""
+    _verify_v2_authority_under_v3(conn)
+    v3_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V3,),
+    ).fetchone()
+    if v3_row is None or v3_row["migration_checksum"] != MIGRATION_CHECKSUM_V3:
+        raise Phase8ExecutionSchemaDriftError(
+            f"missing or invalid {MIGRATION_VERSION_V3!r} schema ledger evidence"
+        )
+    live_fingerprint = compute_owned_schema_fingerprint_v3(conn)
+    if not (live_fingerprint == v3_row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V3):
+        raise Phase8ExecutionSchemaDriftError(
+            f"live {MIGRATION_VERSION_V3!r} schema fingerprint {live_fingerprint!r}, ledger "
+            f"fingerprint {v3_row['schema_fingerprint']!r}, and the immutable source-pinned "
+            f"fingerprint {OWNED_SCHEMA_FINGERPRINT_V3!r} do not all three agree"
+        )
+
+
+def migrate_phase8_execution_schema_v3(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
+    """Idempotent Phase 8 execution schema v3 migration entry point.
+
+    Requires `migrate_phase8_execution_schema_v2` (and its full v1/Phase 7B/
+    Phase 7E authority chain) to have already applied on this connection --
+    raises `Phase8ExecutionSchemaV3PrerequisiteError`/`Phase8ExecutionSchema
+    DriftError` fail-closed otherwise. Returns `"APPLIED"` the first time it
+    runs, `"NOOP_ALREADY_APPLIED"` on every subsequent call. `now`/`fail_at`
+    mirror v1/v2's own injectable clock/failure seams.
+    """
+    applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+    register_phase8_execution_sql_functions(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V3,),
+        ).fetchone()
+        if existing is not None:
+            verify_v3_schema_authority(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+        try:
+            verify_v2_schema_authority(conn)
+        except Phase8ExecutionSchemaError as exc:
+            raise Phase8ExecutionSchemaV3PrerequisiteError(
+                f"migrate_phase8_execution_schema_v3 requires v2's full authority chain: {exc}"
+            ) from exc
+
+        predecessor = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            (_CLOSE_STATE_TRIGGER_NAME,),
+        ).fetchone()
+        predecessor_material = (
+            "" if predecessor is None else f"{predecessor['name']}:{predecessor['sql']}"
+        )
+        predecessor_fingerprint = hashlib.sha256(predecessor_material.encode("utf-8")).hexdigest()
+        if predecessor_fingerprint != _PREDECESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT:
+            raise Phase8ExecutionSchemaPrerequisiteError(
+                f"unexpected close-reservation state-transition predecessor trigger fingerprint "
+                f"{predecessor_fingerprint!r}"
+            )
+
+        conn.execute(DROP_CLOSE_STATE_TRANSITION_TRIGGER_DDL)
+        conn.execute(CLOSE_STATE_TRANSITION_TRIGGER_DDL_V3)
+        if fail_at == "after_trigger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_trigger")
+
+        for stmt in NEW_TABLE_DDL_V3:
+            conn.execute(stmt)
+        if fail_at == "after_table":
+            raise InjectedPhase8ExecutionMigrationFailure("after_table")
+
+        for stmt in TRIGGER_DDL_V3:
+            conn.execute(stmt)
+        if fail_at == "after_triggers":
+            raise InjectedPhase8ExecutionMigrationFailure("after_triggers")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"phase8 execution v3 migration produced FK violations: {violations}"
+            )
+
+        fingerprint = compute_owned_schema_fingerprint_v3(conn)
+        if fingerprint != OWNED_SCHEMA_FINGERPRINT_V3:
+            raise Phase8ExecutionSchemaDriftError(
+                f"new {MIGRATION_VERSION_V3!r} fingerprint {fingerprint!r} does not match "
+                "the source-pinned owned-schema fingerprint"
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V3,
+                MIGRATION_CHECKSUM_V3,
+                fingerprint,
+                _exact_epoch_microseconds(applied_at),
+                "phase-8",
+            ),
+        )
+        if fail_at == "after_ledger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_ledger")
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise

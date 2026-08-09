@@ -28,7 +28,12 @@ from tradebot.core.models import (
 )
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
-from tradebot.execution.admission import phase7d_schema
+from tradebot.execution.admission import phase7d_schema, phase7e_admission_verdict_schema
+from tradebot.execution.admission.execution_lifecycle_models import (
+    ExecutionLifecycleConflictError,
+    ExecutionLifecycleNotFoundError,
+)
+from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.models import ExpectedChildSpec, ResolvedChildEvidence
 from tradebot.execution.admission.oto_protection_models import (
     OtoProtectionConflictError,
@@ -55,7 +60,11 @@ from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase7b_signal_intake_models import RiskPolicySnapshotInput
 from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
 from tradebot.execution.admission.phase7b_unit_of_work import UnitOfWorkAlreadyActiveError
-from tradebot.execution.admission.phase8_execution_schema import migrate_phase8_execution_schema
+from tradebot.execution.admission.phase8_execution_schema import (
+    migrate_phase8_execution_schema,
+    migrate_phase8_execution_schema_v2,
+    migrate_phase8_execution_schema_v3,
+)
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.broker_position_stop_provenance_adapter import (
@@ -690,6 +699,373 @@ def oto_runtime_case(tmp_path: Path) -> OtoRuntimeCase:
     )
     yield case
     conn.close()
+
+
+def _upgrade_oto_case_to_phase8_v3(case: OtoRuntimeCase) -> None:
+    phase7d_schema.migrate_phase7d_schema(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v2(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v3(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v4(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v5(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v6(case.conn)
+    phase7d_schema.migrate_phase7d_schema_v7(case.conn)
+    migrate_phase7b_schema(case.conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema(case.conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema_v2(case.conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema_v3(case.conn)
+    migrate_phase8_execution_schema(case.conn)
+    migrate_phase8_execution_schema_v2(case.conn)
+    migrate_phase8_execution_schema_v3(case.conn)
+
+
+def test_execution_lifecycle_ingests_full_entry_and_materializes_oto_atomically(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    store = ExecutionLifecycleStore(case.conn)
+
+    receipt = store.ingest_execution_batch(
+        orders=(case.live_child_order(), case.filled_parent_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+
+    assert receipt.newly_applied_fill_ids == (case.opening_fill_id,)
+    assert len(receipt.materialized_episode_ids) == 1
+    assert len(receipt.materialized_protective_stop_ids) == 1
+    assert case.row("entry_reservations", case.entry_reservation_id)["state"] == "FILLED"
+    close = case.conn.execute("SELECT * FROM close_reservations").fetchone()
+    assert close["state"] == "SUBMITTED"
+    assert case.conn.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 1
+
+
+def test_execution_lifecycle_exact_replay_is_zero_dml(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    store = ExecutionLifecycleStore(case.conn)
+    kwargs = dict(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+    first = store.ingest_execution_batch(**kwargs)
+    before = case.conn.total_changes
+
+    replay = store.ingest_execution_batch(**kwargs)
+
+    assert case.conn.total_changes == before
+    assert replay.batch_id == first.batch_id
+    assert replay.is_replay is True
+    assert replay.newly_applied_fill_ids == ()
+
+
+def test_execution_lifecycle_protective_fill_closes_episode(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    entry_event = case.opening_fill().filled_at
+    store = ExecutionLifecycleStore(case.conn)
+    first = store.ingest_execution_batch(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=entry_event,
+        protection_expires_at=entry_event + timedelta(hours=1),
+    )
+    exit_event = entry_event + timedelta(minutes=15)
+    exit_fill = Fill(
+        client_order_id=case.child_client_order_id,
+        fill_id="fill-child-1",
+        symbol=_SYMBOL,
+        side=OrderSide.SELL,
+        quantity=10.0,
+        price=399.0,
+        filled_at=exit_event,
+    )
+    child = case.live_child_order().model_copy(
+        update={
+            "status": OrderStatus.FILLED,
+            "filled_quantity": 10.0,
+            "filled_avg_price": 399.0,
+            "updated_at": exit_event,
+        }
+    )
+
+    receipt = store.ingest_execution_batch(
+        orders=(child,),
+        fills=(exit_fill,),
+        event_at=exit_event,
+        protection_expires_at=entry_event + timedelta(hours=1),
+    )
+
+    assert receipt.closed_episode_ids == first.materialized_episode_ids
+    episode = case.conn.execute("SELECT * FROM position_episodes").fetchone()
+    close = case.conn.execute("SELECT * FROM close_reservations").fetchone()
+    stop = case.conn.execute("SELECT * FROM protective_stops").fetchone()
+    assert (episode["state"], episode["closed_at"]) == ("CLOSED", exit_event.isoformat())
+    assert (close["state"], close["filled_quantity"], close["remaining_quantity"]) == (
+        "FILLED",
+        10,
+        0,
+    )
+    assert (stop["state"], stop["covered_quantity"]) == ("SUPERSEDED", 0)
+
+
+def test_execution_lifecycle_conflicting_fill_rolls_back_every_surface(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    store = ExecutionLifecycleStore(case.conn)
+    store.ingest_execution_batch(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+    before = case.snapshot_business_tables()
+    conflicting = case.opening_fill().model_copy(update={"price": 449.0})
+
+    with pytest.raises(ExecutionLifecycleConflictError):
+        store.ingest_execution_batch(
+            orders=(case.filled_parent_order(),),
+            fills=(conflicting,),
+            event_at=event_at + timedelta(minutes=1),
+            protection_expires_at=event_at + timedelta(hours=1),
+        )
+
+    assert case.snapshot_business_tables() == before
+
+
+def test_execution_lifecycle_rejects_unadmitted_order(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    order = Order(
+        client_order_id="unadmitted-order",
+        symbol=_SYMBOL,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce.DAY,
+        status=OrderStatus.SUBMITTED,
+        broker_order_id="broker-unadmitted",
+        submitted_at=_BAR_END,
+        updated_at=_BAR_END,
+    )
+    with pytest.raises(ExecutionLifecycleNotFoundError):
+        ExecutionLifecycleStore(case.conn).ingest_execution_batch(
+            orders=(order,),
+            fills=(),
+            event_at=_BAR_END,
+            protection_expires_at=_BAR_END + timedelta(hours=1),
+        )
+
+
+def test_execution_lifecycle_order_only_submission_advances_claimed_entry(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a()
+    submitted = case.filled_parent_order().model_copy(
+        update={
+            "status": OrderStatus.SUBMITTED,
+            "filled_quantity": 0.0,
+            "filled_avg_price": None,
+            "updated_at": _BAR_END,
+        }
+    )
+
+    ExecutionLifecycleStore(case.conn).ingest_execution_batch(
+        orders=(submitted,),
+        fills=(),
+        event_at=_BAR_END,
+        protection_expires_at=_BAR_END + timedelta(hours=1),
+    )
+
+    assert case.row("entry_reservations", case.entry_reservation_id)["state"] == "SUBMITTED"
+    assert (
+        case.conn.execute(
+            "SELECT status FROM orders WHERE client_order_id=?", (case.parent_client_order_id,)
+        ).fetchone()["status"]
+        == "submitted"
+    )
+
+
+def test_execution_lifecycle_partial_then_full_entry_uses_exact_cumulative_fills(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    first_at = _BAR_END + timedelta(minutes=1)
+    first_fill = case.opening_fill().model_copy(update={"quantity": 4.0})
+    partial = case.filled_parent_order().model_copy(
+        update={
+            "status": OrderStatus.PARTIALLY_FILLED,
+            "filled_quantity": 4.0,
+            "filled_avg_price": 450.0,
+            "updated_at": first_at,
+        }
+    )
+    store = ExecutionLifecycleStore(case.conn)
+
+    first = store.ingest_execution_batch(
+        orders=(partial,),
+        fills=(first_fill,),
+        event_at=first_at,
+        protection_expires_at=first_at + timedelta(hours=1),
+    )
+    assert first.materialized_episode_ids == ()
+    entry = case.row("entry_reservations", case.entry_reservation_id)
+    assert (entry["state"], entry["filled_quantity"], entry["remaining_quantity"]) == (
+        "PARTIALLY_FILLED",
+        4,
+        6,
+    )
+
+    second_at = first_at + timedelta(minutes=1)
+    second_fill = Fill(
+        client_order_id=case.parent_client_order_id,
+        fill_id="fill-parent-2",
+        symbol=_SYMBOL,
+        side=OrderSide.BUY,
+        quantity=6.0,
+        price=450.0,
+        filled_at=second_at,
+    )
+    full = case.filled_parent_order().model_copy(update={"updated_at": second_at})
+    second = store.ingest_execution_batch(
+        orders=(case.live_child_order(), full),
+        fills=(second_fill,),
+        event_at=second_at,
+        protection_expires_at=first_at + timedelta(hours=1),
+    )
+    assert len(second.materialized_episode_ids) == 1
+    assert (
+        case.conn.execute(
+            "SELECT COUNT(*) FROM fills WHERE client_order_id=?", (case.parent_client_order_id,)
+        ).fetchone()[0]
+        == 2
+    )
+
+
+def test_execution_lifecycle_partial_protective_fill_reduces_coverage(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    entry_at = case.opening_fill().filled_at
+    store = ExecutionLifecycleStore(case.conn)
+    store.ingest_execution_batch(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=entry_at,
+        protection_expires_at=entry_at + timedelta(hours=1),
+    )
+    exit_at = entry_at + timedelta(minutes=15)
+    partial_fill = Fill(
+        client_order_id=case.child_client_order_id,
+        fill_id="fill-child-partial",
+        symbol=_SYMBOL,
+        side=OrderSide.SELL,
+        quantity=3.0,
+        price=399.0,
+        filled_at=exit_at,
+    )
+    partial_child = case.live_child_order().model_copy(
+        update={
+            "status": OrderStatus.PARTIALLY_FILLED,
+            "filled_quantity": 3.0,
+            "filled_avg_price": 399.0,
+            "updated_at": exit_at,
+        }
+    )
+
+    receipt = store.ingest_execution_batch(
+        orders=(partial_child,),
+        fills=(partial_fill,),
+        event_at=exit_at,
+        protection_expires_at=entry_at + timedelta(hours=1),
+    )
+
+    assert receipt.closed_episode_ids == ()
+    close = case.conn.execute("SELECT * FROM close_reservations").fetchone()
+    stop = case.conn.execute("SELECT * FROM protective_stops").fetchone()
+    assert (close["state"], close["filled_quantity"], close["remaining_quantity"]) == (
+        "PARTIALLY_FILLED",
+        3,
+        7,
+    )
+    assert (stop["state"], stop["covered_quantity"]) == ("ACTIVE", 7)
+
+
+def test_execution_lifecycle_reversed_parent_child_same_bar_round_trip(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    child_fill = Fill(
+        client_order_id=case.child_client_order_id,
+        fill_id="fill-child-same-bar",
+        symbol=_SYMBOL,
+        side=OrderSide.SELL,
+        quantity=10.0,
+        price=399.0,
+        filled_at=event_at,
+    )
+    child = case.live_child_order().model_copy(
+        update={
+            "status": OrderStatus.FILLED,
+            "filled_quantity": 10.0,
+            "filled_avg_price": 399.0,
+            "updated_at": event_at,
+        }
+    )
+
+    receipt = ExecutionLifecycleStore(case.conn).ingest_execution_batch(
+        orders=(child, case.filled_parent_order()),
+        fills=(child_fill, case.opening_fill()),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+
+    assert receipt.materialized_episode_ids == receipt.closed_episode_ids
+    assert case.conn.execute("SELECT state FROM position_episodes").fetchone()[0] == "CLOSED"
+    assert case.conn.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 2
+
+
+def test_execution_lifecycle_failed_batch_can_retry_same_immutable_evidence(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    kwargs = dict(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+    before = case.snapshot_business_tables()
+    case.conn.execute(
+        "CREATE TRIGGER fail_execution_batch BEFORE INSERT ON execution_batches "
+        "BEGIN SELECT RAISE(ABORT, 'transient batch failure'); END"
+    )
+    case.conn.commit()
+    store = ExecutionLifecycleStore(case.conn)
+    with pytest.raises(sqlite3.IntegrityError, match="transient batch failure"):
+        store.ingest_execution_batch(**kwargs)
+    assert case.snapshot_business_tables() == before
+    case.conn.execute("DROP TRIGGER fail_execution_batch")
+    case.conn.commit()
+
+    receipt = store.ingest_execution_batch(**kwargs)
+
+    assert receipt.newly_applied_fill_ids == (case.opening_fill_id,)
+    assert len(receipt.materialized_episode_ids) == 1
 
 
 @pytest.fixture

@@ -856,41 +856,90 @@ class OtoProtectionLifecycleStore:
         canonical_expiry = _canonical_first_materialization_expiry(expires_at)
         try:
             with self._uow.transaction() as conn:
-                existing = _load_existing_record(conn, parent_client_order_id)
-                if existing is not None:
-                    _raise_conflict_if_competing_close_obligation(
-                        conn,
-                        LifecycleIds(
-                            episode_id=existing.position_episode_id,
-                            close_id=existing.close_reservation_id,
-                            stop_id=existing.protective_stop_id,
-                        ),
-                    )
-                    replay_entry, replay_parent = _load_and_validate_parent(
-                        conn, parent_client_order_id
-                    )
-                    replay_fills = _load_and_validate_parent_fills(
-                        conn, replay_parent, existing.opening_fill_id
-                    )
-                    _verify_replay_synchronization(
-                        conn, replay_entry, replay_parent, replay_fills, existing
-                    )
-                    return _verify_exact_replay(existing, opening_fill_id, canonical_expiry)
-                entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
-                ids = _raise_conflict_for_partial_materialization(conn, entry, parent)
-                event_at = _canonical_event_at(self._clock())
-                if canonical_expiry <= event_at:
-                    raise OtoProtectionExpiryError(
-                        "expires_at must be in the future on first materialization"
-                    )
-                fills = _load_and_validate_parent_fills(conn, parent, opening_fill_id)
-                entry = _synchronize_entry_reservation(conn, entry, parent, fills)
-                episode = _open_position_episode(conn, entry, parent, fills)
-                if ids is not None:
-                    _raise_conflict_if_competing_close_obligation(conn, ids)
-                authority = _load_and_validate_oto_authority(conn, entry, episode)
-                return _materialize_close_and_stop(
-                    conn, entry, episode, authority, canonical_expiry, event_at
+                return _materialize_from_entry_fill_on_connection(
+                    conn,
+                    parent_client_order_id=parent_client_order_id,
+                    opening_fill_id=opening_fill_id,
+                    expires_at=canonical_expiry,
+                    clock=self._clock,
                 )
         except sqlite3.IntegrityError as exc:
             _raise_translated_integrity_error(exc)
+
+
+def _materialize_from_entry_fill_on_connection(
+    conn: sqlite3.Connection,
+    *,
+    parent_client_order_id: str,
+    opening_fill_id: str,
+    expires_at: datetime,
+    clock: Callable[[], datetime],
+) -> OtoProtectionRecord:
+    """The exact materialization body a caller-owned open transaction runs.
+
+    `expires_at` must already be canonicalized. Extracted so a caller that
+    already owns a retained transaction (e.g. ``ExecutionLifecycleStore``)
+    can drive the identical logic without ``Phase7BUnitOfWork.transaction()``
+    opening a second, nested ``BEGIN`` -- see
+    ``materialize_oto_protection_on_connection`` below.
+    """
+
+    existing = _load_existing_record(conn, parent_client_order_id)
+    if existing is not None:
+        _raise_conflict_if_competing_close_obligation(
+            conn,
+            LifecycleIds(
+                episode_id=existing.position_episode_id,
+                close_id=existing.close_reservation_id,
+                stop_id=existing.protective_stop_id,
+            ),
+        )
+        replay_entry, replay_parent = _load_and_validate_parent(conn, parent_client_order_id)
+        replay_fills = _load_and_validate_parent_fills(
+            conn, replay_parent, existing.opening_fill_id
+        )
+        _verify_replay_synchronization(conn, replay_entry, replay_parent, replay_fills, existing)
+        return _verify_exact_replay(existing, opening_fill_id, expires_at)
+    entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
+    ids = _raise_conflict_for_partial_materialization(conn, entry, parent)
+    event_at = _canonical_event_at(clock())
+    if expires_at <= event_at:
+        raise OtoProtectionExpiryError("expires_at must be in the future on first materialization")
+    fills = _load_and_validate_parent_fills(conn, parent, opening_fill_id)
+    entry = _synchronize_entry_reservation(conn, entry, parent, fills)
+    episode = _open_position_episode(conn, entry, parent, fills)
+    if ids is not None:
+        _raise_conflict_if_competing_close_obligation(conn, ids)
+    authority = _load_and_validate_oto_authority(conn, entry, episode)
+    return _materialize_close_and_stop(conn, entry, episode, authority, expires_at, event_at)
+
+
+def materialize_oto_protection_on_connection(
+    conn: sqlite3.Connection,
+    *,
+    parent_client_order_id: str,
+    opening_fill_id: str,
+    expires_at: datetime,
+    event_at: datetime,
+) -> OtoProtectionRecord:
+    """Caller-connection-neutral OTO materialization for a caller that
+    already owns an open transaction (e.g. ``ExecutionLifecycleStore``'s own
+    ``Phase7BUnitOfWork``). Never opens its own transaction or PRAGMA --
+    identical outcome to ``OtoProtectionLifecycleStore.materialize_from_
+    entry_fill``, just without that method's own transaction ownership.
+    `event_at` replaces the wall-clock read a fresh top-level call would
+    perform on first materialization; an exact replay never consults it.
+    """
+
+    canonical_expiry = _canonical_first_materialization_expiry(expires_at)
+    canonical_event_at = _canonical_event_at(event_at)
+    try:
+        return _materialize_from_entry_fill_on_connection(
+            conn,
+            parent_client_order_id=parent_client_order_id,
+            opening_fill_id=opening_fill_id,
+            expires_at=canonical_expiry,
+            clock=lambda: canonical_event_at,
+        )
+    except sqlite3.IntegrityError as exc:
+        _raise_translated_integrity_error(exc)

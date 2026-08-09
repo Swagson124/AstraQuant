@@ -20,8 +20,11 @@ from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_CHECKSUM,
     MIGRATION_CHECKSUM_V2,
+    MIGRATION_CHECKSUM_V3,
     MIGRATION_VERSION,
     MIGRATION_VERSION_V2,
+    MIGRATION_VERSION_V3,
+    OWNED_SCHEMA_FINGERPRINT_V3,
     InjectedPhase8ExecutionMigrationFailure,
     Phase8ExecutionSchemaDriftError,
     Phase8ExecutionSchemaV2PrerequisiteError,
@@ -29,6 +32,8 @@ from tradebot.execution.admission.phase8_execution_schema import (
     build_executable_entry_spec_id,
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
+    migrate_phase8_execution_schema_v3,
+    verify_v3_schema_authority,
 )
 from tradebot.execution.admission.schema import init_schema
 
@@ -193,6 +198,123 @@ def _table_names(conn) -> set[str]:
 def _trigger_names(conn) -> set[str]:
     rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
     return {r["name"] for r in rows}
+
+
+def _v3_prerequisite_connection(tmp_path, name: str = "phase8_v3.sqlite3"):
+    conn = _v2_prerequisite_connection(tmp_path, name)
+    migrate_phase8_execution_schema_v2(conn)
+    return conn
+
+
+class TestPhase8ExecutionSchemaV3:
+    def test_applies_exact_successor_and_noop_verifies_authority(self, tmp_path):
+        conn = _v3_prerequisite_connection(tmp_path)
+        try:
+            assert migrate_phase8_execution_schema_v3(conn) == "APPLIED"
+            assert migrate_phase8_execution_schema_v3(conn) == "NOOP_ALREADY_APPLIED"
+            row = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V3,),
+            ).fetchone()
+            assert row["migration_checksum"] == MIGRATION_CHECKSUM_V3
+            assert row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V3
+            verify_v3_schema_authority(conn)
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "fail_at", ["after_trigger", "after_table", "after_triggers", "after_ledger"]
+    )
+    def test_failure_rolls_back_replaced_trigger_table_and_ledger(self, tmp_path, fail_at):
+        conn = _v3_prerequisite_connection(tmp_path, f"rollback-{fail_at}.sqlite3")
+        try:
+            before = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND name='trg_close_reservation_state_transition'"
+            ).fetchone()["sql"]
+            with pytest.raises(InjectedPhase8ExecutionMigrationFailure):
+                migrate_phase8_execution_schema_v3(conn, fail_at=fail_at)
+            after = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND name='trg_close_reservation_state_transition'"
+            ).fetchone()["sql"]
+            assert after == before
+            assert "execution_batches" not in _table_names(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V3,),
+                ).fetchone()
+                is None
+            )
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "owned_object",
+        [
+            "trg_close_reservation_state_transition",
+            "trg_execution_batches_content_binding",
+            "trg_execution_batches_immutable_update",
+        ],
+    )
+    def test_noop_rejects_owned_trigger_drift(self, tmp_path, owned_object):
+        conn = _v3_prerequisite_connection(tmp_path, f"drift-{owned_object}.sqlite3")
+        try:
+            migrate_phase8_execution_schema_v3(conn)
+            conn.execute(f'DROP TRIGGER "{owned_object}"')
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v3(conn)
+        finally:
+            conn.close()
+
+    def test_raw_row_is_bound_to_independently_recomputed_hash_and_columns(self, tmp_path):
+        conn = _v3_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v3(conn)
+            event_at = "2026-08-09T12:00:00+00:00"
+            expiry = "2026-08-09T13:00:00+00:00"
+            fingerprint = "a" * 64
+            payload = {
+                "accepted_fill_ids": [],
+                "accepted_order_ids": ["order-1"],
+                "closed_episode_ids": [],
+                "created_at": event_at,
+                "event_at": event_at,
+                "input_fingerprint": fingerprint,
+                "materialized_episode_ids": [],
+                "materialized_protective_stop_ids": [],
+                "newly_applied_fill_ids": [],
+                "protection_expires_at": expiry,
+            }
+            canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            batch_id = hashlib.sha256(canonical.encode()).hexdigest()
+            values = (
+                batch_id,
+                fingerprint,
+                canonical,
+                event_at,
+                expiry,
+                json.dumps(["order-1"], separators=(",", ":")),
+                "[]",
+                "[]",
+                "[]",
+                "[]",
+                "[]",
+                event_at,
+            )
+            conn.execute("INSERT INTO execution_batches VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", values)
+            forged = list(values)
+            forged[0] = "b" * 64
+            forged[1] = "c" * 64
+            with pytest.raises(sqlite3.IntegrityError, match="content hash"):
+                conn.execute(
+                    "INSERT INTO execution_batches VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    forged,
+                )
+        finally:
+            conn.close()
 
 
 _ADMISSION_EVIDENCE_ISO = "2026-08-09T00:00:00+00:00"
