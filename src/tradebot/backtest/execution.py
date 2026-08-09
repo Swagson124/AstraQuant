@@ -720,6 +720,23 @@ class SimulatedExecutionHandler:
         existing_replacement_order = self._orders.get(replacement_client_order_id)
         existing_replacement_instruction = self._instructions.get(replacement_client_order_id)
         replacement_owner = self._replacement_target_by_client_id.get(replacement_client_order_id)
+        if (
+            replacement_client_order_id in self._children_by_parent
+            or any(
+                replacement_client_order_id in child_ids
+                for child_ids in self._children_by_parent.values()
+            )
+            or replacement_client_order_id in self._oto_by_parent
+            or any(
+                replacement_client_order_id
+                in (record.parent_client_order_id, record.child_client_order_id)
+                for record in self._oto_by_parent.values()
+            )
+        ):
+            raise ValueError(
+                "replace_protection: replacement identity is not standalone from parent/OTO "
+                "indexes"
+            )
         if existing_replacement_order is None and (
             existing_replacement_instruction is not None or replacement_owner is not None
         ):
@@ -766,9 +783,15 @@ class SimulatedExecutionHandler:
                     != replacement.source_bar_end
                     or self._order_quantity_decimal.get(replacement_client_order_id)
                     != quantity_decimal
-                    or self._filled_quantity_decimal.get(replacement_client_order_id) != Decimal(0)
-                    or self._weighted_price_numerator_units.get(replacement_client_order_id) != 0
-                    or self._cumulative_commission_decimal.get(replacement_client_order_id)
+                    or type(self._filled_quantity_decimal.get(replacement_client_order_id))
+                    is not Decimal
+                    or self._filled_quantity_decimal[replacement_client_order_id] != Decimal(0)
+                    or type(self._weighted_price_numerator_units.get(replacement_client_order_id))
+                    is not int
+                    or self._weighted_price_numerator_units[replacement_client_order_id] != 0
+                    or type(self._cumulative_commission_decimal.get(replacement_client_order_id))
+                    is not Decimal
+                    or self._cumulative_commission_decimal[replacement_client_order_id]
                     != Decimal(0)
                 ):
                     raise ValueError(

@@ -45,6 +45,16 @@ def _require_canonical(name: str, value: object) -> None:
         raise ValueError(f"{name} must be a non-empty str, got {value!r}")
 
 
+def _is_canonical_identifier(value: object) -> bool:
+    return (
+        type(value) is str
+        and bool(value)
+        and len(value) <= 128
+        and value == value.strip()
+        and all(character.isprintable() and not character.isspace() for character in value)
+    )
+
+
 class ReplacementReconciliationEvidence(BaseModel):
     """The frozen, typed replacement for the old mutable `dict[str, str]`
     reconciliation payload -- explicit observed target/replacement
@@ -113,6 +123,27 @@ class ReplacementResult(BaseModel):
     @model_validator(mode="after")
     def _validate(self) -> ReplacementResult:
         _require_utc("ReplacementResult.observed_at", self.observed_at)
+        if type(self.target_order) is not Order or (
+            self.replacement_order is not None and type(self.replacement_order) is not Order
+        ):
+            raise ValueError("ReplacementResult: nested orders must be exact Order records")
+        Order.model_validate(self.target_order.model_dump(warnings=False))
+        if self.replacement_order is not None:
+            Order.model_validate(self.replacement_order.model_dump(warnings=False))
+        if (
+            not _is_canonical_identifier(self.target_order.client_order_id)
+            or not _is_canonical_identifier(self.target_order.symbol)
+            or not _is_canonical_identifier(self.target_order.broker_order_id)
+            or self.target_order.side is not OrderSide.SELL
+            or self.target_order.order_type not in (OrderType.STOP, OrderType.STOP_LIMIT)
+            or type(self.target_order.quantity) is not float
+            or not math.isfinite(self.target_order.quantity)
+            or self.target_order.quantity <= 0.0
+        ):
+            raise ValueError(
+                "ReplacementResult: target_order must be exact broker-identified protective "
+                "SELL stop evidence"
+            )
         evidence = self.reconciliation_evidence
         if (
             evidence.target_client_order_id != self.target_order.client_order_id
@@ -158,6 +189,8 @@ class ReplacementResult(BaseModel):
                 or replacement.order_type is not OrderType.MARKET
                 or replacement.limit_price is not None
                 or replacement.stop_price is not None
+                or not _is_canonical_identifier(replacement.client_order_id)
+                or not _is_canonical_identifier(replacement.symbol)
                 or replacement.symbol != self.target_order.symbol
                 or replacement.time_in_force is not self.target_order.time_in_force
                 or type(replacement.quantity) is not float
@@ -165,6 +198,15 @@ class ReplacementResult(BaseModel):
                 or not math.isfinite(replacement.quantity)
                 or not math.isfinite(self.target_order.quantity)
                 or Decimal(str(replacement.quantity)) != Decimal(str(self.target_order.quantity))
+                or not _is_canonical_identifier(self.target_order.broker_order_id)
+                or not _is_canonical_identifier(replacement.broker_order_id)
+                or self.target_order.broker_order_id == replacement.broker_order_id
+                or type(self.target_order.filled_quantity) is not float
+                or self.target_order.filled_quantity != 0.0
+                or self.target_order.filled_avg_price is not None
+                or type(replacement.filled_quantity) is not float
+                or replacement.filled_quantity != 0.0
+                or replacement.filled_avg_price is not None
             ):
                 raise ValueError(
                     "ReplacementResult: CONFIRMED requires a protective SELL stop and an "

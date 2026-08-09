@@ -38,6 +38,7 @@ def _order(client_order_id: str, status: OrderStatus, **overrides) -> Order:
         time_in_force=TimeInForce.DAY,
         status=status,
         stop_price=100.0,
+        broker_order_id=f"broker-{client_order_id}",
     )
     defaults.update(overrides)
     return Order(**defaults)
@@ -128,6 +129,70 @@ def test_confirmed_rejects_capital_invalid_replacement_shape(replacement_overrid
 )
 def test_confirmed_rejects_non_protective_target_shape(target_overrides):
     target = _order("target-1", OrderStatus.CANCELED, **target_overrides)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+@pytest.mark.parametrize("brokerless", ("target", "replacement"))
+def test_confirmed_rejects_brokerless_order_evidence(brokerless):
+    target = _order(
+        "target-1",
+        OrderStatus.CANCELED,
+        broker_order_id=None if brokerless == "target" else "broker-target-1",
+    )
+    replacement = _order(
+        "repl-1",
+        OrderStatus.SUBMITTED,
+        order_type=OrderType.MARKET,
+        stop_price=None,
+        broker_order_id=None if brokerless == "replacement" else "broker-repl-1",
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_confirmed_rejects_submitted_replacement_with_nonzero_fill_evidence():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _order(
+        "repl-1",
+        OrderStatus.SUBMITTED,
+        order_type=OrderType.MARKET,
+        stop_price=None,
+        filled_quantity=1.0,
+        filled_avg_price=100.0,
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_confirmed_rejects_canceled_target_with_fill_evidence():
+    target = _order(
+        "target-1",
+        OrderStatus.CANCELED,
+        filled_quantity=1.0,
+        filled_avg_price=100.0,
+    )
     replacement = _order(
         "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
     )

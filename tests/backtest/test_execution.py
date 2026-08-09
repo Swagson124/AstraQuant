@@ -839,6 +839,44 @@ def test_replace_protection_rejects_oto_child_linked_under_second_parent():
     assert _handler_public_snapshot(handler, (target_id,)) == before
 
 
+@pytest.mark.parametrize("when", ("before_confirmation", "before_replay"))
+def test_replace_protection_rejects_replacement_linked_as_another_parent_child(when):
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    if when == "before_replay":
+        handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    handler._children_by_parent["unrelated-parent"] = ["exit-1"]
+    before = _handler_public_snapshot(handler, (target_id, "exit-1"))
+
+    with pytest.raises(ValueError, match="identity|index"):
+        handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
+
+
+@pytest.mark.parametrize(
+    ("store_name", "lookalike"),
+    (
+        ("_filled_quantity_decimal", 0),
+        ("_weighted_price_numerator_units", False),
+        ("_cumulative_commission_decimal", 0),
+    ),
+)
+def test_replace_protection_replay_rejects_fill_bookkeeping_type_lookalikes(store_name, lookalike):
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    getattr(handler, store_name)["exit-1"] = lookalike
+    before = _handler_public_snapshot(handler, (target_id, "exit-1"))
+
+    with pytest.raises(ValueError, match="index"):
+        handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
+
+
 def test_replace_protection_observed_existing_order_wins_over_filled_instead_classification():
     handler = _handler()
     target_id = _open_protective_stop(handler)
