@@ -3142,6 +3142,415 @@ class TestProtectiveExitHandoffsTypedOutcomeAuthority:
             conn.close()
 
 
+class TestProtectiveExitHandoffsFilledInsteadFillAuthority:
+    """Task 5C1 v4 remediation 5: FILLED_INSTEAD must bind the durable
+    `fills` evidence for the target client order to the same complete
+    fill economics `ExecutionLifecycleStore` enforces -- exact handoff
+    symbol/`sell` side, exact finite positive quantity/price scaled
+    without rounding at the handoff's own quantity/price scale, an
+    aggregate scaled fill quantity equal to both `replacement_quantity_
+    scaled` and the target order's own exactly-scaled full filled
+    quantity, and an exact scaled weighted average equal to the target
+    order's own exactly-scaled positive `filled_avg_price` -- never
+    merely `filled_avg_price IS NOT NULL` plus any single fill row
+    naming the target client order id."""
+
+    def _prepare(self, conn, suffix="1"):
+        evidence = _seed_protective_exit_handoff_evidence(conn, suffix=suffix)
+        handoff_id = _insert_matching_handoff(conn, evidence)
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        return evidence, handoff_id
+
+    @staticmethod
+    def _mark_filled_instead_evidence_except_fills(conn, evidence, *, filled_avg_price):
+        """Every real `FILLED_INSTEAD` accounting `_mark_filled_instead_
+        evidence` fabricates except the `fills` row itself, which each
+        test inserts directly to control its exact economics."""
+        conn.execute(
+            "UPDATE orders SET status='filled', filled_quantity=quantity, "
+            "filled_avg_price=? WHERE client_order_id=?",
+            (filled_avg_price, evidence["target_client_order_id"]),
+        )
+        conn.execute(
+            "UPDATE close_reservations SET state='FILLED', "
+            "filled_quantity=?, remaining_quantity=0 WHERE close_reservation_id=?",
+            (
+                evidence["replacement_quantity_scaled"],
+                evidence["protective_close_reservation_id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0 "
+            "WHERE protective_stop_id=?",
+            (evidence["protective_stop_id"],),
+        )
+        conn.execute(
+            "UPDATE position_episodes SET state='CLOSED', closed_at=? "
+            "WHERE position_episode_id=?",
+            (_HANDOFF_EVIDENCE_ISO, evidence["position_episode_id"]),
+        )
+
+    @staticmethod
+    def _insert_fill(conn, evidence, *, fill_suffix, quantity, price, symbol=None, side="sell"):
+        conn.execute(
+            "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+            "filled_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"fill-{evidence['target_client_order_id']}-{fill_suffix}",
+                evidence["target_client_order_id"],
+                evidence["symbol"] if symbol is None else symbol,
+                side,
+                quantity,
+                price,
+                _HANDOFF_EVIDENCE_ISO,
+            ),
+        )
+
+    @staticmethod
+    def _reconciliation_json(evidence):
+        return build_protective_exit_reconciliation_content(
+            reason="handler observed outcome",
+            target_client_order_id=evidence["target_client_order_id"],
+            target_status="filled",
+        )
+
+    @staticmethod
+    def _attempt_filled_instead(conn, handoff_id, reconciliation_json):
+        conn.execute(
+            "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+            "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+            "WHERE handoff_id=?",
+            (reconciliation_json, handoff_id),
+        )
+
+    def _assert_rejected(self, conn, handoff_id, evidence):
+        with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+            self._attempt_filled_instead(conn, handoff_id, self._reconciliation_json(evidence))
+        conn.rollback()
+        row = conn.execute(
+            "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+        ).fetchone()
+        assert row["state"] == "PREPARED"
+        reservation_row = conn.execute(
+            "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+            (evidence["strategy_exit_close_reservation_id"],),
+        ).fetchone()
+        assert reservation_row["state"] == "CLAIMED"
+
+    def test_accepts_single_exact_fill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=20.0,
+            )
+            self._attempt_filled_instead(conn, handoff_id, self._reconciliation_json(evidence))
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "FILLED_INSTEAD"
+        finally:
+            conn.close()
+
+    def test_accepts_multiple_fills_with_exact_weighted_average(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            # Two 50-share fills at 19.00/21.00 -> weighted average exactly
+            # 20.00, exactly representable at price_scale=2.
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=50.0, price=19.0)
+            self._insert_fill(conn, evidence, fill_suffix="2", quantity=50.0, price=21.0)
+            self._attempt_filled_instead(conn, handoff_id, self._reconciliation_json(evidence))
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "FILLED_INSTEAD"
+        finally:
+            conn.close()
+
+    def test_reproduces_and_rejects_the_accepted_attack(self, tmp_path):
+        """The exact reproduced accepted attack this remediates: target
+        average -1, sole fill wrong symbol, BUY side, quantity 0.01,
+        price -5 -- with otherwise fabricated complete close/stop/episode
+        accounting. Must reject with zero handoff/automatic-release
+        mutation."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=-1.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=0.01,
+                price=-5.0,
+                symbol="QQQ",
+                side="buy",
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_wrong_symbol_fill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=20.0,
+                symbol="QQQ",
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_wrong_side_fill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=20.0,
+                side="buy",
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_zero_quantity_fill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=0.0, price=20.0)
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_negative_quantity_fill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=-100.0, price=20.0)
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_negative_price_fill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=-20.0,
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_nan_quantity_fill_can_never_become_durable_evidence(self, tmp_path):
+        """SQLite itself converts a bound NaN `REAL` to `NULL` at the C API
+        boundary (never storing the actual NaN bit pattern, for a table
+        column or a registered SQL function argument alike) -- so a NaN
+        fill quantity can never durably exist for
+        `phase8_exact_fill_authority` to even observe: `fills.quantity`'s
+        own `NOT NULL` constraint rejects the INSERT outright, before any
+        FILLED_INSTEAD transition is ever attempted. The aggregate's own
+        `type(value) is not float` guard is still exercised for every
+        genuinely NULL/non-float argument SQLite can actually deliver."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"):
+                self._insert_fill(
+                    conn, evidence, fill_suffix="1", quantity=float("nan"), price=20.0
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+        finally:
+            conn.close()
+
+    def test_rejects_infinite_price_fill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=float("inf"),
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_nonexact_quantity_fill(self, tmp_path):
+        """`quantity_scale=0` permits only whole-share quantities -- a
+        fractional fill quantity is not exactly representable."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=99.5, price=20.0)
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_nonexact_price_fill(self, tmp_path):
+        """`price_scale=2` permits only cent-precision prices -- a
+        third-decimal-digit fill price is not exactly representable."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=20.005,
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_aggregate_underfill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=60.0, price=20.0)
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_aggregate_overfill(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=50.0, price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="2", quantity=50.0, price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="3", quantity=50.0, price=20.0)
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_duplicate_hostile_extra_row_hiding_behind_a_valid_fill(self, tmp_path):
+        """A genuine, exactly-matching fill row must not launder an
+        additional hostile row (wrong symbol, BUY side, nonsensical
+        economics) hiding alongside it."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=20.0,
+            )
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="2-hostile",
+                quantity=0.01,
+                price=-5.0,
+                symbol="QQQ",
+                side="buy",
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_nondivisible_weighted_average(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
+            # 33 + 33 + 34 = 100 total, but the weighted numerator
+            # (33*2000 + 33*2000 + 34*2001 = 200034) is not evenly
+            # divisible by 100.
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=33.0, price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="2", quantity=33.0, price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="3", quantity=34.0, price=20.01)
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+    def test_rejects_mismatched_order_average(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            # The order's own filled_avg_price (21.0) disagrees with the
+            # fills' own exact weighted average (20.0).
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=21.0)
+            self._insert_fill(
+                conn,
+                evidence,
+                fill_suffix="1",
+                quantity=evidence["replacement_quantity_scaled"]
+                / (10 ** evidence["quantity_scale"]),
+                price=20.0,
+            )
+            self._assert_rejected(conn, handoff_id, evidence)
+        finally:
+            conn.close()
+
+
 class TestProtectiveExitHandoffsCloseReservationReleaseAuthority:
     """Task 5C1 v4 remediation finding 2 (fingerprint 96f8c89...): the
     narrow handoff-bound close-reservation successor authority -- old
@@ -5418,6 +5827,56 @@ def test_v4_python_dash_o_regression(tmp_path):
         if row["state"] != "PREPARED":
             raise SystemExit(f"expected the handoff to remain PREPARED, got {{row['state']!r}}")
         filled_conn.close()
+
+        # Task 5C1 v4 remediation 5: the exact reproduced accepted attack
+        # -- target average -1, sole fill wrong symbol, BUY side, quantity
+        # 0.01, price -5, otherwise fabricated complete close/stop/episode
+        # accounting -- must reject even with `assert` stripped.
+        fill_authority_dir = Path(r"{tmp_path}") / "dash_o_filled_instead_fill_authority"
+        fill_authority_dir.mkdir()
+        fill_authority_conn = t._v4_prerequisite_connection(fill_authority_dir)
+        migrate_phase8_execution_schema_v4(fill_authority_conn)
+        evidence = t._seed_protective_exit_handoff_evidence(fill_authority_conn, suffix="1")
+        handoff_id = t._insert_matching_handoff(fill_authority_conn, evidence)
+        fill_authority_conn.commit()
+        fill_authority_conn.execute("BEGIN IMMEDIATE")
+        fill_authority_cls = t.TestProtectiveExitHandoffsFilledInsteadFillAuthority
+        fill_authority_cls._mark_filled_instead_evidence_except_fills(
+            fill_authority_conn, evidence, filled_avg_price=-1.0
+        )
+        fill_authority_cls._insert_fill(
+            fill_authority_conn,
+            evidence,
+            fill_suffix="1",
+            quantity=0.01,
+            price=-5.0,
+            symbol="QQQ",
+            side="buy",
+        )
+        reconciliation_json = t.build_protective_exit_reconciliation_content(
+            reason="handler observed outcome",
+            target_client_order_id=evidence["target_client_order_id"],
+            target_status="filled",
+        )
+        try:
+            fill_authority_conn.execute(
+                "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            raise SystemExit("expected the forged fill economics to be rejected")
+        except SystemExit:
+            raise
+        except _sqlite3.IntegrityError:
+            pass
+        fill_authority_conn.rollback()
+        row = fill_authority_conn.execute(
+            "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+        ).fetchone()
+        if row["state"] != "PREPARED":
+            raise SystemExit(f"expected the handoff to remain PREPARED, got {{row['state']!r}}")
+        fill_authority_conn.close()
 
         # Important 2: a truthful reconciliation JSON claiming the
         # untouched, broker-less local pending_submit replacement is not

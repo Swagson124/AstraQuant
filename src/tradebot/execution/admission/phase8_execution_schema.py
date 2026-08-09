@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
+from tradebot.core.scaled_decimal import RoundingDirection, to_scaled_int
 from tradebot.execution.admission import phase7b_schema, phase7d_schema
 from tradebot.execution.admission import phase7e_admission_verdict_schema as phase7e_schema
 
@@ -581,6 +584,120 @@ def _sqlite_is_canonical_identifier(value: object) -> int:
     return 1 if _is_canonical_identifier_value(value) else 0
 
 
+_EXACT_FILL_AUTHORITY_FUNCTION = "phase8_exact_fill_authority"
+
+
+def _scaled_from_finite_positive_float(value: object, scale: object) -> int:
+    """Mirrors `ExecutionLifecycleStore._scaled` (positive=True) exactly:
+    only an exact finite Python `float` is accepted -- never an int, str,
+    bool, NaN, or infinity -- parsed via `Decimal(str(value))` (never a
+    binary-float comparison), converted to a scaled integer without
+    rounding, and rejected fail-closed (`ValueError`) unless that
+    conversion is exact at `scale`, positive, and within the signed
+    64-bit SQLite INTEGER range `to_scaled_int` itself enforces."""
+    if type(scale) is not int:
+        raise ValueError("scale must be an exact int")
+    if type(value) is not float or not math.isfinite(value):
+        raise ValueError("value must be an exact finite float")
+    decimal = Decimal(str(value))
+    if decimal <= 0:
+        raise ValueError("value must be positive")
+    scaled = to_scaled_int(decimal, scale, RoundingDirection.FLOOR)
+    if Decimal(scaled).scaleb(-scale) != decimal:
+        raise ValueError("value is not exact at scale")
+    return scaled
+
+
+class _ExactFillAuthorityAggregate:
+    """SQLite aggregate binding terminal FILLED_INSTEAD to the same
+    complete fill economics `ExecutionLifecycleStore` enforces, without
+    changing that approved store: fed one row per durable `fills` record
+    for one target client order, it fails closed (finalizes to `0`,
+    never `1`) unless every fed row has the handoff's own symbol and the
+    fixed `'sell'` side, every fill quantity/price is an exact finite
+    positive float scaled without rounding at the handoff's own
+    `quantity_scale`/`price_scale` (never SQLite binary-float equality,
+    `SUM(quantity * price)` REAL promotion, or a fixed `2**53` shortcut),
+    the Python-integer-accumulated aggregate scaled quantity equals both
+    the immutable `replacement_quantity_scaled` and the target order's
+    own exactly-scaled full `filled_quantity`, the Python-integer
+    weighted numerator is exactly divisible by that aggregate quantity,
+    and the resulting exact scaled weighted average equals the target
+    order's own exactly-scaled positive `filled_avg_price`. At least one
+    fill row is required; zero rows, one invalid/mismatched row hiding
+    behind otherwise-valid rows, an aggregate underfill/overfill, or a
+    nondivisible/mismatched weighted average all finalize to `0`."""
+
+    def __init__(self) -> None:
+        self._invalid = False
+        self._rows = 0
+        self._total_quantity = 0
+        self._weighted = 0
+        self._expected_total_quantity_scaled: object = None
+        self._order_filled_quantity: object = None
+        self._order_filled_avg_price: object = None
+        self._quantity_scale: object = None
+        self._price_scale: object = None
+
+    def step(
+        self,
+        fill_symbol: object,
+        fill_side: object,
+        fill_quantity: object,
+        fill_price: object,
+        expected_symbol: object,
+        expected_side: object,
+        quantity_scale: object,
+        price_scale: object,
+        expected_total_quantity_scaled: object,
+        order_filled_quantity: object,
+        order_filled_avg_price: object,
+    ) -> None:
+        self._rows += 1
+        self._expected_total_quantity_scaled = expected_total_quantity_scaled
+        self._order_filled_quantity = order_filled_quantity
+        self._order_filled_avg_price = order_filled_avg_price
+        self._quantity_scale = quantity_scale
+        self._price_scale = price_scale
+        if self._invalid:
+            return
+        if fill_symbol != expected_symbol or fill_side != expected_side:
+            self._invalid = True
+            return
+        try:
+            quantity = _scaled_from_finite_positive_float(fill_quantity, quantity_scale)
+            price = _scaled_from_finite_positive_float(fill_price, price_scale)
+        except ValueError:
+            self._invalid = True
+            return
+        self._total_quantity += quantity
+        self._weighted += quantity * price
+
+    def finalize(self) -> int:
+        if self._invalid or self._rows == 0:
+            return 0
+        if (
+            type(self._expected_total_quantity_scaled) is not int
+            or self._expected_total_quantity_scaled <= 0
+            or self._total_quantity != self._expected_total_quantity_scaled
+        ):
+            return 0
+        try:
+            order_quantity_scaled = _scaled_from_finite_positive_float(
+                self._order_filled_quantity, self._quantity_scale
+            )
+            order_avg_price_scaled = _scaled_from_finite_positive_float(
+                self._order_filled_avg_price, self._price_scale
+            )
+        except ValueError:
+            return 0
+        if order_quantity_scaled != self._total_quantity:
+            return 0
+        if self._weighted % self._total_quantity:
+            return 0
+        return 1 if self._weighted // self._total_quantity == order_avg_price_scaled else 0
+
+
 def register_phase8_execution_sql_functions(conn: sqlite3.Connection) -> None:
     """Register deterministic functions required by Phase 8 schema triggers."""
 
@@ -591,6 +708,7 @@ def register_phase8_execution_sql_functions(conn: sqlite3.Connection) -> None:
     conn.create_function(
         "is_canonical_identifier", 1, _sqlite_is_canonical_identifier, deterministic=True
     )
+    conn.create_aggregate(_EXACT_FILL_AUTHORITY_FUNCTION, 11, _ExactFillAuthorityAggregate)
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -1644,9 +1762,17 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
                             "/ POW(10, NEW.quantity_scale)"
                         ),
                     )}
-                    AND EXISTS (
-                        SELECT 1 FROM fills WHERE client_order_id = NEW.target_client_order_id
-                    )
+                    AND (
+                        SELECT {_EXACT_FILL_AUTHORITY_FUNCTION}(
+                            f.symbol, f.side, f.quantity, f.price,
+                            NEW.symbol, 'sell', NEW.quantity_scale, NEW.price_scale,
+                            NEW.replacement_quantity_scaled,
+                            o2.filled_quantity, o2.filled_avg_price
+                        )
+                        FROM fills f
+                        JOIN orders o2 ON o2.client_order_id = NEW.target_client_order_id
+                        WHERE f.client_order_id = NEW.target_client_order_id
+                    ) = 1
                     AND EXISTS (
                         SELECT 1 FROM close_reservations
                         WHERE close_reservation_id = NEW.superseded_close_reservation_id
@@ -2073,7 +2199,7 @@ EXPECTED_NEW_INDEXES_V4: set[str] = {
 _NO_FIRST_APPLY_ADOPTION_CHECK_NAMES: set[str] = (
     EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4
 ) - {_CLOSE_STATE_TRIGGER_NAME}
-OWNED_SCHEMA_FINGERPRINT_V4 = "716034498f6dce68ffbc76de3ce44e806cead2435bc79164ea3e58cc84c2f269"
+OWNED_SCHEMA_FINGERPRINT_V4 = "16e94ae7dab879b07726835d8f2f114c0a8a9cd79e5ff607c74284e98e624f64"
 
 _PREREQUISITE_TABLES_V4: tuple[str, ...] = (
     "close_reservations",
