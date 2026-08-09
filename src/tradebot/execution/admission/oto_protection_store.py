@@ -506,6 +506,58 @@ def _verify_replay_synchronization(
             "materialized position episode disagrees with exact fill economics"
         )
 
+    close = conn.execute(
+        "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+        (record.close_reservation_id,),
+    ).fetchone()
+    stop = conn.execute(
+        "SELECT * FROM protective_stops WHERE protective_stop_id = ?",
+        (record.protective_stop_id,),
+    ).fetchone()
+    child = conn.execute(
+        "SELECT * FROM orders WHERE client_order_id = ?",
+        (record.child_client_order_id,),
+    ).fetchone()
+    if close is None or stop is None or child is None:
+        raise OtoProtectionEvidenceError("materialized protection accounting is incomplete")
+    close_granted = _require_db_int(
+        "close_reservations.granted_quantity", close["granted_quantity"]
+    )
+    close_filled = _require_db_int("close_reservations.filled_quantity", close["filled_quantity"])
+    close_released = _require_db_int(
+        "close_reservations.released_quantity", close["released_quantity"]
+    )
+    close_remaining = _require_db_int(
+        "close_reservations.remaining_quantity", close["remaining_quantity"]
+    )
+    child_quantity = _scaled_numeric(
+        "child orders.quantity", child["quantity"], quantity_scale, positive=True
+    )
+    child_filled = _scaled_numeric(
+        "child orders.filled_quantity", child["filled_quantity"], quantity_scale, positive=False
+    )
+    expected_close_states = {"PARTIALLY_FILLED"} if child_filled else {"CLAIMED", "SUBMITTED"}
+    if (
+        close["position_episode_id"] != record.position_episode_id
+        or close["parent_entry_reservation_id"] != entry["entry_reservation_id"]
+        or close["reservation_kind"] != "protective_stop"
+        or close["claimed_client_order_id"] != record.child_client_order_id
+        or close["quantity_scale"] != quantity_scale
+        or close_granted != child_quantity
+        or close_filled != child_filled
+        or close_remaining != close_granted - close_filled - close_released
+        or close["state"] not in expected_close_states
+        or stop["state"] != "ACTIVE"
+        or stop["position_episode_id"] != record.position_episode_id
+        or stop["close_reservation_id"] != record.close_reservation_id
+        or stop["quantity_scale"] != quantity_scale
+        or _require_db_int("protective_stops.covered_quantity", stop["covered_quantity"])
+        != close_remaining
+    ):
+        raise OtoProtectionEvidenceError(
+            "materialized protection accounting disagrees with current lifecycle"
+        )
+
 
 def _synchronize_entry_reservation(
     conn: sqlite3.Connection,

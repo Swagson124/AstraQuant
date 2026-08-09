@@ -770,6 +770,28 @@ def test_execution_lifecycle_exact_replay_is_zero_dml(oto_runtime_case):
     assert replay.newly_applied_fill_ids == ()
 
 
+def test_execution_lifecycle_replay_revalidates_current_protective_coverage(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    kwargs = dict(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+    store = ExecutionLifecycleStore(case.conn)
+    store.ingest_execution_batch(**kwargs)
+    case.conn.execute("UPDATE protective_stops SET covered_quantity=9")
+    case.conn.commit()
+
+    with pytest.raises(ExecutionLifecycleConflictError, match="OTO lifecycle"):
+        store.ingest_execution_batch(**kwargs)
+
+
 def test_execution_lifecycle_protective_fill_closes_episode(oto_runtime_case):
     case = oto_runtime_case
     _upgrade_oto_case_to_phase8_v3(case)
