@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 and Task 5A are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5A exact executable-entry evidence independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, and 5B are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-09 (Phase 8 Task 5B atomic execution lifecycle independently approved.)
 
-> **Current checkpoint:** Task 5A is independently green at exact pushed commit `6dfe53ce6d32298dfcb9031acc04f21159c773ed`: historical event time drives real admission, and exact risk-approved entry quantity/limit/protective stop are persisted and resolved from one immutable, source-pinned RiskContext transaction. Task 5B atomic execution-lifecycle ingestion is next. Phase 9 has not started.
+> **Current checkpoint:** Task 5B is independently green at exact pushed commit `ffae1e3344286ed2185ce60025b6c36b05d36cbe`: handler-produced core Order/Fill batches now advance the real journal, Phase 7 reservations, OTO protection, and position episodes atomically with authenticated, evolution-aware zero-DML replay. Task 5C protective-stop replacement handoff is next. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1786,3 +1786,30 @@ the broader Task 5A migration/RiskContext/entry-reservation/OTO/historical-clock
 **376** in both modes. Ruff, Black, diff, clean-origin binding, rollback, restart replay, and
 lifecycle positive controls are green. Task 5A is complete; Task 5B is next. No broker endpoint,
 credential, network, paper, or live operation occurred, and Phase 9 has not started.
+
+## 64. Phase 8 Task 5B — atomic execution lifecycle ingestion (2026-08-09)
+
+**One transaction now owns handler evidence through durable accounting.**
+`ExecutionLifecycleStore.ingest_execution_batch` accepts only exact core `Order` and `Fill` models
+already linked to real Phase 7 admission/OTO authority. One `BEGIN IMMEDIATE` transaction writes new
+fills, proves scaled cumulative quantities and weighted averages, advances order and entry/close
+reservation state, materializes OTO protection, updates protective coverage, and closes flat
+position episodes. It contains no backtest import or mode branch and cannot create an unadmitted
+order.
+
+**Replay is authenticated and lifecycle-aware.** Exact retries return the immutable original
+receipt with zero DML. The replay path binds receipt projections to the supplied batch identities,
+authenticates the historical fill prefix while separately proving the current monotonic order,
+reservation, fill aggregate, OTO child, protective-stop coverage, and episode linkage, and accepts a
+legitimate earlier partial snapshot after later completion. Conflicting identities, malformed
+evidence, timestamp regression, aggregate drift, partial persistence, and inconsistent protection
+accounting fail closed.
+
+**Independent review is complete.** Successor Phase 8 v3 remains source-pinned to all sealed Phase 7
+authorities and replaces only its owned close-reservation lifecycle transition. After focused TDD
+remediation of replay and protection-accounting findings, exact pushed commit
+`ffae1e3344286ed2185ce60025b6c36b05d36cbe` received **APPROVE — 0 Critical, 0 Important, 0
+Minor**. Fresh independent gates pass **233** tests normally and **233** under `python -O`; ten
+focused regressions pass in both modes, and Ruff, Black, diff, clean-origin binding, and manifest
+scope checks are green. Task 5C is next. No broker endpoint, credential, network, paper, or live
+operation occurred, and Phase 9 has not started.

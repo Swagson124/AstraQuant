@@ -81,10 +81,10 @@
 
 #### Task 5B: Atomic execution lifecycle ingestion
 
-- [ ] Write failing tests for one-transaction order/fill journaling, exact cumulative quantity/average, entry/close reservation progression, OTO episode/protection materialization, protective/strategy exit accounting, and episode closure.
-- [ ] Require batch-level atomicity, conflicting-duplicate rejection, zero-DML exact replay, parent-plus-child same-bar ordering, malformed evidence rejection, and immutable pending-batch retry after failure.
-- [ ] Implement `ExecutionLifecycleStore.ingest_execution_batch(*, fills: tuple[Fill, ...], orders: tuple[Order, ...], event_at: datetime, protection_expires_at: datetime) -> ExecutionLifecycleReceipt` over core evidence only; no backtest import or mode branch in admission/risk code.
-- [ ] Run focused lifecycle plus every affected immutable Phase 7 store/migration selector normally and optimized; format; commit and push.
+- [x] Write failing tests for one-transaction order/fill journaling, exact cumulative quantity/average, entry/close reservation progression, OTO episode/protection materialization, protective/strategy exit accounting, and episode closure.
+- [x] Require batch-level atomicity, conflicting-duplicate rejection, zero-DML exact replay, parent-plus-child same-bar ordering, malformed evidence rejection, and immutable pending-batch retry after failure.
+- [x] Implement `ExecutionLifecycleStore.ingest_execution_batch(*, fills: tuple[Fill, ...], orders: tuple[Order, ...], event_at: datetime, protection_expires_at: datetime) -> ExecutionLifecycleReceipt` over core evidence only; no backtest import or mode branch in admission/risk code.
+- [x] Run focused lifecycle plus every affected immutable Phase 7 store/migration selector normally and optimized; format; commit and push.
 
 #### Task 5C: Protective-stop to strategy-exit handoff
 
