@@ -781,8 +781,9 @@ class SimulatedExecutionHandler:
                     != replacement.strategy_id
                     or self._source_end_by_client_id.get(replacement_client_order_id)
                     != replacement.source_bar_end
-                    or self._order_quantity_decimal.get(replacement_client_order_id)
-                    != quantity_decimal
+                    or type(self._order_quantity_decimal.get(replacement_client_order_id))
+                    is not Decimal
+                    or self._order_quantity_decimal[replacement_client_order_id] != quantity_decimal
                     or type(self._filled_quantity_decimal.get(replacement_client_order_id))
                     is not Decimal
                     or self._filled_quantity_decimal[replacement_client_order_id] != Decimal(0)

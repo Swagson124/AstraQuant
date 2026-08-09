@@ -19,7 +19,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType
+from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
 
 
 class ReplacementOutcome(StrEnum):
@@ -52,6 +52,58 @@ def _is_canonical_identifier(value: object) -> bool:
         and len(value) <= 128
         and value == value.strip()
         and all(character.isprintable() and not character.isspace() for character in value)
+    )
+
+
+def _has_coherent_fill_lifecycle(order: Order) -> bool:
+    if (
+        type(order.quantity) is not float
+        or type(order.filled_quantity) is not float
+        or not math.isfinite(order.quantity)
+        or not math.isfinite(order.filled_quantity)
+        or order.quantity <= 0.0
+        or order.filled_quantity < 0.0
+        or order.filled_quantity > order.quantity
+    ):
+        return False
+    if order.filled_quantity == 0.0:
+        if order.filled_avg_price is not None:
+            return False
+    elif (
+        type(order.filled_avg_price) is not float
+        or not math.isfinite(order.filled_avg_price)
+        or order.filled_avg_price <= 0.0
+    ):
+        return False
+    if order.status is OrderStatus.FILLED:
+        return Decimal(str(order.filled_quantity)) == Decimal(str(order.quantity))
+    if order.status is OrderStatus.PARTIALLY_FILLED:
+        return 0.0 < order.filled_quantity < order.quantity
+    if order.status in (
+        OrderStatus.PENDING_SUBMIT,
+        OrderStatus.SUBMITTED,
+        OrderStatus.HELD,
+    ):
+        return order.filled_quantity == 0.0
+    return True
+
+
+def _has_exact_order_field_types(order: Order) -> bool:
+    return (
+        type(order.client_order_id) is str
+        and type(order.symbol) is str
+        and type(order.side) is OrderSide
+        and type(order.quantity) is float
+        and type(order.order_type) is OrderType
+        and type(order.time_in_force) is TimeInForce
+        and type(order.status) is OrderStatus
+        and (order.limit_price is None or type(order.limit_price) is float)
+        and (order.stop_price is None or type(order.stop_price) is float)
+        and (order.broker_order_id is None or type(order.broker_order_id) is str)
+        and type(order.filled_quantity) is float
+        and (order.filled_avg_price is None or type(order.filled_avg_price) is float)
+        and (order.submitted_at is None or type(order.submitted_at) is datetime)
+        and (order.updated_at is None or type(order.updated_at) is datetime)
     )
 
 
@@ -127,9 +179,47 @@ class ReplacementResult(BaseModel):
             self.replacement_order is not None and type(self.replacement_order) is not Order
         ):
             raise ValueError("ReplacementResult: nested orders must be exact Order records")
-        Order.model_validate(self.target_order.model_dump(warnings=False))
+        canonical_target = Order.model_validate(self.target_order.model_dump(warnings=False))
+        if canonical_target != self.target_order:
+            raise ValueError("ReplacementResult: target_order is not canonical")
         if self.replacement_order is not None:
-            Order.model_validate(self.replacement_order.model_dump(warnings=False))
+            canonical_replacement = Order.model_validate(
+                self.replacement_order.model_dump(warnings=False)
+            )
+            if canonical_replacement != self.replacement_order:
+                raise ValueError("ReplacementResult: replacement_order is not canonical")
+        for name, order in (
+            ("target_order", self.target_order),
+            ("replacement_order", self.replacement_order),
+        ):
+            if order is None:
+                continue
+            if not _has_exact_order_field_types(order):
+                raise ValueError(
+                    f"ReplacementResult: {name} contains non-exact field storage types"
+                )
+            if order.submitted_at is not None:
+                _require_utc(f"ReplacementResult.{name}.submitted_at", order.submitted_at)
+            if order.updated_at is not None:
+                _require_utc(f"ReplacementResult.{name}.updated_at", order.updated_at)
+            if (
+                order.submitted_at is not None
+                and order.updated_at is not None
+                and order.updated_at < order.submitted_at
+            ):
+                raise ValueError(f"ReplacementResult: {name}.updated_at precedes submitted_at")
+            for price_name, price in (
+                ("limit_price", order.limit_price),
+                ("stop_price", order.stop_price),
+            ):
+                if price is not None and (not math.isfinite(price) or price <= 0.0):
+                    raise ValueError(
+                        f"ReplacementResult: {name}.{price_name} must be finite and positive"
+                    )
+            if not _has_coherent_fill_lifecycle(order):
+                raise ValueError(
+                    f"ReplacementResult: {name} has incoherent fill lifecycle evidence"
+                )
         if (
             not _is_canonical_identifier(self.target_order.client_order_id)
             or not _is_canonical_identifier(self.target_order.symbol)

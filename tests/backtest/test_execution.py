@@ -858,6 +858,7 @@ def test_replace_protection_rejects_replacement_linked_as_another_parent_child(w
 @pytest.mark.parametrize(
     ("store_name", "lookalike"),
     (
+        ("_order_quantity_decimal", 10),
         ("_filled_quantity_decimal", 0),
         ("_weighted_price_numerator_units", False),
         ("_cumulative_commission_decimal", 0),

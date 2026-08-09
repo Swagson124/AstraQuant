@@ -207,7 +207,7 @@ def test_confirmed_rejects_canceled_target_with_fill_evidence():
 
 
 def test_filled_instead_requires_filled_target_and_no_replacement():
-    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
     result = ReplacementResult(
         outcome=ReplacementOutcome.FILLED_INSTEAD,
         target_order=target,
@@ -218,8 +218,20 @@ def test_filled_instead_requires_filled_target_and_no_replacement():
     assert result.replacement_order is None
 
 
+def test_filled_instead_rejects_zero_fill_target_evidence():
+    target = _order("target-1", OrderStatus.FILLED)
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.FILLED_INSTEAD,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target),
+        )
+
+
 def test_filled_instead_rejects_a_replacement_order():
-    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
     replacement = _order(
         "repl-1", OrderStatus.PENDING_SUBMIT, order_type=OrderType.MARKET, stop_price=None
     )
@@ -234,7 +246,7 @@ def test_filled_instead_rejects_a_replacement_order():
 
 
 def test_rejected_no_change_rejects_filled_target():
-    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
     with pytest.raises(ValidationError):
         ReplacementResult(
             outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
@@ -291,7 +303,7 @@ def test_ambiguous_preserves_a_concrete_observed_replacement_order():
 
 
 def test_ambiguous_preserves_both_orders_when_target_filled_and_replacement_observed():
-    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
     replacement = _order(
         "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
     )
@@ -307,7 +319,7 @@ def test_ambiguous_preserves_both_orders_when_target_filled_and_replacement_obse
 
 
 def test_ambiguous_rejects_one_sided_filled_target_without_replacement():
-    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0)
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
     with pytest.raises(ValidationError):
         ReplacementResult(
             outcome=ReplacementOutcome.AMBIGUOUS,
@@ -315,6 +327,35 @@ def test_ambiguous_rejects_one_sided_filled_target_without_replacement():
             replacement_order=None,
             observed_at=T0,
             reconciliation_evidence=_evidence(target),
+        )
+
+
+@pytest.mark.parametrize("method", ("model_copy", "model_construct"))
+@pytest.mark.parametrize("order_name", ("target", "replacement"))
+def test_result_rejects_nested_order_with_coercible_string_timestamp(method, order_name):
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _order(
+        "repl-1", OrderStatus.SUBMITTED, order_type=OrderType.MARKET, stop_price=None
+    )
+    original = target if order_name == "target" else replacement
+    if method == "model_copy":
+        hostile = original.model_copy(update={"submitted_at": "2026-06-15T14:30:00Z"})
+    else:
+        values = original.model_dump(warnings=False)
+        values["submitted_at"] = "2026-06-15T14:30:00Z"
+        hostile = Order.model_construct(**values)
+    if order_name == "target":
+        target = hostile
+    else:
+        replacement = hostile
+
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
         )
 
 
