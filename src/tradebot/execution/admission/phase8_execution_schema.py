@@ -407,6 +407,30 @@ def _require_text(name: str, value: object) -> None:
         raise ValueError(f"{name} must be a non-empty canonical string, got {value!r}")
 
 
+_MAX_CANONICAL_IDENTIFIER_LENGTH = 128
+
+
+def _is_canonical_identifier_value(value: object) -> bool:
+    """Mirrors `replacement_models._is_canonical_identifier` exactly: a
+    non-empty string of at most 128 characters with no leading/trailing or
+    internal whitespace and no control characters anywhere."""
+    return (
+        type(value) is str
+        and bool(value)
+        and len(value) <= _MAX_CANONICAL_IDENTIFIER_LENGTH
+        and value == value.strip()
+        and all(character.isprintable() and not character.isspace() for character in value)
+    )
+
+
+def _require_canonical_identifier(name: str, value: object) -> None:
+    if not _is_canonical_identifier_value(value):
+        raise ValueError(
+            f"{name} must be a canonical identifier (non-empty, <=128 characters, no "
+            f"whitespace/control characters), got {value!r}"
+        )
+
+
 def _require_positive_int(name: str, value: int) -> None:
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError(f"{name} must be a positive int, got {value!r}")
@@ -553,12 +577,19 @@ def _sqlite_is_canonical_utc_iso(value: object) -> int:
     return 1
 
 
+def _sqlite_is_canonical_identifier(value: object) -> int:
+    return 1 if _is_canonical_identifier_value(value) else 0
+
+
 def register_phase8_execution_sql_functions(conn: sqlite3.Connection) -> None:
     """Register deterministic functions required by Phase 8 schema triggers."""
 
     conn.create_function("sha256_hex", 1, _sqlite_sha256_hex, deterministic=True)
     conn.create_function(
         "is_canonical_utc_iso", 1, _sqlite_is_canonical_utc_iso, deterministic=True
+    )
+    conn.create_function(
+        "is_canonical_identifier", 1, _sqlite_is_canonical_identifier, deterministic=True
     )
 
 
@@ -1227,33 +1258,48 @@ def migrate_phase8_execution_schema_v3(
 # strategy-exit close reservation that PREPARE creates
 # (`build_protective_exit_handoff_id`). `canonical_json`/`content_hash` bind
 # only the PREPARE-time identity/economics (never `state`/`resolved_at`/
-# `reconciliation_json`, which change exactly once at resolution) --
-# `trg_protective_exit_handoffs_outcome_transition` is the one place that
-# owns those three columns' legality, mirroring how every other column is
-# frozen for the row's lifetime. The relationship-shape trigger binds a
-# PREPARED row to the exact real Phase 7 rows the brief requires: the
-# strategy-exit reservation naming its own supersession target, the still
-# CLAIMED protective close reservation, the still-ACTIVE protective stop and
-# OPEN episode, the still broker-`submitted` protective target order, the
-# parent BUY entry order, and the local-only `pending_submit` MARKET SELL
-# replacement order (no broker identity).
+# `reconciliation_json`/`ambiguity_reconciled_at`/`ambiguity_reconciliation_
+# json`, which change exactly once (twice for the AMBIGUOUS reconciliation
+# path) at resolution) -- `trg_protective_exit_handoffs_outcome_transition`
+# and `trg_protective_exit_handoffs_ambiguous_reconciliation_transition` are
+# the only two places that own those columns' legality, mirroring how every
+# other column is frozen for the row's lifetime. The relationship-shape
+# trigger binds a PREPARED row to the exact real Phase 7/7C rows the brief
+# requires: the strategy-exit reservation naming its own supersession
+# target, the now-`SUBMITTED` protective close reservation (the real Task 5B
+# lifecycle successor of `CLAIMED` once its target order is broker-submitted
+# -- see `migrate_phase8_execution_schema_v3`'s own `CLAIMED`->`SUBMITTED`
+# transition), the still-ACTIVE protective stop and OPEN episode, the still
+# broker-`submitted`, zero-fill, DAY protective target order priced at the
+# stop's own `stop_price`, the parent BUY entry order, and the local-only
+# `pending_submit`, zero-fill, DAY MARKET SELL replacement order (no broker
+# identity) -- both close reservations bound to the exact same parent entry
+# reservation, and `prepared_at` bound to the strategy-exit reservation's own
+# legal `created_at`/`expires_at` interval. A partial unique index enforces
+# that at most one `PREPARED`/`AMBIGUOUS` handoff may exist per superseded
+# (protective) close reservation at a time -- reuse after a terminal
+# `ABORTED` outcome remains possible once the underlying protective stop
+# returns to `ACTIVE`.
 
 MIGRATION_VERSION_V4 = "phase_8_execution_v4"
 _HANDOFF_TABLE = "protective_exit_handoffs"
 _HANDOFF_ID_PREFIX = "peh-"
+_SINGLE_ACTIVE_OWNER_INDEX = "ux_protective_exit_handoffs_single_active_owner"
 
 NEW_TABLE_DDL_V4: list[str] = [
     """
     CREATE TABLE IF NOT EXISTS protective_exit_handoffs (
         handoff_id TEXT PRIMARY KEY
-            CHECK (typeof(handoff_id) = 'text' AND length(handoff_id) > 0),
+            CHECK (is_canonical_identifier(handoff_id) = 1),
         strategy_exit_close_reservation_id TEXT NOT NULL UNIQUE
             REFERENCES close_reservations(close_reservation_id),
         superseded_close_reservation_id TEXT NOT NULL
             REFERENCES close_reservations(close_reservation_id),
         protective_stop_id TEXT NOT NULL REFERENCES protective_stops(protective_stop_id),
         position_episode_id TEXT NOT NULL REFERENCES position_episodes(position_episode_id),
-        parent_entry_client_order_id TEXT NOT NULL REFERENCES orders(client_order_id),
+        parent_entry_client_order_id TEXT NOT NULL
+            CHECK (is_canonical_identifier(parent_entry_client_order_id) = 1)
+            REFERENCES orders(client_order_id),
         strategy_id TEXT NOT NULL
             CHECK (typeof(strategy_id) = 'text' AND length(strategy_id) > 0),
         symbol TEXT NOT NULL CHECK (typeof(symbol) = 'text' AND length(symbol) > 0),
@@ -1264,10 +1310,14 @@ NEW_TABLE_DDL_V4: list[str] = [
         replacement_quantity_scaled INTEGER NOT NULL
             CHECK (typeof(replacement_quantity_scaled) = 'integer'
                    AND replacement_quantity_scaled BETWEEN 1 AND 4503599627370495),
-        target_client_order_id TEXT NOT NULL REFERENCES orders(client_order_id),
+        target_client_order_id TEXT NOT NULL
+            CHECK (is_canonical_identifier(target_client_order_id) = 1)
+            REFERENCES orders(client_order_id),
         target_broker_order_id TEXT NOT NULL
-            CHECK (typeof(target_broker_order_id) = 'text' AND length(target_broker_order_id) > 0),
-        replacement_client_order_id TEXT NOT NULL UNIQUE REFERENCES orders(client_order_id),
+            CHECK (is_canonical_identifier(target_broker_order_id) = 1),
+        replacement_client_order_id TEXT NOT NULL UNIQUE
+            CHECK (is_canonical_identifier(replacement_client_order_id) = 1)
+            REFERENCES orders(client_order_id),
         state TEXT NOT NULL CHECK (state IN
             ('PREPARED', 'CONFIRMED', 'ABORTED', 'FILLED_INSTEAD', 'AMBIGUOUS')),
         prepared_at TEXT NOT NULL CHECK (is_canonical_utc_iso(prepared_at) = 1),
@@ -1279,17 +1329,162 @@ NEW_TABLE_DDL_V4: list[str] = [
             reconciliation_json IS NULL
             OR (typeof(reconciliation_json) = 'text' AND json_valid(reconciliation_json) = 1)
         ),
+        ambiguity_reconciled_at TEXT CHECK (
+            ambiguity_reconciled_at IS NULL
+            OR (typeof(ambiguity_reconciled_at) = 'text' AND is_canonical_utc_iso(ambiguity_reconciled_at) = 1)
+        ),
+        ambiguity_reconciliation_json TEXT CHECK (
+            ambiguity_reconciliation_json IS NULL
+            OR (typeof(ambiguity_reconciliation_json) = 'text'
+                AND json_valid(ambiguity_reconciliation_json) = 1)
+        ),
         canonical_json TEXT NOT NULL
             CHECK (typeof(canonical_json) = 'text' AND json_valid(canonical_json) = 1),
         content_hash TEXT NOT NULL
             CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),
         CHECK ((state = 'PREPARED') = (resolved_at IS NULL)),
         CHECK ((state = 'PREPARED') = (reconciliation_json IS NULL)),
+        CHECK ((ambiguity_reconciled_at IS NULL) = (ambiguity_reconciliation_json IS NULL)),
+        CHECK (ambiguity_reconciled_at IS NULL OR state != 'PREPARED'),
+        CHECK (ambiguity_reconciled_at IS NULL OR state != 'AMBIGUOUS'),
         CHECK (strategy_exit_close_reservation_id != superseded_close_reservation_id),
         CHECK (target_client_order_id != replacement_client_order_id)
     )
     """,  # noqa: E501
 ]
+
+INDEX_DDL_V4: list[str] = [
+    f"""
+    CREATE UNIQUE INDEX IF NOT EXISTS {_SINGLE_ACTIVE_OWNER_INDEX}
+    ON protective_exit_handoffs (superseded_close_reservation_id)
+    WHERE state IN ('PREPARED', 'AMBIGUOUS')
+    """,
+]
+
+_ORDER_STATUS_VALUES: frozenset[str] = frozenset(
+    {
+        "pending_submit",
+        "submitted",
+        "held",
+        "partially_filled",
+        "filled",
+        "pending_cancel",
+        "canceled",
+        "rejected",
+        "expired",
+    }
+)
+_ORDER_STATUS_VALUES_SQL = (
+    "('pending_submit','submitted','held','partially_filled','filled',"
+    "'pending_cancel','canceled','rejected','expired')"
+)
+
+_PARENT_ENTRY_RESERVATION_SUBQUERY = """(
+              SELECT entry_reservation_id FROM entry_reservations
+              WHERE claimed_client_order_id = NEW.parent_entry_client_order_id
+                AND strategy_id = NEW.strategy_id
+                AND symbol = NEW.symbol
+                AND position_episode_id = NEW.position_episode_id
+          )"""
+
+
+def _typed_reconciliation_authority_clause(json_column: str) -> str:
+    """Shared typed, state-specific, evidence-bound legality clause for one
+    resolution JSON column (`reconciliation_json` for the ordinary PREPARED
+    resolution; `ambiguity_reconciliation_json` for the reconciliation-only
+    AMBIGUOUS transition) -- mirrors `ReplacementResult`/
+    `ReplacementReconciliationEvidence` (`tradebot.execution.
+    replacement_models`): every field must be canonical non-blank text
+    (never a JSON integer/boolean/null in place of a string), `target_status`/
+    `replacement_status` must be one of the closed `OrderStatus` vocabulary,
+    `replacement_client_order_id` (when present) must equal the handoff's
+    own `replacement_client_order_id` (never an unrelated identity), the
+    object must carry exactly these five keys, and each claimed status is
+    independently re-verified against the live `orders` row it names --
+    never merely internally self-consistent JSON. `CONFIRMED`/
+    `FILLED_INSTEAD`/`ABORTED` each additionally require their own
+    authoritative target/replacement/protective-stop lifecycle."""
+    j = json_column
+    return f"""(
+            {j} IS NOT NULL
+            AND typeof(json_extract({j}, '$.reason')) = 'text'
+            AND length(json_extract({j}, '$.reason')) > 0
+            AND typeof(json_extract({j}, '$.target_client_order_id')) = 'text'
+            AND json_extract({j}, '$.target_client_order_id') = NEW.target_client_order_id
+            AND typeof(json_extract({j}, '$.target_status')) = 'text'
+            AND json_extract({j}, '$.target_status') IN {_ORDER_STATUS_VALUES_SQL}
+            AND (
+                (json_extract({j}, '$.replacement_client_order_id') IS NULL
+                 AND json_extract({j}, '$.replacement_status') IS NULL)
+                OR (
+                    typeof(json_extract({j}, '$.replacement_client_order_id')) = 'text'
+                    AND is_canonical_identifier(
+                        json_extract({j}, '$.replacement_client_order_id')) = 1
+                    AND json_extract({j}, '$.replacement_client_order_id')
+                        = NEW.replacement_client_order_id
+                    AND typeof(json_extract({j}, '$.replacement_status')) = 'text'
+                    AND json_extract({j}, '$.replacement_status') IN {_ORDER_STATUS_VALUES_SQL}
+                )
+            )
+            AND {j} IS json_object(
+                'reason', json_extract({j}, '$.reason'),
+                'replacement_client_order_id',
+                    json_extract({j}, '$.replacement_client_order_id'),
+                'replacement_status', json_extract({j}, '$.replacement_status'),
+                'target_client_order_id', json_extract({j}, '$.target_client_order_id'),
+                'target_status', json_extract({j}, '$.target_status')
+            )
+            AND EXISTS (
+                SELECT 1 FROM orders
+                WHERE client_order_id = NEW.target_client_order_id
+                  AND status = json_extract({j}, '$.target_status')
+            )
+            AND (
+                json_extract({j}, '$.replacement_client_order_id') IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM orders
+                    WHERE client_order_id = NEW.replacement_client_order_id
+                      AND status = json_extract({j}, '$.replacement_status')
+                )
+            )
+            AND (
+                NEW.state != 'CONFIRMED'
+                OR (
+                    json_extract({j}, '$.target_status') = 'canceled'
+                    AND json_extract({j}, '$.replacement_client_order_id') IS NOT NULL
+                    AND json_extract({j}, '$.replacement_status') = 'submitted'
+                    AND EXISTS (
+                        SELECT 1 FROM protective_stops
+                        WHERE protective_stop_id = NEW.protective_stop_id AND state = 'SUPERSEDED'
+                    )
+                )
+            )
+            AND (
+                NEW.state != 'FILLED_INSTEAD'
+                OR (
+                    json_extract({j}, '$.target_status') = 'filled'
+                    AND json_extract({j}, '$.replacement_client_order_id') IS NULL
+                )
+            )
+            AND (
+                NEW.state != 'ABORTED'
+                OR (
+                    json_extract({j}, '$.target_status') != 'filled'
+                    AND (
+                        json_extract({j}, '$.replacement_client_order_id') IS NULL
+                        OR json_extract({j}, '$.replacement_status') = 'pending_submit'
+                    )
+                )
+            )
+            AND (
+                NEW.state != 'AMBIGUOUS'
+                OR NOT (
+                    json_extract({j}, '$.target_status') = 'filled'
+                    AND json_extract({j}, '$.replacement_client_order_id') IS NULL
+                )
+            )
+        )"""
+
 
 TRIGGER_DDL_V4: list[str] = [
     """
@@ -1335,6 +1530,9 @@ TRIGGER_DDL_V4: list[str] = [
           AND granted_quantity = NEW.replacement_quantity_scaled
           AND state = 'CLAIMED'
           AND claimed_client_order_id = NEW.replacement_client_order_id
+          AND parent_entry_reservation_id = {_PARENT_ENTRY_RESERVATION_SUBQUERY}
+          AND NEW.prepared_at >= created_at
+          AND NEW.prepared_at < expires_at
     ) OR NOT EXISTS (
         SELECT 1 FROM close_reservations
         WHERE close_reservation_id = NEW.superseded_close_reservation_id
@@ -1345,8 +1543,9 @@ TRIGGER_DDL_V4: list[str] = [
           AND quantity_scale = NEW.quantity_scale
           AND price_scale = NEW.price_scale
           AND granted_quantity = NEW.replacement_quantity_scaled
-          AND state = 'CLAIMED'
+          AND state = 'SUBMITTED'
           AND claimed_client_order_id = NEW.target_client_order_id
+          AND parent_entry_reservation_id = {_PARENT_ENTRY_RESERVATION_SUBQUERY}
     ) OR NOT EXISTS (
         SELECT 1 FROM protective_stops
         WHERE protective_stop_id = NEW.protective_stop_id
@@ -1356,13 +1555,7 @@ TRIGGER_DDL_V4: list[str] = [
           AND quantity_scale = NEW.quantity_scale
           AND price_scale = NEW.price_scale
           AND covered_quantity = NEW.replacement_quantity_scaled
-          AND parent_entry_reservation_id IN (
-              SELECT entry_reservation_id FROM entry_reservations
-              WHERE claimed_client_order_id = NEW.parent_entry_client_order_id
-                AND strategy_id = NEW.strategy_id
-                AND symbol = NEW.symbol
-                AND position_episode_id = NEW.position_episode_id
-          )
+          AND parent_entry_reservation_id = {_PARENT_ENTRY_RESERVATION_SUBQUERY}
     ) OR NOT EXISTS (
         SELECT 1 FROM position_episodes
         WHERE position_episode_id = NEW.position_episode_id
@@ -1371,15 +1564,20 @@ TRIGGER_DDL_V4: list[str] = [
           AND state = 'OPEN'
           AND quantity_scale = NEW.quantity_scale
     ) OR NOT EXISTS (
-        SELECT 1 FROM orders
-        WHERE client_order_id = NEW.target_client_order_id
-          AND broker_order_id = NEW.target_broker_order_id
-          AND strategy_id = NEW.strategy_id
-          AND symbol = NEW.symbol
-          AND side = 'sell'
-          AND order_type IN ('stop', 'stop_limit')
-          AND status = 'submitted'
-          AND quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
+        SELECT 1 FROM orders o
+        JOIN protective_stops ps ON ps.protective_stop_id = NEW.protective_stop_id
+        WHERE o.client_order_id = NEW.target_client_order_id
+          AND o.broker_order_id = NEW.target_broker_order_id
+          AND o.strategy_id = NEW.strategy_id
+          AND o.symbol = NEW.symbol
+          AND o.side = 'sell'
+          AND o.order_type IN ('stop', 'stop_limit')
+          AND o.time_in_force = 'day'
+          AND o.status = 'submitted'
+          AND o.filled_quantity = 0
+          AND o.filled_avg_price IS NULL
+          AND o.quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
+          AND o.stop_price = CAST(ps.stop_price AS REAL) / POW(10, ps.price_scale)
     ) OR NOT EXISTS (
         SELECT 1 FROM orders
         WHERE client_order_id = NEW.replacement_client_order_id
@@ -1387,10 +1585,13 @@ TRIGGER_DDL_V4: list[str] = [
           AND symbol = NEW.symbol
           AND side = 'sell'
           AND order_type = 'market'
+          AND time_in_force = 'day'
           AND status = 'pending_submit'
           AND broker_order_id IS NULL
           AND limit_price IS NULL
           AND stop_price IS NULL
+          AND filled_quantity = 0
+          AND filled_avg_price IS NULL
           AND quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
     ) OR NOT EXISTS (
         SELECT 1 FROM orders
@@ -1404,10 +1605,10 @@ TRIGGER_DDL_V4: list[str] = [
             'protective_exit_handoffs PREPARED row does not match its referenced Phase 7 evidence');
     END
     """,  # noqa: E501
-    """
+    f"""
     CREATE TRIGGER IF NOT EXISTS trg_protective_exit_handoffs_outcome_transition
     BEFORE UPDATE ON protective_exit_handoffs
-    WHEN NOT (
+    WHEN OLD.state != 'AMBIGUOUS' AND NOT (
         OLD.state = 'PREPARED'
         AND NEW.state IN ('CONFIRMED', 'ABORTED', 'FILLED_INSTEAD', 'AMBIGUOUS')
         AND NEW.handoff_id = OLD.handoff_id
@@ -1427,36 +1628,55 @@ TRIGGER_DDL_V4: list[str] = [
         AND NEW.prepared_at = OLD.prepared_at
         AND NEW.canonical_json = OLD.canonical_json
         AND NEW.content_hash = OLD.content_hash
+        AND NEW.ambiguity_reconciled_at IS NULL
+        AND NEW.ambiguity_reconciliation_json IS NULL
         AND NEW.resolved_at IS NOT NULL
         AND NEW.resolved_at > OLD.prepared_at
-        AND NEW.reconciliation_json IS NOT NULL
-        AND json_extract(NEW.reconciliation_json, '$.reason') IS NOT NULL
-        AND json_extract(NEW.reconciliation_json, '$.target_status') IS NOT NULL
-        AND json_extract(NEW.reconciliation_json, '$.target_client_order_id') = NEW.target_client_order_id
-        AND (
-            (json_extract(NEW.reconciliation_json, '$.replacement_client_order_id') IS NULL
-             AND json_extract(NEW.reconciliation_json, '$.replacement_status') IS NULL)
-            OR
-            (json_extract(NEW.reconciliation_json, '$.replacement_client_order_id') IS NOT NULL
-             AND json_extract(NEW.reconciliation_json, '$.replacement_status') IS NOT NULL)
-        )
-        AND NEW.reconciliation_json IS json_object(
-            'reason', json_extract(NEW.reconciliation_json, '$.reason'),
-            'replacement_client_order_id',
-                json_extract(NEW.reconciliation_json, '$.replacement_client_order_id'),
-            'replacement_status', json_extract(NEW.reconciliation_json, '$.replacement_status'),
-            'target_client_order_id', json_extract(NEW.reconciliation_json, '$.target_client_order_id'),
-            'target_status', json_extract(NEW.reconciliation_json, '$.target_status')
-        )
+        AND {_typed_reconciliation_authority_clause("NEW.reconciliation_json")}
     )
     BEGIN
         SELECT RAISE(ABORT, 'illegal protective_exit_handoffs state transition or mutation');
     END
     """,  # noqa: E501
+    f"""
+    CREATE TRIGGER IF NOT EXISTS trg_protective_exit_handoffs_ambiguous_reconciliation_transition
+    BEFORE UPDATE ON protective_exit_handoffs
+    WHEN OLD.state = 'AMBIGUOUS' AND NOT (
+        NEW.state IN ('CONFIRMED', 'ABORTED', 'FILLED_INSTEAD')
+        AND NEW.handoff_id = OLD.handoff_id
+        AND NEW.strategy_exit_close_reservation_id = OLD.strategy_exit_close_reservation_id
+        AND NEW.superseded_close_reservation_id = OLD.superseded_close_reservation_id
+        AND NEW.protective_stop_id = OLD.protective_stop_id
+        AND NEW.position_episode_id = OLD.position_episode_id
+        AND NEW.parent_entry_client_order_id = OLD.parent_entry_client_order_id
+        AND NEW.strategy_id = OLD.strategy_id
+        AND NEW.symbol = OLD.symbol
+        AND NEW.quantity_scale = OLD.quantity_scale
+        AND NEW.price_scale = OLD.price_scale
+        AND NEW.replacement_quantity_scaled = OLD.replacement_quantity_scaled
+        AND NEW.target_client_order_id = OLD.target_client_order_id
+        AND NEW.target_broker_order_id = OLD.target_broker_order_id
+        AND NEW.replacement_client_order_id = OLD.replacement_client_order_id
+        AND NEW.prepared_at = OLD.prepared_at
+        AND NEW.canonical_json = OLD.canonical_json
+        AND NEW.content_hash = OLD.content_hash
+        AND NEW.resolved_at = OLD.resolved_at
+        AND NEW.reconciliation_json = OLD.reconciliation_json
+        AND OLD.ambiguity_reconciled_at IS NULL
+        AND OLD.ambiguity_reconciliation_json IS NULL
+        AND NEW.ambiguity_reconciled_at IS NOT NULL
+        AND NEW.ambiguity_reconciled_at > OLD.resolved_at
+        AND {_typed_reconciliation_authority_clause("NEW.ambiguity_reconciliation_json")}
+    )
+    BEGIN
+        SELECT RAISE(ABORT,
+            'illegal protective_exit_handoffs ambiguous-reconciliation transition');
+    END
+    """,  # noqa: E501
 ]
 
 MIGRATION_CHECKSUM_V4: str = hashlib.sha256(
-    "\n".join(NEW_TABLE_DDL_V4 + TRIGGER_DDL_V4).encode("utf-8")
+    "\n".join(NEW_TABLE_DDL_V4 + TRIGGER_DDL_V4 + INDEX_DDL_V4).encode("utf-8")
 ).hexdigest()
 
 EXPECTED_NEW_TABLES_V4: set[str] = {_HANDOFF_TABLE}
@@ -1464,8 +1684,10 @@ EXPECTED_ACTIVE_TRIGGERS_V4: set[str] = {
     "trg_protective_exit_handoffs_immutable_delete",
     "trg_protective_exit_handoffs_prepared_shape",
     "trg_protective_exit_handoffs_outcome_transition",
+    "trg_protective_exit_handoffs_ambiguous_reconciliation_transition",
 }
-OWNED_SCHEMA_FINGERPRINT_V4 = "f829b5128c7ef58d06defa5adafc52d5b969f10ac1e2a566a29f7643dc0ae41d"
+EXPECTED_NEW_INDEXES_V4: set[str] = {_SINGLE_ACTIVE_OWNER_INDEX}
+OWNED_SCHEMA_FINGERPRINT_V4 = "beb37be927b87b2f92746955d1c907f31eb63fdf215e15dafb58edda35446150"
 
 _PREREQUISITE_TABLES_V4: tuple[str, ...] = (
     "close_reservations",
@@ -1535,19 +1757,22 @@ def build_protective_exit_handoff_canonical_content(
     not this content hash. No I/O, no SQLite. Returns
     `(canonical_json, content_hash)`."""
     for name, value in (
-        ("handoff_id", handoff_id),
         ("strategy_exit_close_reservation_id", strategy_exit_close_reservation_id),
         ("superseded_close_reservation_id", superseded_close_reservation_id),
         ("protective_stop_id", protective_stop_id),
         ("position_episode_id", position_episode_id),
-        ("parent_entry_client_order_id", parent_entry_client_order_id),
         ("strategy_id", strategy_id),
         ("symbol", symbol),
+    ):
+        _require_text(name, value)
+    for name, value in (
+        ("handoff_id", handoff_id),
+        ("parent_entry_client_order_id", parent_entry_client_order_id),
         ("target_client_order_id", target_client_order_id),
         ("target_broker_order_id", target_broker_order_id),
         ("replacement_client_order_id", replacement_client_order_id),
     ):
-        _require_text(name, value)
+        _require_canonical_identifier(name, value)
     _require_canonical_utc_iso("prepared_at", prepared_at)
     if handoff_id != build_protective_exit_handoff_id(strategy_exit_close_reservation_id):
         raise ValueError("handoff_id must match the deterministic supersession-derived identity")
@@ -1602,16 +1827,20 @@ def build_protective_exit_reconciliation_content(
     `replacement_status` are either both present or both absent, mirroring
     that model's own validator. No I/O, no SQLite."""
     _require_text("reason", reason)
-    _require_text("target_client_order_id", target_client_order_id)
-    _require_text("target_status", target_status)
+    _require_canonical_identifier("target_client_order_id", target_client_order_id)
+    if target_status not in _ORDER_STATUS_VALUES:
+        raise ValueError(f"target_status must be a known OrderStatus value, got {target_status!r}")
     if (replacement_client_order_id is None) != (replacement_status is None):
         raise ValueError(
             "replacement_client_order_id and replacement_status must both be present or "
             "both be absent"
         )
     if replacement_client_order_id is not None:
-        _require_text("replacement_client_order_id", replacement_client_order_id)
-        _require_text("replacement_status", replacement_status)
+        _require_canonical_identifier("replacement_client_order_id", replacement_client_order_id)
+        if replacement_status not in _ORDER_STATUS_VALUES:
+            raise ValueError(
+                f"replacement_status must be a known OrderStatus value, got {replacement_status!r}"
+            )
     payload = {
         "reason": reason,
         "replacement_client_order_id": replacement_client_order_id,
@@ -1623,9 +1852,9 @@ def build_protective_exit_reconciliation_content(
 
 
 def compute_owned_schema_fingerprint_v4(conn: sqlite3.Connection) -> str:
-    """Hashes only v4's own owned table/triggers -- disjoint from every
+    """Hashes only v4's own owned table/triggers/index -- disjoint from every
     object v1/v2/v3's own fingerprint functions hash."""
-    owned = sorted(EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4)
+    owned = sorted(EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4)
     placeholders = ",".join("?" * len(owned))
     rows = conn.execute(
         f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
@@ -1704,6 +1933,20 @@ def migrate_phase8_execution_schema_v4(
                 f"migrate_phase8_execution_schema_v4 requires v3's full authority chain: {exc}"
             ) from exc
 
+        owned_names = sorted(
+            EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4
+        )
+        placeholders = ",".join("?" * len(owned_names))
+        preexisting = conn.execute(
+            f"SELECT name FROM sqlite_master WHERE name IN ({placeholders})", owned_names
+        ).fetchall()
+        if preexisting:
+            raise Phase8ExecutionSchemaDriftError(
+                f"{MIGRATION_VERSION_V4!r}-owned object(s) "
+                f"{sorted(r['name'] for r in preexisting)!r} already exist before this "
+                "migration's first APPLY -- refusing to adopt a precreated object"
+            )
+
         for stmt in NEW_TABLE_DDL_V4:
             conn.execute(stmt)
         if fail_at == "after_table":
@@ -1713,6 +1956,11 @@ def migrate_phase8_execution_schema_v4(
             conn.execute(stmt)
         if fail_at == "after_triggers":
             raise InjectedPhase8ExecutionMigrationFailure("after_triggers")
+
+        for stmt in INDEX_DDL_V4:
+            conn.execute(stmt)
+        if fail_at == "after_indexes":
+            raise InjectedPhase8ExecutionMigrationFailure("after_indexes")
 
         violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
