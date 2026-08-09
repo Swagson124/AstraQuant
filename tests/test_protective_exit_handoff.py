@@ -880,6 +880,7 @@ class TestPreparePositive:
                 target_order_type=order_type,
                 target_time_in_force=time_in_force,
                 limit_price_scaled=limit_price_scaled,
+                parent_entry_time_in_force=time_in_force,
             )
             store = _store(conn, evidence=evidence)
 
