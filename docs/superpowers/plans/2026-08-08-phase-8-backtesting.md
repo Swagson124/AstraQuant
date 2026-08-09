@@ -26,10 +26,10 @@
 
 **Produces:** `BacktestConfig`, `CostConfig`, `AdmittedOrderInstruction`, `ExecutionResult`, `EquityPoint`, `RoundTripTrade`, `BacktestResult`; `MergedDataFeed(feeds: tuple[DataFeed, ...])` with `next_bar() -> Bar | None`.
 
-- [ ] Write failing tests for strict YAML loading, positive cash, bounded nonnegative costs, frozen/extra-forbid models, UTC/finite Decimal fields, stable merge ordering, backward-child rejection, and idempotent exhaustion.
-- [ ] Run `pytest tests/backtest/test_config.py tests/backtest/test_models.py tests/backtest/test_feed.py -q` and confirm import/behavior failure.
-- [ ] Implement minimal typed records and one-buffer-per-child merge. Defaults are USD 100000 cash, 1 bp half-spread, 2 bp slippage, zero commission, annualization factor 252.
-- [ ] Run focused pytest plus scoped Ruff/Black; commit `feat(backtest): add configuration and merged feed`; push.
+- [x] Write failing tests for strict YAML loading, positive cash, bounded nonnegative costs, frozen/extra-forbid models, UTC/finite Decimal fields, stable merge ordering, backward-child rejection, and idempotent exhaustion.
+- [x] Run `pytest tests/backtest/test_config.py tests/backtest/test_models.py tests/backtest/test_feed.py -q` and confirm import/behavior failure.
+- [x] Implement minimal typed records and one-buffer-per-child merge. Defaults are USD 100000 cash, 1 bp half-spread, 2 bp slippage, zero commission, annualization factor 252.
+- [x] Run focused pytest plus scoped Ruff/Black; commit `feat(backtest): add configuration and merged feed`; push.
 
 ### Task 2: Transaction-cost models
 
