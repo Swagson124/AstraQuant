@@ -380,6 +380,7 @@ def _symbol_wide_committed_sell_quantity_scaled(
     symbol: str,
     quantity_scale: int,
     exclude_close_reservation_id: str,
+    extra_exclude_client_order_ids: frozenset[str] = frozenset(),
 ) -> int:
     """CRITICAL 2's conservative, de-duplicated, symbol-wide (not merely
     same-episode) closable-quantity authority: the total SELL exposure
@@ -406,6 +407,18 @@ def _symbol_wide_committed_sell_quantity_scaled(
     ambiguity this module cannot silently resolve by summing anyway — and
     fails closed via `ReservationPersistenceInvariantError` rather than
     admitting anything.
+
+    `extra_exclude_client_order_ids` (private/module-internal use only,
+    never a public parameter) additionally removes specific still-live SELL
+    orders from the live-order half of this sum — used by the protective-
+    exit handoff seam to exclude a still-broker-`submitted` protective
+    stop's own target order, once that order's *reservation* has already
+    been independently authenticated (matching episode/parent/strategy/
+    symbol/quantity/state) as the exact obligation this new admission
+    atomically replaces. A protective close reservation lives in state
+    `SUBMITTED`, never `RESERVED`/`CLAIMED`, so it is never summed by the
+    reservation query above in the first place — only its still-live
+    *order* would otherwise be double counted here.
     """
     reservation_rows = conn.execute(
         "SELECT close_reservation_id, remaining_quantity, quantity_scale, claimed_client_order_id, "
@@ -437,7 +450,8 @@ def _symbol_wide_committed_sell_quantity_scaled(
         portfolio_snapshot,
         symbol=symbol,
         quantity_scale=quantity_scale,
-        exclude_client_order_ids=frozenset(backing_client_order_ids),
+        exclude_client_order_ids=frozenset(backing_client_order_ids)
+        | extra_exclude_client_order_ids,
     )
     return reservation_total + order_total
 
@@ -674,6 +688,7 @@ def _row_to_record(row: sqlite3.Row) -> CloseReservationRecord:
         released_at=row["released_at"],
         release_reason=row["release_reason"],
         validation_revision=row["validation_revision"],
+        supersedes_close_reservation_id=row["supersedes_close_reservation_id"],
     )
 
 
@@ -808,6 +823,149 @@ def _require_order_type_supported_for_market(symbol: str, order_type: OrderType)
         )
 
 
+def _create_strategy_exit_reservation_on_connection(
+    conn: sqlite3.Connection,
+    *,
+    trigger_key: str,
+    position_episode_id: str,
+    strategy_id: str,
+    symbol: str,
+    quantity_scale: int,
+    granted_quantity: int,
+    requested_quantity: int | None,
+    price_scale: int,
+    expires_at: datetime,
+    parent_entry_reservation_id: str | None,
+    created_at: datetime,
+    supersedes_close_reservation_id: str | None,
+) -> CloseReservationRecord:
+    """The connection-accepting body `Phase7BCloseReservationStore.create_
+    strategy_exit_reservation` owns exactly one `Phase7BUnitOfWork.
+    transaction()` around, extracted verbatim except for two additions: an
+    explicit `created_at` (the public method always supplies wall-clock
+    `datetime.now(UTC)`; a caller-owned single-transaction seam such as
+    `prepare_strategy_exit_supersession_on_connection` below supplies its
+    own canonical `evaluated_at` instead, satisfying v4's single-event
+    provenance) and `supersedes_close_reservation_id` (always `None` for
+    the public ordinary path; the handoff seam names the protective close
+    reservation this new strategy-exit reservation replaces). Both are
+    included in the existing-row basis-mismatch comparison so a conflicting
+    replay is never silently adopted — for the public path this changes
+    nothing (both are always `None`/wall-clock-tolerant there already,
+    since `created_at` was never part of that comparison and still isn't)."""
+    _require_exact_positive_quantity("granted_quantity", granted_quantity)
+    if requested_quantity is not None:
+        _require_exact_positive_quantity("requested_quantity", requested_quantity)
+    else:
+        requested_quantity = granted_quantity
+
+    existing = conn.execute(
+        "SELECT * FROM close_reservations WHERE trigger_key = ? "
+        "AND reservation_kind = 'strategy_exit' AND safety_authorization_id IS NULL",
+        (trigger_key,),
+    ).fetchone()
+    if existing is not None:
+        mismatches = {
+            field: (existing[field], expected)
+            for field, expected in (
+                ("position_episode_id", position_episode_id),
+                ("strategy_id", strategy_id),
+                ("symbol", symbol),
+                ("quantity_scale", quantity_scale),
+                ("requested_quantity", requested_quantity),
+                ("granted_quantity", granted_quantity),
+                ("price_scale", price_scale),
+                ("expires_at", expires_at.isoformat()),
+                ("parent_entry_reservation_id", parent_entry_reservation_id),
+                ("supersedes_close_reservation_id", supersedes_close_reservation_id),
+            )
+            if existing[field] != expected
+        }
+        if mismatches:
+            raise CloseReservationBasisMismatchError(
+                f"a close_reservations row already exists for trigger_key "
+                f"{trigger_key!r} with a disagreeing basis: {mismatches!r}"
+            )
+        return _row_to_record(existing)
+
+    episode_row = conn.execute(
+        "SELECT * FROM position_episodes WHERE position_episode_id = ?",
+        (position_episode_id,),
+    ).fetchone()
+    if episode_row is None:
+        raise PositionEpisodeNotFoundError(f"no position_episodes row for {position_episode_id!r}")
+    if episode_row["state"] != "OPEN":
+        raise PositionEpisodeNotOpenError(
+            f"position_episode {position_episode_id!r} is in state "
+            f"{episode_row['state']!r}, not OPEN"
+        )
+    if episode_row["strategy_id"] != strategy_id or episode_row["symbol"] != symbol:
+        raise PositionEpisodeMismatchError(
+            f"position_episode {position_episode_id!r} has strategy_id/symbol "
+            f"({episode_row['strategy_id']!r}, {episode_row['symbol']!r}) disagreeing "
+            f"with the requested close reservation's own ({strategy_id!r}, {symbol!r})"
+        )
+
+    envelope_row = conn.execute(
+        "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+    ).fetchone()
+    if envelope_row is None:
+        raise EnvelopeNotFoundError(
+            f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
+        )
+    if envelope_row["strategy_id"] != strategy_id or envelope_row["symbol"] != symbol:
+        raise EnvelopeMismatchError(
+            f"trigger_signal_envelopes row for trigger_key {trigger_key!r} has "
+            f"strategy_id/symbol ({envelope_row['strategy_id']!r}, "
+            f"{envelope_row['symbol']!r}) disagreeing with the requested close "
+            f"reservation's own ({strategy_id!r}, {symbol!r})"
+        )
+    if envelope_row["action"] != SignalAction.EXIT_LONG.value:
+        raise CloseReservationSignalActionMismatchError(
+            f"strategy_exit close reservation for trigger_key {trigger_key!r} requires "
+            f"an EXIT_LONG strategy_signal envelope, got action={envelope_row['action']!r}"
+        )
+
+    close_reservation_id = new_id("cr")
+    now = created_at.isoformat()
+    conn.execute(
+        """
+        INSERT INTO close_reservations (
+            close_reservation_id, trigger_key, position_episode_id,
+            parent_entry_reservation_id, supersedes_close_reservation_id, reservation_kind,
+            strategy_id, symbol, quantity_scale, price_scale, requested_quantity,
+            granted_quantity, remaining_quantity, state, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, 'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+        """,
+        (
+            close_reservation_id,
+            trigger_key,
+            position_episode_id,
+            parent_entry_reservation_id,
+            supersedes_close_reservation_id,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            requested_quantity,
+            granted_quantity,
+            granted_quantity,
+            now,
+            expires_at.isoformat(),
+        ),
+    )
+    created_row = conn.execute(
+        "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+        (close_reservation_id,),
+    ).fetchone()
+    if created_row is None:
+        raise ReservationPersistenceInvariantError(
+            f"just-created close_reservation {close_reservation_id!r} could not be "
+            "read back in the same transaction"
+        )
+    return _row_to_record(created_row)
+
+
 class Phase7BCloseReservationStore:
     """Public API. Owns exactly one Phase7BUnitOfWork per caller-supplied
     connection; never opens or closes the connection itself.
@@ -860,118 +1018,22 @@ class Phase7BCloseReservationStore:
     ) -> CloseReservationRecord:
         """Creates (or, on an exact-basis retry, idempotently returns) a
         RESERVED strategy_exit close reservation for `trigger_key`."""
-        _require_exact_positive_quantity("granted_quantity", granted_quantity)
-        if requested_quantity is not None:
-            _require_exact_positive_quantity("requested_quantity", requested_quantity)
-        else:
-            requested_quantity = granted_quantity
-
         with self._uow.transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM close_reservations WHERE trigger_key = ? "
-                "AND reservation_kind = 'strategy_exit' AND safety_authorization_id IS NULL",
-                (trigger_key,),
-            ).fetchone()
-            if existing is not None:
-                mismatches = {
-                    field: (existing[field], expected)
-                    for field, expected in (
-                        ("position_episode_id", position_episode_id),
-                        ("strategy_id", strategy_id),
-                        ("symbol", symbol),
-                        ("quantity_scale", quantity_scale),
-                        ("requested_quantity", requested_quantity),
-                        ("granted_quantity", granted_quantity),
-                        ("price_scale", price_scale),
-                        ("expires_at", expires_at.isoformat()),
-                        ("parent_entry_reservation_id", parent_entry_reservation_id),
-                    )
-                    if existing[field] != expected
-                }
-                if mismatches:
-                    raise CloseReservationBasisMismatchError(
-                        f"a close_reservations row already exists for trigger_key "
-                        f"{trigger_key!r} with a disagreeing basis: {mismatches!r}"
-                    )
-                return _row_to_record(existing)
-
-            episode_row = conn.execute(
-                "SELECT * FROM position_episodes WHERE position_episode_id = ?",
-                (position_episode_id,),
-            ).fetchone()
-            if episode_row is None:
-                raise PositionEpisodeNotFoundError(
-                    f"no position_episodes row for {position_episode_id!r}"
-                )
-            if episode_row["state"] != "OPEN":
-                raise PositionEpisodeNotOpenError(
-                    f"position_episode {position_episode_id!r} is in state "
-                    f"{episode_row['state']!r}, not OPEN"
-                )
-            if episode_row["strategy_id"] != strategy_id or episode_row["symbol"] != symbol:
-                raise PositionEpisodeMismatchError(
-                    f"position_episode {position_episode_id!r} has strategy_id/symbol "
-                    f"({episode_row['strategy_id']!r}, {episode_row['symbol']!r}) disagreeing "
-                    f"with the requested close reservation's own ({strategy_id!r}, {symbol!r})"
-                )
-
-            envelope_row = conn.execute(
-                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
-            ).fetchone()
-            if envelope_row is None:
-                raise EnvelopeNotFoundError(
-                    f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
-                )
-            if envelope_row["strategy_id"] != strategy_id or envelope_row["symbol"] != symbol:
-                raise EnvelopeMismatchError(
-                    f"trigger_signal_envelopes row for trigger_key {trigger_key!r} has "
-                    f"strategy_id/symbol ({envelope_row['strategy_id']!r}, "
-                    f"{envelope_row['symbol']!r}) disagreeing with the requested close "
-                    f"reservation's own ({strategy_id!r}, {symbol!r})"
-                )
-            if envelope_row["action"] != SignalAction.EXIT_LONG.value:
-                raise CloseReservationSignalActionMismatchError(
-                    f"strategy_exit close reservation for trigger_key {trigger_key!r} requires "
-                    f"an EXIT_LONG strategy_signal envelope, got action={envelope_row['action']!r}"
-                )
-
-            close_reservation_id = new_id("cr")
-            now = _now_iso()
-            conn.execute(
-                """
-                INSERT INTO close_reservations (
-                    close_reservation_id, trigger_key, position_episode_id,
-                    parent_entry_reservation_id, reservation_kind, strategy_id, symbol,
-                    quantity_scale, price_scale, requested_quantity, granted_quantity,
-                    remaining_quantity, state, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, 'strategy_exit', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
-                """,
-                (
-                    close_reservation_id,
-                    trigger_key,
-                    position_episode_id,
-                    parent_entry_reservation_id,
-                    strategy_id,
-                    symbol,
-                    quantity_scale,
-                    price_scale,
-                    requested_quantity,
-                    granted_quantity,
-                    granted_quantity,
-                    now,
-                    expires_at.isoformat(),
-                ),
+            return _create_strategy_exit_reservation_on_connection(
+                conn,
+                trigger_key=trigger_key,
+                position_episode_id=position_episode_id,
+                strategy_id=strategy_id,
+                symbol=symbol,
+                quantity_scale=quantity_scale,
+                granted_quantity=granted_quantity,
+                requested_quantity=requested_quantity,
+                price_scale=price_scale,
+                expires_at=expires_at,
+                parent_entry_reservation_id=parent_entry_reservation_id,
+                created_at=datetime.now(UTC),
+                supersedes_close_reservation_id=None,
             )
-            created_row = conn.execute(
-                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
-                (close_reservation_id,),
-            ).fetchone()
-            if created_row is None:
-                raise ReservationPersistenceInvariantError(
-                    f"just-created close_reservation {close_reservation_id!r} could not be "
-                    "read back in the same transaction"
-                )
-            return _row_to_record(created_row)
 
     def create_safety_authorized_close_reservation(
         self,
@@ -1189,131 +1251,148 @@ class Phase7BCloseReservationStore:
             )
 
         with self._uow.transaction() as conn:
-            canonical_portfolio_snapshot = _merge_journal_evidence(conn, broker_evidence)
-            reservation_row = conn.execute(
-                "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
-                (close_reservation_id,),
-            ).fetchone()
-            if reservation_row is None:
-                raise CloseReservationNotFoundError(
-                    f"no close_reservations row for {close_reservation_id!r}"
-                )
-            if reservation_row["reservation_kind"] != "strategy_exit" or (
-                reservation_row["safety_authorization_id"] is not None
-            ):
-                raise CloseReservationKindMismatchError(
-                    f"close_reservation {close_reservation_id!r} has reservation_kind "
-                    f"{reservation_row['reservation_kind']!r} "
-                    f"(safety_authorization_id={reservation_row['safety_authorization_id']!r}), "
-                    "not an ordinary strategy_exit reservation"
-                )
-
-            state = reservation_row["state"]
-            if state not in _ADMITTABLE_STATES:
-                raise InvalidCloseReservationStateError(
-                    f"close_reservation {close_reservation_id!r} is in state {state!r}, "
-                    "not RESERVED or CLAIMED"
-                )
-            if reservation_row["permanently_quarantined_at"] is not None:
-                raise InvalidCloseReservationStateError(
-                    f"close_reservation {close_reservation_id!r} is permanently quarantined"
-                )
-            if state == "RESERVED" and reservation_row["expected_client_order_id"] is not None:
-                raise ReservationPersistenceInvariantError(
-                    f"close_reservation {close_reservation_id!r} is RESERVED but already has "
-                    "an expected_client_order_id — a shape this operation's atomic design "
-                    "cannot itself produce"
-                )
-
-            strategy_id = reservation_row["strategy_id"]
-            symbol = reservation_row["symbol"]
-            trigger_key = reservation_row["trigger_key"]
-            time_in_force = _resolve_time_in_force(symbol)
-
-            envelope_row = conn.execute(
-                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
-            ).fetchone()
-            if envelope_row is None:
-                raise EnvelopeNotFoundError(
-                    f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
-                )
-            if envelope_row["strategy_id"] != strategy_id or envelope_row["symbol"] != symbol:
-                raise EnvelopeMismatchError(
-                    f"trigger_signal_envelopes row for trigger_key {trigger_key!r} has "
-                    f"strategy_id/symbol ({envelope_row['strategy_id']!r}, "
-                    f"{envelope_row['symbol']!r}) disagreeing with close_reservation "
-                    f"{close_reservation_id!r}'s own ({strategy_id!r}, {symbol!r})"
-                )
-            if envelope_row["action"] != SignalAction.EXIT_LONG.value:
-                raise CloseReservationSignalActionMismatchError(
-                    f"close_reservation {close_reservation_id!r} requires an EXIT_LONG "
-                    f"strategy_signal envelope, got action={envelope_row['action']!r}"
-                )
-
-            decision_time = _parse_decision_time(envelope_row["decision_time"])
-            client_order_id = generate_client_order_id(
-                strategy_id, symbol, OrderSide.SELL, decision_time
+            return self._admit_ordinary_close_reservation_on_connection(
+                conn, close_reservation_id, evaluated_at, broker_evidence
             )
 
-            if state == "RESERVED":
-                expires_at = _parse_utc_timestamp(
-                    "close_reservations.expires_at", reservation_row["expires_at"]
-                )
-                if evaluated_at >= expires_at:
-                    raise CloseReservationExpiredError(
-                        f"close_reservation {close_reservation_id!r} expired at "
-                        f"{expires_at.isoformat()!r}, evaluated_at={evaluated_at.isoformat()!r}"
-                    )
-                economic_expiry_at = _parse_utc_timestamp(
-                    "trigger_signal_envelopes.economic_expiry_at",
-                    envelope_row["economic_expiry_at"],
-                )
-                if evaluated_at >= economic_expiry_at:
-                    raise EnvelopeEconomicallyExpiredError(
-                        f"close_reservation {close_reservation_id!r}'s envelope economically "
-                        f"expired at {economic_expiry_at.isoformat()!r}, "
-                        f"evaluated_at={evaluated_at.isoformat()!r}"
-                    )
+    def _admit_ordinary_close_reservation_on_connection(
+        self,
+        conn: sqlite3.Connection,
+        close_reservation_id: str,
+        evaluated_at: datetime,
+        broker_evidence: BrokerOnlyEvidence,
+        *,
+        extra_exclude_client_order_ids: frozenset[str] = frozenset(),
+        event_at: datetime | None = None,
+    ) -> CloseReservationRecord:
+        """The connection-accepting body `admit_ordinary_close_reservation`
+        owns exactly one `Phase7BUnitOfWork.transaction()` around, extracted
+        verbatim except for two private/module-internal additions:
+        `extra_exclude_client_order_ids` (see `_symbol_wide_committed_sell_
+        quantity_scaled`'s own docstring) and `event_at` (see
+        `_admit_ordinary_reserved`'s own docstring) — both default to
+        exactly the public method's own unchanged behavior. `broker_evidence`
+        must already have been acquired (and proven coherent) by the
+        caller, exactly as the public method itself already requires before
+        ever opening a transaction."""
+        canonical_portfolio_snapshot = _merge_journal_evidence(conn, broker_evidence)
+        reservation_row = conn.execute(
+            "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+            (close_reservation_id,),
+        ).fetchone()
+        if reservation_row is None:
+            raise CloseReservationNotFoundError(
+                f"no close_reservations row for {close_reservation_id!r}"
+            )
+        if reservation_row["reservation_kind"] != "strategy_exit" or (
+            reservation_row["safety_authorization_id"] is not None
+        ):
+            raise CloseReservationKindMismatchError(
+                f"close_reservation {close_reservation_id!r} has reservation_kind "
+                f"{reservation_row['reservation_kind']!r} "
+                f"(safety_authorization_id={reservation_row['safety_authorization_id']!r}), "
+                "not an ordinary strategy_exit reservation"
+            )
 
-                quantity_scale = reservation_row["quantity_scale"]
-                broker_quantity_scaled = _broker_long_quantity_scaled(
-                    canonical_portfolio_snapshot, symbol, quantity_scale
-                )
-                if broker_quantity_scaled <= 0:
-                    raise NoBrokerLongHoldingForCloseError(
-                        f"close_reservation {close_reservation_id!r}: portfolio_snapshot shows "
-                        f"no positive long holding for symbol {symbol!r} — refusing to admit an "
-                        "EXIT_LONG close with no order created"
-                    )
-                other_committed = _symbol_wide_committed_sell_quantity_scaled(
-                    conn,
-                    canonical_portfolio_snapshot,
-                    symbol=symbol,
-                    quantity_scale=quantity_scale,
-                    exclude_close_reservation_id=close_reservation_id,
-                )
-                available_scaled = broker_quantity_scaled - other_committed
-                if reservation_row["remaining_quantity"] > available_scaled:
-                    raise InsufficientClosableQuantityError(
-                        f"close_reservation {close_reservation_id!r} requests "
-                        f"remaining_quantity={reservation_row['remaining_quantity']!r} but only "
-                        f"{available_scaled!r} (scaled at quantity_scale={quantity_scale!r}) is "
-                        f"safely closable: broker long quantity={broker_quantity_scaled!r} minus "
-                        f"{other_committed!r} already committed to other SELL obligations "
-                        f"(close reservations across every episode, broker open orders, and "
-                        f"journal-nonterminal orders) for symbol {symbol!r}"
-                    )
+        state = reservation_row["state"]
+        if state not in _ADMITTABLE_STATES:
+            raise InvalidCloseReservationStateError(
+                f"close_reservation {close_reservation_id!r} is in state {state!r}, "
+                "not RESERVED or CLAIMED"
+            )
+        if reservation_row["permanently_quarantined_at"] is not None:
+            raise InvalidCloseReservationStateError(
+                f"close_reservation {close_reservation_id!r} is permanently quarantined"
+            )
+        if state == "RESERVED" and reservation_row["expected_client_order_id"] is not None:
+            raise ReservationPersistenceInvariantError(
+                f"close_reservation {close_reservation_id!r} is RESERVED but already has "
+                "an expected_client_order_id — a shape this operation's atomic design "
+                "cannot itself produce"
+            )
 
-            if state == "CLAIMED":
-                return self._verify_ordinary_replay(
-                    conn,
-                    reservation_row,
-                    client_order_id,
-                    decision_time,
-                    time_in_force,
-                    reservation_row["trigger_key"],
+        strategy_id = reservation_row["strategy_id"]
+        symbol = reservation_row["symbol"]
+        trigger_key = reservation_row["trigger_key"]
+        time_in_force = _resolve_time_in_force(symbol)
+
+        envelope_row = conn.execute(
+            "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+        ).fetchone()
+        if envelope_row is None:
+            raise EnvelopeNotFoundError(
+                f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
+            )
+        if envelope_row["strategy_id"] != strategy_id or envelope_row["symbol"] != symbol:
+            raise EnvelopeMismatchError(
+                f"trigger_signal_envelopes row for trigger_key {trigger_key!r} has "
+                f"strategy_id/symbol ({envelope_row['strategy_id']!r}, "
+                f"{envelope_row['symbol']!r}) disagreeing with close_reservation "
+                f"{close_reservation_id!r}'s own ({strategy_id!r}, {symbol!r})"
+            )
+        if envelope_row["action"] != SignalAction.EXIT_LONG.value:
+            raise CloseReservationSignalActionMismatchError(
+                f"close_reservation {close_reservation_id!r} requires an EXIT_LONG "
+                f"strategy_signal envelope, got action={envelope_row['action']!r}"
+            )
+
+        decision_time = _parse_decision_time(envelope_row["decision_time"])
+        client_order_id = generate_client_order_id(
+            strategy_id, symbol, OrderSide.SELL, decision_time
+        )
+
+        if state == "RESERVED":
+            expires_at = _parse_utc_timestamp(
+                "close_reservations.expires_at", reservation_row["expires_at"]
+            )
+            if evaluated_at >= expires_at:
+                raise CloseReservationExpiredError(
+                    f"close_reservation {close_reservation_id!r} expired at "
+                    f"{expires_at.isoformat()!r}, evaluated_at={evaluated_at.isoformat()!r}"
                 )
-            return self._admit_ordinary_reserved(
+            economic_expiry_at = _parse_utc_timestamp(
+                "trigger_signal_envelopes.economic_expiry_at",
+                envelope_row["economic_expiry_at"],
+            )
+            if evaluated_at >= economic_expiry_at:
+                raise EnvelopeEconomicallyExpiredError(
+                    f"close_reservation {close_reservation_id!r}'s envelope economically "
+                    f"expired at {economic_expiry_at.isoformat()!r}, "
+                    f"evaluated_at={evaluated_at.isoformat()!r}"
+                )
+
+            quantity_scale = reservation_row["quantity_scale"]
+            broker_quantity_scaled = _broker_long_quantity_scaled(
+                canonical_portfolio_snapshot, symbol, quantity_scale
+            )
+            if broker_quantity_scaled <= 0:
+                raise NoBrokerLongHoldingForCloseError(
+                    f"close_reservation {close_reservation_id!r}: portfolio_snapshot shows "
+                    f"no positive long holding for symbol {symbol!r} — refusing to admit an "
+                    "EXIT_LONG close with no order created"
+                )
+            other_committed = _symbol_wide_committed_sell_quantity_scaled(
+                conn,
+                canonical_portfolio_snapshot,
+                symbol=symbol,
+                quantity_scale=quantity_scale,
+                exclude_close_reservation_id=close_reservation_id,
+                extra_exclude_client_order_ids=extra_exclude_client_order_ids,
+            )
+            available_scaled = broker_quantity_scaled - other_committed
+            if reservation_row["remaining_quantity"] > available_scaled:
+                raise InsufficientClosableQuantityError(
+                    f"close_reservation {close_reservation_id!r} requests "
+                    f"remaining_quantity={reservation_row['remaining_quantity']!r} but only "
+                    f"{available_scaled!r} (scaled at quantity_scale={quantity_scale!r}) is "
+                    f"safely closable: broker long quantity={broker_quantity_scaled!r} minus "
+                    f"{other_committed!r} already committed to other SELL obligations "
+                    f"(close reservations across every episode, broker open orders, and "
+                    f"journal-nonterminal orders) for symbol {symbol!r}"
+                )
+
+        if state == "CLAIMED":
+            return self._verify_ordinary_replay(
                 conn,
                 reservation_row,
                 client_order_id,
@@ -1321,6 +1400,15 @@ class Phase7BCloseReservationStore:
                 time_in_force,
                 reservation_row["trigger_key"],
             )
+        return self._admit_ordinary_reserved(
+            conn,
+            reservation_row,
+            client_order_id,
+            decision_time,
+            time_in_force,
+            reservation_row["trigger_key"],
+            event_at=event_at,
+        )
 
     def _verify_ordinary_replay(
         self,
@@ -1403,9 +1491,19 @@ class Phase7BCloseReservationStore:
         decision_time: datetime,
         time_in_force: str,
         identity_source_id: str,
+        *,
+        event_at: datetime | None = None,
     ) -> CloseReservationRecord:
         """See `_verify_ordinary_replay`'s docstring: shared by both
-        ordinary close kinds, parameterized only by `identity_source_id`."""
+        ordinary close kinds, parameterized only by `identity_source_id`.
+
+        `event_at` (private/module-internal use only) lets the protective-
+        exit handoff seam bind the new local order's `created_at`/
+        `submitted_at`/`updated_at` and the reservation's own integer
+        `claimed_at` to its own canonical `evaluated_at` — v4's single-
+        event-provenance requirement — instead of a fresh wall-clock read.
+        Both existing ordinary call sites omit it and keep their present
+        wall-clock behavior unchanged."""
         close_reservation_id = reservation_row["close_reservation_id"]
         strategy_id = reservation_row["strategy_id"]
         symbol = reservation_row["symbol"]
@@ -1443,7 +1541,8 @@ class Phase7BCloseReservationStore:
         canonical_identity = build_canonical_identity(
             strategy_id, symbol, OrderSide.SELL, decision_time
         )
-        now = _now_iso()
+        now = _now_iso() if event_at is None else event_at.isoformat()
+        claimed_at_us = now_epoch_us() if event_at is None else _datetime_to_epoch_us(event_at)
         conn.execute(
             """
             INSERT INTO orders (
@@ -1472,7 +1571,7 @@ class Phase7BCloseReservationStore:
                 "UPDATE close_reservations SET "
                 "claimed_client_order_id = expected_client_order_id, claimed_at = ?, "
                 "state = 'CLAIMED' WHERE close_reservation_id = ?",
-                (now_epoch_us(), close_reservation_id),
+                (claimed_at_us, close_reservation_id),
             )
         except sqlite3.IntegrityError as exc:
             if _ORDINARY_HOLD_BLOCK_MESSAGE_FRAGMENT in str(exc):
@@ -2486,3 +2585,99 @@ class Phase7BCloseReservationStore:
                     "read back in the same transaction"
                 )
             return _row_to_record(final_row)
+
+
+# ---------------------------------------------------------------------------
+# Protective-exit handoff seam (Task 5C2). Exactly one narrow, private
+# composition of the two connection-accepting primitives above, reserved for
+# `protective_exit_handoff_store.ProtectiveExitHandoffStore.prepare()`. Never
+# exported from `tradebot.execution.admission.__init__`, never given a
+# general `exclude_close_reservation_id`/bypass-boolean/callback parameter —
+# it accepts only the exact protective `close_reservation_id` being
+# superseded and independently proves, from durable rows alone, that it
+# genuinely backs the same episode/parent/strategy/symbol/quantity_scale/
+# quantity and is still `SUBMITTED` before ever excluding its target order's
+# live SELL exposure from CRITICAL 2's symbol-wide closable-quantity
+# computation. If that proof fails, nothing is excluded and ordinary
+# symbol-wide closability counts both obligations — admission then fails
+# closed via the same `InsufficientClosableQuantityError` an unrelated
+# competing SELL obligation would produce.
+def prepare_strategy_exit_supersession_on_connection(
+    close_store: Phase7BCloseReservationStore,
+    conn: sqlite3.Connection,
+    *,
+    trigger_key: str,
+    position_episode_id: str,
+    parent_entry_reservation_id: str,
+    strategy_id: str,
+    symbol: str,
+    quantity_scale: int,
+    price_scale: int,
+    granted_quantity: int,
+    protective_close_reservation_id: str,
+    evaluated_at: datetime,
+    expires_at: datetime,
+    broker_evidence: BrokerOnlyEvidence,
+) -> CloseReservationRecord:
+    """Creates (or idempotently replays) the real Phase 7C strategy-exit
+    close reservation and its local `pending_submit` MARKET SELL
+    replacement order that atomically supersedes
+    `protective_close_reservation_id`'s own still-live protective target.
+
+    Every economic/relationship value (`created_at`, integer `claimed_at`,
+    the new order's own timestamps) is bound to `evaluated_at` — never a
+    fresh wall-clock read — satisfying v4's single-event provenance. Raises
+    the same typed `phase7b_close_reservation_models` exceptions
+    `create_strategy_exit_reservation`/`admit_ordinary_close_reservation`
+    themselves raise; callers should not need a parallel exception
+    vocabulary for this composition.
+    """
+    protective_row = conn.execute(
+        "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+        (protective_close_reservation_id,),
+    ).fetchone()
+    if protective_row is None:
+        raise CloseReservationNotFoundError(
+            f"no close_reservations row for {protective_close_reservation_id!r}"
+        )
+    if (
+        protective_row["reservation_kind"] != "protective_stop"
+        or protective_row["state"] != "SUBMITTED"
+        or protective_row["position_episode_id"] != position_episode_id
+        or protective_row["parent_entry_reservation_id"] != parent_entry_reservation_id
+        or protective_row["strategy_id"] != strategy_id
+        or protective_row["symbol"] != symbol
+        or protective_row["quantity_scale"] != quantity_scale
+        or protective_row["remaining_quantity"] != granted_quantity
+        or protective_row["claimed_client_order_id"] is None
+    ):
+        raise InvalidCloseReservationStateError(
+            f"close_reservation {protective_close_reservation_id!r} is not an exact live "
+            "SUBMITTED protective_stop obligation matching the requested handoff's own "
+            "episode/parent/strategy/symbol/quantity_scale/quantity — refusing to exclude its "
+            "target order's exposure from symbol-wide closability"
+        )
+
+    created = _create_strategy_exit_reservation_on_connection(
+        conn,
+        trigger_key=trigger_key,
+        position_episode_id=position_episode_id,
+        strategy_id=strategy_id,
+        symbol=symbol,
+        quantity_scale=quantity_scale,
+        granted_quantity=granted_quantity,
+        requested_quantity=granted_quantity,
+        price_scale=price_scale,
+        expires_at=expires_at,
+        parent_entry_reservation_id=parent_entry_reservation_id,
+        created_at=evaluated_at,
+        supersedes_close_reservation_id=protective_close_reservation_id,
+    )
+    return close_store._admit_ordinary_close_reservation_on_connection(
+        conn,
+        created.close_reservation_id,
+        evaluated_at,
+        broker_evidence,
+        extra_exclude_client_order_ids=frozenset({protective_row["claimed_client_order_id"]}),
+        event_at=evaluated_at,
+    )
