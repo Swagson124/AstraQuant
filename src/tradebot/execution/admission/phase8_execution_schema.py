@@ -9,6 +9,7 @@ Phase 7 migration DDL or checksum is changed.
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
@@ -190,6 +191,427 @@ def migrate_phase8_execution_schema(
         verify_phase7b_successor(
             conn, phase7b_schema.compute_owned_schema_fingerprint(conn), v5_row
         )
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+# --- v2: additive `executable_entry_specs` table (Task 5A2a). Genuinely new,
+# disjoint from every table/trigger/index `MIGRATION_VERSION`
+# (phase_8_execution_v1, above) or any sealed Phase 7 migration owns or
+# fingerprints -- v1's own DDL/checksum/`compute_owned_schema_fingerprint`
+# and every sealed Phase 7 migration body/checksum are left completely
+# untouched here, mirroring phase7e_admission_verdict_schema.py's own v2/v3
+# additive-companion-table convention (own ledger row, own checksum, own
+# fingerprint function hashing only this version's own owned objects).
+#
+# One immutable row per admitted ENTER_LONG trigger: the exact
+# risk-approved scaled entry limit and protective-stop prices, bound under
+# canonical JSON + SHA-256 alongside the identities that prove which
+# admission decision produced them (trigger_key, verdict_id/verdict_hash,
+# entry_reservation_id, contingent_authorization_id, parent_client_order_id,
+# canonical_identity). This is the persisted executable evidence a later
+# writer (Task 5A2b's `RiskContextService` extension, not implemented here)
+# submits the entry/stop pair from -- never a value reconstructed later from
+# a rounded risk total. This packet adds no such writer or resolver.
+
+MIGRATION_VERSION_V2 = "phase_8_execution_v2"
+_ENTRY_SPEC_TABLE = "executable_entry_specs"
+_ENTRY_SPEC_ID_HASH_HEX_LENGTH = 32
+
+NEW_TABLE_DDL_V2: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS executable_entry_specs (
+        spec_id TEXT PRIMARY KEY,
+        trigger_key TEXT NOT NULL UNIQUE REFERENCES triggers(trigger_key),
+        verdict_id TEXT NOT NULL UNIQUE REFERENCES admission_verdicts(verdict_id),
+        verdict_hash TEXT NOT NULL CHECK (length(verdict_hash) = 64),
+        entry_reservation_id TEXT NOT NULL UNIQUE
+            REFERENCES entry_reservations(entry_reservation_id),
+        contingent_authorization_id TEXT NOT NULL UNIQUE
+            REFERENCES contingent_protective_authorizations(contingent_authorization_id),
+        parent_client_order_id TEXT NOT NULL UNIQUE REFERENCES orders(client_order_id),
+        canonical_identity TEXT NOT NULL,
+        strategy_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        quantity_scale INTEGER NOT NULL CHECK (typeof(quantity_scale) = 'integer' AND quantity_scale BETWEEN 0 AND 8),
+        price_scale INTEGER NOT NULL CHECK (typeof(price_scale) = 'integer' AND price_scale BETWEEN 0 AND 8),
+        entry_quantity_scaled INTEGER NOT NULL CHECK (typeof(entry_quantity_scaled) = 'integer' AND entry_quantity_scaled > 0),
+        entry_limit_price_scaled INTEGER NOT NULL CHECK (typeof(entry_limit_price_scaled) = 'integer' AND entry_limit_price_scaled > 0),
+        protective_stop_price_scaled INTEGER NOT NULL
+            CHECK (typeof(protective_stop_price_scaled) = 'integer' AND protective_stop_price_scaled > 0),
+        time_in_force TEXT NOT NULL CHECK (time_in_force = 'DAY'),
+        canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json)),
+        spec_hash TEXT NOT NULL CHECK (length(spec_hash) = 64 AND spec_hash NOT GLOB '*[^0-9a-f]*'),
+        created_at TEXT NOT NULL,
+        CHECK (protective_stop_price_scaled < entry_limit_price_scaled)
+    )
+    """,  # noqa: E501
+]
+
+TRIGGER_DDL_V2: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_executable_entry_specs_immutable_update
+    BEFORE UPDATE ON executable_entry_specs
+    BEGIN
+        SELECT RAISE(ABORT, 'executable_entry_specs is append-only: UPDATE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_executable_entry_specs_immutable_delete
+    BEFORE DELETE ON executable_entry_specs
+    BEGIN
+        SELECT RAISE(ABORT, 'executable_entry_specs is append-only: DELETE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_executable_entry_specs_relationship_shape
+    BEFORE INSERT ON executable_entry_specs
+    WHEN NOT EXISTS (
+        SELECT 1 FROM entry_reservations
+        WHERE entry_reservation_id = NEW.entry_reservation_id
+          AND trigger_key = NEW.trigger_key
+          AND strategy_id = NEW.strategy_id
+          AND symbol = NEW.symbol
+          AND quantity_scale = NEW.quantity_scale
+          AND price_scale = NEW.price_scale
+          AND original_quantity = NEW.entry_quantity_scaled
+          AND max_limit_price = NEW.entry_limit_price_scaled
+    ) OR NOT EXISTS (
+        SELECT 1 FROM admission_verdicts
+        WHERE verdict_id = NEW.verdict_id
+          AND trigger_key = NEW.trigger_key
+          AND verdict_hash = NEW.verdict_hash
+          AND entry_reservation_id = NEW.entry_reservation_id
+          AND contingent_authorization_id = NEW.contingent_authorization_id
+          AND outcome = 'ADMITTED'
+          AND candidate_symbol = NEW.symbol
+          AND candidate_quantity_scaled = NEW.entry_quantity_scaled
+          AND quantity_scale = NEW.quantity_scale
+          AND price_scale = NEW.price_scale
+    ) OR NOT EXISTS (
+        SELECT 1 FROM contingent_protective_authorizations
+        WHERE contingent_authorization_id = NEW.contingent_authorization_id
+          AND entry_reservation_id = NEW.entry_reservation_id
+          AND symbol = NEW.symbol
+          AND strategy_id = NEW.strategy_id
+          AND quantity_scale = NEW.quantity_scale
+          AND authorized_quantity = NEW.entry_quantity_scaled
+          AND parent_client_order_id = NEW.parent_client_order_id
+          AND state = 'CLAIMED'
+    ) OR NOT EXISTS (
+        SELECT 1 FROM orders
+        WHERE client_order_id = NEW.parent_client_order_id
+          AND canonical_identity = NEW.canonical_identity
+          AND strategy_id = NEW.strategy_id
+          AND symbol = NEW.symbol
+          AND side = 'buy'
+          AND order_type = 'limit'
+          AND time_in_force = 'day'
+          AND status = 'pending_submit'
+          AND quantity = CAST(NEW.entry_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
+          AND limit_price = CAST(NEW.entry_limit_price_scaled AS REAL) / POW(10, NEW.price_scale)
+    )
+    BEGIN
+        SELECT RAISE(ABORT,
+            'executable_entry_specs row does not match its referenced admission evidence');
+    END
+    """,
+]
+
+MIGRATION_CHECKSUM_V2: str = hashlib.sha256(
+    "\n".join(NEW_TABLE_DDL_V2 + TRIGGER_DDL_V2).encode("utf-8")
+).hexdigest()
+
+EXPECTED_NEW_TABLES_V2: set[str] = {_ENTRY_SPEC_TABLE}
+EXPECTED_ACTIVE_TRIGGERS_V2: set[str] = {
+    "trg_executable_entry_specs_immutable_update",
+    "trg_executable_entry_specs_immutable_delete",
+    "trg_executable_entry_specs_relationship_shape",
+}
+_OWNED_SCHEMA_FINGERPRINT_V2 = "647c9092153ba42f60e74b284215555f0490de07e4dffb6de1852e1ffe0be5a9"
+
+_PREREQUISITE_TABLES_V2: tuple[str, ...] = (
+    "triggers",
+    "entry_reservations",
+    "contingent_protective_authorizations",
+    "orders",
+    "admission_verdicts",
+)
+
+
+class Phase8ExecutionSchemaV2PrerequisiteError(Phase8ExecutionSchemaError):
+    """Raised when `migrate_phase8_execution_schema_v2` is invoked before its
+    required predecessor (`migrate_phase8_execution_schema`, v1) or any of
+    the existing tables `executable_entry_specs` references by FOREIGN KEY
+    (`triggers`, `entry_reservations`, `contingent_protective_authorizations`,
+    `orders`, `admission_verdicts`) have been created on this connection."""
+
+
+_ENTRY_SPEC_DELIMITER = "|"
+
+
+def _require_no_delimiter(name: str, value: str) -> None:
+    _require_text(name, value)
+    if _ENTRY_SPEC_DELIMITER in value:
+        raise ValueError(f"{name} must not contain {_ENTRY_SPEC_DELIMITER!r}, got {value!r}")
+
+
+def _require_text(name: str, value: object) -> None:
+    if type(value) is not str or not value or value.strip() != value:
+        raise ValueError(f"{name} must be a non-empty canonical string, got {value!r}")
+
+
+def _require_positive_int(name: str, value: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+
+
+def _require_nonnegative_int(name: str, value: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+
+
+def _require_scale(name: str, value: int) -> None:
+    _require_nonnegative_int(name, value)
+    if value > 8:
+        raise ValueError(f"{name} must be at most 8, got {value!r}")
+
+
+def build_executable_entry_spec_id(trigger_key: str) -> str:
+    """Deterministic identity for the one `executable_entry_specs` row an
+    admitted trigger mints -- keyed by `trigger_key` alone, matching that
+    column's own `UNIQUE(trigger_key)` constraint. A caller retrying the
+    same trusted admission unit always derives the same spec id rather than
+    a fresh random one."""
+    _require_no_delimiter("trigger_key", trigger_key)
+    canonical = _ENTRY_SPEC_DELIMITER.join(["executable_entry_spec", trigger_key])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"xes-{digest[:_ENTRY_SPEC_ID_HASH_HEX_LENGTH]}"
+
+
+def build_executable_entry_spec_canonical_content(
+    *,
+    spec_id: str,
+    trigger_key: str,
+    verdict_id: str,
+    verdict_hash: str,
+    entry_reservation_id: str,
+    contingent_authorization_id: str,
+    parent_client_order_id: str,
+    canonical_identity: str,
+    strategy_id: str,
+    symbol: str,
+    quantity_scale: int,
+    price_scale: int,
+    entry_quantity_scaled: int,
+    entry_limit_price_scaled: int,
+    protective_stop_price_scaled: int,
+    time_in_force: str = "DAY",
+) -> tuple[str, str]:
+    """Pure canonical-JSON + SHA-256 content binding for one executable
+    entry-submission specification. Returns `(canonical_json, spec_hash)`.
+    No I/O, no SQLite -- every value is exactly what the caller passes in,
+    never reconstructed later from a rounded risk total. Every field is
+    mandatory; `time_in_force` must be exactly `"DAY"`.
+    """
+    for name, value in (
+        ("spec_id", spec_id),
+        ("trigger_key", trigger_key),
+        ("verdict_id", verdict_id),
+        ("entry_reservation_id", entry_reservation_id),
+        ("contingent_authorization_id", contingent_authorization_id),
+        ("parent_client_order_id", parent_client_order_id),
+        ("strategy_id", strategy_id),
+        ("symbol", symbol),
+    ):
+        _require_no_delimiter(name, value)
+    _require_text("canonical_identity", canonical_identity)
+    if (
+        type(verdict_hash) is not str
+        or len(verdict_hash) != 64
+        or any(char not in "0123456789abcdef" for char in verdict_hash)
+    ):
+        raise ValueError(f"verdict_hash must be a 64-character hex digest, got {verdict_hash!r}")
+    if time_in_force != "DAY":
+        raise ValueError(f"time_in_force must be exactly 'DAY', got {time_in_force!r}")
+    _require_scale("quantity_scale", quantity_scale)
+    _require_scale("price_scale", price_scale)
+    _require_positive_int("entry_quantity_scaled", entry_quantity_scaled)
+    _require_positive_int("entry_limit_price_scaled", entry_limit_price_scaled)
+    _require_positive_int("protective_stop_price_scaled", protective_stop_price_scaled)
+    if protective_stop_price_scaled >= entry_limit_price_scaled:
+        raise ValueError(
+            "protective_stop_price_scaled must be strictly less than "
+            f"entry_limit_price_scaled, got {protective_stop_price_scaled!r} >= "
+            f"{entry_limit_price_scaled!r}"
+        )
+
+    payload = {
+        "spec_id": spec_id,
+        "trigger_key": trigger_key,
+        "verdict_id": verdict_id,
+        "verdict_hash": verdict_hash,
+        "entry_reservation_id": entry_reservation_id,
+        "contingent_authorization_id": contingent_authorization_id,
+        "parent_client_order_id": parent_client_order_id,
+        "canonical_identity": canonical_identity,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "quantity_scale": quantity_scale,
+        "price_scale": price_scale,
+        "entry_quantity_scaled": entry_quantity_scaled,
+        "entry_limit_price_scaled": entry_limit_price_scaled,
+        "protective_stop_price_scaled": protective_stop_price_scaled,
+        "time_in_force": time_in_force,
+    }
+    canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    spec_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    return canonical_json, spec_hash
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def compute_owned_schema_fingerprint_v2(conn: sqlite3.Connection) -> str:
+    """Hashes only v2's own owned table/triggers -- disjoint from every
+    object v1's own `compute_owned_schema_fingerprint` hashes -- mirroring
+    `phase7e_admission_verdict_schema.compute_owned_schema_fingerprint_v2`'s
+    exact enumerated-object convention."""
+    owned = sorted(EXPECTED_NEW_TABLES_V2 | EXPECTED_ACTIVE_TRIGGERS_V2)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def migrate_phase8_execution_schema_v2(
+    conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
+) -> str:
+    """Idempotent Phase 8 execution schema v2 migration entry point. Requires
+    `migrate_phase8_execution_schema` (v1, `MIGRATION_VERSION`) to have
+    already applied on this connection, and every table `executable_entry_
+    specs` FOREIGN KEYs against (`triggers`, `entry_reservations`,
+    `contingent_protective_authorizations`, `orders`, `admission_verdicts`)
+    to already exist -- raises `Phase8ExecutionSchemaV2PrerequisiteError`
+    fail-closed otherwise. Raises `Phase8ExecutionSchemaDriftError` if v1's
+    own recorded checksum/live fingerprint disagrees with what v1 itself
+    recorded at its own APPLY time (v1 must never be silently built on top
+    of once drifted), or if a prior application of this v2 migration itself
+    has drifted. Returns `"APPLIED"` the first time it runs, `"NOOP"` on
+    every subsequent call.
+
+    `now` is an injectable clock seam (defaults to a real UTC wall-clock
+    read only if omitted). `fail_at` is a test-only instrumentation seam
+    (one of `"after_table"`, `"after_triggers"`, `"after_ledger"`) proving
+    atomic rollback at each migration phase; never set by any production
+    caller.
+    """
+    applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+
+    missing = [t for t in _PREREQUISITE_TABLES_V2 if not _table_exists(conn, t)]
+    if missing:
+        raise Phase8ExecutionSchemaV2PrerequisiteError(
+            f"missing prerequisite table(s) for {MIGRATION_VERSION_V2!r}: {missing!r}"
+        )
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        v1_row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION,),
+        ).fetchone()
+        if v1_row is None:
+            raise Phase8ExecutionSchemaV2PrerequisiteError(
+                f"migrate_phase8_execution_schema(conn) ({MIGRATION_VERSION!r}) must run before "
+                f"migrate_phase8_execution_schema_v2(conn) on this connection"
+            )
+        if v1_row["migration_checksum"] != MIGRATION_CHECKSUM:
+            raise Phase8ExecutionSchemaDriftError(
+                f"schema_migrations row for {MIGRATION_VERSION!r} has checksum "
+                f"{v1_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM!r}"
+            )
+        v5_row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (phase7b_schema.MIGRATION_VERSION_V5,),
+        ).fetchone()
+        if v5_row is None:
+            raise Phase8ExecutionSchemaV2PrerequisiteError("missing Phase 7B v5 ledger evidence")
+        verify_phase7b_successor(
+            conn, phase7b_schema.compute_owned_schema_fingerprint(conn), v5_row
+        )
+
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V2,),
+        ).fetchone()
+        if existing is not None:
+            if existing["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+                raise Phase8ExecutionSchemaDriftError(
+                    f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
+                    f"{existing['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+                )
+            live_fingerprint = compute_owned_schema_fingerprint_v2(conn)
+            if not (
+                live_fingerprint == existing["schema_fingerprint"] == _OWNED_SCHEMA_FINGERPRINT_V2
+            ):
+                raise Phase8ExecutionSchemaDriftError(
+                    f"live {MIGRATION_VERSION_V2!r} schema fingerprint {live_fingerprint!r} "
+                    f"disagrees with the fingerprint {existing['schema_fingerprint']!r} recorded "
+                    f"when {MIGRATION_VERSION_V2!r} was applied -- a table/trigger this migration "
+                    "owns was dropped or altered outside this migration"
+                )
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+
+        for stmt in NEW_TABLE_DDL_V2:
+            conn.execute(stmt)
+        if fail_at == "after_table":
+            raise InjectedPhase8ExecutionMigrationFailure("after_table")
+
+        for stmt in TRIGGER_DDL_V2:
+            conn.execute(stmt)
+        if fail_at == "after_triggers":
+            raise InjectedPhase8ExecutionMigrationFailure("after_triggers")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"phase8 execution v2 migration produced FK violations: {violations}"
+            )
+
+        fingerprint = compute_owned_schema_fingerprint_v2(conn)
+        if fingerprint != _OWNED_SCHEMA_FINGERPRINT_V2:
+            raise Phase8ExecutionSchemaDriftError(
+                f"new {MIGRATION_VERSION_V2!r} fingerprint {fingerprint!r} does not match "
+                "the source-pinned owned-schema fingerprint"
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V2,
+                MIGRATION_CHECKSUM_V2,
+                fingerprint,
+                _exact_epoch_microseconds(applied_at),
+                "phase-8",
+            ),
+        )
+        if fail_at == "after_ledger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_ledger")
         conn.execute("COMMIT")
         return "APPLIED"
     except Exception:

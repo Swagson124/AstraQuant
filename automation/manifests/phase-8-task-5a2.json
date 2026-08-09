@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5a2a-entry-schema",
+  "objective": "Under strict TDD, add only the additive immutable checksum/fingerprint-bound Phase 8 v2 executable-entry specification schema and migration tests; no RiskContext writer/resolver, risk-policy, gateway, fill, exit, broker, paper, or live scope.",
+  "baseline_commit": "2dd063a3141b8fdd016b4b7145ac38c43ec26c23",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5a2-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5a2.json", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5a2-brief.md", "src/tradebot/execution/admission/phase8_execution_schema.py", "tests/test_phase8_execution_schema.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/tradebot/brokers/", "src/tradebot/risk/", "src/tradebot/backtest/", "src/tradebot/core/", "src/tradebot/execution/admission/phase7b_schema.py", "src/tradebot/execution/admission/phase7d_schema.py", "src/tradebot/execution/admission/phase7e_admission_verdict_schema.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "src/tradebot/execution/handler.py", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5a2a-entry-schema/cowork-audit.json", "reports/agent-loop/phase-8-task-5a2a-entry-schema/final-result.json"],
+  "gates": [
+    {"name": "task-5a2a-focused", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 900, "expected_exit_code": 0},
+    {"name": "task-5a2a-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 900, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/admission/phase8_execution_schema.py", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/admission/phase8_execution_schema.py", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": [
+    "The v2 table has mandatory exact scaled economics and identity/hash fields and is append-only at the database layer.",
+    "Migration apply/no-op, exact predecessor, checksum/fingerprint drift, malformed row, update/delete immutability, and injected rollback fail closed.",
+    "This packet adds no production writer or resolver; exact RiskContext transactional persistence is deferred to Task 5A2b.",
+    "Phase 8 v2 is additive and independently checksum/fingerprint-bound; approved v1 and every sealed Phase 7 migration body/checksum remain unchanged.",
+    "No risk policy, execution handler, simulator, gateway, fill lifecycle, exit handoff, broker SDK, network, credential, paper, or live surface changes."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify the v2 schema can represent exact scaled quantity, limit, protective stop, scales, identities, canonical JSON, and SHA-256 without a reconstruction path.",
+    "Verify malformed rows and UPDATE/DELETE fail closed, and apply/no-op/rollback/drift behavior is deterministic under normal and optimized Python.",
+    "Verify v2 migration atomicity/drift detection and exact preservation of v1 and sealed Phase 7 authority; confirm no RiskContext writer/resolver was added."
+  ],
+  "cowork_required": false,
+  "human_only_actions": ["Evaluate Gate A and Gate B at their roadmap boundaries.", "Authorize any future live-trading transition explicitly in that session.", "Perform the consolidated Cowork/Opus Phase 8 audit only at the exact final candidate."],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "xhigh", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5a2-brief.md", "headings": ["# Phase 8 Task 5A2a — executable-entry schema authority"], "max_bytes": 12000},
+    {"path": "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "headings": ["### Admission and execution", "### Events and ordering"], "max_bytes": 18000},
+    {"path": "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", "headings": ["#### Task 5A: Historical clock and exact executable entry evidence"], "max_bytes": 12000},
+    {"path": "src/tradebot/execution/admission/phase8_execution_schema.py", "headings": [], "max_bytes": 26000},
+    {"path": "src/tradebot/execution/admission/risk_context_service.py", "headings": [], "max_bytes": 62000},
+    {"path": "tests/test_phase8_execution_schema.py", "headings": [], "max_bytes": 26000},
+    {"path": "tests/test_risk_context_service.py", "headings": [], "max_bytes": 34000},
+    {"path": "tests/test_architecture_boundaries.py", "headings": [], "max_bytes": 18000}
+  ],
+  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 150000},
+  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 100000},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}

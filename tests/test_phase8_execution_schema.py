@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from datetime import UTC, datetime
 
 import pytest
 
 from tradebot.core.sqlite_util import open_connection
-from tradebot.execution.admission import phase7d_schema
+from tradebot.execution.admission import phase7d_schema, phase7e_admission_verdict_schema
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_CHECKSUM,
+    MIGRATION_CHECKSUM_V2,
     MIGRATION_VERSION,
+    MIGRATION_VERSION_V2,
     InjectedPhase8ExecutionMigrationFailure,
     Phase8ExecutionSchemaDriftError,
+    Phase8ExecutionSchemaV2PrerequisiteError,
+    build_executable_entry_spec_canonical_content,
+    build_executable_entry_spec_id,
     migrate_phase8_execution_schema,
+    migrate_phase8_execution_schema_v2,
 )
 from tradebot.execution.admission.schema import init_schema
 
@@ -158,3 +168,666 @@ def test_migration_failure_rolls_back_trigger_and_ledger(tmp_path, fail_at):
         assert ledger is None
     finally:
         conn.close()
+
+
+# --- Task 5A2a: additive `executable_entry_specs` (phase_8_execution_v2) ---
+
+
+def _v2_prerequisite_connection(tmp_path, name: str = "phase8_v2.sqlite3"):
+    conn = _migrated_connection(tmp_path)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema(conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema_v2(conn)
+    phase7e_admission_verdict_schema.migrate_phase7e_schema_v3(conn)
+    migrate_phase8_execution_schema(conn, now=datetime(2026, 8, 9, tzinfo=UTC))
+    return conn
+
+
+def _table_names(conn) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    return {r["name"] for r in rows}
+
+
+def _trigger_names(conn) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
+    return {r["name"] for r in rows}
+
+
+_ADMISSION_EVIDENCE_ISO = "2026-08-09T00:00:00+00:00"
+_ADMISSION_EVIDENCE_VERDICT_HASH = "a" * 64
+
+
+def _seed_admission_evidence(
+    conn,
+    *,
+    suffix: str,
+    quantity_scale: int = 0,
+    price_scale: int = 2,
+    strategy_id: str = "spy_mean_reversion",
+    symbol: str = "SPY",
+) -> dict[str, str]:
+    """Seeds the minimal, mutually-consistent upstream evidence
+    `executable_entry_specs`'s FKs and relationship-shape trigger require:
+    one `triggers` row, one `orders` row (the entry order),
+    one `entry_reservations` row claimed against that order, one
+    `contingent_protective_authorizations` row activated against that same
+    order, and one `admission_verdicts` row binding all of the above."""
+    trigger_key = f"trg-{suffix}"
+    parent_client_order_id = f"tb-{suffix}"
+    entry_reservation_id = f"er-{suffix}"
+    contingent_authorization_id = f"cpa-{suffix}"
+    verdict_id = f"vrd-{suffix}"
+    attempt_id = f"att-{suffix}"
+    canonical_identity = f"{strategy_id}|{symbol}|buy|{_ADMISSION_EVIDENCE_ISO}"
+
+    upstream_tables = (
+        "orders",
+        "entry_reservations",
+        "contingent_protective_authorizations",
+        "risk_evaluation_attempts",
+        "admission_verdicts",
+    )
+    placeholders = ",".join("?" * len(upstream_tables))
+    upstream_triggers = conn.execute(
+        f"SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name IN ({placeholders})",
+        upstream_tables,
+    ).fetchall()
+    for row in upstream_triggers:
+        conn.execute(f'DROP TRIGGER "{row["name"]}"')
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+        "VALUES (?, ?, 'strategy_signal', ?)",
+        (f"trigid-{suffix}", trigger_key, _ADMISSION_EVIDENCE_ISO),
+    )
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+        "side, quantity, order_type, time_in_force, status, limit_price, created_at) "
+        "VALUES (?, ?, ?, ?, 'buy', 100, 'limit', 'day', 'pending_submit', 25.0, ?)",
+        (parent_client_order_id, canonical_identity, strategy_id, symbol, _ADMISSION_EVIDENCE_ISO),
+    )
+    conn.execute(
+        "INSERT INTO entry_reservations ("
+        "entry_reservation_id, trigger_key, strategy_id, symbol, quantity_scale, "
+        "price_scale, money_scale, original_quantity, filled_quantity, remaining_quantity, "
+        "released_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, claimed_client_order_id, claimed_at, created_at, expires_at, "
+        "expected_client_order_id, client_order_id_scheme, client_order_id_scheme_version, "
+        "identity_source_type, identity_source_id"
+        ") VALUES (?, ?, ?, ?, ?, ?, 4, 100, 0, 100, 0, 2500, 250000, 20000, 'CLAIMED', "
+        "?, 1786233600000000, ?, '2026-08-09T20:00:00+00:00', ?, "
+        "'strategy_signal_v1', 1, 'trigger_signal_envelope', ?)",
+        (
+            entry_reservation_id,
+            trigger_key,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            parent_client_order_id,
+            _ADMISSION_EVIDENCE_ISO,
+            parent_client_order_id,
+            trigger_key,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO contingent_protective_authorizations ("
+        "contingent_authorization_id, entry_reservation_id, parent_client_order_id, symbol, "
+        "strategy_id, quantity_scale, authorized_quantity, activated_quantity, state, "
+        "created_at, updated_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, 100, 0, 'CLAIMED', ?, ?)",
+        (
+            contingent_authorization_id,
+            entry_reservation_id,
+            parent_client_order_id,
+            symbol,
+            strategy_id,
+            quantity_scale,
+            _ADMISSION_EVIDENCE_ISO,
+            _ADMISSION_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    conn.execute(
+        "INSERT INTO risk_evaluation_attempts "
+        "(attempt_id, trigger_key, attempt_number, ownership_token, state, claimed_at, "
+        "lease_expires_at, counts_toward_evidence_limit) "
+        "VALUES (?, ?, 1, 'owner-1', 'CLAIMED', 1754697600000000, 1754697600000000, 0)",
+        (attempt_id, trigger_key),
+    )
+    conn.execute(
+        "INSERT INTO admission_verdicts ("
+        "verdict_id, trigger_key, attempt_id, policy_hash, policy_schema_version, "
+        "evaluator_version, account_snapshot_identity, exposure_ledger_snapshot_identity, "
+        "market_context_bar_identity, candidate_symbol, candidate_quantity_scaled, "
+        "candidate_notional_scaled, candidate_risk_amount_scaled, quantity_scale, "
+        "price_scale, money_scale, guard_findings_json, outcome, rejection_reason, "
+        "entry_reservation_id, contingent_authorization_id, control_epoch_id, "
+        "liquidation_batch_id, canonical_json, verdict_hash, evaluated_at"
+        ") VALUES (?, ?, ?, 'ph-1', 2, 1, 'acc-1', 'led-1', 'bar-1', ?, 100, 250000, 20000, "
+        "?, ?, 2, '[]', 'ADMITTED', NULL, ?, ?, NULL, NULL, '{}', ?, ?)",
+        (
+            verdict_id,
+            trigger_key,
+            attempt_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            entry_reservation_id,
+            contingent_authorization_id,
+            _ADMISSION_EVIDENCE_VERDICT_HASH,
+            _ADMISSION_EVIDENCE_ISO,
+        ),
+    )
+    return {
+        "trigger_key": trigger_key,
+        "parent_client_order_id": parent_client_order_id,
+        "entry_reservation_id": entry_reservation_id,
+        "contingent_authorization_id": contingent_authorization_id,
+        "verdict_id": verdict_id,
+        "verdict_hash": _ADMISSION_EVIDENCE_VERDICT_HASH,
+        "canonical_identity": canonical_identity,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "quantity_scale": quantity_scale,
+        "price_scale": price_scale,
+    }
+
+
+def _insert_matching_spec(conn, evidence: dict[str, str], *, spec_id: str | None = None) -> str:
+    spec_id = spec_id or build_executable_entry_spec_id(evidence["trigger_key"])
+    canonical_json, spec_hash = build_executable_entry_spec_canonical_content(
+        spec_id=spec_id,
+        trigger_key=evidence["trigger_key"],
+        verdict_id=evidence["verdict_id"],
+        verdict_hash=evidence["verdict_hash"],
+        entry_reservation_id=evidence["entry_reservation_id"],
+        contingent_authorization_id=evidence["contingent_authorization_id"],
+        parent_client_order_id=evidence["parent_client_order_id"],
+        canonical_identity=evidence["canonical_identity"],
+        strategy_id=evidence["strategy_id"],
+        symbol=evidence["symbol"],
+        quantity_scale=evidence["quantity_scale"],
+        price_scale=evidence["price_scale"],
+        entry_quantity_scaled=100,
+        entry_limit_price_scaled=2500,
+        protective_stop_price_scaled=2000,
+    )
+    conn.execute(
+        "INSERT INTO executable_entry_specs ("
+        "spec_id, trigger_key, verdict_id, verdict_hash, entry_reservation_id, "
+        "contingent_authorization_id, parent_client_order_id, canonical_identity, "
+        "strategy_id, symbol, quantity_scale, price_scale, entry_quantity_scaled, "
+        "entry_limit_price_scaled, protective_stop_price_scaled, time_in_force, "
+        "canonical_json, spec_hash, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, 2500, 2000, 'DAY', ?, ?, ?)",
+        (
+            spec_id,
+            evidence["trigger_key"],
+            evidence["verdict_id"],
+            evidence["verdict_hash"],
+            evidence["entry_reservation_id"],
+            evidence["contingent_authorization_id"],
+            evidence["parent_client_order_id"],
+            evidence["canonical_identity"],
+            evidence["strategy_id"],
+            evidence["symbol"],
+            evidence["quantity_scale"],
+            evidence["price_scale"],
+            canonical_json,
+            spec_hash,
+            _ADMISSION_EVIDENCE_ISO,
+        ),
+    )
+    return spec_id
+
+
+class TestV2FreshInstall:
+    def test_applied_returns_applied(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            assert migrate_phase8_execution_schema_v2(conn) == "APPLIED"
+        finally:
+            conn.close()
+
+    def test_creates_expected_table_and_triggers(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            assert "executable_entry_specs" in _table_names(conn)
+            triggers = _trigger_names(conn)
+            assert "trg_executable_entry_specs_immutable_update" in triggers
+            assert "trg_executable_entry_specs_immutable_delete" in triggers
+            assert "trg_executable_entry_specs_relationship_shape" in triggers
+        finally:
+            conn.close()
+
+    def test_writes_ledger_row(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            row = conn.execute(
+                "SELECT migration_checksum FROM schema_migrations WHERE migration_version=?",
+                (MIGRATION_VERSION_V2,),
+            ).fetchone()
+            assert row["migration_checksum"] == MIGRATION_CHECKSUM_V2
+        finally:
+            conn.close()
+
+    def test_v1_ledger_and_every_sealed_predecessor_are_untouched(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            before = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION,),
+            ).fetchone()
+            migrate_phase8_execution_schema_v2(conn)
+            after = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION,),
+            ).fetchone()
+            assert after["migration_checksum"] == before["migration_checksum"] == MIGRATION_CHECKSUM
+            assert after["schema_fingerprint"] == before["schema_fingerprint"]
+        finally:
+            conn.close()
+
+
+class TestV2Noop:
+    def test_second_call_is_noop(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            assert migrate_phase8_execution_schema_v2(conn) == "NOOP_ALREADY_APPLIED"
+        finally:
+            conn.close()
+
+    def test_noop_detects_checksum_drift(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V2,),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v2(conn)
+        finally:
+            conn.close()
+
+    def test_noop_detects_dropped_trigger_drift(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute("DROP TRIGGER trg_executable_entry_specs_immutable_update")
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v2(conn)
+        finally:
+            conn.close()
+
+    def test_noop_detects_v1_predecessor_drift(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION,),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v2(conn)
+        finally:
+            conn.close()
+
+
+class TestV2Prerequisite:
+    def test_rejects_missing_v1(self, tmp_path):
+        conn = _migrated_connection(tmp_path)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema_v2(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema_v3(conn)
+        try:
+            with pytest.raises(Phase8ExecutionSchemaV2PrerequisiteError):
+                migrate_phase8_execution_schema_v2(conn)
+        finally:
+            conn.close()
+
+    def test_rejects_missing_admission_verdicts_table(self, tmp_path):
+        conn = _migrated_connection(tmp_path)
+        migrate_phase8_execution_schema(conn, now=datetime(2026, 8, 9, tzinfo=UTC))
+        try:
+            with pytest.raises(
+                Phase8ExecutionSchemaV2PrerequisiteError, match="admission_verdicts"
+            ):
+                migrate_phase8_execution_schema_v2(conn)
+        finally:
+            conn.close()
+
+
+class TestV2Rollback:
+    @pytest.mark.parametrize("fail_at", ["after_table", "after_triggers", "after_ledger"])
+    def test_injected_failure_rolls_back_atomically(self, tmp_path, fail_at):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            with pytest.raises(InjectedPhase8ExecutionMigrationFailure):
+                migrate_phase8_execution_schema_v2(conn, fail_at=fail_at)
+            assert "executable_entry_specs" not in _table_names(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V2,),
+                ).fetchone()
+                is None
+            )
+            assert migrate_phase8_execution_schema_v2(conn) == "APPLIED"
+        finally:
+            conn.close()
+
+
+class TestV2InsertAndImmutability:
+    def test_matching_row_is_accepted_and_reads_back(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            spec_id = _insert_matching_spec(conn, evidence)
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM executable_entry_specs WHERE spec_id=?", (spec_id,)
+            ).fetchone()
+            assert row["trigger_key"] == evidence["trigger_key"]
+            assert row["time_in_force"] == "DAY"
+            assert len(row["spec_hash"]) == 64
+            assert json.loads(row["canonical_json"])["spec_id"] == spec_id
+        finally:
+            conn.close()
+
+    def test_update_is_rejected(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            spec_id = _insert_matching_spec(conn, evidence)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                conn.execute(
+                    "UPDATE executable_entry_specs SET entry_quantity_scaled=200 "
+                    "WHERE spec_id=?",
+                    (spec_id,),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_delete_is_rejected(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            spec_id = _insert_matching_spec(conn, evidence)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                conn.execute("DELETE FROM executable_entry_specs WHERE spec_id=?", (spec_id,))
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "trigger_key",
+            "verdict_id",
+            "verdict_hash",
+            "entry_reservation_id",
+            "contingent_authorization_id",
+            "parent_client_order_id",
+            "canonical_identity",
+            "strategy_id",
+            "symbol",
+        ],
+    )
+    def test_mismatched_relationship_field_is_rejected(self, tmp_path, field):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            tampered = dict(evidence)
+            tampered[field] = tampered[field] + "-tampered"
+            if field == "verdict_hash":
+                tampered[field] = "b" * 64
+            with pytest.raises(sqlite3.IntegrityError, match="referenced admission evidence"):
+                _insert_matching_spec(conn, tampered, spec_id="xes-tampered")
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_non_day_time_in_force_is_rejected(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute(
+                    "INSERT INTO executable_entry_specs ("
+                    "spec_id, trigger_key, verdict_id, verdict_hash, entry_reservation_id, "
+                    "contingent_authorization_id, parent_client_order_id, canonical_identity, "
+                    "strategy_id, symbol, quantity_scale, price_scale, entry_quantity_scaled, "
+                    "entry_limit_price_scaled, protective_stop_price_scaled, time_in_force, "
+                    "canonical_json, spec_hash, created_at"
+                    ") VALUES ('xes-1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, 2500, 2000, 'GTC', "
+                    "'{}', ?, ?)",
+                    (
+                        evidence["trigger_key"],
+                        evidence["verdict_id"],
+                        evidence["verdict_hash"],
+                        evidence["entry_reservation_id"],
+                        evidence["contingent_authorization_id"],
+                        evidence["parent_client_order_id"],
+                        evidence["canonical_identity"],
+                        evidence["strategy_id"],
+                        evidence["symbol"],
+                        evidence["quantity_scale"],
+                        evidence["price_scale"],
+                        "a" * 64,
+                        _ADMISSION_EVIDENCE_ISO,
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_protective_stop_must_be_strictly_below_entry_limit(self, tmp_path):
+        conn = _v2_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute(
+                    "INSERT INTO executable_entry_specs ("
+                    "spec_id, trigger_key, verdict_id, verdict_hash, entry_reservation_id, "
+                    "contingent_authorization_id, parent_client_order_id, canonical_identity, "
+                    "strategy_id, symbol, quantity_scale, price_scale, entry_quantity_scaled, "
+                    "entry_limit_price_scaled, protective_stop_price_scaled, time_in_force, "
+                    "canonical_json, spec_hash, created_at"
+                    ") VALUES ('xes-1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, 2500, 2500, 'DAY', "
+                    "'{}', ?, ?)",
+                    (
+                        evidence["trigger_key"],
+                        evidence["verdict_id"],
+                        evidence["verdict_hash"],
+                        evidence["entry_reservation_id"],
+                        evidence["contingent_authorization_id"],
+                        evidence["parent_client_order_id"],
+                        evidence["canonical_identity"],
+                        evidence["strategy_id"],
+                        evidence["symbol"],
+                        evidence["quantity_scale"],
+                        evidence["price_scale"],
+                        "a" * 64,
+                        _ADMISSION_EVIDENCE_ISO,
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+class TestBuildExecutableEntrySpecId:
+    def test_deterministic_for_same_trigger_key(self):
+        assert build_executable_entry_spec_id("trg-1") == build_executable_entry_spec_id("trg-1")
+
+    def test_differs_for_different_trigger_key(self):
+        assert build_executable_entry_spec_id("trg-1") != build_executable_entry_spec_id("trg-2")
+
+    def test_has_expected_prefix(self):
+        assert build_executable_entry_spec_id("trg-1").startswith("xes-")
+
+    def test_rejects_empty_trigger_key(self):
+        with pytest.raises(ValueError):
+            build_executable_entry_spec_id("")
+
+
+class TestBuildExecutableEntrySpecCanonicalContent:
+    def _kwargs(self, **overrides):
+        base = dict(
+            spec_id="xes-1",
+            trigger_key="trg-1",
+            verdict_id="vrd-1",
+            verdict_hash="a" * 64,
+            entry_reservation_id="er-1",
+            contingent_authorization_id="cpa-1",
+            parent_client_order_id="tb-1",
+            canonical_identity="strategy|SYM|buy|2026-08-09T00:00:00+00:00",
+            strategy_id="strategy",
+            symbol="SYM",
+            quantity_scale=0,
+            price_scale=2,
+            entry_quantity_scaled=100,
+            entry_limit_price_scaled=2500,
+            protective_stop_price_scaled=2000,
+        )
+        base.update(overrides)
+        return base
+
+    def test_returns_valid_json_and_64_char_hash(self):
+        canonical_json, spec_hash = build_executable_entry_spec_canonical_content(**self._kwargs())
+        assert json.loads(canonical_json)["spec_id"] == "xes-1"
+        assert len(spec_hash) == 64
+
+    def test_deterministic_for_same_inputs(self):
+        first = build_executable_entry_spec_canonical_content(**self._kwargs())
+        second = build_executable_entry_spec_canonical_content(**self._kwargs())
+        assert first == second
+
+    def test_differs_when_any_bound_field_changes(self):
+        baseline = build_executable_entry_spec_canonical_content(**self._kwargs())
+        changed = build_executable_entry_spec_canonical_content(
+            **self._kwargs(protective_stop_price_scaled=1999)
+        )
+        assert baseline != changed
+
+    def test_rejects_non_day_time_in_force(self):
+        with pytest.raises(ValueError):
+            build_executable_entry_spec_canonical_content(**self._kwargs(time_in_force="GTC"))
+
+    def test_rejects_stop_at_or_above_limit(self):
+        with pytest.raises(ValueError):
+            build_executable_entry_spec_canonical_content(
+                **self._kwargs(protective_stop_price_scaled=2500)
+            )
+
+    def test_rejects_non_positive_quantity(self):
+        with pytest.raises(ValueError):
+            build_executable_entry_spec_canonical_content(**self._kwargs(entry_quantity_scaled=0))
+
+    def test_rejects_short_verdict_hash(self):
+        with pytest.raises(ValueError):
+            build_executable_entry_spec_canonical_content(**self._kwargs(verdict_hash="short"))
+
+    def test_rejects_delimiter_in_identity_field(self):
+        with pytest.raises(ValueError):
+            build_executable_entry_spec_canonical_content(**self._kwargs(strategy_id="strat|egy"))
+
+    @pytest.mark.parametrize("field", ["quantity_scale", "price_scale"])
+    def test_rejects_scale_above_schema_limit(self, field):
+        with pytest.raises(ValueError):
+            build_executable_entry_spec_canonical_content(**self._kwargs(**{field: 9}))
+
+
+def test_v2_python_dash_o_regression(tmp_path):
+    """No bare `assert` in production code -- proves every fail-closed check
+    in the v2 migration remains active under `python -O` (assertions
+    stripped)."""
+    db_path = tmp_path / "phase8_v2_optimized.sqlite3"
+    script = textwrap.dedent(f"""
+        from datetime import UTC, datetime
+        from pathlib import Path
+        from tradebot.core.sqlite_util import open_connection
+        from tradebot.execution.admission import phase7d_schema
+        from tradebot.execution.admission import phase7e_admission_verdict_schema
+        from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+        from tradebot.execution.admission.phase8_execution_schema import (
+            migrate_phase8_execution_schema,
+            migrate_phase8_execution_schema_v2,
+            )
+
+        from tradebot.execution.admission.schema import init_schema
+
+        conn = open_connection(Path(r"{db_path}"))
+        init_schema(conn)
+        conn.commit()
+        migrate_phase7b_schema(conn)
+        phase7d_schema.migrate_phase7d_schema(conn)
+        phase7d_schema.migrate_phase7d_schema_v2(conn)
+        phase7d_schema.migrate_phase7d_schema_v3(conn)
+        phase7d_schema.migrate_phase7d_schema_v4(conn)
+        phase7d_schema.migrate_phase7d_schema_v5(conn)
+        phase7d_schema.migrate_phase7d_schema_v6(conn)
+        phase7d_schema.migrate_phase7d_schema_v7(conn)
+        migrate_phase7b_schema(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema_v2(conn)
+        phase7e_admission_verdict_schema.migrate_phase7e_schema_v3(conn)
+        migrate_phase8_execution_schema(conn, now=datetime(2026, 8, 9, tzinfo=UTC))
+
+        first = migrate_phase8_execution_schema_v2(conn)
+        if first != "APPLIED":
+            raise SystemExit(f"expected APPLIED, got {{first!r}}")
+        second = migrate_phase8_execution_schema_v2(conn)
+        if second != "NOOP_ALREADY_APPLIED":
+            raise SystemExit(f"expected NOOP_ALREADY_APPLIED, got {{second!r}}")
+
+        conn.execute("UPDATE schema_migrations SET migration_checksum='x' "
+                     "WHERE migration_version='phase_8_execution_v2'")
+        conn.commit()
+        try:
+            migrate_phase8_execution_schema_v2(conn)
+            raise SystemExit("expected Phase8ExecutionSchemaDriftError")
+        except SystemExit:
+            raise
+        except Exception as exc:
+            if type(exc).__name__ != "Phase8ExecutionSchemaDriftError":
+                raise SystemExit(f"expected Phase8ExecutionSchemaDriftError, got {{exc!r}}")
+        print("OK")
+    """)
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=str(sys.path[0]) if False else None,
+        env=None,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
