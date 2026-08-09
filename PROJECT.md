@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, and 5B are complete and approved; Task 5C1 v4 is reopened for a BTC/USD GTC compatibility remediation.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5C1 reopened after the post-approval all-five-strategy TIF probe.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, and 5C1 are complete and approved; Task 5C2 atomic handoff preparation is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-09 (Phase 8 Task 5C1 all-five-strategy TIF remediation independently approved.)
 
-> **Current checkpoint:** Task 5C1's capital/fill authority is independently green at `d73b00b4186d17394de77de73bbbe766d0a6f04d`, but a post-approval architecture probe proved v4 hardcodes DAY and rejects the real configured BTC/USD GTC protective-target/replacement path. Task 5C1 is reopened until a closed, config-authenticated DAY/GTC remediation passes exact-candidate review; Task 5C2 has not started. Phase 9 has not started.
+> **Current checkpoint:** Task 5C1's complete v4 capital/fill/TIF authority is independently approved at `011a31c5e397ba1ed6467c05a1eddda20f57405b`: four configured equities use DAY, BTC/USD uses GTC with STOP_LIMIT protection, and the complete prior adversarial matrix remains green. Task 5C2 has not started. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1819,7 +1819,8 @@ operation occurred, and Phase 9 has not started.
 **The additive v4 authority is sealed.** `protective_exit_handoffs` now persists an immutable,
 canonical JSON/SHA-256-bound PREPARED projection over the exact strategy-exit reservation,
 superseded protective reservation and stop, open position episode, parent entry, scales, quantity,
-target client/broker identity, and immutable STOP/STOP_LIMIT DAY price economics. Partial unique
+target client/broker identity, and immutable config-authenticated STOP/STOP_LIMIT DAY/GTC price
+economics. Partial unique
 indexes permit only one active owner for a protective obligation and episode. First APPLY rejects
 unledgered pre-existing v4 objects/data; APPLY and NOOP source-pin every predecessor and verify the
 owned live fingerprint.
@@ -1853,3 +1854,16 @@ TIF. Independent real-SQLite reproduction confirmed an otherwise exact BTC/USD S
 target plus MARKET GTC replacement cannot reach PREPARED. The `d73b00b` approval remains valid for
 its reviewed capital/fill matrix but does not close Task 5C1 or authorize Task 5C2 until a closed
 DAY/GTC, symbol-market-authenticated remediation is green and independently approved.
+
+**Reopening closed.** The exact pushed remediation commit
+`011a31c5e397ba1ed6467c05a1eddda20f57405b` adds a closed `day | gtc` snapshot and a
+connection-local, fail-closed authority derived from validated committed symbol `market_type`
+configuration. PREPARED and all terminal/reconciliation projections bind target and replacement to
+that immutable TIF; BTC/USD requires GTC STOP_LIMIT while SPY, QQQ, GLD, and USO require DAY.
+Independent review reproduced a fully migrated BTC/USD SELL STOP_LIMIT GTC target plus SELL MARKET
+GTC replacement through CONFIRMED, ABORTED, and FILLED_INSTEAD; unknown, wrong-type, cross-market,
+plain-STOP crypto, config-load, duplicate, and unregistered-UDF cases reject. The exact candidate
+received **APPROVE — 0 Critical, 0 Important, 0 Minor** with **269** tests normally and **269** under
+`python -O`; Ruff, Black, diff, origin binding, and the complete historical v4 matrix are green.
+Task 5C1 is closed and Task 5C2 atomic preparation is authorized. No credential, network, broker
+mutation, paper/live operation, or Phase 9 work occurred.
