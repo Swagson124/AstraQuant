@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5a2b-risk-context-evidence",
+  "objective": "Under strict TDD, persist exact executable entry evidence in the real RiskContext transaction and expose an immutable fail-closed replay resolver; no gateway, fill, exit, handler, broker, paper, or live scope.",
+  "baseline_commit": "17b774b",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5a2b-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5a2b.json", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5a2b-brief.md", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/risk_context_service.py", "tests/test_phase8_execution_schema.py", "tests/test_risk_context_service.py", "tests/test_architecture_boundaries.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/tradebot/brokers/", "src/tradebot/risk/", "src/tradebot/backtest/", "src/tradebot/core/", "src/tradebot/execution/admission/phase7b_schema.py", "src/tradebot/execution/admission/phase7d_schema.py", "src/tradebot/execution/admission/phase7e_admission_verdict_schema.py", "src/tradebot/execution/handler.py", "tests/preflight/"],
+  "gates": [
+    {"name": "task-5a2b-focused", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py", "tests/test_risk_context_service.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "task-5a2b-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py", "tests/test_risk_context_service.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/risk_context_service.py", "tests/test_phase8_execution_schema.py", "tests/test_risk_context_service.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/admission/phase8_execution_schema.py", "src/tradebot/execution/admission/risk_context_service.py", "tests/test_phase8_execution_schema.py", "tests/test_risk_context_service.py", "tests/test_architecture_boundaries.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": [
+    "Every ADMITTED first evaluation persists exact risk-approved quantity, limit, and protective stop in the existing T0-T3 transaction; failure rolls back the whole unit.",
+    "ADMITTED replay and the public resolver consume only immutable persisted evidence and perform zero broker, ATR, clock, or caller-economics reconstruction.",
+    "Missing legacy, malformed, mismatched, conflicting, or drifted executable evidence fails closed with zero mutation under normal and optimized Python.",
+    "Approved Phase 8 DDL/checksum/fingerprint and every sealed Phase 7 migration body/checksum remain unchanged.",
+    "No gateway, fill lifecycle, exit handoff, handler, simulator, risk-policy, broker, network, credential, paper, or live surface changes."
+  ],
+  "reviewer_criteria": [
+    "Verify persistence occurs after verdict creation and before attempt finalization in the caller-owned admission transaction.",
+    "Verify exact protective stop comes directly from candidate.stop_price using capital-conservative ceiling and never rounded-risk reconstruction.",
+    "Verify resolver bottom-up integrity, zero-DML replay, process restart, missing legacy failure, and absence of broker/ATR/clock/caller economics."
+  ],
+  "cowork_required": false,
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [
+    {"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5a2b-brief.md", "headings": ["# Phase 8 Task 5A2b — RiskContext executable evidence persistence and resolver"], "max_bytes": 14000},
+    {"path": "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "headings": ["### Admission and execution"], "max_bytes": 12000},
+    {"path": "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", "headings": ["#### Task 5A: Historical clock and exact executable entry evidence"], "max_bytes": 10000},
+    {"path": "src/tradebot/execution/admission/phase8_execution_schema.py", "headings": [], "max_bytes": 38000},
+    {"path": "src/tradebot/execution/admission/risk_context_service.py", "headings": [], "max_bytes": 72000},
+    {"path": "tests/test_phase8_execution_schema.py", "headings": [], "max_bytes": 30000},
+    {"path": "tests/test_risk_context_service.py", "headings": [], "max_bytes": 42000},
+    {"path": "tests/test_architecture_boundaries.py", "headings": [], "max_bytes": 16000}
+  ],
+  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 180000},
+  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 120000},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
