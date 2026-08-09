@@ -45,7 +45,6 @@ class CloseReservationRecord(BaseModel):
     released_at: str | None
     release_reason: str | None
     validation_revision: int
-    supersedes_close_reservation_id: str | None = None
 
 
 class Phase7CCloseReservationError(Exception):
