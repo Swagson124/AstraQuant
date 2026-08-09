@@ -878,6 +878,54 @@ def test_replace_protection_replay_rejects_fill_bookkeeping_type_lookalikes(stor
     assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
 
 
+@pytest.mark.parametrize(
+    ("store_name", "hostile_value"),
+    (
+        ("_filled_quantity_decimal", Decimal("5")),
+        ("_filled_quantity_decimal", 0),
+        ("_weighted_price_numerator_units", False),
+        ("_weighted_price_numerator_units", 1),
+        ("_cumulative_commission_decimal", 0),
+        ("_cumulative_commission_decimal", Decimal("1")),
+        ("_filled_quantity_decimal", None),
+    ),
+)
+def test_replace_protection_rejects_contradictory_target_fill_bookkeeping(
+    store_name, hostile_value
+):
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    store = getattr(handler, store_name)
+    if hostile_value is None:
+        del store[target_id]
+    else:
+        store[target_id] = hostile_value
+    before = _handler_public_snapshot(handler, (target_id,))
+
+    with pytest.raises(ValueError, match="OTO|bookkeeping"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, (target_id,)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_contradictory_oto_parent_fill_bookkeeping():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler._filled_quantity_decimal["entry"] = Decimal(0)
+    before = _handler_public_snapshot(handler, ("entry", target_id))
+
+    with pytest.raises(ValueError, match="bookkeeping"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, ("entry", target_id)) == before
+    assert handler.get_order("exit-1") is None
+
+
 def test_replace_protection_observed_existing_order_wins_over_filled_instead_classification():
     handler = _handler()
     target_id = _open_protective_stop(handler)

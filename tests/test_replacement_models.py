@@ -3,7 +3,7 @@ neutral ReplacementOutcome/ReplacementResult records."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -352,6 +352,47 @@ def test_result_rejects_nested_order_with_coercible_string_timestamp(method, ord
     with pytest.raises(ValidationError):
         ReplacementResult(
             outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_result_rejects_order_timestamped_after_observation():
+    future = T0 + timedelta(minutes=5)
+    target = _order("target-1", OrderStatus.CANCELED, submitted_at=future, updated_at=future)
+    replacement = _order(
+        "repl-1",
+        OrderStatus.SUBMITTED,
+        order_type=OrderType.MARKET,
+        stop_price=None,
+        submitted_at=future,
+        updated_at=future,
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguous_rejects_fully_filled_replacement_labeled_canceled():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _order(
+        "repl-1",
+        OrderStatus.CANCELED,
+        order_type=OrderType.MARKET,
+        stop_price=None,
+        filled_quantity=10.0,
+        filled_avg_price=100.0,
+    )
+    with pytest.raises(ValidationError):
+        ReplacementResult(
+            outcome=ReplacementOutcome.AMBIGUOUS,
             target_order=target,
             replacement_order=replacement,
             observed_at=T0,

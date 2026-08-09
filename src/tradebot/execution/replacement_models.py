@@ -85,6 +85,10 @@ def _has_coherent_fill_lifecycle(order: Order) -> bool:
         OrderStatus.HELD,
     ):
         return order.filled_quantity == 0.0
+    if order.status in (OrderStatus.CANCELED, OrderStatus.EXPIRED):
+        return order.filled_quantity < order.quantity
+    if order.status is OrderStatus.REJECTED:
+        return order.filled_quantity == 0.0
     return True
 
 
@@ -200,8 +204,12 @@ class ReplacementResult(BaseModel):
                 )
             if order.submitted_at is not None:
                 _require_utc(f"ReplacementResult.{name}.submitted_at", order.submitted_at)
+                if order.submitted_at > self.observed_at:
+                    raise ValueError(f"ReplacementResult: {name}.submitted_at follows observed_at")
             if order.updated_at is not None:
                 _require_utc(f"ReplacementResult.{name}.updated_at", order.updated_at)
+                if order.updated_at > self.observed_at:
+                    raise ValueError(f"ReplacementResult: {name}.updated_at follows observed_at")
             if (
                 order.submitted_at is not None
                 and order.updated_at is not None

@@ -561,6 +561,50 @@ class SimulatedExecutionHandler:
             self._orders[child_id] = canceled_child
         return updated
 
+    def _validated_execution_bookkeeping(self, client_order_id: str, order: Order) -> Decimal:
+        """Authenticate one stored order against every exact fill accumulator."""
+        quantity = self._order_quantity_decimal.get(client_order_id)
+        filled = self._filled_quantity_decimal.get(client_order_id)
+        weighted_units = self._weighted_price_numerator_units.get(client_order_id)
+        commission = self._cumulative_commission_decimal.get(client_order_id)
+        if (
+            type(quantity) is not Decimal
+            or type(filled) is not Decimal
+            or type(weighted_units) is not int
+            or type(commission) is not Decimal
+            or type(order.quantity) is not float
+            or type(order.filled_quantity) is not float
+        ):
+            raise ValueError("replace_protection: OTO fill bookkeeping has non-exact storage types")
+        if quantity != Decimal(str(order.quantity)) or filled != Decimal(
+            str(order.filled_quantity)
+        ):
+            raise ValueError("replace_protection: OTO fill bookkeeping disagrees with stored order")
+        if order.status in (OrderStatus.SUBMITTED, OrderStatus.HELD) and filled != 0:
+            raise ValueError("replace_protection: live OTO order has nonzero fill evidence")
+        if order.status is OrderStatus.PARTIALLY_FILLED and not (0 < filled < quantity):
+            raise ValueError("replace_protection: partial OTO lifecycle evidence is inconsistent")
+        if order.status is OrderStatus.FILLED and filled != quantity:
+            raise ValueError("replace_protection: filled OTO lifecycle evidence is inconsistent")
+        if filled == 0:
+            if weighted_units != 0 or commission != 0 or order.filled_avg_price is not None:
+                raise ValueError("replace_protection: unfilled OTO has nonzero fill bookkeeping")
+            return quantity
+
+        filled_units = to_scaled_int(filled, MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR)
+        if weighted_units <= 0 or type(order.filled_avg_price) is not float:
+            raise ValueError("replace_protection: filled OTO lacks weighted-price evidence")
+        avg_decimal = Decimal(str(order.filled_avg_price))
+        reconstructed_avg = from_scaled_int(
+            weighted_units // filled_units,
+            MAX_SUPPORTED_SCALE,
+        )
+        if reconstructed_avg != avg_decimal or commission != self._cost_model.commission(
+            filled, avg_decimal
+        ):
+            raise ValueError("replace_protection: OTO weighted-price/commission evidence conflicts")
+        return quantity
+
     def replace_protection(
         self, *, target_client_order_id: str, replacement: AdmittedOrderInstruction
     ) -> ReplacementResult:
@@ -628,7 +672,11 @@ class SimulatedExecutionHandler:
         # record.  It intentionally permits legitimate lifecycle changes.
         self._reconstruct_oto_result(oto_record)
         child_evidence = oto_record.child
-        target_quantity_decimal = self._order_quantity_decimal.get(target_client_order_id)
+        target_quantity_decimal = self._validated_execution_bookkeeping(
+            target_client_order_id, target
+        )
+        parent = self._orders[parent_id]
+        self._validated_execution_bookkeeping(parent_id, parent)
         quantity_scale = self._quantity_scales.get(target.symbol)
         price_scale = self._price_scales.get(target.symbol)
         if (
@@ -643,7 +691,6 @@ class SimulatedExecutionHandler:
             or child_evidence.status != "held"
             or quantity_scale != child_evidence.quantity_scale
             or price_scale != child_evidence.price_scale
-            or target_quantity_decimal is None
             or Decimal(str(target.quantity)) != target_quantity_decimal
             or to_scaled_int(
                 target_quantity_decimal,
@@ -659,6 +706,8 @@ class SimulatedExecutionHandler:
             != child_evidence.stop_price
             or self._strategy_id_by_client_id.get(target_client_order_id) != oto_record.strategy_id
             or self._strategy_id_by_client_id.get(parent_id) != oto_record.strategy_id
+            or self._source_end_by_client_id.get(target_client_order_id) != target.submitted_at
+            or self._source_end_by_client_id.get(parent_id) != parent.submitted_at
             or self._submission_order.count(target_client_order_id) != 1
             or self._submission_order.count(parent_id) != 1
             or self._orders_by_symbol.get(target.symbol, []).count(target_client_order_id) != 1
