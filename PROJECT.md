@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, and Task 5C1's durable v4 schema authority are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5C1 durable protective-exit handoff schema independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, and 5B are complete and approved; Task 5C1 v4 is reopened for a BTC/USD GTC compatibility remediation.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-09 (Phase 8 Task 5C1 reopened after the post-approval all-five-strategy TIF probe.)
 
-> **Current checkpoint:** Task 5C1 is independently green at exact pushed commit `d73b00b4186d17394de77de73bbbe766d0a6f04d`: additive Phase 8 v4 now owns the immutable, source-pinned protective-exit handoff state machine, exact target/fill authority, atomic terminal reservation releases, ambiguity blocking/reconciliation, and one-active-episode protection. Task 5C2 atomic preparation and its narrow real Phase 7C seam are next. Phase 9 has not started.
+> **Current checkpoint:** Task 5C1's capital/fill authority is independently green at `d73b00b4186d17394de77de73bbbe766d0a6f04d`, but a post-approval architecture probe proved v4 hardcodes DAY and rejects the real configured BTC/USD GTC protective-target/replacement path. Task 5C1 is reopened until a closed, config-authenticated DAY/GTC remediation passes exact-candidate review; Task 5C2 has not started. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1845,3 +1845,11 @@ pushed commit `d73b00b4186d17394de77de73bbbe766d0a6f04d` received **APPROVE — 
 rollback, fresh-connection registration, and the complete historical v4 matrix are green. Task 5C2
 atomic preparation and its narrow real Phase 7C supersession seam are next. No credential, network,
 broker mutation, paper/live operation, or Phase 9 work occurred.
+
+**Post-approval reopening.** During Task 5C2 architecture mapping, an all-five-strategy probe found
+that v4 hardcodes target and replacement TIF to DAY, while committed Phase 7C configuration resolves
+`BTC/USD` crypto closes to GTC and the approved replacement contract requires matching target/new
+TIF. Independent real-SQLite reproduction confirmed an otherwise exact BTC/USD STOP_LIMIT GTC
+target plus MARKET GTC replacement cannot reach PREPARED. The `d73b00b` approval remains valid for
+its reviewed capital/fill matrix but does not close Task 5C1 or authorize Task 5C2 until a closed
+DAY/GTC, symbol-market-authenticated remediation is green and independently approved.
