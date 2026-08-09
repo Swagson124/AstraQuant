@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c-v4-remediation-3-uncapped",
+  "objective": "Under strict TDD, complete exact terminal-order projections, real-handler ambiguity authority, parent/event binding, and derived-ID validity for Phase 8 v4.",
+  "baseline_commit": "66e845da6d5aafd9a3e75cc77e1c6530ef1edb5f",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-v4-remediation-3-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c-v4-remediation-3.json", "src/tradebot/execution/admission/phase8_execution_schema.py", "tests/test_phase8_execution_schema.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "PROJECT.md", "docs/", "src/tradebot/backtest/", "src/tradebot/execution/handler.py", "src/tradebot/execution/replacement_models.py", "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/execution_lifecycle_store.py", "src/tradebot/brokers/", "src/tradebot/risk/", "src/tradebot/strategies/", "src/tradebot/core/", "tests/backtest/", "tests/preflight/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c-v4-remediation-3-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c-v4-remediation-3-uncapped/final-result.json"],
+  "gates": [
+    {"name": "v4-schema", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "v4-schema-optimized", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 1200, "expected_exit_code": 0},
+    {"name": "ruff", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/admission/phase8_execution_schema.py", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "black", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/admission/phase8_execution_schema.py", "tests/test_phase8_execution_schema.py"], "timeout_seconds": 300, "expected_exit_code": 0},
+    {"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}
+  ],
+  "invariants": ["terminal branches bind exact handler-produced order/economic projections and atomically release only their exact reservation", "real handler AMBIGUOUS projections persist without release and later reconciliation uses its own authoritative timestamp", "PREPARED binds parent economics and a single event time; every emitted/stored identity is canonical", "all v1/v2/v3 and sealed Phase 7 definitions remain unchanged and no approved store/handler/model or Phase 9 surface changes"],
+  "reviewer_criteria": ["Replay the four exact findings from the 66e845d High review under normal and -O", "Adversarially probe ambiguous target/replacement combinations, reconciliation timing, complete terminal economics, parent scale/quantity/time drift, and derived-ID boundaries", "Prove APPLY/NOOP/source/live/rollback, terminal auto-release, episode uniqueness, first-APPLY, and predecessor sealing"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [{"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-v4-remediation-3-brief.md", "headings": ["# Phase 8 Task 5C1 — exact v4 projection and ambiguity remediation"], "max_bytes": 30000}],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "50.00", "max_context_bytes": 100000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "50.00", "max_context_bytes": 100000},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}
