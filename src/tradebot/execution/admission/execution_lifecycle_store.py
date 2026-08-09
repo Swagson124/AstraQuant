@@ -245,6 +245,8 @@ class ExecutionLifecycleStore:
                     fills,
                     event_at,
                     protection_expires_at,
+                    replay,
+                    receipt,
                 )
                 return receipt
 
@@ -410,7 +412,23 @@ class ExecutionLifecycleStore:
         fills: tuple[Fill, ...],
         event_at: datetime,
         protection_expires_at: datetime,
+        batch_row: sqlite3.Row,
+        receipt: ExecutionLifecycleReceipt,
     ) -> None:
+        expected_order_ids = tuple(sorted(order.client_order_id for order in orders))
+        expected_fill_ids = tuple(sorted(fill.fill_id for fill in fills))
+        persisted_new_fill_ids = _json_tuple(
+            batch_row["newly_applied_fill_ids_json"], "newly_applied_fill_ids"
+        )
+        if (
+            receipt.accepted_order_ids != expected_order_ids
+            or receipt.accepted_fill_ids != expected_fill_ids
+            or not set(persisted_new_fill_ids).issubset(expected_fill_ids)
+        ):
+            raise ExecutionLifecycleConflictError(
+                "persisted execution batch inputs/outcomes disagree"
+            )
+
         supplied_fills = {fill.fill_id: fill for fill in fills}
         for fill_id, fill in supplied_fills.items():
             row = conn.execute("SELECT * FROM fills WHERE fill_id=?", (fill_id,)).fetchone()
@@ -435,6 +453,9 @@ class ExecutionLifecycleStore:
             if actual != expected:
                 raise ExecutionLifecycleConflictError("replay fill evidence has drifted")
 
+        materialized_episode_ids: set[str] = set()
+        materialized_stop_ids: set[str] = set()
+        permitted_closed_episode_ids: set[str] = set()
         for order in orders:
             kind, reservation = self._link(conn, order.client_order_id)
             if kind == "oto_pending":
@@ -445,18 +466,17 @@ class ExecutionLifecycleStore:
             if row is None:
                 raise ExecutionLifecycleConflictError("replay order row is absent")
             self._validate_immutable_order(row, order)
+            current_status = row["status"]
+            supplied_status = order.status.value
             if (
-                row["status"] != order.status.value
-                or row["broker_order_id"] != order.broker_order_id
-                or Decimal(str(row["filled_quantity"])) != Decimal(str(order.filled_quantity))
-                or (row["filled_avg_price"] is None) != (order.filled_avg_price is None)
+                row["broker_order_id"] != order.broker_order_id
                 or (
-                    row["filled_avg_price"] is not None
-                    and Decimal(str(row["filled_avg_price"]))
-                    != Decimal(str(order.filled_avg_price))
+                    current_status != supplied_status
+                    and current_status not in _ORDER_TRANSITIONS.get(supplied_status, ())
                 )
-                or row["updated_at"]
-                != (order.updated_at.isoformat() if order.updated_at is not None else None)
+                or order.updated_at is None
+                or row["updated_at"] is None
+                or _stored_utc("orders.updated_at", row["updated_at"]) < order.updated_at
             ):
                 raise ExecutionLifecycleConflictError("replay order lifecycle evidence has drifted")
             scale = reservation["quantity_scale"]
@@ -465,42 +485,93 @@ class ExecutionLifecycleStore:
                 "SELECT * FROM fills WHERE client_order_id=? ORDER BY filled_at,fill_id",
                 (order.client_order_id,),
             ).fetchall()
-            total = 0
-            weighted = 0
+            current_total = 0
+            current_weighted = 0
+            historical_total = 0
+            historical_weighted = 0
+            supplied_total = _scaled(
+                "Order.filled_quantity", order.filled_quantity, scale, positive=False
+            )
             for fill_row in durable:
                 if fill_row["symbol"] != order.symbol or fill_row["side"] != order.side.value:
                     raise ExecutionLifecycleConflictError(
                         "replay durable fill identity has drifted"
                     )
-                total += _scaled("fills.quantity", fill_row["quantity"], scale)
-                weighted += _scaled("fills.quantity", fill_row["quantity"], scale) * _scaled(
-                    "fills.price", fill_row["price"], price_scale
-                )
-            expected_total = _scaled(
-                "Order.filled_quantity", order.filled_quantity, scale, positive=False
-            )
-            if total != expected_total:
-                raise ExecutionLifecycleConflictError("replay cumulative fill quantity has drifted")
-            if total:
+                quantity = _scaled("fills.quantity", fill_row["quantity"], scale)
+                price = _scaled("fills.price", fill_row["price"], price_scale)
+                current_total += quantity
+                current_weighted += quantity * price
+                if historical_total < supplied_total:
+                    historical_total += quantity
+                    historical_weighted += quantity * price
+                    if (
+                        historical_total > supplied_total
+                        or _stored_utc("fills.filled_at", fill_row["filled_at"]) > order.updated_at
+                    ):
+                        raise ExecutionLifecycleConflictError(
+                            "replay historical fill prefix has drifted"
+                        )
+            if historical_total != supplied_total:
+                raise ExecutionLifecycleConflictError("replay historical fill prefix is absent")
+            if supplied_total:
                 if (
-                    weighted % total
+                    historical_weighted % supplied_total
                     or order.filled_avg_price is None
                     or _scaled("Order.filled_avg_price", order.filled_avg_price, price_scale)
-                    != weighted // total
+                    != historical_weighted // supplied_total
+                ):
+                    raise ExecutionLifecycleConflictError(
+                        "replay historical fill average has drifted"
+                    )
+            elif order.filled_avg_price is not None:
+                raise ExecutionLifecycleConflictError(
+                    "replay zero-fill order has a historical average"
+                )
+            total_order = _scaled("Order.quantity", order.quantity, scale)
+            supplied_expected_status = (
+                "filled" if supplied_total == total_order else "partially_filled"
+            )
+            if supplied_total and supplied_status != supplied_expected_status:
+                raise ExecutionLifecycleConflictError("replay historical fill status has drifted")
+            if not supplied_total and supplied_status in {"partially_filled", "filled"}:
+                raise ExecutionLifecycleConflictError("replay historical fill status has drifted")
+
+            current_order_total = _scaled(
+                "orders.filled_quantity", row["filled_quantity"], scale, positive=False
+            )
+            if current_total != current_order_total:
+                raise ExecutionLifecycleConflictError("replay cumulative fill quantity has drifted")
+            if current_total:
+                if (
+                    current_weighted % current_total
+                    or row["filled_avg_price"] is None
+                    or _scaled("orders.filled_avg_price", row["filled_avg_price"], price_scale)
+                    != current_weighted // current_total
                 ):
                     raise ExecutionLifecycleConflictError(
                         "replay cumulative fill average has drifted"
                     )
+                expected_current_status = (
+                    "filled" if current_total == total_order else "partially_filled"
+                )
+                if current_status != expected_current_status:
+                    raise ExecutionLifecycleConflictError(
+                        "replay cumulative fill status has drifted"
+                    )
+            elif row["filled_avg_price"] is not None:
+                raise ExecutionLifecycleConflictError(
+                    "replay zero-fill durable order has an average"
+                )
             authorized = (
                 reservation["original_quantity"]
                 if kind == "entry"
                 else reservation["granted_quantity"]
             )
-            remaining = authorized - total - reservation["released_quantity"]
+            remaining = authorized - current_total - reservation["released_quantity"]
             expected_state = (
                 "FILLED"
-                if total and remaining == 0
-                else "PARTIALLY_FILLED" if total else "SUBMITTED"
+                if current_total and remaining == 0
+                else "PARTIALLY_FILLED" if current_total else "SUBMITTED"
             )
             reservation_table = "entry_reservations" if kind == "entry" else "close_reservations"
             current_reservation = conn.execute(
@@ -510,11 +581,11 @@ class ExecutionLifecycleStore:
             if (
                 current_reservation is None
                 or current_reservation["state"] != expected_state
-                or current_reservation["filled_quantity"] != total
+                or current_reservation["filled_quantity"] != current_total
                 or current_reservation["remaining_quantity"] != remaining
             ):
                 raise ExecutionLifecycleConflictError("replay reservation accounting has drifted")
-            if kind == "entry" and expected_state == "FILLED":
+            if kind == "entry" and supplied_status == "filled":
                 opening = conn.execute(
                     "SELECT fill_id FROM fills WHERE client_order_id=? "
                     "ORDER BY filled_at,fill_id LIMIT 1",
@@ -523,7 +594,7 @@ class ExecutionLifecycleStore:
                 if opening is None:
                     raise ExecutionLifecycleConflictError("replay opening fill is absent")
                 try:
-                    materialize_oto_protection_on_connection(
+                    record = materialize_oto_protection_on_connection(
                         conn,
                         parent_client_order_id=order.client_order_id,
                         opening_fill_id=opening["fill_id"],
@@ -534,6 +605,19 @@ class ExecutionLifecycleStore:
                     raise ExecutionLifecycleConflictError(
                         "replay OTO lifecycle evidence has drifted"
                     ) from exc
+                materialized_episode_ids.add(record.position_episode_id)
+                materialized_stop_ids.add(record.protective_stop_id)
+            if kind == "close" and supplied_status == "filled":
+                permitted_closed_episode_ids.add(reservation["position_episode_id"])
+
+        if (
+            receipt.materialized_episode_ids != tuple(sorted(materialized_episode_ids))
+            or receipt.materialized_protective_stop_ids != tuple(sorted(materialized_stop_ids))
+            or not set(receipt.closed_episode_ids).issubset(permitted_closed_episode_ids)
+        ):
+            raise ExecutionLifecycleConflictError(
+                "persisted execution batch inputs/outcomes disagree"
+            )
 
     @staticmethod
     def _link(conn: sqlite3.Connection, client_order_id: str) -> tuple[str, sqlite3.Row]:

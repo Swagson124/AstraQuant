@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
 import subprocess
@@ -916,12 +918,13 @@ def test_execution_lifecycle_partial_then_full_entry_uses_exact_cumulative_fills
     )
     store = ExecutionLifecycleStore(case.conn)
 
-    first = store.ingest_execution_batch(
+    first_kwargs = dict(
         orders=(partial,),
         fills=(first_fill,),
         event_at=first_at,
         protection_expires_at=first_at + timedelta(hours=1),
     )
+    first = store.ingest_execution_batch(**first_kwargs)
     assert first.materialized_episode_ids == ()
     entry = case.row("entry_reservations", case.entry_reservation_id)
     assert (entry["state"], entry["filled_quantity"], entry["remaining_quantity"]) == (
@@ -954,6 +957,11 @@ def test_execution_lifecycle_partial_then_full_entry_uses_exact_cumulative_fills
         ).fetchone()[0]
         == 2
     )
+    before = case.conn.total_changes
+    replay = store.ingest_execution_batch(**first_kwargs)
+    assert case.conn.total_changes == before
+    assert replay.batch_id == first.batch_id
+    assert replay.is_replay is True
 
 
 def test_execution_lifecycle_partial_protective_fill_reduces_coverage(oto_runtime_case):
@@ -1093,6 +1101,41 @@ def test_execution_lifecycle_replay_rejects_forged_batch_projection(oto_runtime_
     case.conn.commit()
 
     with pytest.raises(ExecutionLifecycleConflictError):
+        store.ingest_execution_batch(**kwargs)
+
+
+def test_execution_lifecycle_replay_binds_self_consistent_receipt_to_inputs(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    kwargs = dict(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+    store = ExecutionLifecycleStore(case.conn)
+    store.ingest_execution_batch(**kwargs)
+    row = case.conn.execute("SELECT * FROM execution_batches").fetchone()
+    payload = json.loads(row["canonical_json"])
+    payload["accepted_order_ids"] = ["forged-order"]
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    trigger = case.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+        "AND name='trg_execution_batches_immutable_update'"
+    ).fetchone()["sql"]
+    case.conn.execute("DROP TRIGGER trg_execution_batches_immutable_update")
+    case.conn.execute(
+        "UPDATE execution_batches SET accepted_order_ids_json=?,canonical_json=?,batch_id=?",
+        ('["forged-order"]', canonical, hashlib.sha256(canonical.encode()).hexdigest()),
+    )
+    case.conn.execute(trigger)
+    case.conn.commit()
+
+    with pytest.raises(ExecutionLifecycleConflictError, match="batch inputs"):
         store.ingest_execution_batch(**kwargs)
 
 
