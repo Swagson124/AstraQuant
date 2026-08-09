@@ -59,6 +59,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     TRIGGER_DDL_V4,
     InjectedPhase8ExecutionMigrationFailure,
     Phase8ExecutionSchemaDriftError,
+    Phase8ExecutionSchemaTimeInForceAuthorityError,
     Phase8ExecutionSchemaV2PrerequisiteError,
     Phase8ExecutionSchemaV4PrerequisiteError,
     build_executable_entry_spec_canonical_content,
@@ -71,6 +72,8 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema_v3,
     migrate_phase8_execution_schema_v4,
     register_phase8_execution_sql_functions,
+    resolve_expected_target_time_in_force,
+    resolve_symbol_time_in_force_map,
     verify_v3_schema_authority,
     verify_v4_schema_authority,
 )
@@ -99,6 +102,29 @@ def _migrated_connection(tmp_path):
 def _epoch_microseconds(value: datetime) -> int:
     delta = value - datetime(1970, 1, 1, tzinfo=UTC)
     return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
+def _write_settings_yaml(tmp_path: Path, symbols_yaml: str) -> Path:
+    """Writes a minimal, otherwise-valid `config/settings.yaml` at a fresh
+    `tmp_path` subdirectory, with `symbols_yaml` as the `symbols:` list body
+    -- Task 5C1 v4 remediation's malformed/colliding config-evidence
+    negatives. Never touches the committed `config/settings.yaml`; returns
+    the fresh config directory."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "settings.yaml").write_text(
+        "environment: paper\n"
+        "timezone: UTC\n"
+        "symbols:\n"
+        f"{symbols_yaml}"
+        "data:\n"
+        "  provider: alpaca\n"
+        "  feed_tier: iex\n"
+        "logging:\n"
+        "  level: INFO\n",
+        encoding="utf-8",
+    )
+    return config_dir
 
 
 def _seed_isolated_claim_boundary(conn, *, created_at: datetime, expires_at: datetime) -> None:
@@ -1231,6 +1257,7 @@ def _seed_protective_exit_handoff_evidence(
     symbol: str = "SPY",
     target_order_type: str = "stop",
     target_limit_price: float | None = None,
+    target_time_in_force: str = "day",
 ) -> dict[str, object]:
     """Seeds the minimal, mutually-consistent real Phase 7 rows a PREPARED
     `protective_exit_handoffs` row binds to: one OPEN `position_episodes`
@@ -1302,7 +1329,7 @@ def _seed_protective_exit_handoff_evidence(
         "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
         "quantity, order_type, time_in_force, status, stop_price, limit_price, "
         "broker_order_id, created_at) "
-        "VALUES (?, ?, ?, ?, 'sell', ?, ?, 'day', 'submitted', 20.0, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, 'submitted', 20.0, ?, ?, ?)",
         (
             target_client_order_id,
             f"{strategy_id}|{symbol}|sell|{_HANDOFF_EVIDENCE_ISO}",
@@ -1310,6 +1337,7 @@ def _seed_protective_exit_handoff_evidence(
             symbol,
             quantity_units,
             target_order_type,
+            target_time_in_force,
             target_limit_price,
             target_broker_order_id,
             _HANDOFF_EVIDENCE_ISO,
@@ -1318,13 +1346,14 @@ def _seed_protective_exit_handoff_evidence(
     conn.execute(
         "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
         "quantity, order_type, time_in_force, status, created_at) "
-        "VALUES (?, ?, ?, ?, 'sell', ?, 'market', 'day', 'pending_submit', ?)",
+        "VALUES (?, ?, ?, ?, 'sell', ?, 'market', ?, 'pending_submit', ?)",
         (
             replacement_client_order_id,
             f"{strategy_id}|{symbol}|sell|{_HANDOFF_EVIDENCE_ISO}",
             strategy_id,
             symbol,
             quantity_units,
+            target_time_in_force,
             _HANDOFF_EVIDENCE_ISO,
         ),
     )
@@ -1450,7 +1479,7 @@ def _seed_protective_exit_handoff_evidence(
         "target_client_order_id": target_client_order_id,
         "target_broker_order_id": target_broker_order_id,
         "target_order_type": target_order_type,
-        "target_time_in_force": "day",
+        "target_time_in_force": target_time_in_force,
         "target_stop_price_scaled": 2000,
         "target_limit_price_scaled": stop_limit_price_scaled,
         "strategy_exit_close_reservation_id": strategy_exit_close_id,
@@ -2104,8 +2133,15 @@ class TestProtectiveExitHandoffsInsertAndImmutability:
             evidence = _seed_protective_exit_handoff_evidence(conn, suffix="1")
             tampered = dict(evidence)
             tampered[field] = tampered[field] + "X"
+            # `symbol="SPYX"` is also unresolvable in config/settings.yaml,
+            # so the Python builder's own Task 5C1 v4 remediation
+            # config-authority guard would now reject it before ever
+            # reaching the database -- `_insert_handoff_row_bypassing_
+            # builder` bypasses that guard, isolating the raw-SQL
+            # relationship-shape trigger's own independent rejection this
+            # test exists to prove.
             with pytest.raises(sqlite3.IntegrityError, match="referenced Phase 7 evidence"):
-                _insert_matching_handoff(conn, tampered)
+                _insert_handoff_row_bypassing_builder(conn, tampered)
             conn.rollback()
         finally:
             conn.close()
@@ -4093,6 +4129,277 @@ class TestProtectiveExitHandoffsPreparedEconomicsAndRelationships:
             conn.close()
 
 
+_HANDOFF_RAW_INSERT_SQL = (
+    "INSERT INTO protective_exit_handoffs (handoff_id, "
+    "strategy_exit_close_reservation_id, superseded_close_reservation_id, "
+    "protective_stop_id, position_episode_id, parent_entry_client_order_id, "
+    "strategy_id, symbol, quantity_scale, price_scale, "
+    "replacement_quantity_scaled, target_client_order_id, "
+    "target_broker_order_id, target_order_type, target_time_in_force, "
+    "target_stop_price_scaled, target_limit_price_scaled, "
+    "replacement_client_order_id, state, prepared_at, "
+    "canonical_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+    "?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?)"
+)
+
+
+def _insert_handoff_row_bypassing_builder(
+    conn, evidence: dict[str, object], *, payload_overrides: dict[str, object] | None = None
+) -> str:
+    """Constructs and inserts a `protective_exit_handoffs` PREPARED row's
+    `canonical_json`/`content_hash` directly, mirroring `build_protective_
+    exit_handoff_canonical_content`'s own exact payload shape, rather than
+    calling that builder -- so a raw-SQL negative can supply a `target_
+    time_in_force`/`target_order_type`/`symbol` combination the builder's
+    own config-authority guard would otherwise reject before ever reaching
+    the database, independently proving the schema trigger enforces the
+    same Task 5C1 v4 remediation authority."""
+    handoff_id = build_protective_exit_handoff_id(evidence["strategy_exit_close_reservation_id"])
+    payload = {
+        "handoff_id": handoff_id,
+        "parent_entry_client_order_id": evidence["parent_entry_client_order_id"],
+        "position_episode_id": evidence["position_episode_id"],
+        "prepared_at": _HANDOFF_EVIDENCE_ISO,
+        "price_scale": evidence["price_scale"],
+        "protective_stop_id": evidence["protective_stop_id"],
+        "quantity_scale": evidence["quantity_scale"],
+        "replacement_client_order_id": evidence["replacement_client_order_id"],
+        "replacement_quantity_scaled": evidence["replacement_quantity_scaled"],
+        "strategy_exit_close_reservation_id": evidence["strategy_exit_close_reservation_id"],
+        "strategy_id": evidence["strategy_id"],
+        "superseded_close_reservation_id": evidence["protective_close_reservation_id"],
+        "symbol": evidence["symbol"],
+        "target_broker_order_id": evidence["target_broker_order_id"],
+        "target_client_order_id": evidence["target_client_order_id"],
+        "target_limit_price_scaled": evidence["target_limit_price_scaled"],
+        "target_order_type": evidence["target_order_type"],
+        "target_stop_price_scaled": evidence["target_stop_price_scaled"],
+        "target_time_in_force": evidence["target_time_in_force"],
+    }
+    if payload_overrides:
+        payload.update(payload_overrides)
+    canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    content_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    conn.execute(
+        _HANDOFF_RAW_INSERT_SQL,
+        (
+            payload["handoff_id"],
+            payload["strategy_exit_close_reservation_id"],
+            payload["superseded_close_reservation_id"],
+            payload["protective_stop_id"],
+            payload["position_episode_id"],
+            payload["parent_entry_client_order_id"],
+            payload["strategy_id"],
+            payload["symbol"],
+            payload["quantity_scale"],
+            payload["price_scale"],
+            payload["replacement_quantity_scaled"],
+            payload["target_client_order_id"],
+            payload["target_broker_order_id"],
+            payload["target_order_type"],
+            payload["target_time_in_force"],
+            payload["target_stop_price_scaled"],
+            payload["target_limit_price_scaled"],
+            payload["replacement_client_order_id"],
+            payload["prepared_at"],
+            canonical_json,
+            content_hash,
+        ),
+    )
+    return handoff_id
+
+
+class TestProtectiveExitHandoffsTimeInForceAuthority:
+    """Task 5C1 v4 remediation: all-five-strategy time-in-force authority.
+    `target_time_in_force` must equal the committed `config/settings.yaml`
+    symbol -> market_type -> expected-TIF authority (`equity` -> `day`,
+    `crypto` -> `gtc`), proven independently at the raw-SQL schema boundary
+    (bypassing the Python builder's own guard) -- never merely in the
+    builder."""
+
+    def test_prepared_accepts_real_btc_usd_stop_limit_gtc(self, tmp_path):
+        """Real-migrated-SQLite BTC/USD PREPARED positive: exact SELL
+        STOP_LIMIT GTC broker target and SELL MARKET GTC pending
+        replacement, matching parent/episode/reservations/scales/prices."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn,
+                suffix="btc1",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_limit_price=19.5,
+                target_time_in_force="gtc",
+            )
+            handoff_id = _insert_matching_handoff(conn, evidence)
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, target_time_in_force, target_order_type FROM "
+                "protective_exit_handoffs WHERE handoff_id=?",
+                (handoff_id,),
+            ).fetchone()
+            assert row["state"] == "PREPARED"
+            assert row["target_time_in_force"] == "gtc"
+            assert row["target_order_type"] == "stop_limit"
+        finally:
+            conn.close()
+
+    def test_prepared_rejects_btc_usd_day(self, tmp_path):
+        """BTC/USD resolves 'gtc' -- a self-consistent 'day' target (real
+        target/replacement orders both genuinely 'day') is still rejected,
+        proving the raw-SQL trigger enforces the config authority, not
+        merely internal self-consistency."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn,
+                suffix="btc2",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop",
+                target_time_in_force="day",
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_handoff_row_bypassing_builder(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_prepared_rejects_btc_usd_plain_stop(self, tmp_path):
+        """Alpaca crypto has no plain STOP order type -- a 'gtc' target
+        paired with 'stop' (rather than 'stop_limit') is rejected."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn,
+                suffix="btc3",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop",
+                target_time_in_force="gtc",
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_handoff_row_bypassing_builder(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_prepared_rejects_equity_gtc(self, tmp_path):
+        """SPY resolves 'day' -- a self-consistent, well-formed STOP_LIMIT
+        'gtc' target (satisfying the crypto stop_limit shape requirement)
+        is still rejected because SPY's own config-resolved market_type is
+        'equity'."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn,
+                suffix="eqgtc",
+                target_order_type="stop_limit",
+                target_limit_price=19.5,
+                target_time_in_force="gtc",
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_handoff_row_bypassing_builder(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_prepared_rejects_mismatched_target_and_replacement_tif(self, tmp_path):
+        """The approved `ReplacementResult` requires the replacement's own
+        time_in_force to equal its protective target's -- a replacement
+        order actually submitted at a different (live) time_in_force than
+        the immutable target snapshot must be rejected even though the
+        snapshot itself matches SPY's config-resolved 'day'."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(conn, suffix="mismatch")
+            conn.execute(
+                "UPDATE orders SET time_in_force='gtc' WHERE client_order_id=?",
+                (evidence["replacement_client_order_id"],),
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_handoff_row_bypassing_builder(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_prepared_rejects_unknown_symbol(self, tmp_path):
+        """A symbol absent from config/settings.yaml has no market_type
+        mapping -- the connection-local UDF returns NULL, and the trigger's
+        COALESCE-sentinel comparison fails closed rather than silently
+        accepting any caller-supplied target_time_in_force."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_protective_exit_handoff_evidence(
+                conn, suffix="unknown", symbol="NOPE", strategy_id="nope_strategy"
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_handoff_row_bypassing_builder(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_register_sql_functions_rejects_config_load_failure(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            missing_config_dir = tmp_path / "no-such-config-dir"
+            with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+                register_phase8_execution_sql_functions(conn, config_dir=missing_config_dir)
+        finally:
+            conn.close()
+
+    def test_register_sql_functions_rejects_duplicated_symbol_config_evidence(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            config_dir = _write_settings_yaml(
+                tmp_path,
+                "  - symbol: SPY\n    market_type: equity\n"
+                "  - symbol: SPY\n    market_type: crypto\n",
+            )
+            with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+                register_phase8_execution_sql_functions(conn, config_dir=config_dir)
+        finally:
+            conn.close()
+
+    def test_resolve_symbol_time_in_force_map_production_symbols(self):
+        """Production symbols in config/settings.yaml: SPY, QQQ, GLD, and
+        USO resolve 'day'; BTC/USD resolves 'gtc'."""
+        mapping = resolve_symbol_time_in_force_map()
+        assert mapping["SPY"] == "day"
+        assert mapping["QQQ"] == "day"
+        assert mapping["GLD"] == "day"
+        assert mapping["USO"] == "day"
+        assert mapping["BTC/USD"] == "gtc"
+
+    @pytest.mark.parametrize("symbol", ["SPY", "QQQ", "GLD", "USO"])
+    def test_resolve_expected_target_time_in_force_equity_symbols(self, symbol):
+        assert resolve_expected_target_time_in_force(symbol) == "day"
+
+    def test_resolve_expected_target_time_in_force_btc_usd(self):
+        assert resolve_expected_target_time_in_force("BTC/USD") == "gtc"
+
+    def test_resolve_expected_target_time_in_force_rejects_unknown_symbol(self):
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            resolve_expected_target_time_in_force("NOPE")
+
+    def test_resolve_expected_target_time_in_force_rejects_non_str_symbol(self):
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            resolve_expected_target_time_in_force(123)  # type: ignore[arg-type]
+
+
 _GENUINE_STRATEGY_ID = "spy_protective_exit_genuine"
 _GENUINE_SYMBOL = "SPY"
 _GENUINE_TIMEFRAME = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.SESSION_OPEN)
@@ -5391,6 +5698,13 @@ class TestBuildProtectiveExitHandoffId:
 
 
 class TestBuildProtectiveExitHandoffCanonicalContent:
+    """`symbol` defaults to `"SPY"` (equity, config-resolved `"day"`) --
+    Task 5C1 v4 remediation (all-five-strategy time-in-force authority)
+    requires `target_time_in_force` to equal the committed
+    `config/settings.yaml`-resolved expected value for `symbol`, so every
+    test in this class exercises a real, production-symbol-config-mapped
+    resolution rather than an arbitrary unmapped placeholder."""
+
     def _kwargs(self, **overrides):
         base = dict(
             handoff_id="peh-cr-exit-1",
@@ -5400,7 +5714,7 @@ class TestBuildProtectiveExitHandoffCanonicalContent:
             position_episode_id="pe-1",
             parent_entry_client_order_id="tb-entry-1",
             strategy_id="strategy",
-            symbol="SYM",
+            symbol="SPY",
             quantity_scale=0,
             price_scale=2,
             replacement_quantity_scaled=100,
@@ -5480,11 +5794,82 @@ class TestBuildProtectiveExitHandoffCanonicalContent:
                 **self._kwargs(target_order_type="market")
             )
 
-    def test_rejects_non_day_target_time_in_force(self):
-        with pytest.raises(ValueError):
+    def test_rejects_gtc_target_time_in_force_for_equity_symbol(self):
+        """Task 5C1 v4 remediation: SPY's config-resolved market_type is
+        'equity' -> expected 'day' -- a 'gtc' target_time_in_force must be
+        rejected even though 'gtc' is otherwise a supported value (for
+        crypto)."""
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
             build_protective_exit_handoff_canonical_content(
                 **self._kwargs(target_time_in_force="gtc")
             )
+
+    def test_rejects_day_target_time_in_force_for_crypto_symbol(self):
+        """Task 5C1 v4 remediation: BTC/USD's config-resolved market_type is
+        'crypto' -> expected 'gtc' -- Alpaca crypto rejects DAY, so a 'day'
+        target_time_in_force must be rejected even for an otherwise
+        well-formed STOP_LIMIT target."""
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(
+                    symbol="BTC/USD",
+                    target_order_type="stop_limit",
+                    target_time_in_force="day",
+                    target_limit_price_scaled=1900,
+                )
+            )
+
+    def test_rejects_plain_stop_for_crypto_gtc_target(self):
+        """Task 5C1 v4 remediation: Alpaca crypto has no plain STOP order
+        type -- a 'gtc' (crypto) target must be 'stop_limit'."""
+        with pytest.raises(ValueError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(
+                    symbol="BTC/USD", target_order_type="stop", target_time_in_force="gtc"
+                )
+            )
+
+    def test_accepts_stop_limit_gtc_for_crypto_symbol(self):
+        canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
+            **self._kwargs(
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                target_limit_price_scaled=1900,
+            )
+        )
+        payload = json.loads(canonical_json)
+        assert payload["target_time_in_force"] == "gtc"
+        assert payload["symbol"] == "BTC/USD"
+        assert len(content_hash) == 64
+
+    def test_rejects_unknown_symbol(self):
+        """A symbol absent from config/settings.yaml has no market_type
+        mapping -- fails closed rather than silently accepting any
+        caller-supplied target_time_in_force."""
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            build_protective_exit_handoff_canonical_content(**self._kwargs(symbol="NOPE"))
+
+    def test_rejects_config_load_failure(self, tmp_path):
+        missing_config_dir = tmp_path / "no-such-config-dir"
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(config_dir=missing_config_dir)
+            )
+
+    def test_rejects_duplicated_symbol_config_evidence(self, tmp_path):
+        config_dir = _write_settings_yaml(
+            tmp_path,
+            "  - symbol: SPY\n    market_type: equity\n"
+            "  - symbol: SPY\n    market_type: crypto\n",
+        )
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            build_protective_exit_handoff_canonical_content(**self._kwargs(config_dir=config_dir))
+
+    def test_rejects_malformed_market_type_config_evidence(self, tmp_path):
+        config_dir = _write_settings_yaml(tmp_path, "  - symbol: SPY\n    market_type: futures\n")
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            build_protective_exit_handoff_canonical_content(**self._kwargs(config_dir=config_dir))
 
     def test_rejects_non_positive_target_stop_price_scaled(self):
         with pytest.raises(ValueError):
@@ -5952,6 +6337,87 @@ def test_v4_python_dash_o_regression(tmp_path):
                     f"got {{row['state']!r}}"
                 )
             ambiguous_conn.close()
+
+        print("OK")
+    """)
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + str(repo_root / "tests")
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=repo_root,
+        env=child_env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+def test_v4_time_in_force_authority_python_dash_o_regression(tmp_path):
+    """Task 5C1 v4 remediation: proves the config-authenticated
+    all-five-strategy time-in-force authority (both the Python builder's
+    own guard and the raw-SQL trigger's connection-local UDF-backed check)
+    remains fully fail-closed with Python-level `assert` stripped -- the
+    BTC/USD STOP_LIMIT GTC positive still applies, and the BTC DAY,
+    BTC plain STOP, and equity GTC negatives still reject."""
+    repo_root = Path(__file__).resolve().parents[1]
+    script = textwrap.dedent(f"""
+        import sqlite3
+        from pathlib import Path as _Path
+        import test_phase8_execution_schema as t
+
+        conn = t._v4_prerequisite_connection(_Path(r"{tmp_path}") / "positive")
+        t.migrate_phase8_execution_schema_v4(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        evidence = t._seed_protective_exit_handoff_evidence(
+            conn,
+            suffix="btc1",
+            strategy_id="btc_mean_reversion",
+            symbol="BTC/USD",
+            target_order_type="stop_limit",
+            target_limit_price=19.5,
+            target_time_in_force="gtc",
+        )
+        handoff_id = t._insert_matching_handoff(conn, evidence)
+        conn.commit()
+        row = conn.execute(
+            "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+        ).fetchone()
+        if row["state"] != "PREPARED":
+            raise SystemExit(f"expected BTC/USD PREPARED, got {{row['state']!r}}")
+        conn.close()
+
+        for negative_suffix, kwargs in (
+            ("btcday", dict(
+                strategy_id="btc_mean_reversion", symbol="BTC/USD",
+                target_order_type="stop", target_time_in_force="day",
+            )),
+            ("btcstop", dict(
+                strategy_id="btc_mean_reversion", symbol="BTC/USD",
+                target_order_type="stop", target_time_in_force="gtc",
+            )),
+            ("eqgtc", dict(
+                target_order_type="stop_limit", target_limit_price=19.5,
+                target_time_in_force="gtc",
+            )),
+        ):
+            neg_dir = _Path(r"{tmp_path}") / f"negative-{{negative_suffix}}"
+            neg_dir.mkdir()
+            neg_conn = t._v4_prerequisite_connection(neg_dir)
+            t.migrate_phase8_execution_schema_v4(neg_conn)
+            neg_conn.execute("BEGIN IMMEDIATE")
+            neg_evidence = t._seed_protective_exit_handoff_evidence(
+                neg_conn, suffix=negative_suffix, **kwargs
+            )
+            try:
+                t._insert_handoff_row_bypassing_builder(neg_conn, neg_evidence)
+                raise SystemExit(f"expected {{negative_suffix}} to be rejected")
+            except SystemExit:
+                raise
+            except sqlite3.IntegrityError:
+                pass
+            neg_conn.rollback()
+            neg_conn.close()
 
         print("OK")
     """)

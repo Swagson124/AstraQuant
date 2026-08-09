@@ -14,7 +14,9 @@ import math
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
 from tradebot.core.scaled_decimal import RoundingDirection, to_scaled_int
 from tradebot.execution.admission import phase7b_schema, phase7d_schema
 from tradebot.execution.admission import phase7e_admission_verdict_schema as phase7e_schema
@@ -37,6 +39,18 @@ class Phase8ExecutionSchemaDriftError(Phase8ExecutionSchemaError):
 
 class InjectedPhase8ExecutionMigrationFailure(Phase8ExecutionSchemaError):
     """Test-only atomic rollback seam."""
+
+
+class Phase8ExecutionSchemaTimeInForceAuthorityError(Phase8ExecutionSchemaError, ValueError):
+    """Raised when the committed `config/settings.yaml` symbol -> market_type
+    -> expected `target_time_in_force` authority (Task 5C1 v4 remediation:
+    all-five-strategy time-in-force authority) cannot be resolved fail-
+    closed for one symbol: a `config/settings.yaml` load failure, a
+    duplicated symbol entry, a symbol with no entry at all, or a
+    `market_type` outside the closed `{"equity", "crypto"}` vocabulary this
+    mapping supports. Also a `ValueError` so existing `pytest.raises(
+    ValueError)` callers of `build_protective_exit_handoff_canonical_content`
+    keep working unchanged."""
 
 
 DROP_PREDECESSOR_TRIGGER_DDL = f"DROP TRIGGER {_TRIGGER_NAME}"
@@ -698,8 +712,109 @@ class _ExactFillAuthorityAggregate:
         return 1 if self._weighted // self._total_quantity == order_avg_price_scaled else 0
 
 
-def register_phase8_execution_sql_functions(conn: sqlite3.Connection) -> None:
-    """Register deterministic functions required by Phase 8 schema triggers."""
+# Task 5C1 v4 remediation (all-five-strategy time-in-force authority): the
+# one closed, committed-`config/settings.yaml`-derived symbol -> market_type
+# -> expected `protective_exit_handoffs.target_time_in_force` mapping --
+# never an untrusted caller string alone. Mirrors Phase 7C's own
+# `phase7b_close_reservation_store._MARKET_TYPE_TIME_IN_FORCE` exactly
+# (equity -> "day", crypto -> "gtc"; Alpaca crypto rejects "day") without
+# importing that module's private constant, so this v4-owned authority never
+# silently drifts if a future Phase 7C edit ever changes its own mapping
+# without a matching, independently-reviewed v4 change here.
+_MARKET_TYPE_TO_TARGET_TIME_IN_FORCE: dict[str, str] = {
+    "equity": "day",
+    "crypto": "gtc",
+}
+_SUPPORTED_TARGET_TIME_IN_FORCE_VALUES: frozenset[str] = frozenset(
+    _MARKET_TYPE_TO_TARGET_TIME_IN_FORCE.values()
+)
+_EXPECTED_TIME_IN_FORCE_FUNCTION = "phase8_expected_time_in_force_for_symbol"
+_UNRESOLVED_TIME_IN_FORCE_SENTINEL = "__phase8_unresolved_time_in_force__"
+
+
+def resolve_symbol_time_in_force_map(config_dir: Path = DEFAULT_CONFIG_DIR) -> dict[str, str]:
+    """The one authoritative, fail-closed symbol -> expected `target_time_
+    in_force` mapping, resolved once from the committed `config/settings.
+    yaml` at `config_dir` via `_MARKET_TYPE_TO_TARGET_TIME_IN_FORCE`. Raises
+    `Phase8ExecutionSchemaTimeInForceAuthorityError` fail-closed on a
+    config-load failure, a duplicated symbol entry, or a symbol resolving to
+    a `market_type` outside the closed equity/crypto vocabulary -- never
+    silently drops or overwrites a conflicting entry."""
+    try:
+        settings = load_settings(config_dir)
+    except Exception as exc:
+        raise Phase8ExecutionSchemaTimeInForceAuthorityError(
+            f"failed to load settings.yaml from {config_dir}: {exc}"
+        ) from exc
+    mapping: dict[str, str] = {}
+    for entry in settings.symbols:
+        if entry.symbol in mapping:
+            raise Phase8ExecutionSchemaTimeInForceAuthorityError(
+                f"config/settings.yaml symbol {entry.symbol!r} is duplicated"
+            )
+        time_in_force = _MARKET_TYPE_TO_TARGET_TIME_IN_FORCE.get(entry.market_type)
+        if time_in_force is None:
+            raise Phase8ExecutionSchemaTimeInForceAuthorityError(
+                f"symbol {entry.symbol!r} resolves to unsupported market_type "
+                f"{entry.market_type!r} in config/settings.yaml"
+            )
+        mapping[entry.symbol] = time_in_force
+    return mapping
+
+
+def resolve_expected_target_time_in_force(
+    symbol: str, config_dir: Path = DEFAULT_CONFIG_DIR
+) -> str:
+    """Resolves the single authoritative expected `target_time_in_force` for
+    `symbol` from `resolve_symbol_time_in_force_map`. Fails closed with
+    `Phase8ExecutionSchemaTimeInForceAuthorityError` for a non-`str` symbol
+    or a symbol absent from `config/settings.yaml`, exactly as `resolve_
+    symbol_time_in_force_map` fails closed for every other configuration
+    defect."""
+    if type(symbol) is not str:
+        raise Phase8ExecutionSchemaTimeInForceAuthorityError(
+            f"symbol must be an exact str, got {symbol!r}"
+        )
+    mapping = resolve_symbol_time_in_force_map(config_dir)
+    time_in_force = mapping.get(symbol)
+    if time_in_force is None:
+        raise Phase8ExecutionSchemaTimeInForceAuthorityError(
+            f"symbol {symbol!r} has no config/settings.yaml market_type mapping"
+        )
+    return time_in_force
+
+
+def _make_sqlite_expected_time_in_force_for_symbol(symbol_map: dict[str, str]):
+    """Builds a connection-local, deterministic SQLite scalar function
+    closed over `symbol_map` (captured once, at registration time, from the
+    committed `config/settings.yaml`) -- raw SQL triggers therefore prove
+    `symbol -> market_type -> expected target_time_in_force` against the
+    exact same authority the Python builder uses, never a value a caller's
+    raw SQL could itself invent. A non-`str` symbol (wrong runtime type) or
+    a symbol absent from the captured mapping fails closed by returning
+    `None`, which `NEW.target_time_in_force != COALESCE(..., '{sentinel}')`
+    then always treats as a mismatch."""
+
+    def _expected_time_in_force_for_symbol(symbol: object) -> str | None:
+        if type(symbol) is not str:
+            return None
+        return symbol_map.get(symbol)
+
+    return _expected_time_in_force_for_symbol
+
+
+def register_phase8_execution_sql_functions(
+    conn: sqlite3.Connection, *, config_dir: Path = DEFAULT_CONFIG_DIR
+) -> None:
+    """Register deterministic functions required by Phase 8 schema triggers.
+
+    `config_dir` (defaults to the committed `config/settings.yaml`
+    directory) is captured once here into `phase8_expected_time_in_force_
+    for_symbol`'s closure -- a config-load failure, a duplicated symbol
+    entry, or an unsupported `market_type` raises `Phase8ExecutionSchema
+    TimeInForceAuthorityError` fail-closed before any DDL/DML this
+    connection's caller might otherwise go on to execute.
+    """
 
     conn.create_function("sha256_hex", 1, _sqlite_sha256_hex, deterministic=True)
     conn.create_function(
@@ -709,6 +824,13 @@ def register_phase8_execution_sql_functions(conn: sqlite3.Connection) -> None:
         "is_canonical_identifier", 1, _sqlite_is_canonical_identifier, deterministic=True
     )
     conn.create_aggregate(_EXACT_FILL_AUTHORITY_FUNCTION, 11, _ExactFillAuthorityAggregate)
+    symbol_time_in_force_map = resolve_symbol_time_in_force_map(config_dir)
+    conn.create_function(
+        _EXPECTED_TIME_IN_FORCE_FUNCTION,
+        1,
+        _make_sqlite_expected_time_in_force_for_symbol(symbol_time_in_force_map),
+        deterministic=True,
+    )
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -1388,16 +1510,25 @@ def migrate_phase8_execution_schema_v3(
 # lifecycle successor of `CLAIMED` once its target order is broker-submitted
 # -- see `migrate_phase8_execution_schema_v3`'s own `CLAIMED`->`SUBMITTED`
 # transition), the still-ACTIVE protective stop and OPEN episode, the still
-# broker-`submitted`, zero-fill, DAY protective target order priced at the
+# broker-`submitted`, zero-fill protective target order priced at the
 # stop's own `stop_price`, the parent BUY entry order, and the local-only
-# `pending_submit`, zero-fill, DAY MARKET SELL replacement order (no broker
+# `pending_submit`, zero-fill MARKET SELL replacement order (no broker
 # identity) -- both close reservations bound to the exact same parent entry
 # reservation, and `prepared_at` bound to the strategy-exit reservation's own
-# legal `created_at`/`expires_at` interval. A partial unique index enforces
-# that at most one `PREPARED`/`AMBIGUOUS` handoff may exist per superseded
-# (protective) close reservation at a time -- reuse after a terminal
-# `ABORTED` outcome remains possible once the underlying protective stop
-# returns to `ACTIVE`.
+# legal `created_at`/`expires_at` interval. Task 5C1 v4 remediation
+# (all-five-strategy time-in-force authority): the target and replacement
+# orders' `time_in_force` are bound to the row's own immutable `target_
+# time_in_force` snapshot (`day` or `gtc`, never a hardcoded `day` literal),
+# which itself must equal the symbol's committed `config/settings.yaml`
+# `market_type`-derived expected value (`equity` -> `day`, `crypto` -> `gtc`,
+# the same authority Phase 7C's own close-reservation admission uses) --
+# resolved via a connection-local SQLite function captured from that
+# committed configuration, never an untrusted caller string alone. A `gtc`
+# (crypto) target must be `stop_limit`; Alpaca crypto has no plain STOP. A
+# partial unique index enforces that at most one `PREPARED`/`AMBIGUOUS`
+# handoff may exist per superseded (protective) close reservation at a time
+# -- reuse after a terminal `ABORTED` outcome remains possible once the
+# underlying protective stop returns to `ACTIVE`.
 
 MIGRATION_VERSION_V4 = "phase_8_execution_v4"
 _HANDOFF_TABLE = "protective_exit_handoffs"
@@ -1440,7 +1571,7 @@ NEW_TABLE_DDL_V4: list[str] = [
         target_broker_order_id TEXT NOT NULL
             CHECK (is_canonical_identifier(target_broker_order_id) = 1),
         target_order_type TEXT NOT NULL CHECK (target_order_type IN ('stop', 'stop_limit')),
-        target_time_in_force TEXT NOT NULL CHECK (target_time_in_force = 'day'),
+        target_time_in_force TEXT NOT NULL CHECK (target_time_in_force IN ('day', 'gtc')),
         target_stop_price_scaled INTEGER NOT NULL
             CHECK (typeof(target_stop_price_scaled) = 'integer'
                    AND target_stop_price_scaled BETWEEN 1 AND 4503599627370495),
@@ -1485,7 +1616,13 @@ NEW_TABLE_DDL_V4: list[str] = [
         CHECK (ambiguity_reconciled_at IS NULL OR state != 'PREPARED'),
         CHECK (ambiguity_reconciled_at IS NULL OR state != 'AMBIGUOUS'),
         CHECK (strategy_exit_close_reservation_id != superseded_close_reservation_id),
-        CHECK (target_client_order_id != replacement_client_order_id)
+        CHECK (target_client_order_id != replacement_client_order_id),
+        -- Alpaca crypto has no plain STOP order type (module docstring
+        -- precedent in phase7b_close_reservation_store.py) -- a 'gtc'
+        -- target_time_in_force (crypto) is legal only paired with
+        -- 'stop_limit'; 'day' (equity) retains both 'stop' and
+        -- 'stop_limit'.
+        CHECK (target_time_in_force = 'day' OR target_order_type = 'stop_limit')
     )
     """,  # noqa: E501
 ]
@@ -1571,11 +1708,13 @@ def _target_order_matches_prepared_economics_sql(
     after PREPARED and would otherwise let a terminal transition silently
     re-validate against forged economics instead of what PREPARE itself
     proved. Binds exact client/broker identity, strategy/symbol, SELL
-    STOP/STOP_LIMIT DAY shape, and (when `zero_fill`) still-zero fill
-    accounting. Shared by CONFIRMED's canceled-target check, ABORTED's
-    still-live-target check, and FILLED_INSTEAD's filled-target check (via
-    `extra_predicate`), so none can silently drift from what PREPARE itself
-    proved or from each other."""
+    STOP/STOP_LIMIT DAY/GTC shape (against the row's own immutable `target_
+    time_in_force` snapshot, never a hardcoded literal), and (when
+    `zero_fill`) still-zero fill accounting. Shared by CONFIRMED's
+    canceled-target check, ABORTED's still-live-target check, and
+    FILLED_INSTEAD's filled-target check (via `extra_predicate`), so none
+    can silently drift from what PREPARE itself proved or from each
+    other."""
     fill_clause = (
         "\n          AND o.filled_quantity = 0\n          AND o.filled_avg_price IS NULL"
         if zero_fill
@@ -1592,7 +1731,6 @@ def _target_order_matches_prepared_economics_sql(
           AND o.order_type = NEW.target_order_type
           AND o.order_type IN ('stop', 'stop_limit')
           AND o.time_in_force = NEW.target_time_in_force
-          AND o.time_in_force = 'day'
           AND {status_predicate}{fill_clause}{extra_clause}
           AND o.quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
           AND o.stop_price = CAST(NEW.target_stop_price_scaled AS REAL) / POW(10, NEW.price_scale)
@@ -1722,7 +1860,7 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
                           AND symbol = NEW.symbol
                           AND side = 'sell'
                           AND order_type = 'market'
-                          AND time_in_force = 'day'
+                          AND time_in_force = NEW.target_time_in_force
                           AND limit_price IS NULL
                           AND stop_price IS NULL
                           AND filled_quantity = 0
@@ -1857,6 +1995,9 @@ TRIGGER_DDL_V4: list[str] = [
         'target_time_in_force', NEW.target_time_in_force
     )
     OR NEW.content_hash != sha256_hex(NEW.canonical_json)
+    OR NEW.target_time_in_force != COALESCE(
+        {_EXPECTED_TIME_IN_FORCE_FUNCTION}(NEW.symbol), '{_UNRESOLVED_TIME_IN_FORCE_SENTINEL}'
+    )
     OR NOT EXISTS (
         SELECT 1 FROM close_reservations
         WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
@@ -1934,7 +2075,7 @@ TRIGGER_DDL_V4: list[str] = [
           AND symbol = NEW.symbol
           AND side = 'sell'
           AND order_type = 'market'
-          AND time_in_force = 'day'
+          AND time_in_force = NEW.target_time_in_force
           AND status = 'pending_submit'
           AND broker_order_id IS NULL
           AND limit_price IS NULL
@@ -2199,7 +2340,7 @@ EXPECTED_NEW_INDEXES_V4: set[str] = {
 _NO_FIRST_APPLY_ADOPTION_CHECK_NAMES: set[str] = (
     EXPECTED_NEW_TABLES_V4 | EXPECTED_ACTIVE_TRIGGERS_V4 | EXPECTED_NEW_INDEXES_V4
 ) - {_CLOSE_STATE_TRIGGER_NAME}
-OWNED_SCHEMA_FINGERPRINT_V4 = "16e94ae7dab879b07726835d8f2f114c0a8a9cd79e5ff607c74284e98e624f64"
+OWNED_SCHEMA_FINGERPRINT_V4 = "82d400d6189f283123c27f758a530c7f5e215c5a9d726ac82d9967e74972e28c"
 
 _PREREQUISITE_TABLES_V4: tuple[str, ...] = (
     "close_reservations",
@@ -2287,8 +2428,9 @@ def build_protective_exit_handoff_canonical_content(
     target_limit_price_scaled: int | None,
     replacement_client_order_id: str,
     prepared_at: str,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
 ) -> tuple[str, str]:
-    """Pure canonical-JSON + SHA-256 content binding for one PREPARED
+    """Canonical-JSON + SHA-256 content binding for one PREPARED
     `protective_exit_handoffs` row's immutable identity/economics -- never
     `state`/`resolved_at`/`reconciliation_json`, which change exactly once
     at resolution and are owned entirely by the outcome-transition trigger,
@@ -2296,7 +2438,14 @@ def build_protective_exit_handoff_canonical_content(
     `target_stop_price_scaled`/`target_limit_price_scaled` are the
     immutable target-order snapshot every terminal/reconciliation branch
     re-verifies against, independent of the current, mutable `orders`/
-    `protective_stops` rows. No I/O, no SQLite. Returns `(canonical_json,
+    `protective_stops` rows. No SQLite. Task 5C1 v4 remediation
+    (all-five-strategy time-in-force authority): `target_time_in_force`
+    must equal `resolve_expected_target_time_in_force(symbol, config_dir)`
+    -- the one committed `config/settings.yaml`-derived authority, never an
+    untrusted caller string alone -- which is the one I/O this function
+    performs (reading `config_dir`'s `settings.yaml`); a `gtc` (crypto)
+    resolution additionally requires `target_order_type == 'stop_limit'`
+    (Alpaca crypto has no plain STOP). Returns `(canonical_json,
     content_hash)`."""
     for name, value in (
         ("handoff_id", handoff_id),
@@ -2331,8 +2480,17 @@ def build_protective_exit_handoff_canonical_content(
             f"target_order_type must be one of {sorted(_TARGET_ORDER_TYPE_VALUES)!r}, "
             f"got {target_order_type!r}"
         )
-    if target_time_in_force != "day":
-        raise ValueError(f"target_time_in_force must be 'day', got {target_time_in_force!r}")
+    expected_time_in_force = resolve_expected_target_time_in_force(symbol, config_dir)
+    if target_time_in_force != expected_time_in_force:
+        raise Phase8ExecutionSchemaTimeInForceAuthorityError(
+            "target_time_in_force must equal the config-resolved expected value "
+            f"{expected_time_in_force!r} for symbol {symbol!r}, got {target_time_in_force!r}"
+        )
+    if expected_time_in_force == "gtc" and target_order_type == "stop":
+        raise ValueError(
+            "target_order_type must be 'stop_limit' for a crypto ('gtc') "
+            f"target_time_in_force, got {target_order_type!r}"
+        )
     _require_positive_int("target_stop_price_scaled", target_stop_price_scaled)
     if target_stop_price_scaled > _MAX_INJECTIVE_SCALED_REAL_INTEGER:
         raise ValueError("target_stop_price_scaled exceeds injective SQLite REAL scaling limit")
