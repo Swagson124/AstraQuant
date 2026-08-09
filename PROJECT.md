@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
 > **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 4 exact candidate independently approved.)
+> **Last updated:** 2026-08-09 (Phase 8 Task 5 architecture corrected before implementation.)
 
-> **Current checkpoint:** Task 4 adds the mode-free shared `ExecutionHandler` protocol and deterministic `SimulatedExecutionHandler`. After strict RED/GREEN remediation of the first capital-sensitive review, a final identity-boundary regression now rejects malformed ordinary `strategy_id` and `symbol` values before any lookup or mutation. Codex High independently approved exact pushed commit `25ecaa98800cedc4cd42d10100de93787e009c4a` with 0 Critical, 0 Important, and 0 Minor findings. Final Task 4 gates pass 391 focused tests and 243 execution/portfolio tests under `python -O`; scoped Ruff, Black, architecture, whitespace, clean-worktree, and origin-parity gates are green. Task 5 shared Phase 7 admission/execution lifecycle design is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
+> **Current checkpoint:** Tasks 1–4 are independently green. Before Task 5 implementation, a read-only Phase 7 API map and independent Ultra architecture review found that the draft `route() -> ExecutionResult` contract could not represent delayed fills and that historical wall-clock admission, caller-reconstructed stops, non-atomic fill journaling, and raw protective-stop cancellation would be unsafe. The approved revision makes the shared gateway own one handler, separates route receipts from later durable execution batches, persists exact risk-approved executable terms, adds atomic fill lifecycle ingestion, and requires a durable four-outcome protection-replacement handoff. A hash-bound successor schema is required, but sealed Phase 7 migration bodies remain immutable. Task 5A strict TDD is next; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1662,3 +1662,41 @@ and range diff checks, clean-worktree status, and zero-divergence origin binding
 complete. No Phase 7 production, credential, broker, network, paper, or live path was changed or used;
 Phase 9 has not started, and the Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu
 housekeeping.
+
+## 60. Phase 8 Task 5 architecture correction — delayed fills and safe exit replacement (2026-08-09)
+
+**The original gateway return type was rejected before implementation.** A signal routed at one bar
+cannot return a realized `ExecutionResult` that is allowed to occur only on a later eligible bar.
+`AdmissionExecutionGateway.route(...)` therefore returns an admission/submission receipt, while
+`advance(bar)` advances its one owned `ExecutionHandler` and atomically acknowledges the returned
+fill batch before any strategy sees the completed bar. The neutral engine depends on the gateway,
+not on a second independently supplied handler, and backtest composition builds `BacktestResult`
+after the shared engine run.
+
+**Four real Phase 7 contract gaps require narrow successor work.** Broker evidence and first OTO
+materialization currently consult wall time, which makes historical bars expire incorrectly; the
+admitted exact ATR stop is neither returned nor persisted; `OrderJournal` cannot atomically advance
+orders, fills, reservations, and episodes; and an active OTO protective reservation consumes the
+whole safely closable quantity, while the existing close transition trigger cannot represent a
+claimed protection-to-strategy-exit replacement. A new hash-bound Phase 8 execution-schema successor
+will persist exact executable entry terms and durable replacement handoffs, recognize the exact
+Phase 7 predecessor, and leave every sealed Phase 7 migration body/checksum unchanged.
+
+**Raw cancel-then-submit is forbidden.** The handler replacement boundary has four explicit outcomes:
+`CONFIRMED`, `REJECTED_NO_CHANGE`, `FILLED_INSTEAD`, and `AMBIGUOUS`. Preparation is durable while
+the old stop remains active and already contains the real Phase 7C admission plus its local-only
+pending-submit order; confirmation atomically supersedes the old obligation and advances that
+already-admitted exit to submitted. The old/new pair consumes closable quantity exactly once only
+when every episode/strategy/symbol/quantity/scale/supersession and broker/local-state binding agrees;
+arbitrary exclusion is forbidden. Rejection proves protection remains; a stop-fill race is ingested before a stale exit is
+reconsidered; ambiguity persists and blocks the episode for reconciliation. SQLite and a broker
+cannot form one distributed transaction, so safety relies on durable pre-intent, idempotent replay,
+explicit ambiguity, and startup reconciliation. Phase 8 proves simulator semantics only; later
+paper/live composition must fail closed until its handler independently proves equivalent replacement
+semantics. Executable terms are immutable and content-hash-bound to the trigger, verdict, reservation,
+quantity, limit, stop, and scales in the RiskContext transaction. Event time governs all historical
+broker-evidence and first-materialization comparisons, and a failed `advance()` must re-ingest its
+captured batch before calling the handler again. The revised design and Task 5A–5D TDD plan are bound
+in the Phase 8 design/plan documents, with mandatory Codex High review after the combined handoff/
+gateway candidate. No credentials, network, broker, paper, or live operation occurred. Phase 9 has
+not started.
