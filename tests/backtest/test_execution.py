@@ -1413,6 +1413,27 @@ def test_submit_rejects_a_noncanonical_instruction_id_with_surrounding_whitespac
     assert handler.list_open_orders() == []
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("strategy_id", "bad strategy"),
+        ("strategy_id", " strat-1 "),
+        ("strategy_id", "bad\nstrategy"),
+        ("symbol", "SP Y"),
+        ("symbol", " SPY "),
+        ("symbol", "SP\nY"),
+    ),
+)
+def test_submit_rejects_noncanonical_strategy_and_symbol_before_mutation(field, value):
+    handler = _handler()
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    with pytest.raises(ValueError, match=field):
+        handler.submit(_instruction(**{field: value}))
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
 def test_submit_rejects_a_noncanonical_parent_instruction_id_with_surrounding_whitespace():
     handler = _handler()
     handler.submit(_instruction(instruction_id="parent-1"))

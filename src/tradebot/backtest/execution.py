@@ -380,6 +380,8 @@ class SimulatedExecutionHandler:
         client_order_id = _require_canonical_string(
             "AdmittedOrderInstruction.instruction_id", instruction.instruction_id
         )
+        _require_canonical_string("AdmittedOrderInstruction.strategy_id", instruction.strategy_id)
+        _require_canonical_string("AdmittedOrderInstruction.symbol", instruction.symbol)
 
         existing_instruction = self._instructions.get(client_order_id)
         if existing_instruction is not None:
