@@ -2873,6 +2873,34 @@ _GRAPH_DRIFT_SCENARIOS = [
         "entry_reservation_id",
         "state = 'RESERVED', claimed_client_order_id = NULL, claimed_at = NULL",
     ),
+    (
+        "parent-reservation-price-scale",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "price_scale = 4",
+    ),
+    (
+        "parent-reservation-original-quantity",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "original_quantity = original_quantity + 1, remaining_quantity = remaining_quantity + 1",
+    ),
+    (
+        "parent-reservation-filled-quantity",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "filled_quantity = filled_quantity - 1, remaining_quantity = remaining_quantity + 1",
+    ),
+    (
+        "parent-reservation-released-quantity",
+        "entry_reservations",
+        "entry_reservation_id",
+        "entry_reservation_id",
+        "filled_quantity = filled_quantity - 1, released_quantity = released_quantity + 1",
+    ),
     # -- parent entry order (orders, via parent_entry_client_order_id) ----
     (
         "parent-order-strategy",
@@ -2909,6 +2937,55 @@ _GRAPH_DRIFT_SCENARIOS = [
         "parent_entry_client_order_id",
         "quantity = quantity + 1",
     ),
+    (
+        "parent-order-identity",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "canonical_identity = 'forged-parent-identity'",
+    ),
+    (
+        "parent-order-type",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "order_type = 'market'",
+    ),
+    (
+        "parent-order-time-in-force",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "time_in_force = 'gtc'",
+    ),
+    (
+        "parent-order-limit-price",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "limit_price = limit_price + 100",
+    ),
+    (
+        "parent-order-stop-price",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "stop_price = 999",
+    ),
+    (
+        "parent-order-filled-avg-price",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "filled_avg_price = filled_avg_price + 5",
+    ),
+    (
+        "parent-order-broker-order-id",
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "broker_order_id = 'broker-forged-parent'",
+    ),
     # -- converted OTO authorization ----------------------------------------
     (
         "oto-authorization-state",
@@ -2944,6 +3021,35 @@ _GRAPH_DRIFT_SCENARIOS = [
         "contingent_authorization_id",
         "contingent_authorization_id",
         "parent_client_order_id = 'tb-entry-forged'",
+    ),
+    (
+        "oto-authorization-authorized-quantity",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "authorized_quantity = authorized_quantity + 1",
+    ),
+    (
+        "oto-authorization-activated-quantity",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "activated_quantity = activated_quantity - 1, converted_quantity = converted_quantity - 1",
+    ),
+    (
+        "oto-authorization-released-quantity",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "activated_quantity = activated_quantity - 1, released_quantity = released_quantity + 1, "
+        "converted_quantity = converted_quantity - 1",
+    ),
+    (
+        "oto-authorization-converted-quantity",
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "converted_quantity = converted_quantity - 1",
     ),
 ]
 
@@ -3064,6 +3170,227 @@ class TestGetReferencedGraphAuthority:
                 conn,
                 table="oto_expected_children",
                 set_clause="order_type = 'stop_limit'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_parent_link_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-parent-link"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="parent_client_order_id = 'tb-entry-forged'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_symbol_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-symbol"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="symbol = 'QQQ'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_max_quantity_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-max-quantity"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="max_quantity = max_quantity + 1",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_quantity_scale_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-quantity-scale"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="quantity_scale = 4",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_stop_price_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-stop-price"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="stop_price = stop_price + 100",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_oto_expected_child_price_scale_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "get-graph-oto-expected-price-scale"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="price_scale = 4",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    # -- task-5c2-inferable-graph-red-brief.md's four exact High
+    # reproductions: each independently proves one currently-unauthenticated
+    # inferable field, using the same real-SQLite drop-triggers/mutate/
+    # restore-verbatim technique as every other scenario in this class, and
+    # must raise a typed ProtectiveExitHandoffError with zero DML. ------
+
+    def test_high_repro_forged_parent_reservation_episode(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "high-repro-parent-reservation-episode"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="entry_reservations",
+                set_clause="position_episode_id = 'pe-forged'",
+                where_clause="entry_reservation_id = ?",
+                params=(evidence["entry_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_high_repro_parent_order_filled_quantity_one(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "high-repro-parent-order-filled-quantity"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="orders",
+                set_clause="filled_quantity = 1",
+                where_clause="client_order_id = ?",
+                params=(evidence["parent_entry_client_order_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_high_repro_forged_authorization_episode(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, "high-repro-authorization-episode"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="contingent_protective_authorizations",
+                set_clause="position_episode_id = 'pe-forged'",
+                where_clause="contingent_authorization_id = ?",
+                params=(evidence["contingent_authorization_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_high_repro_oto_expected_child_time_in_force_gtc(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(conn, "high-repro-child-tif-gtc")
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="time_in_force = 'gtc'",
                 where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
                 "close_reservations WHERE close_reservation_id = ?)",
                 params=(evidence["protective_close_reservation_id"],),
