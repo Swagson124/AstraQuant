@@ -19,6 +19,7 @@ from tradebot.execution.admission.execution_lifecycle_models import (
     ExecutionLifecycleReceipt,
     ExecutionLifecycleStateError,
 )
+from tradebot.execution.admission.oto_protection_models import OtoProtectionLifecycleError
 from tradebot.execution.admission.oto_protection_store import (
     materialize_oto_protection_on_connection,
 )
@@ -42,6 +43,19 @@ def _utc(field: str, value: object) -> datetime:
             f"{field} must be an exact timezone-aware UTC datetime, got {value!r}"
         )
     return value.astimezone(UTC)
+
+
+def _stored_utc(field: str, value: object) -> datetime:
+    if type(value) is not str:
+        raise ExecutionLifecycleConflictError(f"durable {field} must be timestamp text")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ExecutionLifecycleConflictError(f"durable {field} is malformed") from exc
+    try:
+        return _utc(field, parsed)
+    except ExecutionLifecycleEvidenceError as exc:
+        raise ExecutionLifecycleConflictError(f"durable {field} is not UTC") from exc
 
 
 def _text(field: str, value: object) -> str:
@@ -125,33 +139,59 @@ def _json_tuple(raw: object, field: str) -> tuple[str, ...]:
         raise ExecutionLifecycleConflictError(f"persisted {field} is invalid JSON") from exc
     if type(values) is not list or any(type(item) is not str for item in values):
         raise ExecutionLifecycleConflictError(f"persisted {field} has invalid shape")
-    return tuple(values)
+    result = tuple(values)
+    if result != tuple(sorted(set(result))):
+        raise ExecutionLifecycleConflictError(f"persisted {field} is not canonical")
+    return result
 
 
 def _receipt_from_row(row: sqlite3.Row, *, replay: bool) -> ExecutionLifecycleReceipt:
     canonical = row["canonical_json"]
+    accepted_order_ids = _json_tuple(row["accepted_order_ids_json"], "accepted_order_ids")
+    accepted_fill_ids = _json_tuple(row["accepted_fill_ids_json"], "accepted_fill_ids")
+    persisted_new_fill_ids = _json_tuple(
+        row["newly_applied_fill_ids_json"], "newly_applied_fill_ids"
+    )
+    materialized_episode_ids = _json_tuple(
+        row["materialized_episode_ids_json"], "materialized_episode_ids"
+    )
+    materialized_stop_ids = _json_tuple(
+        row["materialized_protective_stop_ids_json"],
+        "materialized_protective_stop_ids",
+    )
+    closed_episode_ids = _json_tuple(row["closed_episode_ids_json"], "closed_episode_ids")
+    rebuilt = json.dumps(
+        {
+            "accepted_fill_ids": list(accepted_fill_ids),
+            "accepted_order_ids": list(accepted_order_ids),
+            "closed_episode_ids": list(closed_episode_ids),
+            "created_at": row["created_at"],
+            "event_at": row["event_at"],
+            "input_fingerprint": row["input_fingerprint"],
+            "materialized_episode_ids": list(materialized_episode_ids),
+            "materialized_protective_stop_ids": list(materialized_stop_ids),
+            "newly_applied_fill_ids": list(persisted_new_fill_ids),
+            "protection_expires_at": row["protection_expires_at"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     if (
         type(canonical) is not str
+        or canonical != rebuilt
         or hashlib.sha256(canonical.encode()).hexdigest() != row["batch_id"]
     ):
-        raise ExecutionLifecycleConflictError("persisted execution batch content hash disagrees")
+        raise ExecutionLifecycleConflictError(
+            "persisted execution batch projections/content hash disagree"
+        )
     return ExecutionLifecycleReceipt(
         batch_id=row["batch_id"],
-        accepted_order_ids=_json_tuple(row["accepted_order_ids_json"], "accepted_order_ids"),
-        accepted_fill_ids=_json_tuple(row["accepted_fill_ids_json"], "accepted_fill_ids"),
-        newly_applied_fill_ids=(
-            ()
-            if replay
-            else _json_tuple(row["newly_applied_fill_ids_json"], "newly_applied_fill_ids")
-        ),
-        materialized_episode_ids=_json_tuple(
-            row["materialized_episode_ids_json"], "materialized_episode_ids"
-        ),
-        materialized_protective_stop_ids=_json_tuple(
-            row["materialized_protective_stop_ids_json"],
-            "materialized_protective_stop_ids",
-        ),
-        closed_episode_ids=_json_tuple(row["closed_episode_ids_json"], "closed_episode_ids"),
+        accepted_order_ids=accepted_order_ids,
+        accepted_fill_ids=accepted_fill_ids,
+        newly_applied_fill_ids=() if replay else persisted_new_fill_ids,
+        materialized_episode_ids=materialized_episode_ids,
+        materialized_protective_stop_ids=materialized_stop_ids,
+        closed_episode_ids=closed_episode_ids,
         is_replay=replay,
     )
 
@@ -198,7 +238,15 @@ class ExecutionLifecycleStore:
                     raise ExecutionLifecycleConflictError(
                         "persisted execution batch metadata conflicts with replay"
                     )
-                return _receipt_from_row(replay, replay=True)
+                receipt = _receipt_from_row(replay, replay=True)
+                self._validate_replay_sources(
+                    conn,
+                    orders,
+                    fills,
+                    event_at,
+                    protection_expires_at,
+                )
+                return receipt
 
             links = {
                 order.client_order_id: self._link(conn, order.client_order_id) for order in orders
@@ -318,6 +366,14 @@ class ExecutionLifecycleStore:
             _text("Order.symbol", order.symbol)
             _decimal("Order.quantity", order.quantity)
             _decimal("Order.filled_quantity", order.filled_quantity, positive=False)
+            if type(order.status) is not OrderStatus:
+                raise ExecutionLifecycleEvidenceError("Order.status must be an exact OrderStatus")
+            if order.status is not OrderStatus.PENDING_SUBMIT:
+                _text("Order.broker_order_id", order.broker_order_id)
+                if order.submitted_at is None or order.updated_at is None:
+                    raise ExecutionLifecycleEvidenceError(
+                        "submitted/held/fill order requires submitted_at and updated_at"
+                    )
             if order.filled_quantity > order.quantity:
                 raise ExecutionLifecycleEvidenceError("order filled quantity exceeds quantity")
             if order.client_order_id in order_ids:
@@ -346,6 +402,138 @@ class ExecutionLifecycleStore:
             if fill.fill_id in fill_ids:
                 raise ExecutionLifecycleEvidenceError("duplicate fill identity in batch")
             fill_ids.add(fill.fill_id)
+
+    def _validate_replay_sources(
+        self,
+        conn: sqlite3.Connection,
+        orders: tuple[Order, ...],
+        fills: tuple[Fill, ...],
+        event_at: datetime,
+        protection_expires_at: datetime,
+    ) -> None:
+        supplied_fills = {fill.fill_id: fill for fill in fills}
+        for fill_id, fill in supplied_fills.items():
+            row = conn.execute("SELECT * FROM fills WHERE fill_id=?", (fill_id,)).fetchone()
+            if row is None:
+                raise ExecutionLifecycleConflictError("replay fill row is absent")
+            expected = (
+                fill.client_order_id,
+                fill.symbol,
+                fill.side.value,
+                Decimal(str(fill.quantity)),
+                Decimal(str(fill.price)),
+                fill.filled_at.isoformat(),
+            )
+            actual = (
+                row["client_order_id"],
+                row["symbol"],
+                row["side"],
+                Decimal(str(row["quantity"])),
+                Decimal(str(row["price"])),
+                row["filled_at"],
+            )
+            if actual != expected:
+                raise ExecutionLifecycleConflictError("replay fill evidence has drifted")
+
+        for order in orders:
+            kind, reservation = self._link(conn, order.client_order_id)
+            if kind == "oto_pending":
+                raise ExecutionLifecycleConflictError("replay OTO child is no longer linked")
+            row = conn.execute(
+                "SELECT * FROM orders WHERE client_order_id=?", (order.client_order_id,)
+            ).fetchone()
+            if row is None:
+                raise ExecutionLifecycleConflictError("replay order row is absent")
+            self._validate_immutable_order(row, order)
+            if (
+                row["status"] != order.status.value
+                or row["broker_order_id"] != order.broker_order_id
+                or Decimal(str(row["filled_quantity"])) != Decimal(str(order.filled_quantity))
+                or (row["filled_avg_price"] is None) != (order.filled_avg_price is None)
+                or (
+                    row["filled_avg_price"] is not None
+                    and Decimal(str(row["filled_avg_price"]))
+                    != Decimal(str(order.filled_avg_price))
+                )
+                or row["updated_at"]
+                != (order.updated_at.isoformat() if order.updated_at is not None else None)
+            ):
+                raise ExecutionLifecycleConflictError("replay order lifecycle evidence has drifted")
+            scale = reservation["quantity_scale"]
+            price_scale = reservation["price_scale"]
+            durable = conn.execute(
+                "SELECT * FROM fills WHERE client_order_id=? ORDER BY filled_at,fill_id",
+                (order.client_order_id,),
+            ).fetchall()
+            total = 0
+            weighted = 0
+            for fill_row in durable:
+                if fill_row["symbol"] != order.symbol or fill_row["side"] != order.side.value:
+                    raise ExecutionLifecycleConflictError(
+                        "replay durable fill identity has drifted"
+                    )
+                total += _scaled("fills.quantity", fill_row["quantity"], scale)
+                weighted += _scaled("fills.quantity", fill_row["quantity"], scale) * _scaled(
+                    "fills.price", fill_row["price"], price_scale
+                )
+            expected_total = _scaled(
+                "Order.filled_quantity", order.filled_quantity, scale, positive=False
+            )
+            if total != expected_total:
+                raise ExecutionLifecycleConflictError("replay cumulative fill quantity has drifted")
+            if total:
+                if (
+                    weighted % total
+                    or order.filled_avg_price is None
+                    or _scaled("Order.filled_avg_price", order.filled_avg_price, price_scale)
+                    != weighted // total
+                ):
+                    raise ExecutionLifecycleConflictError(
+                        "replay cumulative fill average has drifted"
+                    )
+            authorized = (
+                reservation["original_quantity"]
+                if kind == "entry"
+                else reservation["granted_quantity"]
+            )
+            remaining = authorized - total - reservation["released_quantity"]
+            expected_state = (
+                "FILLED"
+                if total and remaining == 0
+                else "PARTIALLY_FILLED" if total else "SUBMITTED"
+            )
+            reservation_table = "entry_reservations" if kind == "entry" else "close_reservations"
+            current_reservation = conn.execute(
+                f"SELECT * FROM {reservation_table} " "WHERE claimed_client_order_id=?",
+                (order.client_order_id,),
+            ).fetchone()
+            if (
+                current_reservation is None
+                or current_reservation["state"] != expected_state
+                or current_reservation["filled_quantity"] != total
+                or current_reservation["remaining_quantity"] != remaining
+            ):
+                raise ExecutionLifecycleConflictError("replay reservation accounting has drifted")
+            if kind == "entry" and expected_state == "FILLED":
+                opening = conn.execute(
+                    "SELECT fill_id FROM fills WHERE client_order_id=? "
+                    "ORDER BY filled_at,fill_id LIMIT 1",
+                    (order.client_order_id,),
+                ).fetchone()
+                if opening is None:
+                    raise ExecutionLifecycleConflictError("replay opening fill is absent")
+                try:
+                    materialize_oto_protection_on_connection(
+                        conn,
+                        parent_client_order_id=order.client_order_id,
+                        opening_fill_id=opening["fill_id"],
+                        expires_at=protection_expires_at,
+                        event_at=event_at,
+                    )
+                except OtoProtectionLifecycleError as exc:
+                    raise ExecutionLifecycleConflictError(
+                        "replay OTO lifecycle evidence has drifted"
+                    ) from exc
 
     @staticmethod
     def _link(conn: sqlite3.Connection, client_order_id: str) -> tuple[str, sqlite3.Row]:
@@ -430,6 +618,16 @@ class ExecutionLifecycleStore:
         if row is None:
             raise ExecutionLifecycleNotFoundError("admitted journal order is absent")
         self._validate_immutable_order(row, order)
+        was_ingested = conn.execute(
+            "SELECT 1 FROM execution_batches eb, json_each(eb.accepted_order_ids_json) ids "
+            "WHERE ids.value=? LIMIT 1",
+            (order.client_order_id,),
+        ).fetchone()
+        if was_ingested is not None and row["updated_at"] is not None:
+            if order.updated_at is None or order.updated_at < _stored_utc(
+                "orders.updated_at", row["updated_at"]
+            ):
+                raise ExecutionLifecycleStateError("order lifecycle timestamp regressed")
         old_status = row["status"]
         new_status = order.status.value
         if new_status != old_status and new_status not in _ORDER_TRANSITIONS.get(old_status, ()):

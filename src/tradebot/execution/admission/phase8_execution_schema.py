@@ -13,7 +13,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
-from tradebot.execution.admission import phase7b_schema
+from tradebot.execution.admission import phase7b_schema, phase7d_schema
 from tradebot.execution.admission import phase7e_admission_verdict_schema as phase7e_schema
 
 MIGRATION_VERSION = "phase_8_execution_v1"
@@ -90,6 +90,16 @@ _SUCCESSOR_PHASE7B_FINGERPRINT = "f6b57e59680cd9fcdd9b8967efec557d952d5aec587051
 _PHASE7E_V1_FINGERPRINT = "59598297b50a0bc8849f4f7c30ff175fe7de9d46c1c86573afc2cf6135695562"
 _PHASE7E_V2_FINGERPRINT = "688125707d3f70ceac11bfaec9046fa181e9cbec0535d505a5e0a5f6feb6d7c7"
 _PHASE7E_V3_FINGERPRINT = "11b37d09e9521c299324dfd9765d8535bae9decbba8356ebd36a9765d6d13c19"
+
+_PHASE7D_SOURCE_FINGERPRINTS = (
+    "a495ad0f39dfb354258dad81a19bae4738354034955bae174ad59d5fee4d7d65",
+    "6f0d9ef76bc120db4cb12e8dd7ed352791351bf668971480debf53fe01114a6e",
+    "de6843d819a2c8861325b892468983b245100b63129a36d19ae543a30b9597a3",
+    "83fbf658d02e70eb05905aa45f54d2257605cd7796fb1f7a9caa23cb2852cf18",
+    "a2a3f114d0faffcecd7eaa2e9e3422a7b803c24f579180a7a1672b97d1a327ce",
+    "20e203b1df2eb023a49a156a5935389202e7a48ff0ab3789b5951d7982a4e0fe",
+    "8f06f07bf52285a336bff699f516304392430ffc64ce7f2746e0eea702c39110",
+)
 
 
 def _exact_epoch_microseconds(value: datetime) -> int:
@@ -985,6 +995,50 @@ def _verify_v2_authority_under_v3(conn: sqlite3.Connection) -> None:
         raise Phase8ExecutionSchemaV3PrerequisiteError("missing Phase 7B v5 ledger evidence")
     phase7b_schema._verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(v5_row)
     phase7b_schema._verify_v6_ledger_and_fingerprint(conn)
+    for version, checksum, fingerprint_fn, source_fingerprint in zip(
+        (
+            phase7d_schema.MIGRATION_VERSION,
+            phase7d_schema.MIGRATION_VERSION_V2,
+            phase7d_schema.MIGRATION_VERSION_V3,
+            phase7d_schema.MIGRATION_VERSION_V4,
+            phase7d_schema.MIGRATION_VERSION_V5,
+            phase7d_schema.MIGRATION_VERSION_V6,
+            phase7d_schema.MIGRATION_VERSION_V7,
+        ),
+        (
+            phase7d_schema.MIGRATION_CHECKSUM,
+            phase7d_schema.MIGRATION_CHECKSUM_V2,
+            phase7d_schema.MIGRATION_CHECKSUM_V3,
+            phase7d_schema.MIGRATION_CHECKSUM_V4,
+            phase7d_schema.MIGRATION_CHECKSUM_V5,
+            phase7d_schema.MIGRATION_CHECKSUM_V6,
+            phase7d_schema.MIGRATION_CHECKSUM_V7,
+        ),
+        (
+            phase7d_schema.compute_owned_schema_fingerprint,
+            phase7d_schema.compute_owned_schema_fingerprint_v2,
+            phase7d_schema.compute_owned_schema_fingerprint_v3,
+            phase7d_schema.compute_owned_schema_fingerprint_v4,
+            phase7d_schema.compute_owned_schema_fingerprint_v5,
+            phase7d_schema.compute_owned_schema_fingerprint_v6,
+            phase7d_schema.compute_owned_schema_fingerprint_v7,
+        ),
+        _PHASE7D_SOURCE_FINGERPRINTS,
+        strict=True,
+    ):
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            row is None
+            or row["migration_checksum"] != checksum
+            or not (row["schema_fingerprint"] == fingerprint_fn(conn) == source_fingerprint)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 7D predecessor {version!r} authority has drifted under v3"
+            )
     for version, checksum, fingerprint_fn, source_pinned_fingerprint in (
         (
             phase7e_schema.MIGRATION_VERSION,

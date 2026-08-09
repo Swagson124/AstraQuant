@@ -316,6 +316,19 @@ class TestPhase8ExecutionSchemaV3:
         finally:
             conn.close()
 
+    def test_v3_authority_rejects_phase7d_ledger_checksum_tamper(self, tmp_path):
+        conn = _v3_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v3(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum=? WHERE migration_version=?",
+                ("f" * 64, phase7d_schema.MIGRATION_VERSION),
+            )
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                verify_v3_schema_authority(conn)
+        finally:
+            conn.close()
+
 
 _ADMISSION_EVIDENCE_ISO = "2026-08-09T00:00:00+00:00"
 _ADMISSION_EVIDENCE_VERDICT_HASH = "a" * 64

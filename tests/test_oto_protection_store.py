@@ -31,7 +31,9 @@ from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission import phase7d_schema, phase7e_admission_verdict_schema
 from tradebot.execution.admission.execution_lifecycle_models import (
     ExecutionLifecycleConflictError,
+    ExecutionLifecycleEvidenceError,
     ExecutionLifecycleNotFoundError,
+    ExecutionLifecycleStateError,
 )
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.models import ExpectedChildSpec, ResolvedChildEvidence
@@ -1066,6 +1068,108 @@ def test_execution_lifecycle_failed_batch_can_retry_same_immutable_evidence(oto_
 
     assert receipt.newly_applied_fill_ids == (case.opening_fill_id,)
     assert len(receipt.materialized_episode_ids) == 1
+
+
+def test_execution_lifecycle_replay_rejects_forged_batch_projection(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    kwargs = dict(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+    store = ExecutionLifecycleStore(case.conn)
+    store.ingest_execution_batch(**kwargs)
+    trigger = case.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+        "AND name='trg_execution_batches_immutable_update'"
+    ).fetchone()["sql"]
+    case.conn.execute("DROP TRIGGER trg_execution_batches_immutable_update")
+    case.conn.execute("UPDATE execution_batches SET accepted_order_ids_json='[\"forged-order\"]'")
+    case.conn.execute(trigger)
+    case.conn.commit()
+
+    with pytest.raises(ExecutionLifecycleConflictError):
+        store.ingest_execution_batch(**kwargs)
+
+
+def test_execution_lifecycle_replay_revalidates_durable_fill_economics(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    event_at = case.opening_fill().filled_at
+    kwargs = dict(
+        orders=(case.filled_parent_order(), case.live_child_order()),
+        fills=(case.opening_fill(),),
+        event_at=event_at,
+        protection_expires_at=event_at + timedelta(hours=1),
+    )
+    store = ExecutionLifecycleStore(case.conn)
+    store.ingest_execution_batch(**kwargs)
+    case.conn.execute("UPDATE fills SET price=449 WHERE fill_id=?", (case.opening_fill_id,))
+    case.conn.commit()
+
+    with pytest.raises(ExecutionLifecycleConflictError):
+        store.ingest_execution_batch(**kwargs)
+
+
+def test_execution_lifecycle_rejects_second_batch_order_timestamp_regression(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a_t2b()
+    first_at = _BAR_END + timedelta(minutes=2)
+    first_fill = case.opening_fill().model_copy(update={"quantity": 4.0, "filled_at": first_at})
+    partial = case.filled_parent_order().model_copy(
+        update={
+            "status": OrderStatus.PARTIALLY_FILLED,
+            "filled_quantity": 4.0,
+            "filled_avg_price": 450.0,
+            "updated_at": first_at,
+        }
+    )
+    store = ExecutionLifecycleStore(case.conn)
+    store.ingest_execution_batch(
+        orders=(partial,),
+        fills=(first_fill,),
+        event_at=first_at,
+        protection_expires_at=first_at + timedelta(hours=1),
+    )
+    regressed = partial.model_copy(update={"updated_at": first_at - timedelta(minutes=1)})
+
+    with pytest.raises(ExecutionLifecycleStateError, match="timestamp regressed"):
+        store.ingest_execution_batch(
+            orders=(regressed,),
+            fills=(),
+            event_at=first_at + timedelta(minutes=1),
+            protection_expires_at=first_at + timedelta(hours=1),
+        )
+
+
+def test_execution_lifecycle_submitted_order_requires_broker_identity(oto_runtime_case):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v3(case)
+    case.run_signal_t1_entry_t2a()
+    submitted = case.filled_parent_order().model_copy(
+        update={
+            "status": OrderStatus.SUBMITTED,
+            "broker_order_id": None,
+            "filled_quantity": 0.0,
+            "filled_avg_price": None,
+            "updated_at": _BAR_END,
+        }
+    )
+    with pytest.raises(ExecutionLifecycleEvidenceError, match="broker_order_id"):
+        ExecutionLifecycleStore(case.conn).ingest_execution_batch(
+            orders=(submitted,),
+            fills=(),
+            event_at=_BAR_END,
+            protection_expires_at=_BAR_END + timedelta(hours=1),
+        )
 
 
 @pytest.fixture
