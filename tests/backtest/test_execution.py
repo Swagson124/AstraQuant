@@ -969,6 +969,80 @@ def test_replace_protection_rejects_non_datetime_oto_source_evidence():
     assert _handler_public_snapshot(handler, ("entry", target_id)) == before
 
 
+@pytest.mark.parametrize(
+    "hostile_submitted_at",
+    (
+        T2,
+        datetime(2026, 6, 15, 14, 30),
+    ),
+)
+def test_replace_protection_rejects_target_timestamp_before_atomic_commit(
+    hostile_submitted_at,
+):
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler._orders[target_id] = handler._orders[target_id].model_copy(
+        update={"submitted_at": hostile_submitted_at}
+    )
+    handler._source_end_by_client_id[target_id] = hostile_submitted_at
+    before = _handler_public_snapshot(handler, (target_id,))
+
+    with pytest.raises(ValueError, match="source|timestamp|submitted_at|storage"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, (target_id,)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_rejects_live_child_without_filled_oto_parent():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler._orders["entry"] = handler._orders["entry"].model_copy(
+        update={
+            "status": OrderStatus.SUBMITTED,
+            "filled_quantity": 0.0,
+            "filled_avg_price": None,
+        }
+    )
+    handler._filled_quantity_decimal["entry"] = Decimal(0)
+    handler._weighted_price_numerator_units["entry"] = 0
+    handler._cumulative_commission_decimal["entry"] = Decimal(0)
+    before = _handler_public_snapshot(handler, ("entry", target_id))
+
+    with pytest.raises(ValueError, match="parent|activation"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, ("entry", target_id)) == before
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_replay_rejects_parent_lifecycle_drift():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    replacement = _replacement_instruction()
+    handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    handler._orders["entry"] = handler._orders["entry"].model_copy(
+        update={
+            "status": OrderStatus.SUBMITTED,
+            "filled_quantity": 0.0,
+            "filled_avg_price": None,
+        }
+    )
+    handler._filled_quantity_decimal["entry"] = Decimal(0)
+    handler._weighted_price_numerator_units["entry"] = 0
+    handler._cumulative_commission_decimal["entry"] = Decimal(0)
+    before = _handler_public_snapshot(handler, ("entry", target_id, "exit-1"))
+
+    with pytest.raises(ValueError, match="parent"):
+        handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert _handler_public_snapshot(handler, ("entry", target_id, "exit-1")) == before
+
+
 def test_replace_protection_observed_existing_order_wins_over_filled_instead_classification():
     handler = _handler()
     target_id = _open_protective_stop(handler)

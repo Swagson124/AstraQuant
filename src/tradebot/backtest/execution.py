@@ -583,6 +583,30 @@ class SimulatedExecutionHandler:
             or (order.updated_at is not None and type(order.updated_at) is not datetime)
         ):
             raise ValueError("replace_protection: OTO fill bookkeeping has non-exact storage types")
+        now = self._current_clock()
+        for timestamp_name, timestamp in (
+            ("source", source_end),
+            ("submitted_at", order.submitted_at),
+            ("updated_at", order.updated_at),
+        ):
+            if timestamp is None:
+                continue
+            if (
+                type(timestamp) is not datetime
+                or timestamp.tzinfo is None
+                or timestamp.utcoffset() != UTC.utcoffset(timestamp)
+                or timestamp > now
+            ):
+                raise ValueError(
+                    "replace_protection: OTO timestamp evidence is non-UTC or follows the "
+                    f"handler clock ({timestamp_name})"
+                )
+        if (
+            order.submitted_at is not None
+            and order.updated_at is not None
+            and order.updated_at < order.submitted_at
+        ):
+            raise ValueError("replace_protection: OTO updated_at precedes submitted_at")
         if quantity != Decimal(str(order.quantity)) or filled != Decimal(
             str(order.filled_quantity)
         ):
@@ -696,6 +720,22 @@ class SimulatedExecutionHandler:
         )
         parent = self._orders[parent_id]
         self._validated_execution_bookkeeping(parent_id, parent)
+        if (
+            target.status
+            in (
+                OrderStatus.SUBMITTED,
+                OrderStatus.PARTIALLY_FILLED,
+                OrderStatus.FILLED,
+            )
+            and parent.status is not OrderStatus.FILLED
+        ):
+            raise ValueError(
+                "replace_protection: live/filled OTO child requires an exactly FILLED parent"
+            )
+        if target.status is OrderStatus.HELD and parent.status is OrderStatus.FILLED:
+            raise ValueError(
+                "replace_protection: HELD OTO child conflicts with an already FILLED parent"
+            )
         quantity_scale = self._quantity_scales.get(target.symbol)
         price_scale = self._price_scales.get(target.symbol)
         if (
@@ -788,6 +828,15 @@ class SimulatedExecutionHandler:
         existing_replacement_order = self._orders.get(replacement_client_order_id)
         existing_replacement_instruction = self._instructions.get(replacement_client_order_id)
         replacement_owner = self._replacement_target_by_client_id.get(replacement_client_order_id)
+        if (
+            replacement_owner == target_client_order_id
+            and target.status is OrderStatus.CANCELED
+            and parent.status is not OrderStatus.FILLED
+        ):
+            raise ValueError(
+                "replace_protection: confirmed replacement replay requires its OTO parent "
+                "to remain FILLED"
+            )
         if (
             replacement_client_order_id in self._children_by_parent
             or any(
@@ -952,6 +1001,19 @@ class SimulatedExecutionHandler:
             updated_at=now,
         )
         canceled_target = _replace_order(target, status=OrderStatus.CANCELED, updated_at=now)
+        confirmed_result = ReplacementResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=canceled_target,
+            replacement_order=replacement_order,
+            observed_at=now,
+            reconciliation_evidence=ReplacementReconciliationEvidence(
+                reason="target_canceled_replacement_submitted",
+                target_client_order_id=target_client_order_id,
+                target_status=canceled_target.status,
+                replacement_client_order_id=replacement_client_order_id,
+                replacement_status=replacement_order.status,
+            ),
+        )
 
         # Commit only now, atomically -- never an intermediate
         # canceled-without-replacement state (module contract, enforced by
@@ -971,19 +1033,7 @@ class SimulatedExecutionHandler:
             replacement_client_order_id
         )
 
-        return ReplacementResult(
-            outcome=ReplacementOutcome.CONFIRMED,
-            target_order=canceled_target,
-            replacement_order=replacement_order,
-            observed_at=now,
-            reconciliation_evidence=ReplacementReconciliationEvidence(
-                reason="target_canceled_replacement_submitted",
-                target_client_order_id=target_client_order_id,
-                target_status=canceled_target.status,
-                replacement_client_order_id=replacement_client_order_id,
-                replacement_status=replacement_order.status,
-            ),
-        )
+        return confirmed_result
 
     # --- OTO submission (OtoOrderPort) ---
 
