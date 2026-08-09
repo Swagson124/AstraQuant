@@ -291,6 +291,10 @@ def _seed_baseline(
     envelope_action: str = "exit_long",
     target_status: str = "submitted",
     target_filled_quantity: float = 0.0,
+    parent_entry_time_in_force: str = "day",
+    parent_entry_broker_order_id: str | None = None,
+    parent_entry_filled_avg_price: float | None = None,
+    parent_entry_decision_time_iso: str | None = None,
 ) -> dict[str, object]:
     tables = ("position_episodes", "entry_reservations", "close_reservations", "protective_stops")
     placeholders = ",".join("?" * len(tables))
@@ -321,6 +325,12 @@ def _seed_baseline(
     expected_child_spec_id = f"oec-{suffix}"
     quantity_units = quantity / (10**quantity_scale)
     now_iso = decision_time_iso
+    parent_entry_identity_time = (
+        now_iso if parent_entry_decision_time_iso is None else parent_entry_decision_time_iso
+    )
+    parent_entry_filled_avg = (
+        25.0 if parent_entry_filled_avg_price is None else parent_entry_filled_avg_price
+    )
 
     try:
         conn.execute("PRAGMA ignore_check_constraints = ON")
@@ -364,15 +374,18 @@ def _seed_baseline(
         conn.execute(
             "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
             "side, quantity, order_type, time_in_force, status, limit_price, filled_quantity, "
-            "filled_avg_price, created_at) VALUES (?, ?, ?, ?, 'buy', ?, 'limit', 'day', "
-            "'filled', 25.0, ?, 25.0, ?)",
+            "filled_avg_price, broker_order_id, created_at) VALUES (?, ?, ?, ?, 'buy', ?, "
+            "'limit', ?, 'filled', 25.0, ?, ?, ?, ?)",
             (
                 entry_client_order_id,
-                f"{strategy_id}|{symbol}|buy|{now_iso}",
+                f"{strategy_id}|{symbol}|buy|{parent_entry_identity_time}",
                 strategy_id,
                 symbol,
                 quantity_units,
+                parent_entry_time_in_force,
                 quantity_units,
+                parent_entry_filled_avg,
+                parent_entry_broker_order_id,
                 now_iso,
             ),
         )
@@ -1162,13 +1175,24 @@ def _seed_competing_close_reservation(
 
 
 def _mutate_immutable_field(
-    conn: sqlite3.Connection, *, table: str, set_clause: str, where_clause: str, params: tuple
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    set_clause: str,
+    where_clause: str,
+    params: tuple,
+    bypass_check_constraints: bool = False,
 ) -> None:
     """Corrupts an otherwise schema-immutable column -- the same
     drop-triggers/mutate/restore-verbatim fabrication technique
     _seed_baseline() itself uses -- so mismatch tests can fabricate a
     corrupt *relationship* between two rows without needing to reconstruct
-    an entire seeded fixture from raw INSERTs by hand."""
+    an entire seeded fixture from raw INSERTs by hand. `bypass_check_constraints`
+    additionally suspends SQLite's own CHECK-constraint enforcement for the
+    duration of the mutation -- the same PRAGMA ignore_check_constraints
+    technique _seed_baseline() already uses for its own raw fabrication --
+    for the narrow set of corruptions that would otherwise be rejected by
+    the schema itself rather than reaching production code at all."""
     trigger_rows = conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name = ?",
         (table,),
@@ -1178,9 +1202,13 @@ def _mutate_immutable_field(
         conn.execute(f'DROP TRIGGER "{name}"')
     original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
     conn.execute("PRAGMA foreign_keys = OFF")
+    if bypass_check_constraints:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
     try:
         conn.execute(f"UPDATE {table} SET {set_clause} WHERE {where_clause}", params)
     finally:
+        if bypass_check_constraints:
+            conn.execute("PRAGMA ignore_check_constraints = OFF")
         conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
         for name, sql in to_restore:
             conn.execute(sql)
@@ -3394,6 +3422,199 @@ class TestGetReferencedGraphAuthority:
                 where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
                 "close_reservations WHERE close_reservation_id = ?)",
                 params=(evidence["protective_close_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-real-evidence-red-brief.md finding 1: get() must accept realistic,
+# internally consistent parent-entry evidence -- never hardcoded synthetic
+# fixture assumptions about the *parent entry order*'s own broker_order_id,
+# fill economics, canonical-identity decision time, or per-symbol
+# time_in_force. Each positive control below is a real prepare()+get() round
+# trip on the production path with exactly one such realistic deviation from
+# the synthetic baseline fixture, and must succeed.
+# ---------------------------------------------------------------------------
+
+
+class TestGetRealisticParentEvidence:
+    def test_accepts_non_null_parent_broker_order_id(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="realistic-parent-broker-order-id",
+                parent_entry_broker_order_id="broker-parent-realistic-1",
+            )
+            store = _store(conn, evidence=evidence)
+
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            fetched = store.get(prepared.record.handoff_id)
+
+            assert fetched == prepared.record
+        finally:
+            conn.close()
+
+    def test_accepts_price_improvement_between_filled_avg_price_and_limit_price(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="realistic-parent-price-improvement",
+                parent_entry_filled_avg_price=24.87,
+            )
+            store = _store(conn, evidence=evidence)
+
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            fetched = store.get(prepared.record.handoff_id)
+
+            assert fetched == prepared.record
+        finally:
+            conn.close()
+
+    def test_accepts_canonical_identity_decision_time_distinct_from_created_at(self, tmp_path):
+        """A real parent entry order's own `created_at` (when the local
+        journal row was written, e.g. after broker acknowledgement) need not
+        equal the strategy decision time its `canonical_identity` durably
+        encodes -- get() must never assume the two are reconstructible from
+        one another."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="realistic-parent-decision-time",
+                parent_entry_decision_time_iso="2026-08-09T14:57:12+00:00",
+            )
+            store = _store(conn, evidence=evidence)
+
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            fetched = store.get(prepared.record.handoff_id)
+
+            assert fetched == prepared.record
+        finally:
+            conn.close()
+
+    def test_accepts_btc_usd_gtc_parent(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="realistic-parent-btcusd-gtc",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                limit_price_scaled=1950,
+                parent_entry_time_in_force="gtc",
+            )
+            store = _store(conn, evidence=evidence)
+
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            fetched = store.get(prepared.record.handoff_id)
+
+            assert fetched == prepared.record
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-real-evidence-red-brief.md finding 2: get() must reject collusive
+# graph corruption that preserves each mutated row's own local arithmetic
+# while contradicting the durably persisted handoff snapshot -- not merely
+# each row's internal self-consistency (which the existing checks in
+# _verify_referenced_graph_authority already enforce). Every scenario is a
+# real prepare() followed by a real-SQLite mutation of durable rows *after*
+# the handoff already exists, then proves get() still returns the
+# now-untrustworthy record instead of raising, making zero DML.
+# ---------------------------------------------------------------------------
+
+
+class TestGetRejectsCollusiveGraphCorruption:
+    def test_rejects_parent_reservation_quantity_reduced_together(self, tmp_path):
+        """original_quantity and filled_quantity are both reduced by the
+        same delta, so the reservation stays internally 'cleanly FILLED'
+        (filled_quantity == original_quantity, remaining/released still 0)
+        -- but now silently contradicts the quantity this handoff's own
+        durable snapshot was actually granted against."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="collusion-parent-reservation-quantity")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            _mutate_immutable_field(
+                conn,
+                table="entry_reservations",
+                set_clause="original_quantity = original_quantity - 1, "
+                "filled_quantity = filled_quantity - 1",
+                where_clause="entry_reservation_id = ?",
+                params=(evidence["entry_reservation_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_rejects_oto_authorization_quantities_reduced_together(self, tmp_path):
+        """authorized_quantity, activated_quantity, and converted_quantity
+        are all reduced by the same delta, so the authorization stays
+        internally 'cleanly CONVERTED' (authorized == activated + released,
+        released == 0, activated == converted) -- but now silently
+        contradicts the quantity this handoff's own durable snapshot was
+        actually granted against."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="collusion-oto-authorization-quantity")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            _mutate_immutable_field(
+                conn,
+                table="contingent_protective_authorizations",
+                set_clause="authorized_quantity = authorized_quantity - 1, "
+                "activated_quantity = activated_quantity - 1, "
+                "converted_quantity = converted_quantity - 1",
+                where_clause="contingent_authorization_id = ?",
+                params=(evidence["contingent_authorization_id"],),
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_rejects_expected_child_side_buy_under_check_bypass(self, tmp_path):
+        """oto_expected_children.side carries its own schema CHECK (side =
+        'sell') -- deliberately bypassed here (the same PRAGMA
+        ignore_check_constraints technique _seed_baseline() itself uses) to
+        prove get() authenticates the expected protective child's side on
+        its own merits, never merely trusting that the schema would have
+        already rejected the corruption."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="collusion-expected-child-side-buy")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="side = 'buy'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+                bypass_check_constraints=True,
             )
 
             before = conn.total_changes
