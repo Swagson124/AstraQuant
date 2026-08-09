@@ -32,6 +32,7 @@ tests/test_protective_exit_handoff.py's own architecture proofs.
 from __future__ import annotations
 
 import datetime as _datetime_module
+import math
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -49,6 +50,7 @@ from tradebot.execution.admission.phase7b_close_reservation_store import (
 )
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.admission.phase8_execution_schema import (
+    _is_canonical_identifier_value,
     build_protective_exit_handoff_canonical_content,
     build_protective_exit_handoff_id,
     verify_v4_schema_authority,
@@ -326,6 +328,7 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         (row["parent_entry_client_order_id"],),
         f"parent_entry_client_order_id {row['parent_entry_client_order_id']!r} in orders",
     )
+    parent_filled_avg_price = parent_order_row["filled_avg_price"]
     if (
         parent_order_row["strategy_id"] != row["strategy_id"]
         or parent_order_row["symbol"] != row["symbol"]
@@ -334,26 +337,29 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or parent_order_row["quantity"] != expected_quantity_units
         or parent_order_row["filled_quantity"] != parent_order_row["quantity"]
         or parent_order_row["order_type"] != "limit"
-        or parent_order_row["time_in_force"] != "day"
+        # a real BUY entry leg may be submitted DAY regardless of market, but
+        # it must never disagree with the handoff's own persisted
+        # target_time_in_force, which is itself always the config-resolved
+        # market mapping for the symbol (equities DAY; BTC/USD GTC) -- never
+        # a single hardcoded value blessing every parent as DAY.
+        or parent_order_row["time_in_force"] not in {"day", row["target_time_in_force"]}
+        or row["target_time_in_force"] != _resolve_time_in_force(row["symbol"])
         or parent_order_row["stop_price"] is not None
         or parent_order_row["limit_price"] is None
-        or parent_order_row["filled_avg_price"] != parent_order_row["limit_price"]
-        or parent_order_row["broker_order_id"] is not None
+        # broker_order_id is historical provenance, never a recovery
+        # selector/economic input -- but a real FILLED parent entry order
+        # still always carries its own non-null, canonical value.
+        or not _is_canonical_identifier_value(parent_order_row["broker_order_id"])
+        # a real fill price is a finite, positive number that may only ever
+        # be at or below the BUY limit ("price improvement"), never above it.
+        or type(parent_filled_avg_price) is not float
+        or not math.isfinite(parent_filled_avg_price)
+        or parent_filled_avg_price <= 0
+        or parent_filled_avg_price > parent_order_row["limit_price"]
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"parent entry order {row['parent_entry_client_order_id']!r} disagrees with "
             f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
-        )
-    expected_parent_entry_identity = build_canonical_identity(
-        parent_order_row["strategy_id"],
-        parent_order_row["symbol"],
-        OrderSide.BUY,
-        _datetime_module.datetime.fromisoformat(parent_order_row["created_at"]),
-    )
-    if parent_order_row["canonical_identity"] != expected_parent_entry_identity:
-        raise ProtectiveExitHandoffRelationshipMismatchError(
-            f"parent entry order {row['parent_entry_client_order_id']!r}'s canonical_identity "
-            f"disagrees with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
         )
 
     parent_reservation_row = _require_row(
@@ -379,13 +385,62 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         parent_reservation_row["remaining_quantity"] != 0
         or parent_reservation_row["released_quantity"] != 0
         or parent_reservation_row["filled_quantity"] != parent_reservation_row["original_quantity"]
+        # exact scaled arithmetic: the fully-filled entry reservation's own
+        # original_quantity is the quantity this handoff's replacement was
+        # granted against -- not merely internally self-consistent.
+        or parent_reservation_row["original_quantity"] != row["replacement_quantity_scaled"]
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"entry_reservations row claimed by {row['parent_entry_client_order_id']!r} is not "
             f"fully, cleanly FILLED as protective_exit_handoffs {handoff_id!r}'s own immutable "
             "snapshot requires"
         )
+    # the parent order's own limit_price is durably bound to the entry
+    # reservation's own max_limit_price -- never merely compared to itself
+    # (its filled_avg_price) or trusted as a fixture constant.
+    expected_parent_limit_price = float(
+        from_scaled_int(parent_reservation_row["max_limit_price"], price_scale)
+    )
+    if parent_order_row["limit_price"] != expected_parent_limit_price:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"parent entry order {row['parent_entry_client_order_id']!r}'s limit_price disagrees "
+            "with its own entry_reservations row's max_limit_price"
+        )
     parent_entry_reservation_id = parent_reservation_row["entry_reservation_id"]
+
+    # canonical_identity durably encodes its own strategy/symbol/side/
+    # decision_time -- never assumed reconstructible from created_at (a real
+    # parent entry's decision_time need not equal the moment its local
+    # journal row was written). Its sole durable, authoritative source is
+    # the parent entry reservation's own trigger_key ->
+    # trigger_signal_envelopes.decision_time.
+    entry_envelope_row = _require_row(
+        conn,
+        "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key = ?",
+        (parent_reservation_row["trigger_key"],),
+        f"entry_reservations trigger_key {parent_reservation_row['trigger_key']!r} in "
+        "trigger_signal_envelopes",
+    )
+    try:
+        parent_entry_decision_time = _datetime_module.datetime.fromisoformat(
+            entry_envelope_row["decision_time"]
+        )
+        expected_parent_entry_identity = build_canonical_identity(
+            parent_order_row["strategy_id"],
+            parent_order_row["symbol"],
+            OrderSide.BUY,
+            parent_entry_decision_time,
+        )
+    except ValueError as exc:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"entry_reservations trigger_key {parent_reservation_row['trigger_key']!r}'s "
+            "trigger_signal_envelopes decision_time cannot rebuild a valid canonical identity"
+        ) from exc
+    if parent_order_row["canonical_identity"] != expected_parent_entry_identity:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"parent entry order {row['parent_entry_client_order_id']!r}'s canonical_identity "
+            f"disagrees with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
 
     episode_row = _require_row(
         conn,
@@ -564,6 +619,11 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         != oto_row["activated_quantity"] + oto_row["released_quantity"]
         or oto_row["released_quantity"] != 0
         or oto_row["activated_quantity"] != oto_row["converted_quantity"]
+        # exact scaled arithmetic: authorized/activated/converted are bound
+        # to the quantity this handoff's replacement was granted against --
+        # not merely internally self-consistent with each other.
+        or oto_row["authorized_quantity"] != row["replacement_quantity_scaled"]
+        or oto_row["converted_quantity"] != row["replacement_quantity_scaled"]
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"contingent_protective_authorizations {oto_row['contingent_authorization_id']!r} is "
@@ -583,6 +643,7 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or child_row["contingent_authorization_id"] != oto_row["contingent_authorization_id"]
         or child_row["parent_client_order_id"] != row["parent_entry_client_order_id"]
         or child_row["symbol"] != row["symbol"]
+        or child_row["side"] != "sell"
         or child_row["quantity_scale"] != quantity_scale
         or child_row["price_scale"] != price_scale
         or child_row["max_quantity"] != row["replacement_quantity_scaled"]
