@@ -337,12 +337,13 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or parent_order_row["quantity"] != expected_quantity_units
         or parent_order_row["filled_quantity"] != parent_order_row["quantity"]
         or parent_order_row["order_type"] != "limit"
-        # a real BUY entry leg may be submitted DAY regardless of market, but
-        # it must never disagree with the handoff's own persisted
-        # target_time_in_force, which is itself always the config-resolved
-        # market mapping for the symbol (equities DAY; BTC/USD GTC) -- never
-        # a single hardcoded value blessing every parent as DAY.
-        or parent_order_row["time_in_force"] not in {"day", row["target_time_in_force"]}
+        # a real BUY entry leg's time_in_force must exactly equal the
+        # handoff's own persisted target_time_in_force -- itself always the
+        # config-resolved market mapping for the symbol (equities DAY;
+        # BTC/USD GTC) and the expected child's own time_in_force -- never a
+        # single hardcoded 'day' value blessing every parent regardless of
+        # market.
+        or parent_order_row["time_in_force"] != row["target_time_in_force"]
         or row["target_time_in_force"] != _resolve_time_in_force(row["symbol"])
         or parent_order_row["stop_price"] is not None
         or parent_order_row["limit_price"] is None
