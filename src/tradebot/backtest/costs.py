@@ -337,7 +337,11 @@ class CompositeCostModel:
     """The one type Task 4's SimulatedExecutionHandler calls: composes an
     ordered sequence of ExecutionCostModel price adjustments plus one
     CommissionSchedule, and quantizes the final result pessimistically to
-    MAX_SUPPORTED_SCALE exactly once (see module docstring)."""
+    MAX_SUPPORTED_SCALE exactly once (see module docstring).
+    ``execution_price`` fails closed with ``ValueError`` if a SELL's
+    pessimistic (floor) quantization would otherwise expose a non-positive
+    execution price -- e.g. a minimum-scale positive reference price with
+    any nonzero cost -- rather than silently returning zero."""
 
     cost_models: tuple[ExecutionCostModel, ...]
     commission_schedule: CommissionSchedule
@@ -377,7 +381,13 @@ class CompositeCostModel:
         direction = (
             RoundingDirection.CEIL if canonical_side is OrderSide.BUY else RoundingDirection.FLOOR
         )
-        return _quantize_pessimistic(canonical_price, direction)
+        quantized = _quantize_pessimistic(canonical_price, direction)
+        if quantized <= 0:
+            raise ValueError(
+                "execution_price must be positive after pessimistic quantization, got "
+                f"{quantized!r} for side={canonical_side!r} reference_price={reference_price!r}"
+            )
+        return quantized
 
     def commission(self, quantity: Decimal, execution_price: Decimal) -> Decimal:
         canonical_quantity = _require_positive_bounded_decimal("quantity", quantity)

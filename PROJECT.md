@@ -3,7 +3,7 @@
 > **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–2 are complete and green.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
 > **Last updated:** 2026-08-08 (Phase 8 Task 2 pessimistic transaction-cost models implemented under strict TDD.)
 
-> **Current checkpoint:** Task 2 adds immutable basis-point spread/slippage and commission models behind a structural `ExecutionCostModel`, composed with exact context-independent arithmetic and pessimistic eight-place boundary rounding. A Claude Sonnet High implementation plus focused remediation was independently verified: 273 affected/neighboring tests pass normally, all 60 Task 2 tests pass under `python -O`, and scoped Ruff, Black, and whitespace gates are clean. Task 3 (portfolio and FIFO accounting) is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
+> **Current checkpoint:** Task 2 adds immutable basis-point spread/slippage and commission models behind a structural `ExecutionCostModel`, composed with exact context-independent arithmetic and pessimistic eight-place boundary rounding. Independent review exposed an accepted 100%-cost sell boundary; two strict-TDD remediation passes replaced it with a defensive 10%-per-stage ceiling and made sub-tick non-positive results fail closed. The remediated boundary passes 279 affected/neighboring tests normally and all 62 Task 2 tests under `python -O`; scoped Ruff, Black, and whitespace gates are clean. Task 3 (portfolio and FIFO accounting) is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1548,8 +1548,12 @@ excess scale, overflow, and hostile nonzero exponents are rejected. Cost arithme
 Decimal tuples and Python integers, so low precision, hostile rounding modes, enabled traps, and
 optimized Python do not change decisions or results.
 
-**Focused gates are green.** The Task 2 and neighboring Task 1 boundary passes 273 tests normally;
-all 60 Task 2 tests pass under `python -O` (one expected pytest optimization warning). Scoped Ruff,
+**Focused gates are green after independent-review remediation.** The first exact-candidate review
+reproduced an accepted 10,000-bps sell configuration reaching zero. Two strict-TDD Claude passes,
+including an independently rejected first attempt that only moved infinitesimally below 100%, close
+the boundary with a defensive 1,000-bps-per-stage ceiling and an explicit fail-closed guard when
+pessimistic quantization would be non-positive. The Task 2 and neighboring Task 1 boundary passes
+279 tests normally; all 62 Task 2 tests pass under `python -O` (one expected pytest optimization warning). Scoped Ruff,
 Black, and `git diff --check` are clean. No execution, risk, portfolio, broker, credential, paper,
 live, or network behavior was added or accessed. Task 3 is next; Phase 9 has not started, and the
 Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu housekeeping.

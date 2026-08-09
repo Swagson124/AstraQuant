@@ -300,6 +300,23 @@ def test_cost_config_accepts_basis_points_at_exact_bound(field_name):
     assert getattr(costs, field_name) == MAX_BASIS_POINTS
 
 
+@pytest.mark.parametrize("field_name", ("half_spread_bps", "slippage_bps"))
+def test_cost_config_rejects_exactly_ten_thousand_basis_points(field_name):
+    """10000 bps = 100% of the reference price: a positive-price API must
+    never accept a cost stage capable of reducing a positive price to
+    zero, so this must be rejected regardless of MAX_BASIS_POINTS."""
+    with pytest.raises(ValidationError):
+        CostConfig(**{field_name: Decimal("10000")})
+
+
+@pytest.mark.parametrize("field_name", ("half_spread_bps", "slippage_bps"))
+def test_cost_config_rejects_one_scaled_unit_above_max_basis_points(field_name):
+    """MAX_BASIS_POINTS=1000 is a hard ceiling: one scaled unit (10^-8)
+    above it must be rejected, not just values approaching 10000."""
+    with pytest.raises(ValidationError):
+        CostConfig(**{field_name: MAX_BASIS_POINTS + Decimal("0.00000001")})
+
+
 @pytest.mark.parametrize(
     "field_name", ("commission_per_order", "commission_per_unit", "commission_minimum")
 )

@@ -5,8 +5,8 @@
   "baseline_commit": "b3b0179658c3b059fb6af1cb58d71b0131ba01de",
   "candidate_commit": null,
   "requirement_sources": ["AGENTS.md", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md"],
-  "allowed_paths": ["automation/manifests/phase-8-task-2.json", "src/tradebot/backtest/costs.py", "tests/backtest/test_costs.py"],
-  "forbidden_paths": [".env", "config/", "data/", "logs/", "PROJECT.md", "SPEC.md", "src/tradebot/brokers/", "src/tradebot/execution/", "src/tradebot/risk/", "src/tradebot/core/", "tests/preflight/phase7b/"],
+  "allowed_paths": ["automation/manifests/phase-8-task-2.json", "PROJECT.md", "docs/superpowers/plans/2026-08-08-phase-8-backtesting.md", "src/tradebot/backtest/config.py", "src/tradebot/backtest/costs.py", "tests/backtest/test_config.py", "tests/backtest/test_costs.py"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "SPEC.md", "src/tradebot/brokers/", "src/tradebot/execution/", "src/tradebot/risk/", "src/tradebot/core/", "tests/preflight/phase7b/"],
   "artifact_paths": ["reports/agent-loop/phase-8-task-2/cowork-audit.json", "reports/agent-loop/phase-8-task-2/final-result.json"],
   "gates": [
     {"name": "task-2-focused", "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_costs.py", "tests/backtest/test_config.py", "tests/backtest/test_models.py"], "timeout_seconds": 600, "expected_exit_code": 0},
@@ -17,7 +17,7 @@
   ],
   "invariants": [
     "All public inputs and outputs are exact built-in finite bounded Decimal values; bool, float, Decimal subclasses, signed-zero leakage, nonfinite values, and hostile exponents fail closed or canonicalize zero before arithmetic.",
-    "BUY execution price adds half-spread then adverse slippage; SELL subtracts both. Equality/zero costs preserve the reference price. Results are pessimistically quantized at MAX_SUPPORTED_SCALE=8: BUY price CEIL, SELL price FLOOR.",
+    "BUY execution price adds half-spread then adverse slippage; SELL subtracts both. Every accepted individual basis-point cost is at most the defensive 1000-bps ceiling; a result that would quantize non-positive fails closed. Equality/zero costs preserve the reference price. Results are pessimistically quantized at MAX_SUPPORTED_SCALE=8: BUY price CEIL, SELL price FLOOR.",
     "Commission is max(per-order plus per-unit times quantity, configured minimum), quantized CEIL at eight places; quantity and execution price must be strictly positive though commission does not depend on notional in Task 2.",
     "Arithmetic and decisions are identical under default context, precision 1 with every trap enabled, all rounding modes, and python -O.",
     "The module is pure and imports no execution, portfolio, engine, metrics, artifact, broker, risk, SQLite, filesystem, environment, clock, network, credential, paper, or live surface."
@@ -26,7 +26,7 @@
   "reviewer_criteria": [
     "Verify exact adverse side semantics, explicit safe quantization, zero-cost identity, commission minimum, and composition order against hand-computed boundaries.",
     "Verify no ambient Decimal precision/rounding/trap changes any result and hostile representations are rejected before arithmetic in normal and optimized Python.",
-    "Verify the implementation is minimal, pure, immutable, and limited to the two Task 2 code/test files plus its manifest."
+    "Verify the implementation is minimal, pure, immutable, and limited to Task 2 production/tests, its manifest, and the required milestone PROJECT/plan bookkeeping."
   ],
   "cowork_required": false,
   "human_only_actions": ["Evaluate Gate A and Gate B at their roadmap boundaries.", "Authorize any future live-trading transition explicitly in that session.", "Perform the consolidated Cowork/Opus Phase 8 audit only at the exact final candidate."],

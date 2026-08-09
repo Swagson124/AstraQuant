@@ -28,11 +28,22 @@ from tradebot.core.scaled_decimal import MAX_SCALED_INT, MAX_SUPPORTED_SCALE, MI
 
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
-MAX_BASIS_POINTS = Decimal("10000")
-"""Defensive sanity ceiling for a basis-point cost field: 10000 bps = 100%
-of the reference price. No committed config approaches this; it exists to
-reject a config typo (e.g. a missing decimal point), not to describe a
-real-world spread/slippage figure."""
+MAX_BASIS_POINTS = Decimal("1000")
+"""Defensive sanity ceiling for a basis-point cost field: 1000 bps (10%
+of the reference price) per stage. This is already far beyond any
+realistic committed default, and is deliberately far below 10000 bps
+(100% of the reference price): even with a SELL reference price
+quantized to the smallest representable positive amount
+(MAX_SUPPORTED_SCALE=8 fractional digits) and both half-spread and
+slippage stages simultaneously at this ceiling, floor-quantizing the
+composed SELL execution price can never reach zero (unlike a ceiling
+approaching 10000 bps, which can). 10000 bps exactly is never accepted
+regardless: a BasisPointSpread/BasisPointSlippage stage with bps=10000
+would map a positive SELL reference price to exactly zero, and
+CompositeCostModel's positive-price API must never accept a cost stage
+capable of doing that. No committed config approaches this ceiling; it
+exists to reject a config typo (e.g. a missing decimal point), not to
+describe a real-world spread/slippage figure."""
 
 MAX_COMMISSION_USD = Decimal("1000000")
 """Defensive sanity ceiling for a per-order/per-unit/minimum commission

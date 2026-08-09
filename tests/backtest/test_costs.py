@@ -154,6 +154,25 @@ def test_composite_execution_price_composes_spread_then_slippage_sell():
     assert model.execution_price(OrderSide.SELL, Decimal("100.00")) == Decimal("99.7002")
 
 
+def test_composite_cost_model_from_cost_config_at_ceiling_prices_both_sides_positively():
+    """half_spread_bps and slippage_bps simultaneously at the accepted
+    MAX_BASIS_POINTS=1000 ceiling must never zero out (or reject) a
+    positive reference price: the composite must produce an exact,
+    deterministic, strictly positive price on both BUY and SELL.
+    reference=100: SELL stage 1 (spread, 1000bps=10%) -> 100 - 10 = 90;
+    stage 2 (slippage, 1000bps=10%) -> 90 - 9 = 81, exact, no rounding.
+    BUY mirrors: 100 + 10 = 110, then 110 + 11 = 121, exact."""
+    config = CostConfig(half_spread_bps=MAX_BASIS_POINTS, slippage_bps=MAX_BASIS_POINTS)
+    model = CompositeCostModel.from_cost_config(config)
+    reference_price = Decimal("100")
+    buy_price = model.execution_price(OrderSide.BUY, reference_price)
+    sell_price = model.execution_price(OrderSide.SELL, reference_price)
+    assert buy_price == Decimal("121.00000000")
+    assert sell_price == Decimal("81.00000000")
+    assert buy_price > 0
+    assert sell_price > 0
+
+
 def test_composite_cost_model_from_cost_config_matches_manual_composition():
     config = CostConfig(
         half_spread_bps=Decimal("1"),
@@ -215,6 +234,30 @@ def test_commission_ceils_at_eight_places_not_cents():
         cost_models=(BasisPointSpread(Decimal("0")),), commission_schedule=schedule
     )
     assert composite.commission(Decimal("2.5"), Decimal("100.00")) == Decimal("0.00000003")
+
+
+# --- fail-closed: SELL execution_price must never expose a non-positive
+# post-quantization price ---
+
+
+def test_composite_execution_price_sell_rejects_when_quantization_would_reach_zero():
+    """reference_price at the smallest representable positive amount
+    (MAX_SUPPORTED_SCALE=8 fractional digits, 0.00000001) plus any
+    nonzero SELL cost produces an unquantized price strictly between 0
+    and the smallest scaled unit; floor-quantizing that to
+    MAX_SUPPORTED_SCALE would silently expose a non-positive execution
+    price (0E-8). CompositeCostModel.execution_price must fail closed
+    with ValueError instead."""
+    model = CompositeCostModel(
+        cost_models=(BasisPointSpread(Decimal("1")), BasisPointSlippage(Decimal("0"))),
+        commission_schedule=CommissionSchedule(Decimal(0), Decimal(0), Decimal(0)),
+    )
+    reference_price = Decimal("0.00000001")
+    with pytest.raises(ValueError):
+        model.execution_price(OrderSide.SELL, reference_price)
+    # BUY at the same minimum-scale reference price is unaffected: it only
+    # ever moves up, so it stays exact and strictly positive.
+    assert model.execution_price(OrderSide.BUY, reference_price) == Decimal("0.00000002")
 
 
 # --- hostile Decimal context: never consults ambient precision/rounding/traps ---
