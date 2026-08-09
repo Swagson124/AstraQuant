@@ -4,6 +4,7 @@ fake broker -- no network, no paper/live action."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import sqlite3
@@ -3344,3 +3345,396 @@ class TestBrokerHeldSpyQqqStopDistanceProvenance:
         second = service.evaluate_and_admit_entry(**kwargs)
         assert first.verdict_hash == second.verdict_hash
         assert first.outcome == "ADMITTED"
+
+
+# --- Task 5A2b: executable_entry_specs persistence + resolver ---
+
+
+class TestExecutableEntrySpecPersistenceAndResolver:
+    def _trigger_key(self, signal: Signal) -> str:
+        return build_trigger_key_for_signal(
+            signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
+        )
+
+    def test_admitted_entry_persists_exact_evidence(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        verdict = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+        trigger_key = self._trigger_key(signal)
+
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        assert spec.trigger_key == trigger_key
+        assert spec.verdict_id == verdict.verdict_id
+        assert spec.verdict_hash == verdict.verdict_hash
+        assert spec.entry_reservation_id == verdict.entry_reservation_id
+        assert spec.contingent_authorization_id == verdict.contingent_authorization_id
+        assert spec.entry_quantity_scaled == verdict.candidate_quantity_scaled
+        assert spec.entry_quantity_scaled == 11_111_111_111
+        assert spec.entry_limit_price_scaled == 18_100
+        assert spec.protective_stop_price_scaled == 17_200
+        assert spec.quantity_scale == verdict.quantity_scale
+        assert spec.price_scale == verdict.price_scale
+        assert spec.time_in_force == "DAY"
+        assert spec.protective_stop_price_scaled < spec.entry_limit_price_scaled
+        assert spec.spec_id == f"xes-{trigger_key}"
+
+        conn = open_connection(db_path)
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) AS c FROM executable_entry_specs WHERE trigger_key=?",
+                (trigger_key,),
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        assert count == 1
+
+    def test_replay_returns_same_verdict_and_writes_no_second_spec_row(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        kwargs = dict(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        first = service.evaluate_and_admit_entry(**kwargs)
+        second = service.evaluate_and_admit_entry(**{**kwargs, "ownership_token": "owner-2"})
+        assert first.verdict_hash == second.verdict_hash
+
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) AS c FROM executable_entry_specs WHERE trigger_key=?",
+                (trigger_key,),
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        assert count == 1
+
+    def test_process_restart_replay_resolves_same_exact_spec(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        evaluated_at = datetime.now(UTC)
+        acquired_at = evaluated_at - timedelta(seconds=1)
+        signal = _signal()
+        kwargs = dict(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=evaluated_at,
+            ownership_token="owner-1",
+        )
+        first_service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(acquired_at=acquired_at),
+        )
+        first = first_service.evaluate_and_admit_entry(**kwargs)
+        first_spec = rcs.resolve_executable_entry_submission_spec(
+            db_path, self._trigger_key(signal)
+        )
+
+        RiskContextService._reset_for_testing()
+        restarted_service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(acquired_at=acquired_at),
+        )
+        replay = restarted_service.evaluate_and_admit_entry(
+            **{**kwargs, "ownership_token": "owner-2"}
+        )
+        replay_spec = rcs.resolve_executable_entry_submission_spec(
+            db_path, self._trigger_key(signal)
+        )
+        assert replay == first
+        assert replay_spec == first_spec
+
+    def test_replay_fails_closed_when_spec_row_is_missing(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        kwargs = dict(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        service.evaluate_and_admit_entry(**kwargs)
+
+        from tradebot.execution.admission.phase8_execution_schema import TRIGGER_DDL_V2
+
+        conn = open_connection(db_path)
+        try:
+            conn.execute("DROP TRIGGER trg_executable_entry_specs_immutable_delete")
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DELETE FROM executable_entry_specs")
+            for ddl in TRIGGER_DDL_V2:
+                if "immutable_delete" in ddl:
+                    conn.execute(ddl)
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.MissingExecutableEntrySpecError):
+            service.evaluate_and_admit_entry(**{**kwargs, "ownership_token": "owner-2"})
+
+    def test_resolver_rejects_hostile_spec_hash_tamper(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        from tradebot.execution.admission.phase8_execution_schema import TRIGGER_DDL_V2
+
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            conn.execute("DROP TRIGGER trg_executable_entry_specs_immutable_update")
+            conn.execute(
+                "UPDATE executable_entry_specs SET spec_hash=? WHERE trigger_key=?",
+                ("a" * 64, trigger_key),
+            )
+            for ddl in TRIGGER_DDL_V2:
+                if "immutable_update" in ddl:
+                    conn.execute(ddl)
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecConflictError):
+            rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_resolver_rejects_drifted_v2_schema_authority(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version='phase_8_execution_v2'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecSchemaAuthorityError):
+            rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_missing_legacy_spec_fails_closed_via_public_resolver(self, tmp_path):
+        db_path = tmp_path / "legacy.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        conn = open_connection(db_path)
+        try:
+            service._ensure_schema(conn)  # noqa: SLF001
+        finally:
+            conn.close()
+        with pytest.raises(rcs.MissingExecutableEntrySpecError):
+            rcs.resolve_executable_entry_submission_spec(db_path, "trg-never-existed")
+
+    def test_executable_entry_submission_spec_resists_caller_mutation(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            spec.entry_quantity_scaled = 999999
+
+    def test_resolver_never_touches_broker_atr_or_clock(self, tmp_path):
+        """The public resolver only ever accepts (db_path, trigger_key) --
+        structurally incapable of composing broker/ATR/clock evidence,
+        unlike RiskContextService.evaluate_and_admit_entry itself."""
+        import inspect
+
+        params = list(inspect.signature(rcs.resolve_executable_entry_submission_spec).parameters)
+        assert params == ["db_path", "trigger_key"]
+
+    def test_resolver_rejects_coordinated_v2_live_and_ledger_drift(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            conn.execute("DROP TRIGGER trg_executable_entry_specs_relationship_shape")
+            forged_fingerprint = rcs.phase8_execution_schema.compute_owned_schema_fingerprint_v2(
+                conn
+            )
+            conn.execute(
+                "UPDATE schema_migrations SET schema_fingerprint=? "
+                "WHERE migration_version='phase_8_execution_v2'",
+                (forged_fingerprint,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecSchemaAuthorityError):
+            rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    @pytest.mark.parametrize(
+        "statement,bad_value",
+        [
+            ("UPDATE orders SET limit_price = ? WHERE client_order_id = ?", 182.0),
+            ("UPDATE orders SET quantity = ? WHERE client_order_id = ?", 112.0),
+            ("UPDATE orders SET time_in_force = ? WHERE client_order_id = ?", "gtc"),
+            ("UPDATE orders SET order_type = ? WHERE client_order_id = ?", "market"),
+        ],
+    )
+    def test_resolver_rejects_post_admission_parent_order_economics_drift(
+        self, tmp_path, statement, bad_value
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        conn = open_connection(db_path)
+        try:
+            conn.execute(statement, (bad_value, spec.parent_client_order_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecConflictError):
+            rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_connection_resolver_is_select_only(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        conn = open_connection(db_path)
+        try:
+            before = conn.total_changes
+            rcs._resolve_executable_entry_spec_using_connection(  # noqa: SLF001
+                conn, self._trigger_key(signal)
+            )
+            assert conn.total_changes == before
+            assert not conn.in_transaction
+        finally:
+            conn.close()
+
+    def test_failure_after_spec_insert_rolls_back_entire_admission_unit(
+        self, tmp_path, monkeypatch
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+
+        def fail_after_spec(*_args, **_kwargs):
+            raise RuntimeError("injected after executable spec insert")
+
+        monkeypatch.setattr(service, "_finalize_attempt", fail_after_spec)
+        with pytest.raises(RuntimeError, match="injected after executable spec insert"):
+            service.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+
+        conn = open_connection(db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM executable_entry_specs").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM admission_verdicts").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM entry_reservations").fetchone()[0] == 0
+        finally:
+            conn.close()

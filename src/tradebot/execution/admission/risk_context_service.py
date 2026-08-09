@@ -115,11 +115,13 @@ from tradebot.core.models import AccountInfo, Bar, Signal, SignalAction
 from tradebot.core.scaled_decimal import (
     MAX_SUPPORTED_SCALE,
     ceil_money,
+    ceil_protective_stop_price,
     floor_buy_limit_price,
     floor_quantity,
+    from_scaled_int,
 )
 from tradebot.core.sqlite_util import open_connection
-from tradebot.execution.admission import phase7d_schema
+from tradebot.execution.admission import phase7d_schema, phase8_execution_schema
 from tradebot.execution.admission.phase7b_attempt_store import Phase7BAttemptStore
 from tradebot.execution.admission.phase7b_entry_reservation_store import (
     Phase7BEntryReservationStore,
@@ -138,7 +140,11 @@ from tradebot.execution.admission.phase7e_admission_verdict_schema import (
     migrate_phase7e_schema_v2,
     migrate_phase7e_schema_v3,
 )
-from tradebot.execution.admission.phase8_execution_schema import migrate_phase8_execution_schema
+from tradebot.execution.admission.phase8_execution_schema import (
+    build_executable_entry_spec_canonical_content,
+    build_executable_entry_spec_id,
+    migrate_phase8_execution_schema,
+)
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.atr_evidence_adapter import AtrEvidenceAdapter, AtrEvidenceSource
@@ -964,6 +970,434 @@ def _persist_verdict_using_connection(conn: sqlite3.Connection, verdict: Admissi
         )
 
 
+class MissingExecutableEntrySpecError(RiskContextServiceError):
+    """Raised when an ADMITTED trigger_key has no persisted
+    `executable_entry_specs` row -- legacy or otherwise missing evidence
+    fails closed rather than reconstructing economics from the verdict or
+    a fresh candidate. A REJECTED verdict never raises this: it never has
+    (or needs) a spec."""
+
+
+class ExecutableEntrySpecRowIntegrityError(RiskContextServiceError):
+    """Raised when a persisted `executable_entry_specs` row does not
+    honestly satisfy its own exact SQLite storage-class/domain contract --
+    mirrors `AdmissionVerdictRowIntegrityError`'s reasoning for
+    `admission_verdicts`."""
+
+
+class ExecutableEntrySpecConflictError(RiskContextServiceError):
+    """Raised when a persisted `executable_entry_specs` row's own content
+    hash, relationship to its referenced `admission_verdicts` row, or
+    deterministic identity disagrees with what is freshly recomputed --
+    mirrors `AdmissionVerdictConflictError`'s reasoning."""
+
+
+class ExecutableEntrySpecSchemaAuthorityError(RiskContextServiceError):
+    """Raised when the Phase 8 v1/v2 execution-schema ledger/live
+    fingerprint (or its Phase 7B predecessor) has drifted -- the resolver
+    never trusts a persisted `executable_entry_specs` row read under a
+    schema whose own authority cannot be verified."""
+
+
+@dataclass(frozen=True)
+class ExecutableEntrySubmissionSpec:
+    """The immutable, bottom-up verified content of one persisted
+    `executable_entry_specs` row -- the exact risk-approved quantity, buy
+    limit, and protective stop an ADMITTED trigger_key produced. Every
+    field is exactly what `RiskContextService.evaluate_and_admit_entry`
+    itself persisted inside its own admission transaction; nothing here is
+    ever reconstructed from caller input, rounded risk totals, broker
+    evidence, ATR, or a fresh clock."""
+
+    spec_id: str
+    trigger_key: str
+    verdict_id: str
+    verdict_hash: str
+    entry_reservation_id: str
+    contingent_authorization_id: str
+    parent_client_order_id: str
+    canonical_identity: str
+    strategy_id: str
+    symbol: str
+    quantity_scale: int
+    price_scale: int
+    entry_quantity_scaled: int
+    entry_limit_price_scaled: int
+    protective_stop_price_scaled: int
+    time_in_force: str
+    canonical_json: str
+    spec_hash: str
+    created_at: datetime
+
+
+class _CanonicalExecutableEntrySpecPayload(BaseModel):
+    """Bottom-up authoritative reconstruction target for one persisted
+    `executable_entry_specs` row's own raw columns -- mirrors
+    `_CanonicalVerdictPayload`'s exact reasoning/strictness for
+    `admission_verdicts`. `strict=True` rejects a `float`/`bool` masquerading
+    as an `int`; `extra=\"forbid\"` rejects any key beyond this schema's own."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    spec_id: StrictStr = Field(min_length=1)
+    trigger_key: StrictStr = Field(min_length=1)
+    verdict_id: StrictStr = Field(min_length=1)
+    verdict_hash: StrictStr = Field(min_length=1)
+    entry_reservation_id: StrictStr = Field(min_length=1)
+    contingent_authorization_id: StrictStr = Field(min_length=1)
+    parent_client_order_id: StrictStr = Field(min_length=1)
+    canonical_identity: StrictStr = Field(min_length=1)
+    strategy_id: StrictStr = Field(min_length=1)
+    symbol: StrictStr = Field(min_length=1)
+    quantity_scale: StrictInt = Field(ge=0, le=MAX_SUPPORTED_SCALE)
+    price_scale: StrictInt = Field(ge=0, le=MAX_SUPPORTED_SCALE)
+    entry_quantity_scaled: StrictInt = Field(gt=0)
+    entry_limit_price_scaled: StrictInt = Field(gt=0)
+    protective_stop_price_scaled: StrictInt = Field(gt=0)
+    time_in_force: Literal["DAY"]
+    created_at: StrictStr
+
+    @model_validator(mode="after")
+    def _validate_domain(self) -> _CanonicalExecutableEntrySpecPayload:
+        if not _is_hex64(self.verdict_hash):
+            raise ValueError(f"verdict_hash {self.verdict_hash!r} is not a 64-character hex digest")
+        if self.spec_id != build_executable_entry_spec_id(self.trigger_key):
+            raise ValueError(
+                f"spec_id {self.spec_id!r} disagrees with the deterministic id recomputed from "
+                f"trigger_key {self.trigger_key!r} alone"
+            )
+        if not _is_canonical_utc_iso(self.created_at):
+            raise ValueError(f"created_at {self.created_at!r} is not canonical UTC ISO-8601")
+        if self.protective_stop_price_scaled >= self.entry_limit_price_scaled:
+            raise ValueError(
+                f"protective_stop_price_scaled {self.protective_stop_price_scaled!r} must be "
+                f"strictly less than entry_limit_price_scaled {self.entry_limit_price_scaled!r}"
+            )
+        return self
+
+
+def _row_to_executable_entry_spec(row: sqlite3.Row) -> ExecutableEntrySubmissionSpec:
+    """Bottom-up authoritative reconstruction of one `executable_entry_specs`
+    row -- mirrors `_row_to_verdict`'s exact reasoning: every value is
+    independently verified against its exact SQLite storage-class/domain
+    contract, then the persisted `canonical_json`/`spec_hash` are proven to
+    be exactly what is freshly recomputed from this same row's other
+    columns, before anything here is ever trusted for replay comparison or
+    handed back from the public resolver."""
+    canonical_json_text = _require_row_text(row, "canonical_json")
+    spec_hash = _require_row_hex64(row, "spec_hash")
+
+    try:
+        payload = _CanonicalExecutableEntrySpecPayload.model_validate(
+            {
+                "spec_id": row["spec_id"],
+                "trigger_key": row["trigger_key"],
+                "verdict_id": row["verdict_id"],
+                "verdict_hash": row["verdict_hash"],
+                "entry_reservation_id": row["entry_reservation_id"],
+                "contingent_authorization_id": row["contingent_authorization_id"],
+                "parent_client_order_id": row["parent_client_order_id"],
+                "canonical_identity": row["canonical_identity"],
+                "strategy_id": row["strategy_id"],
+                "symbol": row["symbol"],
+                "quantity_scale": row["quantity_scale"],
+                "price_scale": row["price_scale"],
+                "entry_quantity_scaled": row["entry_quantity_scaled"],
+                "entry_limit_price_scaled": row["entry_limit_price_scaled"],
+                "protective_stop_price_scaled": row["protective_stop_price_scaled"],
+                "time_in_force": row["time_in_force"],
+                "created_at": row["created_at"],
+            },
+            strict=True,
+        )
+    except ValidationError as exc:
+        raise ExecutableEntrySpecRowIntegrityError(
+            f"executable_entry_specs row for trigger_key {row['trigger_key']!r} failed exact "
+            f"storage-class/domain reconstruction: {exc}"
+        ) from exc
+
+    recomputed_canonical_json, recomputed_spec_hash = build_executable_entry_spec_canonical_content(
+        spec_id=payload.spec_id,
+        trigger_key=payload.trigger_key,
+        verdict_id=payload.verdict_id,
+        verdict_hash=payload.verdict_hash,
+        entry_reservation_id=payload.entry_reservation_id,
+        contingent_authorization_id=payload.contingent_authorization_id,
+        parent_client_order_id=payload.parent_client_order_id,
+        canonical_identity=payload.canonical_identity,
+        strategy_id=payload.strategy_id,
+        symbol=payload.symbol,
+        quantity_scale=payload.quantity_scale,
+        price_scale=payload.price_scale,
+        entry_quantity_scaled=payload.entry_quantity_scaled,
+        entry_limit_price_scaled=payload.entry_limit_price_scaled,
+        protective_stop_price_scaled=payload.protective_stop_price_scaled,
+        created_at=payload.created_at,
+        time_in_force=payload.time_in_force,
+    )
+    if recomputed_canonical_json != canonical_json_text:
+        raise ExecutableEntrySpecConflictError(
+            f"executable_entry_specs row for trigger_key {payload.trigger_key!r}: persisted "
+            "canonical_json disagrees with content freshly recomputed from this same row's "
+            "other columns -- possible persisted-row corruption or a duplicated-column tamper"
+        )
+    try:
+        reparsed = json.loads(canonical_json_text, object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as exc:
+        raise ExecutableEntrySpecConflictError(
+            f"executable_entry_specs.canonical_json for trigger_key {payload.trigger_key!r} "
+            f"does not parse as duplicate-key-free canonical JSON: {exc}"
+        ) from exc
+    if _canonical_json(reparsed) != canonical_json_text:
+        raise ExecutableEntrySpecConflictError(
+            f"executable_entry_specs.canonical_json for trigger_key {payload.trigger_key!r} is "
+            "not byte-identical to its own canonical serialization"
+        )
+    if recomputed_spec_hash != spec_hash:
+        raise ExecutableEntrySpecConflictError(
+            f"executable_entry_specs.spec_hash for trigger_key {payload.trigger_key!r} disagrees "
+            f"with the hash freshly recomputed from canonical_json"
+        )
+
+    return ExecutableEntrySubmissionSpec(
+        spec_id=payload.spec_id,
+        trigger_key=payload.trigger_key,
+        verdict_id=payload.verdict_id,
+        verdict_hash=payload.verdict_hash,
+        entry_reservation_id=payload.entry_reservation_id,
+        contingent_authorization_id=payload.contingent_authorization_id,
+        parent_client_order_id=payload.parent_client_order_id,
+        canonical_identity=payload.canonical_identity,
+        strategy_id=payload.strategy_id,
+        symbol=payload.symbol,
+        quantity_scale=payload.quantity_scale,
+        price_scale=payload.price_scale,
+        entry_quantity_scaled=payload.entry_quantity_scaled,
+        entry_limit_price_scaled=payload.entry_limit_price_scaled,
+        protective_stop_price_scaled=payload.protective_stop_price_scaled,
+        time_in_force=payload.time_in_force,
+        canonical_json=canonical_json_text,
+        spec_hash=spec_hash,
+        created_at=datetime.fromisoformat(payload.created_at),
+    )
+
+
+def _verify_executable_entry_spec_admission_linkage_using_connection(
+    conn: sqlite3.Connection, spec: ExecutableEntrySubmissionSpec
+) -> None:
+    """Independently re-proves the exact relationship the append-only
+    `trg_executable_entry_specs_relationship_shape` trigger already
+    enforced at INSERT time, this time in Python against every stable
+    identity/economic column in the referenced verdict, reservation,
+    contingent authorization, and parent order. Evolving lifecycle state
+    (order status, fills, authorization activation) is deliberately not
+    part of this replay proof; the immutable basis and economics are."""
+    row = conn.execute(
+        "SELECT "
+        "av.trigger_key AS av_trigger_key, av.verdict_hash AS av_verdict_hash, "
+        "av.outcome AS av_outcome, av.candidate_symbol AS av_symbol, "
+        "av.candidate_quantity_scaled AS av_quantity, av.quantity_scale AS av_qscale, "
+        "av.price_scale AS av_pscale, av.entry_reservation_id AS av_er_id, "
+        "av.contingent_authorization_id AS av_cpa_id, "
+        "er.trigger_key AS er_trigger_key, er.strategy_id AS er_strategy_id, "
+        "er.symbol AS er_symbol, er.quantity_scale AS er_qscale, "
+        "er.price_scale AS er_pscale, er.original_quantity AS er_quantity, "
+        "er.max_limit_price AS er_limit, "
+        "cpa.entry_reservation_id AS cpa_er_id, cpa.symbol AS cpa_symbol, "
+        "cpa.strategy_id AS cpa_strategy_id, cpa.quantity_scale AS cpa_qscale, "
+        "cpa.authorized_quantity AS cpa_quantity, "
+        "cpa.parent_client_order_id AS cpa_parent_id, "
+        "o.canonical_identity AS order_identity, o.strategy_id AS order_strategy_id, "
+        "o.symbol AS order_symbol, o.side AS order_side, o.quantity AS order_quantity, "
+        "o.order_type AS order_type, o.time_in_force AS order_tif, "
+        "o.limit_price AS order_limit "
+        "FROM admission_verdicts av "
+        "LEFT JOIN entry_reservations er ON er.entry_reservation_id = ? "
+        "LEFT JOIN contingent_protective_authorizations cpa "
+        "ON cpa.contingent_authorization_id = ? "
+        "LEFT JOIN orders o ON o.client_order_id = ? "
+        "WHERE av.verdict_id = ?",
+        (
+            spec.entry_reservation_id,
+            spec.contingent_authorization_id,
+            spec.parent_client_order_id,
+            spec.verdict_id,
+        ),
+    ).fetchone()
+    expected_quantity = float(from_scaled_int(spec.entry_quantity_scaled, spec.quantity_scale))
+    expected_limit = float(from_scaled_int(spec.entry_limit_price_scaled, spec.price_scale))
+    if (
+        row is None
+        or row["av_trigger_key"] != spec.trigger_key
+        or row["av_verdict_hash"] != spec.verdict_hash
+        or row["av_outcome"] != "ADMITTED"
+        or row["av_symbol"] != spec.symbol
+        or row["av_quantity"] != spec.entry_quantity_scaled
+        or row["av_qscale"] != spec.quantity_scale
+        or row["av_pscale"] != spec.price_scale
+        or row["av_er_id"] != spec.entry_reservation_id
+        or row["av_cpa_id"] != spec.contingent_authorization_id
+        or row["er_trigger_key"] != spec.trigger_key
+        or row["er_strategy_id"] != spec.strategy_id
+        or row["er_symbol"] != spec.symbol
+        or row["er_qscale"] != spec.quantity_scale
+        or row["er_pscale"] != spec.price_scale
+        or row["er_quantity"] != spec.entry_quantity_scaled
+        or row["er_limit"] != spec.entry_limit_price_scaled
+        or row["cpa_er_id"] != spec.entry_reservation_id
+        or row["cpa_symbol"] != spec.symbol
+        or row["cpa_strategy_id"] != spec.strategy_id
+        or row["cpa_qscale"] != spec.quantity_scale
+        or row["cpa_quantity"] != spec.entry_quantity_scaled
+        or row["cpa_parent_id"] != spec.parent_client_order_id
+        or row["order_identity"] != spec.canonical_identity
+        or row["order_strategy_id"] != spec.strategy_id
+        or row["order_symbol"] != spec.symbol
+        or row["order_side"] != "buy"
+        or type(row["order_quantity"]) is not float
+        or row["order_quantity"] != expected_quantity
+        or row["order_type"] != "limit"
+        or row["order_tif"] != "day"
+        or type(row["order_limit"]) is not float
+        or row["order_limit"] != expected_limit
+    ):
+        raise ExecutableEntrySpecConflictError(
+            f"executable_entry_specs row for trigger_key {spec.trigger_key!r} does not agree "
+            "with its referenced admission_verdicts row"
+        )
+
+
+def _verify_phase8_v2_schema_authority_using_connection(conn: sqlite3.Connection) -> None:
+    """Verifies the exact source-pinned Phase 8 v1/v2 execution-schema
+    ledger/live fingerprint authority (and its Phase 7B predecessor) before
+    any persisted `executable_entry_specs` row is ever trusted -- never a
+    caller-supplied or assumed authority."""
+    try:
+        phase8_execution_schema.verify_v2_schema_authority(conn)
+    except phase8_execution_schema.Phase8ExecutionSchemaError as exc:
+        raise ExecutableEntrySpecSchemaAuthorityError(str(exc)) from exc
+
+
+def _resolve_executable_entry_spec_using_connection(
+    conn: sqlite3.Connection, trigger_key: str
+) -> ExecutableEntrySubmissionSpec:
+    _verify_phase8_v2_schema_authority_using_connection(conn)
+    rows = conn.execute(
+        "SELECT * FROM executable_entry_specs WHERE trigger_key = ?", (trigger_key,)
+    ).fetchall()
+    if len(rows) == 0:
+        raise MissingExecutableEntrySpecError(
+            f"no executable_entry_specs row exists for trigger_key {trigger_key!r} -- legacy or "
+            "otherwise missing ADMITTED evidence fails closed"
+        )
+    if len(rows) > 1:
+        raise ExecutableEntrySpecConflictError(
+            f"more than one executable_entry_specs row exists for trigger_key {trigger_key!r} "
+            "-- trigger_key is UNIQUE by schema; this should never happen"
+        )
+    spec = _row_to_executable_entry_spec(rows[0])
+    if spec.trigger_key != trigger_key:
+        raise ExecutableEntrySpecConflictError(
+            f"executable_entry_specs row's own trigger_key {spec.trigger_key!r} disagrees with "
+            f"the queried trigger_key {trigger_key!r}"
+        )
+    _verify_executable_entry_spec_admission_linkage_using_connection(conn, spec)
+    return spec
+
+
+def resolve_executable_entry_submission_spec(
+    db_path, trigger_key: str
+) -> ExecutableEntrySubmissionSpec:
+    """The one public, read-only resolver for a persisted executable
+    entry-submission specification. Opens its own local SQLite connection
+    (never the caller's) and performs no DML whatsoever: never calls the
+    broker, ATR, or a fresh clock, and never accepts caller-supplied
+    economics -- every field returned is exactly what an ADMITTED
+    admission decision already durably persisted inside its own admission
+    transaction, bottom-up verified against its own content hash and the
+    `admission_verdicts` row that produced it."""
+    conn = open_connection(db_path)
+    try:
+        return _resolve_executable_entry_spec_using_connection(conn, trigger_key)
+    finally:
+        conn.close()
+
+
+def _persist_executable_entry_spec_using_connection(
+    conn: sqlite3.Connection,
+    *,
+    trigger_key: str,
+    verdict: AdmissionVerdict,
+    entry_reservation_id: str,
+    contingent_authorization_id: str,
+    parent_client_order_id: str,
+    canonical_identity: str,
+    strategy_id: str,
+    symbol: str,
+    quantity_scale: int,
+    price_scale: int,
+    entry_quantity_scaled: int,
+    entry_limit_price_scaled: int,
+    protective_stop_price_scaled: int,
+) -> None:
+    """Persists the one immutable `executable_entry_specs` row an ADMITTED
+    trigger_key's first evaluation ever produces, on the caller-owned
+    connection, inside the caller's own retained admission transaction --
+    never a separate transaction/unit-of-work. `entry_quantity_scaled`/
+    `entry_limit_price_scaled`/`protective_stop_price_scaled` are always
+    exactly the values the caller already derived from `candidate`
+    (`floor_quantity`/`floor_buy_limit_price`/`ceil_protective_stop_price`)
+    -- never recomputed or re-derived here."""
+    spec_id = build_executable_entry_spec_id(trigger_key)
+    canonical_json, spec_hash = build_executable_entry_spec_canonical_content(
+        spec_id=spec_id,
+        trigger_key=trigger_key,
+        verdict_id=verdict.verdict_id,
+        verdict_hash=verdict.verdict_hash,
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+        canonical_identity=canonical_identity,
+        strategy_id=strategy_id,
+        symbol=symbol,
+        quantity_scale=quantity_scale,
+        price_scale=price_scale,
+        entry_quantity_scaled=entry_quantity_scaled,
+        entry_limit_price_scaled=entry_limit_price_scaled,
+        protective_stop_price_scaled=protective_stop_price_scaled,
+        created_at=verdict.evaluated_at.isoformat(),
+    )
+    conn.execute(
+        "INSERT INTO executable_entry_specs ("
+        "spec_id, trigger_key, verdict_id, verdict_hash, entry_reservation_id, "
+        "contingent_authorization_id, parent_client_order_id, canonical_identity, "
+        "strategy_id, symbol, quantity_scale, price_scale, entry_quantity_scaled, "
+        "entry_limit_price_scaled, protective_stop_price_scaled, time_in_force, "
+        "canonical_json, spec_hash, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DAY', ?, ?, ?)",
+        (
+            spec_id,
+            trigger_key,
+            verdict.verdict_id,
+            verdict.verdict_hash,
+            entry_reservation_id,
+            contingent_authorization_id,
+            parent_client_order_id,
+            canonical_identity,
+            strategy_id,
+            symbol,
+            quantity_scale,
+            price_scale,
+            entry_quantity_scaled,
+            entry_limit_price_scaled,
+            protective_stop_price_scaled,
+            canonical_json,
+            spec_hash,
+            verdict.evaluated_at.isoformat(),
+        ),
+    )
+
+
 class _RiskContextServiceBootstrapCapability:
     """Module-private construction capability (independent-review
     remediation, Finding 5): the *only* value `RiskContextService.__init__`
@@ -1098,6 +1532,7 @@ class RiskContextService:
         migrate_phase7e_schema_v2(conn)
         migrate_phase7e_schema_v3(conn)
         migrate_phase8_execution_schema(conn)
+        phase8_execution_schema.migrate_phase8_execution_schema_v2(conn)
 
     def _resolve_strategy_parameters(self, strategy_id: str):
         for strategy_config in load_strategy_configs(self._config_dir):
@@ -1720,9 +2155,9 @@ class RiskContextService:
         )
 
         entry_store = Phase7BEntryReservationStore(conn)
-        entry_store._admit_entry_reservation_using_connection(
+        entry_record = entry_store._admit_entry_reservation_using_connection(  # noqa: SLF001
             conn, entry_reservation_id
-        )  # noqa: SLF001
+        )
 
         cpa_row = conn.execute(
             "SELECT contingent_authorization_id FROM contingent_protective_authorizations "
@@ -1794,6 +2229,44 @@ class RiskContextService:
             evaluated_at=evaluated_at,
         )
         _persist_verdict_using_connection(conn, verdict)
+
+        # Task 5A2b: the exact risk-approved scaled entry limit and
+        # protective-stop prices are persisted as immutable executable
+        # evidence in this same transaction, after the verdict row exists
+        # and before attempt finalization -- never reconstructed later
+        # from a rounded risk total. protective_stop_price_scaled uses the
+        # capital-conservative ceiling (never a subtraction from
+        # notional/risk_amount_scaled) directly against candidate.stop_price,
+        # the same source `candidate.reference_price`/`candidate.quantity`
+        # (via quantity_scaled/max_limit_price_scaled, above) are already
+        # bound from.
+        order_row = conn.execute(
+            "SELECT canonical_identity FROM orders WHERE client_order_id = ?",
+            (entry_record.claimed_client_order_id,),
+        ).fetchone()
+        if order_row is None:
+            raise RiskContextServicePersistenceInvariantError(
+                f"entry order {entry_record.claimed_client_order_id!r} was just admitted but no "
+                "orders row could be read back"
+            )
+        protective_stop_price_scaled = ceil_protective_stop_price(candidate.stop_price, PRICE_SCALE)
+        _persist_executable_entry_spec_using_connection(
+            conn,
+            trigger_key=trigger_key,
+            verdict=verdict,
+            entry_reservation_id=entry_reservation_id,
+            contingent_authorization_id=cpa_row["contingent_authorization_id"],
+            parent_client_order_id=entry_record.claimed_client_order_id,
+            canonical_identity=order_row["canonical_identity"],
+            strategy_id=signal.strategy_id,
+            symbol=signal.symbol,
+            quantity_scale=QUANTITY_SCALE,
+            price_scale=PRICE_SCALE,
+            entry_quantity_scaled=quantity_scaled,
+            entry_limit_price_scaled=max_limit_price_scaled,
+            protective_stop_price_scaled=protective_stop_price_scaled,
+        )
+
         self._finalize_attempt(
             attempt_store,
             attempt.attempt_id,
@@ -2243,6 +2716,23 @@ class RiskContextService:
                     f"{verdict.exposure_ledger_snapshot_identity!r}, "
                     f"evaluated_at={verdict.evaluated_at.isoformat()!r}) -- a same-type but "
                     "causally-unrelated control epoch can never be a genuine replay's own epoch"
+                )
+
+        # Task 5A2b: an ADMITTED replay must require and independently
+        # re-verify its own already-persisted executable_entry_specs row
+        # (zero DML -- a plain SELECT-only bottom-up reconstruction) --
+        # missing/legacy evidence, a hash/relationship mismatch, or a
+        # drifted Phase 8 v1/v2 schema authority all fail closed here,
+        # before this replay is ever handed back. A REJECTED verdict has
+        # no spec and never checks for one.
+        if verdict.outcome == "ADMITTED":
+            spec = _resolve_executable_entry_spec_using_connection(conn, trigger_key)
+            if spec.verdict_id != verdict.verdict_id or spec.verdict_hash != verdict.verdict_hash:
+                raise ExecutableEntrySpecConflictError(
+                    f"executable_entry_specs row for trigger_key {trigger_key!r} references "
+                    f"verdict_id/verdict_hash ({spec.verdict_id!r}, {spec.verdict_hash!r}) "
+                    f"disagreeing with this replay's own verdict ({verdict.verdict_id!r}, "
+                    f"{verdict.verdict_hash!r})"
                 )
 
         return verdict

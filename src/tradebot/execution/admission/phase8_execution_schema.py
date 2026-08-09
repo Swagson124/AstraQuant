@@ -353,7 +353,7 @@ EXPECTED_ACTIVE_TRIGGERS_V2: set[str] = {
     "trg_executable_entry_specs_immutable_delete",
     "trg_executable_entry_specs_relationship_shape",
 }
-_OWNED_SCHEMA_FINGERPRINT_V2 = "05bf97334aa9b4281b8a25a6b48ac1782be5e05256ac1f89473d086fbb56200c"
+OWNED_SCHEMA_FINGERPRINT_V2 = "05bf97334aa9b4281b8a25a6b48ac1782be5e05256ac1f89473d086fbb56200c"
 
 _PREREQUISITE_TABLES_V2: tuple[str, ...] = (
     "triggers",
@@ -564,6 +564,90 @@ def compute_owned_schema_fingerprint_v2(conn: sqlite3.Connection) -> str:
     ).hexdigest()
 
 
+def verify_v2_schema_authority(conn: sqlite3.Connection) -> None:
+    """The one public, SELECT-only verification of Phase 8 execution v2's
+    full schema-authority chain -- usable by a read-only caller (e.g. a
+    resolver) that must never itself hold or recompute the source-pinned
+    fingerprint constants. Verifies, in order: v1's own ledger checksum,
+    the Phase 7B predecessor chain `verify_phase7b_successor` already
+    enforces, each Phase 7E predecessor's own ledger checksum/live
+    fingerprint, and v2's own ledger checksum plus a three-way comparison
+    of its live fingerprint, its recorded ledger fingerprint, and the
+    immutable source-pinned `OWNED_SCHEMA_FINGERPRINT_V2` -- never merely
+    comparing live to ledger alone, since a coordinated schema+ledger
+    tamper could otherwise forge both consistently. Raises a
+    `Phase8ExecutionSchemaError` subclass fail-closed on any drift; never
+    executes DDL/DML."""
+    v1_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION,),
+    ).fetchone()
+    if v1_row is None or v1_row["migration_checksum"] != MIGRATION_CHECKSUM:
+        raise Phase8ExecutionSchemaDriftError(
+            f"missing or invalid {MIGRATION_VERSION!r} schema ledger evidence"
+        )
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (phase7b_schema.MIGRATION_VERSION_V5,),
+    ).fetchone()
+    if v5_row is None:
+        raise Phase8ExecutionSchemaV2PrerequisiteError("missing Phase 7B v5 ledger evidence")
+    verify_phase7b_successor(conn, phase7b_schema.compute_owned_schema_fingerprint(conn), v5_row)
+    for version, checksum, fingerprint_fn in (
+        (
+            phase7e_schema.MIGRATION_VERSION,
+            phase7e_schema.MIGRATION_CHECKSUM,
+            phase7e_schema.compute_owned_schema_fingerprint,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V2,
+            phase7e_schema.MIGRATION_CHECKSUM_V2,
+            phase7e_schema.compute_owned_schema_fingerprint_v2,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V3,
+            phase7e_schema.MIGRATION_CHECKSUM_V3,
+            phase7e_schema.compute_owned_schema_fingerprint_v3,
+        ),
+    ):
+        predecessor = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            predecessor is None
+            or predecessor["migration_checksum"] != checksum
+            or predecessor["schema_fingerprint"] != fingerprint_fn(conn)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 7E predecessor {version!r} ledger/live authority has drifted"
+            )
+    v2_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V2,),
+    ).fetchone()
+    if v2_row is None:
+        raise Phase8ExecutionSchemaV2PrerequisiteError(
+            f"missing {MIGRATION_VERSION_V2!r} ledger evidence"
+        )
+    if v2_row["migration_checksum"] != MIGRATION_CHECKSUM_V2:
+        raise Phase8ExecutionSchemaDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V2!r} has checksum "
+            f"{v2_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V2!r}"
+        )
+    live_fingerprint = compute_owned_schema_fingerprint_v2(conn)
+    if not (live_fingerprint == v2_row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V2):
+        raise Phase8ExecutionSchemaDriftError(
+            f"live {MIGRATION_VERSION_V2!r} schema fingerprint {live_fingerprint!r}, ledger "
+            f"fingerprint {v2_row['schema_fingerprint']!r}, and the immutable source-pinned "
+            f"fingerprint {OWNED_SCHEMA_FINGERPRINT_V2!r} do not all three agree"
+        )
+
+
 def migrate_phase8_execution_schema_v2(
     conn: sqlite3.Connection, *, fail_at: str | None = None, now: datetime | None = None
 ) -> str:
@@ -666,7 +750,7 @@ def migrate_phase8_execution_schema_v2(
                 )
             live_fingerprint = compute_owned_schema_fingerprint_v2(conn)
             if not (
-                live_fingerprint == existing["schema_fingerprint"] == _OWNED_SCHEMA_FINGERPRINT_V2
+                live_fingerprint == existing["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V2
             ):
                 raise Phase8ExecutionSchemaDriftError(
                     f"live {MIGRATION_VERSION_V2!r} schema fingerprint {live_fingerprint!r} "
@@ -694,7 +778,7 @@ def migrate_phase8_execution_schema_v2(
             )
 
         fingerprint = compute_owned_schema_fingerprint_v2(conn)
-        if fingerprint != _OWNED_SCHEMA_FINGERPRINT_V2:
+        if fingerprint != OWNED_SCHEMA_FINGERPRINT_V2:
             raise Phase8ExecutionSchemaDriftError(
                 f"new {MIGRATION_VERSION_V2!r} fingerprint {fingerprint!r} does not match "
                 "the source-pinned owned-schema fingerprint"
