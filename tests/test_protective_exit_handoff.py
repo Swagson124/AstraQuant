@@ -46,12 +46,14 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
     EnvelopeEconomicallyExpiredError,
     InsufficientClosableQuantityError,
     NoBrokerLongHoldingForCloseError,
+    ProtectiveSupersessionEvidenceError,
 )
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
 )
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema, new_id
 from tradebot.execution.admission.phase8_execution_schema import (
+    Phase8ExecutionSchemaDriftError,
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
     migrate_phase8_execution_schema_v3,
@@ -73,6 +75,7 @@ from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter
 try:
     from tradebot.execution.admission.protective_exit_handoff_models import (
         PreparedProtectiveExitHandoff,
+        ProtectiveExitHandoffError,
         ProtectiveExitHandoffIncoherentBrokerEvidenceError,
         ProtectiveExitHandoffNotFoundError,
         ProtectiveExitHandoffRecord,
@@ -84,6 +87,7 @@ try:
     )
 except ImportError:
     PreparedProtectiveExitHandoff = None
+    ProtectiveExitHandoffError = None
     ProtectiveExitHandoffIncoherentBrokerEvidenceError = None
     ProtectiveExitHandoffNotFoundError = None
     ProtectiveExitHandoffRecord = None
@@ -2233,3 +2237,279 @@ class TestArchitecture:
 
         source = inspect.getsource(mod)
         assert "cancel" not in source.lower()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-review-report.md Important 1 (final RED stage): the private
+# `_prepare_protective_exit_supersession_on_connection` seam's own broker
+# authentication (`_authenticate_protective_supersession_evidence`) must
+# independently prove exact broker-open target *economics* -- quantity,
+# order_type, time_in_force, stop_price, limit_price, filled_avg_price --
+# not merely symbol/side/status/zero-fill/broker id. A direct hostile call
+# supplying otherwise-coherent broker evidence that disagrees with the
+# durable local target row on any one of these fields must refuse before
+# any INSERT/UPDATE/DELETE, exactly like the coarse mismatches this class's
+# sibling `TestDirectSeamAuthority` already covers.
+# ---------------------------------------------------------------------------
+
+
+class TestSeamExactBrokerEconomicsAuthority:
+    def _invoke_seam(self, close_store, conn, evidence, broker_evidence):
+        return _prepare_protective_exit_supersession_on_connection(
+            close_store,
+            conn,
+            trigger_key=evidence["exit_trigger_key"],
+            position_episode_id=evidence["position_episode_id"],
+            parent_entry_reservation_id=evidence["entry_reservation_id"],
+            strategy_id=evidence["strategy_id"],
+            symbol=evidence["symbol"],
+            quantity_scale=evidence["quantity_scale"],
+            price_scale=evidence["price_scale"],
+            granted_quantity=evidence["quantity"],
+            protective_close_reservation_id=evidence["protective_close_reservation_id"],
+            evaluated_at=EVALUATED_AT,
+            expires_at=EXPIRES_AT,
+            broker_evidence=broker_evidence,
+        )
+
+    def test_seam_rejects_broker_quantity_mismatch(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="seam-econ-quantity")
+            before = _snapshot_protection(conn, evidence)
+            broker_target = _broker_open_target_order(evidence, quantity=1.0)
+            broker = _broker_for(evidence, open_orders=(broker_target,))
+            close_store = Phase7BCloseReservationStore(conn, broker)
+            broker_evidence = BrokerEvidenceAdapter(broker).acquire()
+
+            with pytest.raises(ProtectiveSupersessionEvidenceError):
+                self._invoke_seam(close_store, conn, evidence, broker_evidence)
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+    def test_seam_rejects_broker_order_type_mismatch(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="seam-econ-order-type")
+            before = _snapshot_protection(conn, evidence)
+            broker_target = _broker_open_target_order(
+                evidence, order_type=OrderType.MARKET, stop_price=None
+            )
+            broker = _broker_for(evidence, open_orders=(broker_target,))
+            close_store = Phase7BCloseReservationStore(conn, broker)
+            broker_evidence = BrokerEvidenceAdapter(broker).acquire()
+
+            with pytest.raises(ProtectiveSupersessionEvidenceError):
+                self._invoke_seam(close_store, conn, evidence, broker_evidence)
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+    def test_seam_rejects_broker_time_in_force_mismatch(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="seam-econ-tif")
+            before = _snapshot_protection(conn, evidence)
+            broker_target = _broker_open_target_order(evidence, time_in_force=TimeInForce.GTC)
+            broker = _broker_for(evidence, open_orders=(broker_target,))
+            close_store = Phase7BCloseReservationStore(conn, broker)
+            broker_evidence = BrokerEvidenceAdapter(broker).acquire()
+
+            with pytest.raises(ProtectiveSupersessionEvidenceError):
+                self._invoke_seam(close_store, conn, evidence, broker_evidence)
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+    def test_seam_rejects_broker_stop_price_mismatch(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="seam-econ-stop-price")
+            before = _snapshot_protection(conn, evidence)
+            broker_target = _broker_open_target_order(evidence, stop_price=21.00)
+            broker = _broker_for(evidence, open_orders=(broker_target,))
+            close_store = Phase7BCloseReservationStore(conn, broker)
+            broker_evidence = BrokerEvidenceAdapter(broker).acquire()
+
+            with pytest.raises(ProtectiveSupersessionEvidenceError):
+                self._invoke_seam(close_store, conn, evidence, broker_evidence)
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+    def test_seam_rejects_broker_limit_price_mismatch(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="seam-econ-limit-price",
+                target_order_type="stop_limit",
+                limit_price_scaled=1950,
+            )
+            before = _snapshot_protection(conn, evidence)
+            broker_target = _broker_open_target_order(evidence, limit_price=18.00)
+            broker = _broker_for(evidence, open_orders=(broker_target,))
+            close_store = Phase7BCloseReservationStore(conn, broker)
+            broker_evidence = BrokerEvidenceAdapter(broker).acquire()
+
+            with pytest.raises(ProtectiveSupersessionEvidenceError):
+                self._invoke_seam(close_store, conn, evidence, broker_evidence)
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+    def test_seam_rejects_broker_filled_avg_price_mismatch(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="seam-econ-filled-avg-price")
+            before = _snapshot_protection(conn, evidence)
+            broker_target = _broker_open_target_order(evidence, filled_avg_price=123.0)
+            broker = _broker_for(evidence, open_orders=(broker_target,))
+            close_store = Phase7BCloseReservationStore(conn, broker)
+            broker_evidence = BrokerEvidenceAdapter(broker).acquire()
+
+            with pytest.raises(ProtectiveSupersessionEvidenceError):
+                self._invoke_seam(close_store, conn, evidence, broker_evidence)
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# task-5c2-review-report.md Important 2 (final RED stage): `prepare()` must
+# verify the approved v4 schema authority chain (`verify_v4_schema_
+# authority`) before any row change, and `get()` must recompute the
+# canonical JSON/hash and verify the complete referenced relationship graph
+# rather than trusting the persisted `canonical_json`/`content_hash`/
+# projection columns or an unauthenticated relationship row.
+# ---------------------------------------------------------------------------
+
+
+class TestV4SchemaAndCanonicalAuthority:
+    def test_prepare_rejects_when_a_sealed_v4_owned_trigger_is_dropped(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="v4-authority-trigger-dropped")
+            before = _snapshot_protection(conn, evidence)
+            conn.execute("DROP TRIGGER trg_protective_exit_handoffs_outcome_transition")
+            conn.commit()
+            store = _store(conn, evidence=evidence)
+
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                store.prepare(**_prepare_kwargs(evidence))
+
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+    def test_prepare_rejects_when_a_sealed_v4_owned_trigger_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="v4-authority-trigger-drifted")
+            before = _snapshot_protection(conn, evidence)
+            conn.execute("DROP TRIGGER trg_protective_exit_handoffs_immutable_delete")
+            conn.execute(
+                "CREATE TRIGGER trg_protective_exit_handoffs_immutable_delete "
+                "BEFORE DELETE ON protective_exit_handoffs "
+                "BEGIN SELECT RAISE(ABORT, 'drifted trigger body'); END"
+            )
+            conn.commit()
+            store = _store(conn, evidence=evidence)
+
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                store.prepare(**_prepare_kwargs(evidence))
+
+            _assert_zero_new_mutation(conn, evidence, before)
+        finally:
+            conn.close()
+
+    def test_get_rejects_forged_canonical_json_and_content_hash(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="v4-get-forged-canonical")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            handoff_id = prepared.record.handoff_id
+
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="canonical_json = '{}', content_hash = ?",
+                where_clause="handoff_id = ?",
+                params=("0" * 64, handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_forged_content_hash_alone(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="v4-get-forged-hash-only")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            handoff_id = prepared.record.handoff_id
+
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="content_hash = ?",
+                where_clause="handoff_id = ?",
+                params=("0" * 64, handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_forged_projection_field_with_stale_canonical_hash(self, tmp_path):
+        """A tampered `target_stop_price_scaled` projection column, with the
+        row's own `canonical_json`/`content_hash` left at their original
+        (now stale) values -- proves `get()` must recompute the canonical
+        payload from the row's live projected fields, never merely trust
+        that a stored `canonical_json`/`content_hash` pair is internally
+        self-consistent."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="v4-get-forged-projection")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            handoff_id = prepared.record.handoff_id
+
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="target_stop_price_scaled = target_stop_price_scaled + 100",
+                where_clause="handoff_id = ?",
+                params=(handoff_id,),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_when_referenced_protective_stop_row_has_drifted(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="v4-get-drifted-relationship")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            handoff_id = prepared.record.handoff_id
+
+            _mutate_immutable_field(
+                conn,
+                table="protective_stops",
+                set_clause="stop_price = stop_price + 100",
+                where_clause="protective_stop_id = ?",
+                params=(evidence["protective_stop_id"],),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(handoff_id)
+        finally:
+            conn.close()

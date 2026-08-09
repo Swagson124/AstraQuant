@@ -51,10 +51,12 @@ from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.admission.phase8_execution_schema import (
     build_protective_exit_handoff_canonical_content,
     build_protective_exit_handoff_id,
+    verify_v4_schema_authority,
 )
 from tradebot.execution.admission.protective_exit_handoff_models import (
     PreparedProtectiveExitHandoff,
     ProtectiveExitHandoffIncoherentBrokerEvidenceError,
+    ProtectiveExitHandoffIntegrityError,
     ProtectiveExitHandoffNotFoundError,
     ProtectiveExitHandoffRecord,
     ProtectiveExitHandoffRelationshipMismatchError,
@@ -219,6 +221,70 @@ def _authenticate_broker_target(
         )
 
 
+def _verify_handoff_row_integrity(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+    """`get()`'s own proof that a persisted `protective_exit_handoffs` row
+    is still trustworthy: the protective stop it superseded still carries
+    the exact scale/stop/limit-price economics this row's immutable
+    target-order snapshot claims, and the row's own `canonical_json`/
+    `content_hash` are reproducible from its own live projected fields --
+    never merely trusted because they are internally self-consistent
+    (task-5c2-review-report.md Important 2)."""
+    stop_row = conn.execute(
+        "SELECT * FROM protective_stops WHERE protective_stop_id = ?",
+        (row["protective_stop_id"],),
+    ).fetchone()
+    if stop_row is None:
+        raise ProtectiveExitHandoffIntegrityError(
+            f"protective_exit_handoffs {row['handoff_id']!r} references protective_stop_id "
+            f"{row['protective_stop_id']!r} with no matching protective_stops row"
+        )
+    if (
+        stop_row["quantity_scale"] != row["quantity_scale"]
+        or stop_row["price_scale"] != row["price_scale"]
+        or stop_row["stop_price"] != row["target_stop_price_scaled"]
+        or stop_row["limit_price"] != row["target_limit_price_scaled"]
+    ):
+        raise ProtectiveExitHandoffIntegrityError(
+            f"protective_stops {row['protective_stop_id']!r} disagrees with "
+            f"protective_exit_handoffs {row['handoff_id']!r}'s own immutable target-order "
+            "snapshot"
+        )
+
+    try:
+        canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
+            handoff_id=row["handoff_id"],
+            strategy_exit_close_reservation_id=row["strategy_exit_close_reservation_id"],
+            superseded_close_reservation_id=row["superseded_close_reservation_id"],
+            protective_stop_id=row["protective_stop_id"],
+            position_episode_id=row["position_episode_id"],
+            parent_entry_client_order_id=row["parent_entry_client_order_id"],
+            strategy_id=row["strategy_id"],
+            symbol=row["symbol"],
+            quantity_scale=row["quantity_scale"],
+            price_scale=row["price_scale"],
+            replacement_quantity_scaled=row["replacement_quantity_scaled"],
+            target_client_order_id=row["target_client_order_id"],
+            target_broker_order_id=row["target_broker_order_id"],
+            target_order_type=row["target_order_type"],
+            target_time_in_force=row["target_time_in_force"],
+            target_stop_price_scaled=row["target_stop_price_scaled"],
+            target_limit_price_scaled=row["target_limit_price_scaled"],
+            replacement_client_order_id=row["replacement_client_order_id"],
+            prepared_at=row["prepared_at"],
+        )
+    except ValueError as exc:
+        raise ProtectiveExitHandoffIntegrityError(
+            f"protective_exit_handoffs {row['handoff_id']!r}'s own projected fields no longer "
+            f"reproduce a valid canonical payload: {exc}"
+        ) from exc
+
+    if canonical_json != row["canonical_json"] or content_hash != row["content_hash"]:
+        raise ProtectiveExitHandoffIntegrityError(
+            f"protective_exit_handoffs {row['handoff_id']!r}'s persisted canonical_json/"
+            "content_hash could not be reproduced from its own projected fields"
+        )
+
+
 def _row_to_handoff_record(
     conn: sqlite3.Connection, row: sqlite3.Row
 ) -> ProtectiveExitHandoffRecord:
@@ -299,11 +365,13 @@ class ProtectiveExitHandoffStore:
             raise ProtectiveExitHandoffValidationError(
                 f"handoff_id must be an exact str, got {handoff_id!r}"
             )
+        verify_v4_schema_authority(self._conn)
         row = self._conn.execute(
             "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
         ).fetchone()
         if row is None:
             return None
+        _verify_handoff_row_integrity(self._conn, row)
         return _row_to_handoff_record(self._conn, row)
 
     def prepare(
@@ -361,6 +429,8 @@ class ProtectiveExitHandoffStore:
         expires_at: datetime,
         broker_evidence: BrokerOnlyEvidence,
     ) -> PreparedProtectiveExitHandoff:
+        verify_v4_schema_authority(conn)
+
         reservation_row = conn.execute(
             "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
             (protective_close_reservation_id,),

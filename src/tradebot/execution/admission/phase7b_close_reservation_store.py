@@ -2809,10 +2809,16 @@ def _authenticate_protective_supersession_evidence(
         or broker_order.status.value != "submitted"
         or broker_order.filled_quantity != 0
         or broker_order.broker_order_id != target_row["broker_order_id"]
+        or broker_order.quantity != target_row["quantity"]
+        or broker_order.order_type.value != target_row["order_type"]
+        or broker_order.time_in_force.value != target_row["time_in_force"]
+        or broker_order.stop_price != target_row["stop_price"]
+        or broker_order.limit_price != target_row["limit_price"]
+        or broker_order.filled_avg_price != target_row["filled_avg_price"]
     ):
         raise ProtectiveSupersessionEvidenceError(
             f"stabilized broker-open order for {target_client_order_id!r} disagrees with the "
-            "durable local target order row"
+            "durable local target order row's own economics"
         )
 
     return target_client_order_id

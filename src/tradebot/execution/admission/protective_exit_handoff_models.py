@@ -111,3 +111,11 @@ class ProtectiveExitHandoffReplayConflictError(ProtectiveExitHandoffError):
     strategy-exit close reservation (or already-persisted handoff)
     disagrees with the originally persisted trigger/protective-target/
     evaluation-time/expiry/relationship evidence."""
+
+
+class ProtectiveExitHandoffIntegrityError(ProtectiveExitHandoffError):
+    """Raised by `get()` when a persisted `protective_exit_handoffs` row's
+    `canonical_json`/`content_hash` cannot be reproduced from the row's own
+    projected fields, or when a row it references (the protective stop it
+    superseded) disagrees with the row's own immutable target-order
+    snapshot -- never returned as if it were trustworthy data."""
