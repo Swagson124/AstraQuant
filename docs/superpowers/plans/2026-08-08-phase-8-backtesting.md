@@ -73,9 +73,9 @@
 
 #### Task 5A: Historical clock and exact executable entry evidence
 
-- [ ] Write failing normal/optimized tests proving injected event time drives broker-evidence timestamps and every first-materialization expiry/created/updated comparison, while existing callers retain system-clock defaults.
+- [x] Write failing normal/optimized tests proving injected event time drives broker-evidence timestamps and every first-materialization expiry/created/updated comparison, while existing callers retain system-clock defaults.
 - [ ] Write failing real-SQLite tests proving the exact risk-approved scaled limit and protective stop survive commit/replay and cannot be reconstructed from rounded risk totals or caller input. Bind `trigger_key`, verdict ID/hash, entry-reservation ID, admitted quantity, limit, stop, and scales under an immutable content hash in the RiskContext transaction; missing legacy terms fail closed.
-- [ ] Add the smallest additive, checksum/fingerprint-bound Phase 8 schema successor version. It may atomically replace the owned transition trigger, but never rewrites a sealed Phase 7 migration body/checksum; explicitly sanction the new ownership successor.
+- [x] Add the smallest additive, checksum/fingerprint-bound Phase 8 schema successor version. It may atomically replace the owned transition trigger, but never rewrites a sealed Phase 7 migration body/checksum; explicitly sanction the new ownership successor.
 - [ ] Expose an immutable persisted entry-submission specification and prove malformed, mismatched, drifted, and replay-conflicting evidence fails closed with zero mutation.
 - [ ] Run migration, RiskContext, entry-reservation, OTO, historical-clock, normal/optimized, Ruff/Black/diff gates; commit and push.
 

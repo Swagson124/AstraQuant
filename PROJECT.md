@@ -1700,3 +1700,31 @@ captured batch before calling the handler again. The revised design and Task 5A�
 in the Phase 8 design/plan documents, with mandatory Codex High review after the combined handoff/
 gateway candidate. No credentials, network, broker, paper, or live operation occurred. Phase 9 has
 not started.
+
+## 61. Phase 8 Task 5A1 — deterministic historical event-clock authority (2026-08-09)
+
+**Historical replay now uses injected event time through the real admission path.**
+`BrokerEvidenceAdapter` validates an optional exact UTC clock for both acquisition timestamps, and
+`RiskContextService` passes its bootstrap-owned clock through without weakening broker-before-SQLite
+ordering. First OTO protection materialization captures the clock once for expiry, creation, claim,
+and update evidence; exact replay remains zero-DML and does not consult the clock. Existing callers
+retain their wall-clock defaults.
+
+**The required schema change is an independently bound successor, not a Phase 7 rewrite.** Phase 8
+v1 replaces only the wall-time close-claim skew trigger with the exact half-open event interval
+`created_at <= claimed_at < expires_at`. Its checksum, narrow trigger fingerprint, and aggregate
+Phase 7B successor fingerprint are pinned; Phase 7B accepts it only after independently verifying
+that ledger and the exact Phase 7D/Phase 7B predecessor chain. All sealed Phase 7 migration bodies
+and checksums remain unchanged, and injected migration failures roll back trigger and ledger
+together.
+
+**Independent remediation and approval are complete.** The first High review rejected a
+second-resolution SQLite conversion that admitted claims up to almost one second after exact expiry.
+Five real-migrated-SQLite microsecond boundary regressions now reject one microsecond before creation,
+admit exact creation and one microsecond before expiry, and reject exact expiry plus later values in
+that second. Exact pushed commit `c435ee53ddb389d8d256cf9ae6adedb90a8502f4` received **APPROVE —
+0 Critical, 0 Important, 0 Minor**. Fresh independent gates pass **229** tests normally and **167**
+under `python -O` with the expected warning; Ruff, Black, diff, clean-worktree, origin binding,
+checksum/fingerprint, and migration replay probes are green. Task 5A's executable-entry-evidence
+work remains next. Phase 9 has not started, and no broker, network, credential, paper, or live action
+occurred.
