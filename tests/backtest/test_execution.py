@@ -926,6 +926,49 @@ def test_replace_protection_rejects_contradictory_oto_parent_fill_bookkeeping():
     assert handler.get_order("exit-1") is None
 
 
+@pytest.mark.parametrize(
+    "hostile_status",
+    (
+        OrderStatus.CANCELED,
+        OrderStatus.EXPIRED,
+        OrderStatus.REJECTED,
+        OrderStatus.PENDING_SUBMIT,
+    ),
+)
+def test_replace_protection_rejects_fully_filled_parent_relabel(hostile_status):
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    handler._orders["entry"] = handler._orders["entry"].model_copy(
+        update={"status": hostile_status}
+    )
+    before = _handler_public_snapshot(handler, ("entry", target_id))
+
+    with pytest.raises(ValueError, match="lifecycle|fill evidence"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, ("entry", target_id)) == before
+
+
+def test_replace_protection_rejects_non_datetime_oto_source_evidence():
+    handler = _handler()
+    target_id = _open_protective_stop(handler)
+    hostile_time = "1970-01-01T00:00:00Z"
+    handler._source_end_by_client_id["entry"] = hostile_time
+    handler._orders["entry"] = handler._orders["entry"].model_copy(
+        update={"submitted_at": hostile_time}
+    )
+    before = _handler_public_snapshot(handler, ("entry", target_id))
+
+    with pytest.raises(ValueError, match="source|storage"):
+        handler.replace_protection(
+            target_client_order_id=target_id, replacement=_replacement_instruction()
+        )
+
+    assert _handler_public_snapshot(handler, ("entry", target_id)) == before
+
+
 def test_replace_protection_observed_existing_order_wins_over_filled_instead_classification():
     handler = _handler()
     target_id = _open_protective_stop(handler)

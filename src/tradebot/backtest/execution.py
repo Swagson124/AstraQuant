@@ -567,6 +567,7 @@ class SimulatedExecutionHandler:
         filled = self._filled_quantity_decimal.get(client_order_id)
         weighted_units = self._weighted_price_numerator_units.get(client_order_id)
         commission = self._cumulative_commission_decimal.get(client_order_id)
+        source_end = self._source_end_by_client_id.get(client_order_id)
         if (
             type(quantity) is not Decimal
             or type(filled) is not Decimal
@@ -574,18 +575,36 @@ class SimulatedExecutionHandler:
             or type(commission) is not Decimal
             or type(order.quantity) is not float
             or type(order.filled_quantity) is not float
+            or type(order.status) is not OrderStatus
+            or type(source_end) is not datetime
+            or source_end.tzinfo is None
+            or source_end.utcoffset() != UTC.utcoffset(source_end)
+            or (order.submitted_at is not None and type(order.submitted_at) is not datetime)
+            or (order.updated_at is not None and type(order.updated_at) is not datetime)
         ):
             raise ValueError("replace_protection: OTO fill bookkeeping has non-exact storage types")
         if quantity != Decimal(str(order.quantity)) or filled != Decimal(
             str(order.filled_quantity)
         ):
             raise ValueError("replace_protection: OTO fill bookkeeping disagrees with stored order")
-        if order.status in (OrderStatus.SUBMITTED, OrderStatus.HELD) and filled != 0:
+        if (
+            order.status
+            in (
+                OrderStatus.PENDING_SUBMIT,
+                OrderStatus.SUBMITTED,
+                OrderStatus.HELD,
+            )
+            and filled != 0
+        ):
             raise ValueError("replace_protection: live OTO order has nonzero fill evidence")
         if order.status is OrderStatus.PARTIALLY_FILLED and not (0 < filled < quantity):
             raise ValueError("replace_protection: partial OTO lifecycle evidence is inconsistent")
         if order.status is OrderStatus.FILLED and filled != quantity:
             raise ValueError("replace_protection: filled OTO lifecycle evidence is inconsistent")
+        if filled == quantity and order.status is not OrderStatus.FILLED:
+            raise ValueError("replace_protection: full OTO fill must have FILLED lifecycle status")
+        if order.status is OrderStatus.REJECTED and filled != 0:
+            raise ValueError("replace_protection: rejected OTO order has fill evidence")
         if filled == 0:
             if weighted_units != 0 or commission != 0 or order.filled_avg_price is not None:
                 raise ValueError("replace_protection: unfilled OTO has nonzero fill bookkeeping")
