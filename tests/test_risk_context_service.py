@@ -37,6 +37,7 @@ from tradebot.core.models import (
 from tradebot.core.scaled_decimal import RoundingDirection, to_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
+from tradebot.execution.admission import phase7b_schema
 from tradebot.execution.admission import risk_context_service as rcs
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.risk_context_service import (
@@ -3707,6 +3708,145 @@ class TestExecutableEntrySpecPersistenceAndResolver:
             assert not conn.in_transaction
         finally:
             conn.close()
+
+    def test_resolver_rejects_spec_created_at_not_bound_to_verdict_time(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            rcs.phase8_execution_schema.register_phase8_execution_sql_functions(conn)
+            row = conn.execute(
+                "SELECT * FROM executable_entry_specs WHERE trigger_key=?", (trigger_key,)
+            ).fetchone()
+            forged_at = (
+                datetime.fromisoformat(row["created_at"]) + timedelta(seconds=1)
+            ).isoformat()
+            canonical_json, spec_hash = rcs.build_executable_entry_spec_canonical_content(
+                spec_id=row["spec_id"],
+                trigger_key=row["trigger_key"],
+                verdict_id=row["verdict_id"],
+                verdict_hash=row["verdict_hash"],
+                entry_reservation_id=row["entry_reservation_id"],
+                contingent_authorization_id=row["contingent_authorization_id"],
+                parent_client_order_id=row["parent_client_order_id"],
+                canonical_identity=row["canonical_identity"],
+                strategy_id=row["strategy_id"],
+                symbol=row["symbol"],
+                quantity_scale=row["quantity_scale"],
+                price_scale=row["price_scale"],
+                entry_quantity_scaled=row["entry_quantity_scaled"],
+                entry_limit_price_scaled=row["entry_limit_price_scaled"],
+                protective_stop_price_scaled=row["protective_stop_price_scaled"],
+                created_at=forged_at,
+            )
+            conn.execute("DROP TRIGGER trg_executable_entry_specs_immutable_update")
+            conn.execute(
+                "UPDATE executable_entry_specs SET created_at=?, canonical_json=?, spec_hash=? "
+                "WHERE trigger_key=?",
+                (forged_at, canonical_json, spec_hash, trigger_key),
+            )
+            for ddl in rcs.phase8_execution_schema.TRIGGER_DDL_V2:
+                if "trg_executable_entry_specs_immutable_update" in ddl:
+                    conn.execute(ddl)
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecConflictError):
+            rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_resolver_rejects_missing_reservation_parent_identity(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        verdict = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_names = {
+            "trg_entry_reservation_claim_atomicity",
+            "trg_entry_reservation_claim_immutable_after_set",
+            "trg_entry_reservation_expected_client_order_id_assignment",
+        }
+        conn = open_connection(db_path)
+        try:
+            for name in trigger_names:
+                conn.execute(f'DROP TRIGGER "{name}"')
+            conn.execute("PRAGMA ignore_check_constraints = ON")
+            conn.execute(
+                "UPDATE entry_reservations SET claimed_client_order_id=NULL, claimed_at=NULL, "
+                "expected_client_order_id=NULL, client_order_id_scheme=NULL, "
+                "client_order_id_scheme_version=NULL, identity_source_type=NULL, "
+                "identity_source_id=NULL WHERE entry_reservation_id=?",
+                (verdict.entry_reservation_id,),
+            )
+            conn.execute("PRAGMA ignore_check_constraints = OFF")
+            restored = set()
+            for ddl in phase7b_schema.TRIGGER_DDL:
+                for name in trigger_names:
+                    if f"CREATE TRIGGER {name}\n" in ddl:
+                        conn.execute(ddl)
+                        restored.add(name)
+            assert restored == trigger_names
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecConflictError):
+            rcs.resolve_executable_entry_submission_spec(db_path, self._trigger_key(signal))
+
+    def test_resolver_rejects_coordinated_phase7e_live_and_ledger_drift(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        conn = open_connection(db_path)
+        try:
+            conn.execute("DROP TRIGGER trg_admission_verdicts_immutable_update")
+            forged = rcs.phase8_execution_schema.phase7e_schema.compute_owned_schema_fingerprint(
+                conn
+            )
+            conn.execute(
+                "UPDATE schema_migrations SET schema_fingerprint=? "
+                "WHERE migration_version='phase_7e_v1'",
+                (forged,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecSchemaAuthorityError):
+            rcs.resolve_executable_entry_submission_spec(db_path, self._trigger_key(signal))
 
     def test_failure_after_spec_insert_rolls_back_entire_admission_unit(
         self, tmp_path, monkeypatch

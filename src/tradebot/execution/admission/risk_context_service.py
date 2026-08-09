@@ -1198,11 +1198,17 @@ def _verify_executable_entry_spec_admission_linkage_using_connection(
         "av.outcome AS av_outcome, av.candidate_symbol AS av_symbol, "
         "av.candidate_quantity_scaled AS av_quantity, av.quantity_scale AS av_qscale, "
         "av.price_scale AS av_pscale, av.entry_reservation_id AS av_er_id, "
-        "av.contingent_authorization_id AS av_cpa_id, "
+        "av.contingent_authorization_id AS av_cpa_id, av.evaluated_at AS av_evaluated_at, "
         "er.trigger_key AS er_trigger_key, er.strategy_id AS er_strategy_id, "
         "er.symbol AS er_symbol, er.quantity_scale AS er_qscale, "
         "er.price_scale AS er_pscale, er.original_quantity AS er_quantity, "
         "er.max_limit_price AS er_limit, "
+        "er.claimed_client_order_id AS er_claimed_client_order_id, "
+        "er.expected_client_order_id AS er_expected_client_order_id, "
+        "er.client_order_id_scheme AS er_scheme, "
+        "er.client_order_id_scheme_version AS er_scheme_version, "
+        "er.identity_source_type AS er_identity_source_type, "
+        "er.identity_source_id AS er_identity_source_id, "
         "cpa.entry_reservation_id AS cpa_er_id, cpa.symbol AS cpa_symbol, "
         "cpa.strategy_id AS cpa_strategy_id, cpa.quantity_scale AS cpa_qscale, "
         "cpa.authorized_quantity AS cpa_quantity, "
@@ -1237,6 +1243,7 @@ def _verify_executable_entry_spec_admission_linkage_using_connection(
         or row["av_pscale"] != spec.price_scale
         or row["av_er_id"] != spec.entry_reservation_id
         or row["av_cpa_id"] != spec.contingent_authorization_id
+        or row["av_evaluated_at"] != spec.created_at.isoformat()
         or row["er_trigger_key"] != spec.trigger_key
         or row["er_strategy_id"] != spec.strategy_id
         or row["er_symbol"] != spec.symbol
@@ -1244,6 +1251,12 @@ def _verify_executable_entry_spec_admission_linkage_using_connection(
         or row["er_pscale"] != spec.price_scale
         or row["er_quantity"] != spec.entry_quantity_scaled
         or row["er_limit"] != spec.entry_limit_price_scaled
+        or row["er_claimed_client_order_id"] != spec.parent_client_order_id
+        or row["er_expected_client_order_id"] != spec.parent_client_order_id
+        or row["er_scheme"] != "strategy_signal_v1"
+        or row["er_scheme_version"] != 1
+        or row["er_identity_source_type"] != "trigger_signal_envelope"
+        or row["er_identity_source_id"] != spec.trigger_key
         or row["cpa_er_id"] != spec.entry_reservation_id
         or row["cpa_symbol"] != spec.symbol
         or row["cpa_strategy_id"] != spec.strategy_id

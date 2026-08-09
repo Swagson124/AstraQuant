@@ -80,6 +80,17 @@ _PREDECESSOR_PHASE7B_FINGERPRINT = (
 _SUCCESSOR_TRIGGER_FINGERPRINT = "08f9e1e42774a4d96a4d671d22cbd187a82b23d354911a3a1bb5073f52a3381e"
 _SUCCESSOR_PHASE7B_FINGERPRINT = "f6b57e59680cd9fcdd9b8967efec557d952d5aec587051cf992ec42cd8521d27"
 
+# Source-pinned Phase 7E v1/v2/v3 owned schema fingerprints, approved by
+# Task 5A2b review. `verify_v2_schema_authority` requires each predecessor's
+# live fingerprint, its recorded `schema_migrations` ledger fingerprint, and
+# this immutable constant to all three agree -- never merely live == ledger,
+# since a coordinated schema+ledger tamper could otherwise forge both
+# consistently. Sealed Phase 7E source/DDL/checksum/fingerprint bytes are
+# untouched; these are read-only expectations owned by Phase 8.
+_PHASE7E_V1_FINGERPRINT = "59598297b50a0bc8849f4f7c30ff175fe7de9d46c1c86573afc2cf6135695562"
+_PHASE7E_V2_FINGERPRINT = "688125707d3f70ceac11bfaec9046fa181e9cbec0535d505a5e0a5f6feb6d7c7"
+_PHASE7E_V3_FINGERPRINT = "11b37d09e9521c299324dfd9765d8535bae9decbba8356ebd36a9765d6d13c19"
+
 
 def _exact_epoch_microseconds(value: datetime) -> int:
     delta = value - datetime(1970, 1, 1, tzinfo=UTC)
@@ -595,21 +606,24 @@ def verify_v2_schema_authority(conn: sqlite3.Connection) -> None:
     if v5_row is None:
         raise Phase8ExecutionSchemaV2PrerequisiteError("missing Phase 7B v5 ledger evidence")
     verify_phase7b_successor(conn, phase7b_schema.compute_owned_schema_fingerprint(conn), v5_row)
-    for version, checksum, fingerprint_fn in (
+    for version, checksum, fingerprint_fn, source_pinned_fingerprint in (
         (
             phase7e_schema.MIGRATION_VERSION,
             phase7e_schema.MIGRATION_CHECKSUM,
             phase7e_schema.compute_owned_schema_fingerprint,
+            _PHASE7E_V1_FINGERPRINT,
         ),
         (
             phase7e_schema.MIGRATION_VERSION_V2,
             phase7e_schema.MIGRATION_CHECKSUM_V2,
             phase7e_schema.compute_owned_schema_fingerprint_v2,
+            _PHASE7E_V2_FINGERPRINT,
         ),
         (
             phase7e_schema.MIGRATION_VERSION_V3,
             phase7e_schema.MIGRATION_CHECKSUM_V3,
             phase7e_schema.compute_owned_schema_fingerprint_v3,
+            _PHASE7E_V3_FINGERPRINT,
         ),
     ):
         predecessor = conn.execute(
@@ -620,10 +634,14 @@ def verify_v2_schema_authority(conn: sqlite3.Connection) -> None:
         if (
             predecessor is None
             or predecessor["migration_checksum"] != checksum
-            or predecessor["schema_fingerprint"] != fingerprint_fn(conn)
+            or not (
+                predecessor["schema_fingerprint"]
+                == fingerprint_fn(conn)
+                == source_pinned_fingerprint
+            )
         ):
             raise Phase8ExecutionSchemaDriftError(
-                f"Phase 7E predecessor {version!r} ledger/live authority has drifted"
+                f"Phase 7E predecessor {version!r} ledger/live/source-pinned authority has drifted"
             )
     v2_row = conn.execute(
         "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
