@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** ✅ **Phases 1–7 are complete.** Phase 7's risk-management system—including Phase 7A foundations, Phase 7B policy/admission and OTO protection, Phase 7C close lifecycle, Phase 7D durable controls, and final trusted runtime composition—was independently approved by the required consolidated Cowork Opus Max audit at exact candidate `91b3d5149fe599542bf4b990566668cf8e1a7dbc`. The audit returned **APPROVE** with 0 Critical, 0 Important, and 1 non-blocking portability Minor. **Phase 8 has not started.**
-> **Last updated:** 2026-08-08 (Phase 7 consolidated Cowork re-audit approved; administrative closure and `phase-7-complete` tag recorded.)
+> **Status:** ⏳ **Phase 8 is in architecture/planning.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`. The isolated Phase 8 branch starts exactly at `63aa8fb4306707ed40b818dcb527f9ef7a275294`; implementation has not started.
+> **Last updated:** 2026-08-08 (Phase 8 isolated baseline verified; architecture/design and execution plan written.)
 
-> **Current checkpoint:** Phase 7 is closed at audited candidate `91b3d5149fe599542bf4b990566668cf8e1a7dbc` plus this documentation-only administrative closure. The authoritative audit is `reports/phase7_cowork_reaudit.json` (SHA-256 `13140131a63ceba9e00e198e2a24a65703e4087d2a08c7a4b2b8ddb4dd95885c`). Its single Minor—Windows reparse-point test portability on non-Windows hosts—is carried forward to pre-Phase-12 Ubuntu housekeeping and does not affect trading, risk, admission, broker, or runtime behavior. Gate A remains after Phase 9; Gate B remains in Phase 13; live trading still requires Mark's explicit confirmation in that session.
+> **Current checkpoint:** `C:\Projects\TradingBot\.worktrees\phase-8` is isolated on `codex/phase-8` at the exact Phase 7 base. The baseline suite passed 3,840 tests with 6 intentional skips. The selected design preserves one event engine with only `DataFeed` and `ExecutionHandler` swapped, and requires every simulated entry/exit to traverse the real Phase 7 admission path. The design and plan are `docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md` and `docs/superpowers/plans/2026-08-08-phase-8-backtesting.md`. The Phase 7 portability Minor remains carried to pre-Phase-12 Ubuntu housekeeping. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -198,7 +198,7 @@ Rows marked **(original)** come from the bot that inspired this project; unmarke
 | ✅ 5. Strategy framework | Strategy base, registry, signal model | Claude Code | Done 2026-07-18 — dummy strategy built via the real registry from typed config, consumes historical data through DataFeed, and emits Signals only after the reconciliation gate passes (integration-tested end to end) |
 | ✅ 6. Implement initial strategies | The 5 SPEC.md strategies as plugins | Claude Code | Done 2026-07-19 — all 5 strategies (`spy_mean_reversion`, `qqq_mean_reversion`, `btc_momentum_breakout`, `gld_trend_following`, `uso_trend_following`) implemented per §13, registered via the explicit bootstrap (§13.7). `tests/test_phase6_integration.py` (§13.11) exercises all 5 real enabled configs end-to-end (YAML → typed `StrategyConfig` → registry bootstrap → `build_strategies_from_config()` → `HistoricalDataFeed` → each real `Strategy.on_bar()` → immutable Signals) against deterministic synthetic bar sequences, proving SPY/QQQ/BTC/GLD/USO each emit their expected entry and exit recommendations using their actual committed YAML parameters. 571 tests, ruff/black clean. Tagged `phase-6-complete` |
 | ✅ 7. Risk management system | Sizing, limits, risk-on rule, circuit breaker, kill switch | Claude Code | Done 2026-08-08 — complete Phase 7 candidate independently approved by consolidated Cowork Opus Max audit (0 Critical, 0 Important, 1 non-blocking portability Minor); tagged `phase-7-complete` |
-| 8. Backtesting framework | Engine, cost models, full metrics suite | Claude Code | End-to-end backtest runs for all strategies |
+| ⏳ 8. Backtesting framework | Engine, cost models, full metrics suite | Claude Code | Architecture/design and execution plan complete; implementation not started |
 | 9. Optimization & validation | Walk-forward, parameter validation | Claude Code + Cowork | **Gate A verdict per strategy, documented here** |
 | 10. Paper trading | Continuous paper operation | Claude Code + Cowork | Runs daily unattended; slippage tracked vs model |
 | 11. Monitoring & Cowork integration | Health checks, report emitters, alerts | Claude Code + Cowork | Morning/evening briefings flow from reports/*.json |
@@ -1477,3 +1477,30 @@ The token-efficient orchestration redesign is implemented as a deterministic loc
 **Non-blocking carry-forward.** Finding `3476164dcab924a5ec71320611c5cad9ef281a7a2f6b604cad7b25e2dfe40202` records that `test_supervisor_rejects_repository_reported_as_windows_reparse_point` lacks a non-Windows platform guard. This is test portability only and has no capital-sensitive consequence. Preserve it for pre-Phase-12 Ubuntu housekeeping, where the test must pass or explicitly skip on both Windows and Linux; changing the exact approved Phase 7 candidate solely for this Minor would unnecessarily invalidate the completed audit.
 
 **Administrative closure.** Phase 7 is complete and tagged `phase-7-complete`. Phase 8 has not started. No credentials, broker, paper, or live endpoint was accessed, and no order was submitted or cancelled during audit or closure. Gate A after Phase 9, Gate B in Phase 13, and explicit same-session live authorization remain unchanged.
+
+## 55. Phase 8 architecture and execution planning (2026-08-08)
+
+**Isolation and baseline are verified.** The Phase 8 worktree was created at
+`C:\Projects\TradingBot\.worktrees\phase-8` on branch `codex/phase-8`, directly from
+`63aa8fb4306707ed40b818dcb527f9ef7a275294`. The annotated `phase-7-complete` tag peels to that
+commit and `origin/master` matched it exactly at creation. The primary conflicted worktree was not
+modified. With `PYTHONPATH` pinned to the isolated worktree, the fresh baseline passed 3,840 tests
+with 6 intentional skips and 1 warning in 376.20 seconds.
+
+**The shared runtime boundary is designed before code.** The selected architecture uses one
+synchronous `EventDrivenEngine` and swaps only `DataFeed` and `ExecutionHandler`. A shared
+`AdmissionExecutionGateway` routes entries through `RiskContextService` and exits through the Phase
+7C close-reservation/admission path before either simulated or future broker-backed execution.
+Simulated execution therefore supplies coherent broker evidence to the real Phase 7 authority graph;
+it is not a risk bypass. The design fixes next-bar fill timing, conservative gap/stop semantics,
+pessimistic configurable costs, exact FIFO/cash/fill accounting, complete net-cost metrics, stable
+strategy comparison, and canonical content-addressed JSON/JSONL artifacts.
+
+**Execution is sliced and independently gated.** The implementation plan contains nine TDD
+delivery tasks plus exact-candidate closure. Claude Sonnet High owns the narrow implementation
+packets (targeting roughly 70% of effort); Codex owns architecture, Git safety, integration gates,
+and verification; Codex High reviews capital-sensitive boundaries; Cowork/Opus audits the one
+consolidated Phase 8 candidate. Walk-forward testing, optimization, parameter tuning, and Gate A
+remain Phase 9. No production code, credentials, broker endpoint, paper trading, or live trading was
+used during this milestone. The Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu
+housekeeping.
