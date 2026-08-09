@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 are complete and green, with Task 4 exact-candidate review pending.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-08 (Phase 8 Task 4 deterministic simulated execution implemented under strict TDD.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4 are complete, green, pushed, and independently approved.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-09 (Phase 8 Task 4 exact candidate independently approved.)
 
-> **Current checkpoint:** Task 4 adds the mode-free shared `ExecutionHandler` protocol and deterministic `SimulatedExecutionHandler`. The first exact-candidate Codex High review rejected four Important defects despite green gates: cross-symbol same-close fills conflicted with a global ledger clock, a late mark rejection leaked an applied fill, ambiguous ordinary shapes/identities failed open, and caller-mutated OTO results corrupted recovery evidence. Strict RED/GREEN remediation now uses per-symbol ledger chronology with a non-regressing account clock, scratch-ledger whole-bar preflight before any real fill, exact order/bar/lifecycle validation, and immutable recorded OTO evidence reconstructed freshly for callers. Fresh gates pass 385 focused tests and 237 execution/portfolio tests under `python -O`; scoped Ruff, Black, architecture, and whitespace gates are clean. The remediated exact commit still requires independent Codex High re-review before Task 5 begins. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
+> **Current checkpoint:** Task 4 adds the mode-free shared `ExecutionHandler` protocol and deterministic `SimulatedExecutionHandler`. After strict RED/GREEN remediation of the first capital-sensitive review, a final identity-boundary regression now rejects malformed ordinary `strategy_id` and `symbol` values before any lookup or mutation. Codex High independently approved exact pushed commit `25ecaa98800cedc4cd42d10100de93787e009c4a` with 0 Critical, 0 Important, and 0 Minor findings. Final Task 4 gates pass 391 focused tests and 243 execution/portfolio tests under `python -O`; scoped Ruff, Black, architecture, whitespace, clean-worktree, and origin-parity gates are green. Task 5 shared Phase 7 admission/execution lifecycle design is next. The shared-engine/no-risk-bypass design is unchanged; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1649,3 +1649,16 @@ Codex RED/GREEN contract correction preserves Phase 7 T2b's immutable original s
 across later fills while keeping caller mutation isolated, and rejects internal whitespace/control
 identifiers. This remediated implementation is not yet independently approved and Task 5 remains
 paused. No Phase 7 production, credential, broker, network, paper, or live path was changed or used.
+
+**Final exact-candidate review approved (2026-08-09).** A final High review found one remaining
+Important identity-boundary gap: ordinary submission validated instruction and parent IDs but not
+`strategy_id` or `symbol`, allowing whitespace-bearing identities to reach fills and fragment risk
+and portfolio identity. Six strict zero-mutation regressions failed under normal and optimized Python
+before the ordinary submission boundary was corrected to apply the same canonical identifier rule
+before state lookup. Exact pushed commit `25ecaa98800cedc4cd42d10100de93787e009c4a` then received
+**APPROVE — 0 Critical, 0 Important, 0 Minor**. The final independently rerun boundary passes
+**391** tests normally and **243** execution/portfolio tests under `python -O`; Ruff, Black, working
+and range diff checks, clean-worktree status, and zero-divergence origin binding are green. Task 4 is
+complete. No Phase 7 production, credential, broker, network, paper, or live path was changed or used;
+Phase 9 has not started, and the Phase 7 portability Minor remains deferred to pre-Phase-12 Ubuntu
+housekeeping.

@@ -62,8 +62,8 @@
 - [x] Write failing tests for next-bar market fills, conservative limits, gap/ordinary stops, stable fill IDs, cancel, retry, partial accumulation, unsupported orders, and coherent account/position/open-order evidence.
 - [x] Implement pending orders keyed by deterministic client ID, bar-clock advancement, cost-adjusted fills, and exactly-once portfolio application.
 - [x] Add OTO tests proving Phase 7 parent/child identities, held-child activation only after parent fill, and coherent terminal transitions.
-- [ ] Run focused normal/optimized gates and formatting. Obtain Codex High review and remediate capital-sensitive findings with RED/GREEN tests. (Implementation gates pass; exact-commit review pending.)
-- [ ] Commit `feat(backtest): add simulated execution handler`; push.
+- [x] Run focused normal/optimized gates and formatting. Obtain Codex High review and remediate capital-sensitive findings with RED/GREEN tests. Final exact candidate `25ecaa9` approved with 0 Critical/Important/Minor; 391 normal and 243 optimized tests pass.
+- [x] Commit the green simulated-execution implementation and review remediations; push exact approved candidate `25ecaa9`.
 
 ### Task 5: Shared Phase 7 admission/execution gateway
 
