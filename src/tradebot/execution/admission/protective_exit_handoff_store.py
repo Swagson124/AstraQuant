@@ -3220,6 +3220,21 @@ class ProtectiveExitHandoffStore:
                 f"parent entry order {parent_entry_client_order_id!r} disagrees with the live "
                 f"protective graph for trigger_key {trigger_key!r}"
             )
+        # the parent order's own limit_price is durably bound to the entry
+        # reservation's own max_limit_price -- never merely compared to itself
+        # (its filled_avg_price) or trusted as a fixture constant
+        # (task5d-slice-a-high-review.md Important: fresh resolution must bind
+        # FILLED parent orders.limit_price exactly to
+        # entry_reservations.max_limit_price at price_scale).
+        expected_parent_limit_price = float(
+            from_scaled_int(parent_reservation_row["max_limit_price"], price_scale)
+        )
+        if parent_order_row["limit_price"] != expected_parent_limit_price:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"parent entry order {parent_entry_client_order_id!r}'s limit_price disagrees "
+                f"with its own entry_reservations row's max_limit_price for trigger_key "
+                f"{trigger_key!r}"
+            )
         expected_parent_average_scaled = _exact_scaled_float(
             "parent entry filled_avg_price", parent_filled_avg_price, price_scale
         )

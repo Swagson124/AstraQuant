@@ -7531,3 +7531,54 @@ class TestResolveLiveTargetForExit:
             assert resolved.target.time_in_force == TimeInForce.GTC
         finally:
             conn.close()
+
+    # -----------------------------------------------------------------
+    # Task 5D Slice A remediation (task5d-slice-a-high-review.md), second
+    # pass -- fresh resolution must durably bind a FILLED parent entry
+    # order's own `orders.limit_price` exactly to its own
+    # `entry_reservations.max_limit_price` at `price_scale`, the same
+    # authority PREPARED's own `_verify_referenced_graph_authority` already
+    # requires -- never merely trusted because it is internally
+    # self-consistent with its own `filled_avg_price` (price improvement).
+    # -----------------------------------------------------------------
+
+    def test_parent_entry_limit_price_disagreeing_with_max_limit_price_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-parent-limit-drift")
+            conn.execute(
+                "UPDATE orders SET limit_price = limit_price + 0.01 WHERE client_order_id = ?",
+                (evidence["parent_entry_client_order_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_parent_entry_exact_limit_price_match_positive(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-parent-limit-exact")
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            resolved = store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert type(resolved.target) is Order
+        finally:
+            conn.close()
+
+    def test_parent_entry_price_improved_fill_within_max_limit_price_positive(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="resolve-parent-price-improved",
+                parent_entry_filled_avg_price=24.87,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            resolved = store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert type(resolved.target) is Order
+        finally:
+            conn.close()
