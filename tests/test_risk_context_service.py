@@ -304,7 +304,7 @@ def _reset_service():
     RiskContextService._reset_for_testing()
 
 
-def test_ensure_schema_applies_v1_through_v6_in_order(tmp_path):
+def test_ensure_schema_applies_v1_through_v7_in_order(tmp_path):
     service = RiskContextService.bootstrap(
         db_path=tmp_path / "j.sqlite3", broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
     )
@@ -322,6 +322,7 @@ def test_ensure_schema_applies_v1_through_v6_in_order(tmp_path):
         rcs.phase8_execution_schema.MIGRATION_VERSION_V4,
         rcs.phase8_execution_schema.MIGRATION_VERSION_V5,
         rcs.phase8_execution_schema.MIGRATION_VERSION_V6,
+        rcs.phase8_execution_schema.MIGRATION_VERSION_V7,
     ]
     applied_ats = [r["applied_at"] for r in rows]
     assert applied_ats == sorted(applied_ats)
@@ -331,7 +332,41 @@ def test_ensure_schema_applies_v1_through_v6_in_order(tmp_path):
         "SELECT COUNT(*) AS n FROM schema_migrations "
         "WHERE migration_version LIKE 'phase_8_execution_v%'"
     ).fetchone()
-    assert rows_second["n"] == 6
+    assert rows_second["n"] == 7
+
+
+def test_ensure_schema_upgrades_existing_v6_db_to_v7(tmp_path):
+    """The fast path (an existing Phase 8 DB) must chain the same v6 -> v7
+    upgrade the fresh chain applies, not stall at v6 forever."""
+    db_path = tmp_path / "j.sqlite3"
+    service = RiskContextService.bootstrap(
+        db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+    )
+    conn = open_connection(db_path)
+    try:
+        service._ensure_schema(conn)  # noqa: SLF001 -- seeds the full v1-v7 chain once
+
+        # Simulate a process restart against an already-v6-ledgered DB: a
+        # fresh bootstrap's very first _ensure_schema call must still reach
+        # v7 via the phase8_started fast path, not the fresh-chain branch.
+        RiskContextService._reset_for_testing()
+        restarted = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        restarted._ensure_schema(conn)  # noqa: SLF001
+
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (rcs.phase8_execution_schema.MIGRATION_VERSION_V7,),
+        ).fetchone()
+        assert row is not None
+        assert row["migration_checksum"] == rcs.phase8_execution_schema.MIGRATION_CHECKSUM_V7
+        assert row[
+            "schema_fingerprint"
+        ] == rcs.phase8_execution_schema.compute_owned_schema_fingerprint_v7(conn)
+    finally:
+        conn.close()
 
 
 class TestBootstrapContract:
@@ -3798,6 +3833,67 @@ class TestExecutableEntrySpecPersistenceAndResolver:
 
         with pytest.raises(rcs.ExecutableEntrySpecSchemaAuthorityError):
             rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_resolver_rejects_drifted_v7_schema_authority(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (rcs.phase8_execution_schema.MIGRATION_VERSION_V7,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecSchemaAuthorityError):
+            rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_resolver_uses_v7_authority_not_superseded_v5(self, tmp_path):
+        """After v7 applies, v5's own chain (independently) reports v4's
+        live aggregate as drifted -- proving the resolver must call
+        `verify_v7_schema_authority`, never the superseded
+        `verify_v5_schema_authority`, or every ordinary admitted entry
+        would fail closed."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            with pytest.raises(rcs.phase8_execution_schema.Phase8ExecutionSchemaDriftError):
+                rcs.phase8_execution_schema.verify_v5_schema_authority(conn)
+        finally:
+            conn.close()
+
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        assert spec.trigger_key == trigger_key
 
     def test_missing_legacy_spec_fails_closed_via_public_resolver(self, tmp_path):
         db_path = tmp_path / "legacy.sqlite3"
