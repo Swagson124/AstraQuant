@@ -54,6 +54,7 @@ from tradebot.execution.admission.oto_protection_store import (
     _row_exists,
     _scaled_numeric,
 )
+from tradebot.execution.admission.phase7b_attempt_store import Phase7BAttemptStore
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
 )
@@ -68,6 +69,15 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
     migrate_phase8_execution_schema_v3,
+    migrate_phase8_execution_schema_v4,
+    migrate_phase8_execution_schema_v5,
+    migrate_phase8_execution_schema_v6,
+)
+from tradebot.execution.admission.risk_context_service import (
+    AdmissionVerdict,
+    _build_canonical_verdict_content,
+    _persist_executable_entry_protective_spec_using_connection,
+    _persist_verdict_using_connection,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
@@ -229,6 +239,7 @@ class OtoRuntimeCase:
             },
         )
         Phase7BEntryReservationStore(self.conn).admit_entry_reservation(self.entry_reservation_id)
+        _seed_phase8_admission_evidence(case=self, trigger_key=intake.trigger_key)
         actual_expected_id = admission.t2a_presubmit_admission(
             entry_reservation_id=self.entry_reservation_id,
             contingent_authorization_id=self.contingent_authorization_id,
@@ -703,11 +714,20 @@ def oto_runtime_case(tmp_path: Path) -> OtoRuntimeCase:
         strategy_id=strategy_id,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
+    _upgrade_oto_case_to_phase8_v6(case)
     yield case
     conn.close()
 
 
-def _upgrade_oto_case_to_phase8_v3(case: OtoRuntimeCase) -> None:
+def _upgrade_oto_case_to_phase8_v6(case: OtoRuntimeCase) -> None:
+    """Apply the exact runtime predecessor chain required by v6 authority."""
+    if (
+        case.conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version = 'phase_8_execution_v6'"
+        ).fetchone()
+        is not None
+    ):
+        return
     phase7d_schema.migrate_phase7d_schema(case.conn)
     phase7d_schema.migrate_phase7d_schema_v2(case.conn)
     phase7d_schema.migrate_phase7d_schema_v3(case.conn)
@@ -722,6 +742,122 @@ def _upgrade_oto_case_to_phase8_v3(case: OtoRuntimeCase) -> None:
     migrate_phase8_execution_schema(case.conn)
     migrate_phase8_execution_schema_v2(case.conn)
     migrate_phase8_execution_schema_v3(case.conn)
+    migrate_phase8_execution_schema_v4(case.conn)
+    migrate_phase8_execution_schema_v5(case.conn, config_dir=DEFAULT_CONFIG_DIR)
+    migrate_phase8_execution_schema_v6(case.conn, config_dir=DEFAULT_CONFIG_DIR)
+
+
+def _upgrade_oto_case_to_phase8_v3(case: OtoRuntimeCase) -> None:
+    """Compatibility name for older tests; authority is now v6, never v3."""
+    _upgrade_oto_case_to_phase8_v6(case)
+
+
+def _seed_phase8_admission_evidence(*, case: OtoRuntimeCase, trigger_key: str) -> None:
+    """Write v5 executable evidence through the production verdict writers."""
+    attempt = Phase7BAttemptStore(case.conn).claim_attempt(
+        trigger_key=trigger_key,
+        ownership_token=f"phase8-oto-{case.entry_reservation_id}",
+        lease_duration_us=60_000_000,
+    )
+    policy = case.conn.execute(
+        "SELECT policy_hash, schema_version, evaluator_version "
+        "FROM risk_policy_snapshots ORDER BY first_recorded_at LIMIT 1"
+    ).fetchone()
+    reservation = case.conn.execute(
+        "SELECT original_quantity, max_limit_price, price_scale FROM entry_reservations "
+        "WHERE entry_reservation_id = ?",
+        (case.entry_reservation_id,),
+    ).fetchone()
+    if policy is None or reservation is None:
+        raise AssertionError("production OTO fixture did not persist Phase 7 admission evidence")
+    canonical_json, verdict_hash = _build_canonical_verdict_content(
+        trigger_key=trigger_key,
+        policy_hash=policy["policy_hash"],
+        policy_schema_version=policy["schema_version"],
+        evaluator_version=policy["evaluator_version"],
+        account_snapshot_identity="fixture-account-oto",
+        exposure_ledger_snapshot_identity="fixture-ledger-oto",
+        market_context_bar_identity="fixture-bar-oto",
+        candidate_symbol=_SYMBOL,
+        candidate_quantity_scaled=reservation["original_quantity"],
+        candidate_notional_scaled=reservation["original_quantity"] * reservation["max_limit_price"],
+        candidate_risk_amount_scaled=1,
+        quantity_scale=0,
+        price_scale=reservation["price_scale"],
+        money_scale=4,
+        guard_findings=(),
+        outcome="ADMITTED",
+        rejection_reason=None,
+        entry_reservation_id=case.entry_reservation_id,
+        contingent_authorization_id=case.contingent_authorization_id,
+        control_epoch_id=None,
+        liquidation_batch_id=None,
+        atr_evidence_identity=None,
+        atr_evidence_acquired_at=None,
+        atr_stable_evidence_identity=None,
+        evaluated_at=_BAR_END,
+    )
+    from tradebot.core.identity import build_admission_verdict_id
+
+    verdict = AdmissionVerdict(
+        verdict_id=build_admission_verdict_id(trigger_key),
+        trigger_key=trigger_key,
+        attempt_id=attempt.attempt_id,
+        policy_hash=policy["policy_hash"],
+        policy_schema_version=policy["schema_version"],
+        evaluator_version=policy["evaluator_version"],
+        account_snapshot_identity="fixture-account-oto",
+        exposure_ledger_snapshot_identity="fixture-ledger-oto",
+        market_context_bar_identity="fixture-bar-oto",
+        candidate_symbol=_SYMBOL,
+        candidate_quantity_scaled=reservation["original_quantity"],
+        candidate_notional_scaled=reservation["original_quantity"] * reservation["max_limit_price"],
+        candidate_risk_amount_scaled=1,
+        quantity_scale=0,
+        price_scale=reservation["price_scale"],
+        money_scale=4,
+        guard_findings=(),
+        outcome="ADMITTED",
+        rejection_reason=None,
+        entry_reservation_id=case.entry_reservation_id,
+        contingent_authorization_id=case.contingent_authorization_id,
+        control_epoch_id=None,
+        liquidation_batch_id=None,
+        atr_evidence_identity=None,
+        atr_evidence_acquired_at=None,
+        atr_stable_evidence_identity=None,
+        canonical_json=canonical_json,
+        verdict_hash=verdict_hash,
+        evaluated_at=_BAR_END,
+    )
+    _persist_verdict_using_connection(case.conn, verdict)
+    _persist_executable_entry_protective_spec_using_connection(
+        case.conn,
+        trigger_key=trigger_key,
+        verdict=verdict,
+        entry_reservation_id=case.entry_reservation_id,
+        contingent_authorization_id=case.contingent_authorization_id,
+        parent_client_order_id=case.parent_client_order_id,
+        canonical_identity=build_canonical_identity(
+            case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END
+        ),
+        strategy_id=case.strategy_id,
+        symbol=_SYMBOL,
+        quantity_scale=0,
+        price_scale=reservation["price_scale"],
+        entry_quantity_scaled=reservation["original_quantity"],
+        entry_limit_price_scaled=reservation["max_limit_price"],
+        protective_stop_price_scaled=40_000,
+        config_dir=DEFAULT_CONFIG_DIR,
+    )
+    case.conn.commit()
+
+
+def test_execution_lifecycle_store_accepts_exact_v6_authority(oto_runtime_case):
+    """A valid newest schema must not be replayed through v3's old pins."""
+    store = ExecutionLifecycleStore(oto_runtime_case.conn)
+
+    assert isinstance(store, ExecutionLifecycleStore)
 
 
 def test_execution_lifecycle_ingests_full_entry_and_materializes_oto_atomically(
@@ -1299,15 +1435,6 @@ def test_materializes_complete_oto_protection_chain_using_production_writers(
 
 def test_first_materialization_uses_one_injected_historical_event_time(oto_runtime_case):
     case = oto_runtime_case
-    phase7d_schema.migrate_phase7d_schema(case.conn)
-    phase7d_schema.migrate_phase7d_schema_v2(case.conn)
-    phase7d_schema.migrate_phase7d_schema_v3(case.conn)
-    phase7d_schema.migrate_phase7d_schema_v4(case.conn)
-    phase7d_schema.migrate_phase7d_schema_v5(case.conn)
-    phase7d_schema.migrate_phase7d_schema_v6(case.conn)
-    phase7d_schema.migrate_phase7d_schema_v7(case.conn)
-    migrate_phase7b_schema(case.conn)
-    migrate_phase8_execution_schema(case.conn)
     case.prepare_filled_chain()
     event_at = _BAR_END + timedelta(minutes=1)
     expires_at = event_at + timedelta(hours=1)

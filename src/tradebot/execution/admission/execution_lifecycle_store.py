@@ -25,8 +25,11 @@ from tradebot.execution.admission.oto_protection_store import (
 )
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.admission.phase8_execution_schema import (
+    MIGRATION_VERSION_V6,
     migrate_phase8_execution_schema_v3,
+    migrate_phase8_execution_schema_v6,
     verify_v3_schema_authority,
+    verify_v6_schema_authority,
 )
 
 _ORDER_TRANSITIONS = {
@@ -203,7 +206,23 @@ class ExecutionLifecycleStore:
         if type(conn) is not sqlite3.Connection:
             raise TypeError("conn must be an exact sqlite3.Connection")
         self._uow = Phase7BUnitOfWork(conn)
-        migrate_phase8_execution_schema_v3(conn)
+        migration_ledger_exists = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone()
+            is not None
+        )
+        self._uses_v6_authority = migration_ledger_exists and (
+            conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                (MIGRATION_VERSION_V6,),
+            ).fetchone()
+            is not None
+        )
+        if self._uses_v6_authority:
+            migrate_phase8_execution_schema_v6(conn)
+        else:
+            migrate_phase8_execution_schema_v3(conn)
 
     def ingest_execution_batch(
         self,
@@ -225,7 +244,10 @@ class ExecutionLifecycleStore:
         _, input_fingerprint = _canonical_input(orders, fills, event_at, protection_expires_at)
 
         with self._uow.transaction() as conn:
-            verify_v3_schema_authority(conn)
+            if self._uses_v6_authority:
+                verify_v6_schema_authority(conn)
+            else:
+                verify_v3_schema_authority(conn)
             replay = conn.execute(
                 "SELECT * FROM execution_batches WHERE input_fingerprint=?",
                 (input_fingerprint,),
