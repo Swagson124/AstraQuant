@@ -32,6 +32,19 @@ strategy's own cumulative net-of-cost realized P&L, anchored at
 `config.starting_cash` and ordered by each trade's own `exit_time`. It is
 never presented as, or substituted for, the real portfolio equity curve.
 
+Sharpe/Sortino annualize using a periods-per-year figure derived from the
+equity curve's own point spacing (`_effective_annualization_factor`), never
+`config.annualization_factor` directly: `equity_curve` is appended once per
+processed bar, so a curve built from 15m/1h/4h/daily strategies has no
+single true sampling period for a static config value to describe. The
+policy -- median of consecutive strictly-positive timestamp gaps,
+`_SECONDS_PER_YEAR / that median` -- is deterministic and reproducible, but
+honestly approximate, not exact, when a curve genuinely mixes cadences: it
+reports one blended factor for the whole curve rather than a
+per-period-correct one, and both ratios are `undefined` whenever no
+positive gap exists at all (fewer than two points, or every consecutive
+pair sharing a timestamp).
+
 Every ratio that can be numerically undefined (division by zero, no data,
 zero variance, a non-positive base) reports `RatioResult(value=None,
 undefined_reason=...)` -- never NaN or Infinity. All computation runs
@@ -76,6 +89,11 @@ __all__ = [
 _DECIMAL_CONTEXT = decimal.Context(prec=50)
 """A fixed, generous-precision context used for every Decimal computation
 in this module (see module docstring) -- never the caller's ambient one."""
+
+_SECONDS_PER_YEAR = 365.0 * 86400.0
+"""A 365-day, non-leap-year second count -- the sole definition of "one
+year" this module uses to annualize Sharpe/Sortino (see
+`_effective_annualization_factor`)."""
 
 
 def _require_utc(name: str, value: datetime) -> None:
@@ -563,31 +581,69 @@ def _period_returns(points: Sequence[tuple[datetime, Decimal]]) -> list[float]:
     return returns
 
 
+def _effective_annualization_factor(
+    points: Sequence[tuple[datetime, Decimal]],
+) -> tuple[float | None, str | None]:
+    """The periods-per-year figure Sharpe/Sortino scale by, derived from
+    the equity curve's own timestamps rather than trusting
+    `config.annualization_factor` -- a single static value (e.g. 252
+    trading days/year) that cannot be correct for a curve appended once per
+    processed bar, since the same `BacktestResult` can mix 15m/1h/4h/daily
+    cadences with no single true sampling period.
+
+    Policy (deterministic, documented, and honestly limited): take every
+    consecutive pair of equity points, keep only strictly positive gaps
+    (non-increasing timestamps carry no usable period information), and use
+    `_SECONDS_PER_YEAR / median(positive gaps)`. The median is a
+    reproducible middle estimate, not a claim that all periods share one
+    true cadence -- a curve that genuinely mixes 15-minute and 4-hour
+    spacing gets one blended factor, which is honest-but-approximate for
+    the mixed-cadence case, not exact for every period. Returns `(None,
+    reason)` when no positive gap exists at all (fewer than two points, or
+    every consecutive pair shares the same timestamp).
+    """
+    timestamps = [at for at, _ in points]
+    gaps = [(b - a).total_seconds() for a, b in zip(timestamps, timestamps[1:])]
+    positive_gaps = [gap for gap in gaps if gap > 0]
+    if not positive_gaps:
+        return None, "no positive equity-point spacing"
+    median_gap_seconds = statistics.median(positive_gaps)
+    return _SECONDS_PER_YEAR / median_gap_seconds, None
+
+
 def _sharpe_ratio(
-    points: Sequence[tuple[datetime, Decimal]], annualization_factor: int
+    points: Sequence[tuple[datetime, Decimal]],
+    effective_factor: float | None,
+    factor_undefined_reason: str | None,
 ) -> RatioResult:
     returns = _period_returns(points)
     if len(returns) < 2:
         return RatioResult.undefined("insufficient return periods")
+    if effective_factor is None:
+        return RatioResult.undefined(factor_undefined_reason)  # type: ignore[arg-type]
     stdev = statistics.stdev(returns)
     if stdev == 0:
         return RatioResult.undefined("zero variance")
-    sharpe = (statistics.fmean(returns) / stdev) * math.sqrt(annualization_factor)
+    sharpe = (statistics.fmean(returns) / stdev) * math.sqrt(effective_factor)
     if not math.isfinite(sharpe):
         return RatioResult.undefined("non-finite result")
     return RatioResult.defined(sharpe)
 
 
 def _sortino_ratio(
-    points: Sequence[tuple[datetime, Decimal]], annualization_factor: int
+    points: Sequence[tuple[datetime, Decimal]],
+    effective_factor: float | None,
+    factor_undefined_reason: str | None,
 ) -> RatioResult:
     returns = _period_returns(points)
     if len(returns) < 2:
         return RatioResult.undefined("insufficient return periods")
+    if effective_factor is None:
+        return RatioResult.undefined(factor_undefined_reason)  # type: ignore[arg-type]
     downside_deviation = math.sqrt(sum(min(r, 0.0) ** 2 for r in returns) / len(returns))
     if downside_deviation == 0:
         return RatioResult.undefined("zero downside deviation")
-    sortino = (statistics.fmean(returns) / downside_deviation) * math.sqrt(annualization_factor)
+    sortino = (statistics.fmean(returns) / downside_deviation) * math.sqrt(effective_factor)
     if not math.isfinite(sortino):
         return RatioResult.undefined("non-finite result")
     return RatioResult.defined(sortino)
@@ -666,7 +722,6 @@ def compute_metrics(result: BacktestResult) -> MetricsResult:
     with decimal.localcontext(_DECIMAL_CONTEXT):
         equity_points = [(point.at, point.equity) for point in result.equity_curve]
         sorted_trades = _sorted_round_trips(result.round_trip_trades)
-        annualization_factor = result.config.annualization_factor
 
         if equity_points:
             starting_equity_dec = equity_points[0][1]
@@ -678,8 +733,11 @@ def compute_metrics(result: BacktestResult) -> MetricsResult:
                 else 0.0
             )
             annualized_return = _annualized_return(total_return, elapsed_days)
-            sharpe_ratio = _sharpe_ratio(equity_points, annualization_factor)
-            sortino_ratio = _sortino_ratio(equity_points, annualization_factor)
+            effective_factor, factor_undefined_reason = _effective_annualization_factor(
+                equity_points
+            )
+            sharpe_ratio = _sharpe_ratio(equity_points, effective_factor, factor_undefined_reason)
+            sortino_ratio = _sortino_ratio(equity_points, effective_factor, factor_undefined_reason)
             turnover = _turnover(sorted_trades, equity_points)
             start_at: datetime | None = equity_points[0][0]
             end_at: datetime | None = equity_points[-1][0]
