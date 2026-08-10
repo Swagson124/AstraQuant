@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c-crypto-entry-shape-design-remediation-uncapped",
+  "objective": "Rewrite the all-five entry/protection design to close the independent architecture rejection.",
+  "baseline_commit": "c864535e1e541a7f71010f19169d13f3e27e6263",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", "SPEC.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-crypto-entry-shape-design-remediation-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c-crypto-entry-shape-design-remediation.json", "docs/superpowers/specs/2026-08-09-phase-8-all-five-entry-protection-design.md"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "PROJECT.md", "SPEC.md", "src/", "tests/", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c-crypto-entry-shape-design-remediation-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c-crypto-entry-shape-design-remediation-uncapped/final-result.json"],
+  "gates": [{"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}],
+  "invariants": ["design only", "standalone v5 and Phase8 child-limit companion", "sealed predecessors untouched", "YAML/hash-bound exact economics", "persistent conservative STOP_LIMIT activation", "exact paths and gates"],
+  "reviewer_criteria": ["all nine corrections explicit", "no prior contradiction", "implementation-ready strict-TDD slices", "no simulator-only or crypto-only path"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [{"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-crypto-entry-shape-design-remediation-brief.md", "headings": ["# Phase 8 Task 5C — all-five entry/protection design remediation"], "max_bytes": 24000}],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "30.00", "max_context_bytes": 60000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "20.00", "max_context_bytes": 60000},
+  "max_remediation_passes": 1,
+  "same_finding_limit": 2
+}
