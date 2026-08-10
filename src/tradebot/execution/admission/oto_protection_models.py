@@ -36,6 +36,7 @@ class OtoProtectionRecord(BaseModel):
     covered_quantity: int
     quantity_scale: int
     stop_price: int
+    limit_price: int | None
     price_scale: int
     expires_at: datetime
 

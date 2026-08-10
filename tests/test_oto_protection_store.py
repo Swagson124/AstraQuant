@@ -1392,6 +1392,7 @@ def valid_record_kwargs() -> dict[str, object]:
         "covered_quantity": 100,
         "quantity_scale": 0,
         "stop_price": 50000,
+        "limit_price": None,
         "price_scale": 2,
         "expires_at": datetime(2026, 8, 4, 12, tzinfo=UTC),
     }

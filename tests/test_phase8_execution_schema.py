@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config
+from tradebot.core.identity import build_admission_verdict_id
 from tradebot.core.models import (
     Bar,
     Fill,
@@ -31,6 +32,7 @@ from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission import phase7d_schema, phase7e_admission_verdict_schema
 from tradebot.execution.admission.models import ExpectedChildSpec, ResolvedChildEvidence
 from tradebot.execution.admission.oto_protection_store import OtoProtectionLifecycleStore
+from tradebot.execution.admission.phase7b_attempt_store import Phase7BAttemptStore
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
 )
@@ -94,6 +96,12 @@ from tradebot.execution.admission.phase8_execution_schema import (
     verify_v4_schema_authority,
     verify_v5_schema_authority,
     verify_v6_schema_authority,
+)
+from tradebot.execution.admission.risk_context_service import (
+    AdmissionVerdict,
+    _build_canonical_verdict_content,
+    _persist_executable_entry_protective_spec_using_connection,
+    _persist_verdict_using_connection,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
@@ -4435,6 +4443,119 @@ _GENUINE_BAR_START = datetime(2026, 8, 4, 14, 15, tzinfo=UTC)
 _GENUINE_BAR_END = datetime(2026, 8, 4, 14, 30, tzinfo=UTC)
 
 
+def _seed_genuine_phase8_entry_evidence(
+    conn,
+    *,
+    trigger_key: str,
+    entry_reservation_id: str,
+    contingent_authorization_id: str,
+    parent_client_order_id: str,
+) -> None:
+    """Persist the genuine predecessor's v5 verdict/spec via production writers."""
+    attempt = Phase7BAttemptStore(conn).claim_attempt(
+        trigger_key=trigger_key,
+        ownership_token="phase8-genuine-protective-predecessor",
+        lease_duration_us=60_000_000,
+    )
+    policy = conn.execute(
+        "SELECT policy_hash, schema_version, evaluator_version "
+        "FROM risk_policy_snapshots WHERE policy_hash = "
+        "(SELECT policy_hash FROM trigger_signal_envelopes WHERE trigger_key = ?)",
+        (trigger_key,),
+    ).fetchone()
+    reservation = conn.execute(
+        "SELECT original_quantity, max_limit_price, price_scale "
+        "FROM entry_reservations WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    if policy is None or reservation is None:
+        raise AssertionError("genuine Phase 7 admission evidence is incomplete")
+
+    canonical_json, verdict_hash = _build_canonical_verdict_content(
+        trigger_key=trigger_key,
+        policy_hash=policy["policy_hash"],
+        policy_schema_version=policy["schema_version"],
+        evaluator_version=policy["evaluator_version"],
+        account_snapshot_identity="genuine-account-snapshot",
+        exposure_ledger_snapshot_identity="genuine-exposure-snapshot",
+        market_context_bar_identity="genuine-market-bar",
+        candidate_symbol=_GENUINE_SYMBOL,
+        candidate_quantity_scaled=reservation["original_quantity"],
+        candidate_notional_scaled=(
+            reservation["original_quantity"] * reservation["max_limit_price"]
+        ),
+        candidate_risk_amount_scaled=5_000,
+        quantity_scale=0,
+        price_scale=reservation["price_scale"],
+        money_scale=2,
+        guard_findings=(),
+        outcome="ADMITTED",
+        rejection_reason=None,
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        control_epoch_id=None,
+        liquidation_batch_id=None,
+        atr_evidence_identity=None,
+        atr_evidence_acquired_at=None,
+        atr_stable_evidence_identity=None,
+        evaluated_at=_GENUINE_BAR_END,
+    )
+    verdict = AdmissionVerdict(
+        verdict_id=build_admission_verdict_id(trigger_key),
+        trigger_key=trigger_key,
+        attempt_id=attempt.attempt_id,
+        policy_hash=policy["policy_hash"],
+        policy_schema_version=policy["schema_version"],
+        evaluator_version=policy["evaluator_version"],
+        account_snapshot_identity="genuine-account-snapshot",
+        exposure_ledger_snapshot_identity="genuine-exposure-snapshot",
+        market_context_bar_identity="genuine-market-bar",
+        candidate_symbol=_GENUINE_SYMBOL,
+        candidate_quantity_scaled=reservation["original_quantity"],
+        candidate_notional_scaled=(
+            reservation["original_quantity"] * reservation["max_limit_price"]
+        ),
+        candidate_risk_amount_scaled=5_000,
+        quantity_scale=0,
+        price_scale=reservation["price_scale"],
+        money_scale=2,
+        guard_findings=(),
+        outcome="ADMITTED",
+        rejection_reason=None,
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        control_epoch_id=None,
+        liquidation_batch_id=None,
+        atr_evidence_identity=None,
+        atr_evidence_acquired_at=None,
+        atr_stable_evidence_identity=None,
+        canonical_json=canonical_json,
+        verdict_hash=verdict_hash,
+        evaluated_at=_GENUINE_BAR_END,
+    )
+    _persist_verdict_using_connection(conn, verdict)
+    _persist_executable_entry_protective_spec_using_connection(
+        conn,
+        trigger_key=trigger_key,
+        verdict=verdict,
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+        canonical_identity=build_canonical_identity(
+            _GENUINE_STRATEGY_ID, _GENUINE_SYMBOL, OrderSide.BUY, _GENUINE_BAR_END
+        ),
+        strategy_id=_GENUINE_STRATEGY_ID,
+        symbol=_GENUINE_SYMBOL,
+        quantity_scale=0,
+        price_scale=reservation["price_scale"],
+        entry_quantity_scaled=reservation["original_quantity"],
+        entry_limit_price_scaled=reservation["max_limit_price"],
+        protective_stop_price_scaled=40_000,
+        config_dir=DEFAULT_CONFIG_DIR,
+    )
+    conn.commit()
+
+
 def _build_genuine_protective_side(tmp_path):
     """Builds the protective-stop half of a PREPARED `protective_exit_
     handoffs` predecessor exclusively through the real, approved Phase 7C/
@@ -4528,6 +4649,16 @@ def _build_genuine_protective_side(tmp_path):
         },
     )
     Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    migrate_phase8_execution_schema_v4(conn)
+    migrate_phase8_execution_schema_v5(conn, config_dir=DEFAULT_CONFIG_DIR)
+    migrate_phase8_execution_schema_v6(conn, config_dir=DEFAULT_CONFIG_DIR)
+    _seed_genuine_phase8_entry_evidence(
+        conn,
+        trigger_key=intake.trigger_key,
+        entry_reservation_id=entry_reservation_id,
+        contingent_authorization_id=contingent_authorization_id,
+        parent_client_order_id=parent_client_order_id,
+    )
     admission.t2a_presubmit_admission(
         entry_reservation_id=entry_reservation_id,
         contingent_authorization_id=contingent_authorization_id,

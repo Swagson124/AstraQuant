@@ -216,6 +216,11 @@ def _row_to_record(row: sqlite3.Row) -> OtoProtectionRecord:
         ),
         quantity_scale=_require_db_int("protective_stops.quantity_scale", row["quantity_scale"]),
         stop_price=_require_db_int("protective_stops.stop_price", row["stop_price"]),
+        limit_price=(
+            None
+            if row["limit_price"] is None
+            else _require_db_int("protective_stops.limit_price", row["limit_price"])
+        ),
         price_scale=_require_db_int("protective_stops.price_scale", row["price_scale"]),
         expires_at=_parse_utc_timestamp("close_reservations.expires_at", row["expires_at"]),
     )
@@ -232,7 +237,7 @@ def _load_existing_record(
                pe.opening_fill_id, oc.child_client_order_id,
                cr.close_reservation_id, ps.protective_stop_id,
                pe.strategy_id, pe.symbol, ps.covered_quantity,
-               ps.quantity_scale, ps.stop_price, ps.price_scale, cr.expires_at,
+               ps.quantity_scale, ps.stop_price, ps.limit_price, ps.price_scale, cr.expires_at,
                ps.state AS protective_stop_state, cpa.state AS cpa_state,
                child_order.status AS child_order_status
         FROM entry_reservations AS er
@@ -536,6 +541,21 @@ def _verify_replay_synchronization(
     child_filled = _scaled_numeric(
         "child orders.filled_quantity", child["filled_quantity"], quantity_scale, positive=False
     )
+    child_stop = _scaled_numeric(
+        "child orders.stop_price", child["stop_price"], price_scale, positive=True
+    )
+    child_limit = (
+        None
+        if child["limit_price"] is None
+        else _scaled_numeric(
+            "child orders.limit_price", child["limit_price"], price_scale, positive=True
+        )
+    )
+    stop_limit = (
+        None
+        if stop["limit_price"] is None
+        else _require_db_int("protective_stops.limit_price", stop["limit_price"])
+    )
     expected_close_states = {"PARTIALLY_FILLED"} if child_filled else {"CLAIMED", "SUBMITTED"}
     if (
         close["position_episode_id"] != record.position_episode_id
@@ -551,6 +571,10 @@ def _verify_replay_synchronization(
         or stop["position_episode_id"] != record.position_episode_id
         or stop["close_reservation_id"] != record.close_reservation_id
         or stop["quantity_scale"] != quantity_scale
+        or _require_db_int("protective_stops.stop_price", stop["stop_price"]) != child_stop
+        or stop_limit != child_limit
+        or record.stop_price != child_stop
+        or record.limit_price != child_limit
         or _require_db_int("protective_stops.covered_quantity", stop["covered_quantity"])
         != close_remaining
     ):
@@ -643,7 +667,7 @@ def _open_position_episode(
 
 def _load_and_validate_oto_authority(
     conn: sqlite3.Connection, entry: sqlite3.Row, episode: sqlite3.Row
-) -> tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row, sqlite3.Row]:
+) -> tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row, sqlite3.Row, int | None]:
     cpa = conn.execute(
         "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
         (entry["entry_reservation_id"],),
@@ -671,6 +695,40 @@ def _load_and_validate_oto_authority(
     ).fetchone()
     if child is None:
         raise OtoProtectionNotFoundError("resolved child order is absent")
+
+    has_limit_companion = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='oto_expected_child_protective_limits'"
+        ).fetchone()
+        is not None
+    )
+    expected_limit: int | None = None
+    if has_limit_companion:
+        companion = conn.execute(
+            "SELECT protective_order_type, limit_price "
+            "FROM oto_expected_child_protective_limits WHERE expected_child_spec_id=?",
+            (expected["expected_child_spec_id"],),
+        ).fetchone()
+        if companion is None or companion["protective_order_type"] != expected["order_type"]:
+            raise OtoProtectionEvidenceError(
+                "protective child limit authority is absent or drifted"
+            )
+        if companion["limit_price"] is not None:
+            expected_limit = _require_db_int(
+                "oto_expected_child_protective_limits.limit_price",
+                companion["limit_price"],
+            )
+        if expected["order_type"] == "stop_limit":
+            expected_stop = _require_db_int("expected.stop_price", expected["stop_price"])
+            if expected_limit is None or expected_limit <= 0 or expected_limit >= expected_stop:
+                raise OtoProtectionEvidenceError(
+                    "STOP_LIMIT child has invalid durable limit authority"
+                )
+        elif expected_limit is not None:
+            raise OtoProtectionEvidenceError("plain STOP child has unexpected limit authority")
+    elif expected["order_type"] != "stop":
+        raise OtoProtectionEvidenceError("STOP_LIMIT child lacks durable limit authority")
 
     quantity_scale = _require_db_int("entry_reservations.quantity_scale", entry["quantity_scale"])
     price_scale = _require_db_int("entry_reservations.price_scale", entry["price_scale"])
@@ -727,9 +785,20 @@ def _load_and_validate_oto_authority(
     child_stop = _scaled_numeric(
         "child orders.stop_price", child["stop_price"], price_scale, positive=True
     )
+    child_limit = (
+        None
+        if child["limit_price"] is None
+        else _scaled_numeric(
+            "child orders.limit_price", child["limit_price"], price_scale, positive=True
+        )
+    )
     if child_quantity != expected["max_quantity"] or child_stop != expected["stop_price"]:
         raise OtoProtectionEvidenceError(
             "resolved child quantity/stop disagrees with expected child"
+        )
+    if child_limit != expected_limit:
+        raise OtoProtectionEvidenceError(
+            "resolved child limit disagrees with durable protective limit authority"
         )
     if child["status"] == "submitted" and child_filled != 0:
         raise OtoProtectionEvidenceError("submitted OTO child must have zero filled quantity")
@@ -747,18 +816,18 @@ def _load_and_validate_oto_authority(
     ).fetchone()
     if linked_cpa is None or linked_cpa["position_episode_id"] != episode["position_episode_id"]:
         raise OtoProtectionEvidenceError("contingent authorization episode link failed")
-    return linked_cpa, expected, child_link, child
+    return linked_cpa, expected, child_link, child, expected_limit
 
 
 def _materialize_close_and_stop(
     conn: sqlite3.Connection,
     entry: sqlite3.Row,
     episode: sqlite3.Row,
-    authority: tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row, sqlite3.Row],
+    authority: tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row, sqlite3.Row, int | None],
     expires_at: datetime,
     event_at: datetime,
 ) -> OtoProtectionRecord:
-    cpa, expected, child_link, child = authority
+    cpa, expected, child_link, child, expected_limit = authority
     quantity_scale = _require_db_int("expected.quantity_scale", expected["quantity_scale"])
     price_scale = _require_db_int("expected.price_scale", expected["price_scale"])
     child_quantity = _scaled_numeric(
@@ -818,7 +887,7 @@ def _materialize_close_and_stop(
             protective_stop_id, position_episode_id, parent_entry_reservation_id,
             close_reservation_id, protection_mode, state, stop_price, limit_price,
             price_scale, covered_quantity, quantity_scale, updated_at
-        ) VALUES (?, ?, ?, ?, 'oto_stop_attached', 'ACTIVE', ?, NULL, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, 'oto_stop_attached', 'ACTIVE', ?, ?, ?, ?, ?, ?)
         """,
         (
             stop_id,
@@ -826,6 +895,7 @@ def _materialize_close_and_stop(
             entry["entry_reservation_id"],
             close_id,
             _require_db_int("expected.stop_price", expected["stop_price"]),
+            expected_limit,
             price_scale,
             covered,
             quantity_scale,
@@ -840,7 +910,7 @@ def _materialize_close_and_stop(
                pe.opening_fill_id, oc.child_client_order_id,
                cr.close_reservation_id, ps.protective_stop_id,
                pe.strategy_id, pe.symbol, ps.covered_quantity,
-               ps.quantity_scale, ps.stop_price, ps.price_scale, cr.expires_at
+               ps.quantity_scale, ps.stop_price, ps.limit_price, ps.price_scale, cr.expires_at
         FROM position_episodes pe
         JOIN entry_reservations er ON er.entry_reservation_id = pe.opening_entry_reservation_id
         JOIN contingent_protective_authorizations cpa

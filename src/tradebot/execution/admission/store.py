@@ -2471,6 +2471,11 @@ class AdmissionStore:
             # reinterpreted as already being real units.
             real_child_quantity = float(from_scaled_int(child.quantity, child.quantity_scale))
             real_child_stop_price = float(from_scaled_int(child.stop_price, child.price_scale))
+            real_child_limit_price = (
+                float(from_scaled_int(child.limit_price, child.price_scale))
+                if child.limit_price is not None
+                else None
+            )
             self._insert_order_row(
                 conn,
                 client_order_id=child.child_client_order_id,
@@ -2482,12 +2487,9 @@ class AdmissionStore:
                 order_type=child.order_type,
                 time_in_force=child.time_in_force,
                 status=child.status,
-                stop_price=None,
+                limit_price=real_child_limit_price,
+                stop_price=real_child_stop_price,
                 broker_order_id=child.broker_child_order_id,
-            )
-            conn.execute(
-                "UPDATE orders SET stop_price = ? WHERE client_order_id = ?",
-                (real_child_stop_price, child.child_client_order_id),
             )
             conn.execute(
                 """
