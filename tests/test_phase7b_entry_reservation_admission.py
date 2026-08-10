@@ -10,9 +10,8 @@ All runtime-owned prerequisite rows are built through real production functions 
 contingent-authorization creation, including a caller-supplied
 `position_episode_id` where a test needs one — T1's real INSERT passes it
 straight through unconstrained; see `_create_reserved`), `phase7b_schema.
-migrate_phase7b_schema` (schema migration), `AdmissionStore.
-t2a_presubmit_admission` (the legacy-claim fixture), and `execution.journal.
-OrderJournal.record_order` (the colliding-order fixture) — never hand-built
+migrate_phase7b_schema` (schema migration), and `execution.journal.
+OrderJournal.record_order` (the legacy and colliding-order fixtures) — never hand-built
 rows imitating their output. The narrow fixture helper `_seed_envelope`
 creates trigger/policy/envelope evidence before T1 because these Slice 3
 tests isolate entry-reservation reconciliation rather than retesting Slice
@@ -43,7 +42,6 @@ from tradebot.core.models import (
 )
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.core.sqlite_util import open_connection
-from tradebot.execution.admission.models import ExpectedChildSpec
 from tradebot.execution.admission.phase7b_entry_reservation_models import (
     ContingentAuthorizationConflictError,
     ContingentAuthorizationNotFoundError,
@@ -433,35 +431,43 @@ def test_replay_detects_corrupted_scheme_via_legacy_migration_path(tmp_path):
 
     entry_reservation_id = "er-legacy-conflict"
     trigger_key = "trg-legacy-conflict"
-    store = AdmissionStore(db_path=db_path)
     contingent_authorization_id = _create_reserved(
         db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key
     )
     claimed_id = _canonical_id(STRATEGY_ID, SYMBOL, DECISION_TIME)
-    store.t2a_presubmit_admission(
-        entry_reservation_id=entry_reservation_id,
-        contingent_authorization_id=contingent_authorization_id,
-        parent_client_order_id=claimed_id,
-        canonical_identity=build_canonical_identity(
-            STRATEGY_ID, SYMBOL, OrderSide.BUY, DECISION_TIME
-        ),
-        strategy_id=STRATEGY_ID,
-        symbol=SYMBOL,
-        quantity=10.0,
-        limit_price=450.0,
-        time_in_force="day",
-        expected_child=ExpectedChildSpec(
-            parent_client_order_id=claimed_id,
+    OrderJournal(db_path=db_path).record_order(
+        Order(
+            client_order_id=claimed_id,
             symbol=SYMBOL,
-            max_quantity=10,
-            quantity_scale=0,
-            stop_price=44000,
-            price_scale=2,
-            order_type="stop",
-            limit_price=None,
-            time_in_force="day",
+            side=OrderSide.BUY,
+            quantity=10.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            limit_price=450.0,
+            status=OrderStatus.PENDING_SUBMIT,
         ),
+        build_canonical_identity(STRATEGY_ID, SYMBOL, OrderSide.BUY, DECISION_TIME),
+        STRATEGY_ID,
     )
+    conn = open_connection(db_path)
+    try:
+        # Exact pre-Phase7B legacy claim shape: the old schema had no
+        # immutable identity metadata or claimed_at columns.  Migration,
+        # not a modern v6-gated T2a call, owns classifying this evidence.
+        conn.execute(
+            "UPDATE entry_reservations SET state='CLAIMED', claimed_client_order_id=? "
+            "WHERE entry_reservation_id=?",
+            (claimed_id, entry_reservation_id),
+        )
+        conn.execute(
+            "UPDATE contingent_protective_authorizations "
+            "SET state='CLAIMED', parent_client_order_id=?, updated_at=? "
+            "WHERE contingent_authorization_id=?",
+            (claimed_id, DECISION_TIME.isoformat(), contingent_authorization_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
     conn = open_connection(db_path)
     try:

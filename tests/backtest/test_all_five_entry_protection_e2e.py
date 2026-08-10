@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -24,6 +24,7 @@ from tradebot.core.models import AccountInfo, Bar, Order, Position, Signal, Sign
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import Timeframe
+from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.models import T2bIngestionOutcome
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.phase8_execution_schema import (
@@ -246,7 +247,7 @@ def test_all_five_real_entry_admission_resolves_and_submits_oto_protection(tmp_p
             quantity_scales={symbol: spec.quantity_scale},
             price_scales={symbol: spec.price_scale},
         )
-        result = OtoSubmitter(_SimulatedOtoPort(handler), AdmissionStore(db_path=db_path)).submit(
+        submit_kwargs = dict(
             entry_reservation_id=spec.entry_reservation_id,
             contingent_authorization_id=spec.contingent_authorization_id,
             parent_client_order_id=spec.parent_client_order_id,
@@ -262,6 +263,8 @@ def test_all_five_real_entry_admission_resolves_and_submits_oto_protection(tmp_p
             quantity_scale=spec.quantity_scale,
             price_scale=spec.price_scale,
         )
+        submitter = OtoSubmitter(_SimulatedOtoPort(handler), AdmissionStore(db_path=db_path))
+        result = submitter.submit(**submit_kwargs)
         assert result.outcome is T2bIngestionOutcome.RESOLVED
 
         parent = handler.get_order(spec.parent_client_order_id)
@@ -302,8 +305,16 @@ def test_all_five_real_entry_admission_resolves_and_submits_oto_protection(tmp_p
                     "WHERE trigger_key = ?",
                     (trigger_key,),
                 ).fetchone()
+                durable_child = conn.execute(
+                    "SELECT limit_price, stop_price FROM orders WHERE client_order_id = ?",
+                    (child.client_order_id,),
+                ).fetchone()
             finally:
                 conn.close()
+            assert durable_child["limit_price"] == expected_protective_limit
+            assert durable_child["stop_price"] == expected_stop_price
+            recovery = submitter.recover(parent_client_order_id=spec.parent_client_order_id)
+            assert recovery.outcome is T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
             policy_canonical, policy_hash = build_execution_policy_canonical_content_from_persisted(
                 row["policy_buffer_bps"], row["config_policy_schema_version"]
             )
@@ -313,6 +324,42 @@ def test_all_five_real_entry_admission_resolves_and_submits_oto_protection(tmp_p
                 "schema_version": row["config_policy_schema_version"],
             }
             assert row["config_policy_hash"] == policy_hash == spec.config_policy_hash
+
+            fill_end = EVALUATED_AT + timeframe.nominal_duration
+            executions = handler.on_bar(
+                Bar(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start=EVALUATED_AT,
+                    end=fill_end,
+                    open=expected_limit_price,
+                    high=expected_limit_price + 1.0,
+                    low=expected_limit_price - 1.0,
+                    close=expected_limit_price,
+                    volume=10_000.0,
+                    is_partial=False,
+                )
+            )
+            assert len(executions) == 1
+            filled_parent = handler.get_order(spec.parent_client_order_id)
+            live_child = handler.get_order(child.client_order_id)
+            assert filled_parent is not None and live_child is not None
+            conn = open_connection(db_path)
+            try:
+                receipt = ExecutionLifecycleStore(conn).ingest_execution_batch(
+                    orders=(filled_parent, live_child),
+                    fills=(executions[0].fill,),
+                    event_at=fill_end,
+                    protection_expires_at=fill_end + timedelta(days=1),
+                )
+                durable_stop = conn.execute(
+                    "SELECT stop_price, limit_price FROM protective_stops"
+                ).fetchone()
+            finally:
+                conn.close()
+            assert receipt.materialized_episode_ids
+            assert durable_stop["stop_price"] == spec.protective_stop_price_scaled
+            assert durable_stop["limit_price"] == spec.protective_limit_price_scaled
         else:
             assert parent.order_type.value == "limit"
             assert parent.time_in_force.value == "day"
