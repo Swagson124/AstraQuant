@@ -8,6 +8,15 @@ reports through this exact same frozen shape; only the durable
 `ProtectiveExitHandoffStore` (Phase 8 execution-schema v4, out of this
 module's scope) maps a `ReplacementResult` onto its own persisted handoff
 state machine.
+
+`AmbiguityReconciliationResult` (Task 5C4A) is the neutral, handler-facing
+record of *reconciling* an already-observed `AMBIGUOUS` outcome -- never a
+fresh `replace_protection(...)` observation. Because a handoff only ever
+reaches `AMBIGUOUS` after a genuine, broker-acknowledged replacement order
+was observed (see `ReplacementOutcome`'s own docstring), reconciliation can
+never itself be ambiguous again, and the replacement order is always
+present -- never optional -- and always carries its own canonical broker
+identity, distinct from the target's.
 """
 
 from __future__ import annotations
@@ -33,6 +42,19 @@ class ReplacementOutcome(StrEnum):
     REJECTED_NO_CHANGE = "REJECTED_NO_CHANGE"
     FILLED_INSTEAD = "FILLED_INSTEAD"
     AMBIGUOUS = "AMBIGUOUS"
+
+
+_AMBIGUITY_RECONCILIATION_OUTCOMES: frozenset[ReplacementOutcome] = frozenset(
+    {
+        ReplacementOutcome.CONFIRMED,
+        ReplacementOutcome.REJECTED_NO_CHANGE,
+        ReplacementOutcome.FILLED_INSTEAD,
+    }
+)
+
+_AMBIGUITY_RECONCILIATION_TERMINAL_REPLACEMENT_STATUSES: frozenset[OrderStatus] = frozenset(
+    {OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
+)
 
 
 def _require_utc(name: str, value: object) -> None:
@@ -111,6 +133,117 @@ def _has_exact_order_field_types(order: Order) -> bool:
     )
 
 
+def _is_zero_fill(order: Order) -> bool:
+    return (
+        type(order.filled_quantity) is float
+        and order.filled_quantity == 0.0
+        and order.filled_avg_price is None
+    )
+
+
+def _is_protective_sell_stop(order: Order) -> bool:
+    return (
+        _is_canonical_identifier(order.client_order_id)
+        and _is_canonical_identifier(order.symbol)
+        and _is_canonical_identifier(order.broker_order_id)
+        and order.side is OrderSide.SELL
+        and order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+        and type(order.quantity) is float
+        and math.isfinite(order.quantity)
+        and order.quantity > 0.0
+    )
+
+
+def _is_matching_sell_market_replacement(target_order: Order, replacement_order: Order) -> bool:
+    """Whether `replacement_order` is an exact, standalone SELL MARKET order
+    matching `target_order`'s own symbol/time-in-force/quantity and carrying
+    its own canonical broker identity, distinct from the target's -- the
+    shape every genuine protective-stop replacement must have, regardless of
+    which outcome it settles into."""
+    return (
+        target_order.side is OrderSide.SELL
+        and target_order.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+        and replacement_order.side is OrderSide.SELL
+        and replacement_order.order_type is OrderType.MARKET
+        and replacement_order.limit_price is None
+        and replacement_order.stop_price is None
+        and _is_canonical_identifier(replacement_order.client_order_id)
+        and _is_canonical_identifier(replacement_order.symbol)
+        and replacement_order.symbol == target_order.symbol
+        and replacement_order.time_in_force is target_order.time_in_force
+        and type(replacement_order.quantity) is float
+        and type(target_order.quantity) is float
+        and math.isfinite(replacement_order.quantity)
+        and math.isfinite(target_order.quantity)
+        and Decimal(str(replacement_order.quantity)) == Decimal(str(target_order.quantity))
+        and _is_canonical_identifier(target_order.broker_order_id)
+        and _is_canonical_identifier(replacement_order.broker_order_id)
+        and target_order.broker_order_id != replacement_order.broker_order_id
+        and replacement_order.client_order_id != target_order.client_order_id
+    )
+
+
+def _require_canonical_order(prefix: str, name: str, order: Order) -> None:
+    canonical = Order.model_validate(order.model_dump(warnings=False))
+    if canonical != order:
+        raise ValueError(f"{prefix}: {name} is not canonical")
+
+
+def _validate_order_evidence(prefix: str, name: str, order: Order, observed_at: datetime) -> None:
+    """Shared, outcome-agnostic hardening for one observed `Order` nested
+    inside a replacement/reconciliation record: exact field storage types
+    (never a coercible string standing in for a `datetime`/enum -- the
+    `model_copy`/`model_construct` bypass this module's hostile tests
+    exercise), UTC/ordering discipline against `observed_at`, finite
+    positive prices, and a coherent fill lifecycle for the order's own
+    reported `status`."""
+    if not _has_exact_order_field_types(order):
+        raise ValueError(f"{prefix}: {name} contains non-exact field storage types")
+    if order.submitted_at is not None:
+        _require_utc(f"{prefix}.{name}.submitted_at", order.submitted_at)
+        if order.submitted_at > observed_at:
+            raise ValueError(f"{prefix}: {name}.submitted_at follows observed_at")
+    if order.updated_at is not None:
+        _require_utc(f"{prefix}.{name}.updated_at", order.updated_at)
+        if order.updated_at > observed_at:
+            raise ValueError(f"{prefix}: {name}.updated_at follows observed_at")
+    if (
+        order.submitted_at is not None
+        and order.updated_at is not None
+        and order.updated_at < order.submitted_at
+    ):
+        raise ValueError(f"{prefix}: {name}.updated_at precedes submitted_at")
+    for price_name, price in (
+        ("limit_price", order.limit_price),
+        ("stop_price", order.stop_price),
+    ):
+        if price is not None and (not math.isfinite(price) or price <= 0.0):
+            raise ValueError(f"{prefix}: {name}.{price_name} must be finite and positive")
+    if not _has_coherent_fill_lifecycle(order):
+        raise ValueError(f"{prefix}: {name} has incoherent fill lifecycle evidence")
+
+
+def _require_evidence_matches_orders(
+    prefix: str,
+    evidence: ReplacementReconciliationEvidence,
+    target_order: Order,
+    replacement_order: Order | None,
+) -> None:
+    if (
+        evidence.target_client_order_id != target_order.client_order_id
+        or evidence.target_status is not target_order.status
+    ):
+        raise ValueError(f"{prefix}: reconciliation evidence disagrees with target order")
+    if replacement_order is None:
+        if evidence.replacement_client_order_id is not None:
+            raise ValueError(f"{prefix}: reconciliation evidence names an absent replacement order")
+    elif (
+        evidence.replacement_client_order_id != replacement_order.client_order_id
+        or evidence.replacement_status is not replacement_order.status
+    ):
+        raise ValueError(f"{prefix}: reconciliation evidence disagrees with replacement order")
+
+
 class ReplacementReconciliationEvidence(BaseModel):
     """The frozen, typed replacement for the old mutable `dict[str, str]`
     reconciliation payload -- explicit observed target/replacement
@@ -178,152 +311,61 @@ class ReplacementResult(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self) -> ReplacementResult:
-        _require_utc("ReplacementResult.observed_at", self.observed_at)
+        prefix = "ReplacementResult"
+        _require_utc(f"{prefix}.observed_at", self.observed_at)
         if type(self.target_order) is not Order or (
             self.replacement_order is not None and type(self.replacement_order) is not Order
         ):
-            raise ValueError("ReplacementResult: nested orders must be exact Order records")
-        canonical_target = Order.model_validate(self.target_order.model_dump(warnings=False))
-        if canonical_target != self.target_order:
-            raise ValueError("ReplacementResult: target_order is not canonical")
+            raise ValueError(f"{prefix}: nested orders must be exact Order records")
+        _require_canonical_order(prefix, "target_order", self.target_order)
         if self.replacement_order is not None:
-            canonical_replacement = Order.model_validate(
-                self.replacement_order.model_dump(warnings=False)
-            )
-            if canonical_replacement != self.replacement_order:
-                raise ValueError("ReplacementResult: replacement_order is not canonical")
+            _require_canonical_order(prefix, "replacement_order", self.replacement_order)
         for name, order in (
             ("target_order", self.target_order),
             ("replacement_order", self.replacement_order),
         ):
             if order is None:
                 continue
-            if not _has_exact_order_field_types(order):
-                raise ValueError(
-                    f"ReplacementResult: {name} contains non-exact field storage types"
-                )
-            if order.submitted_at is not None:
-                _require_utc(f"ReplacementResult.{name}.submitted_at", order.submitted_at)
-                if order.submitted_at > self.observed_at:
-                    raise ValueError(f"ReplacementResult: {name}.submitted_at follows observed_at")
-            if order.updated_at is not None:
-                _require_utc(f"ReplacementResult.{name}.updated_at", order.updated_at)
-                if order.updated_at > self.observed_at:
-                    raise ValueError(f"ReplacementResult: {name}.updated_at follows observed_at")
-            if (
-                order.submitted_at is not None
-                and order.updated_at is not None
-                and order.updated_at < order.submitted_at
-            ):
-                raise ValueError(f"ReplacementResult: {name}.updated_at precedes submitted_at")
-            for price_name, price in (
-                ("limit_price", order.limit_price),
-                ("stop_price", order.stop_price),
-            ):
-                if price is not None and (not math.isfinite(price) or price <= 0.0):
-                    raise ValueError(
-                        f"ReplacementResult: {name}.{price_name} must be finite and positive"
-                    )
-            if not _has_coherent_fill_lifecycle(order):
-                raise ValueError(
-                    f"ReplacementResult: {name} has incoherent fill lifecycle evidence"
-                )
-        if (
-            not _is_canonical_identifier(self.target_order.client_order_id)
-            or not _is_canonical_identifier(self.target_order.symbol)
-            or not _is_canonical_identifier(self.target_order.broker_order_id)
-            or self.target_order.side is not OrderSide.SELL
-            or self.target_order.order_type not in (OrderType.STOP, OrderType.STOP_LIMIT)
-            or type(self.target_order.quantity) is not float
-            or not math.isfinite(self.target_order.quantity)
-            or self.target_order.quantity <= 0.0
-        ):
+            _validate_order_evidence(prefix, name, order, self.observed_at)
+        if not _is_protective_sell_stop(self.target_order):
             raise ValueError(
-                "ReplacementResult: target_order must be exact broker-identified protective "
+                f"{prefix}: target_order must be exact broker-identified protective "
                 "SELL stop evidence"
             )
-        evidence = self.reconciliation_evidence
-        if (
-            evidence.target_client_order_id != self.target_order.client_order_id
-            or evidence.target_status is not self.target_order.status
-        ):
-            raise ValueError(
-                "ReplacementResult: reconciliation evidence disagrees with target order"
-            )
-        if self.replacement_order is None:
-            if evidence.replacement_client_order_id is not None:
-                raise ValueError(
-                    "ReplacementResult: reconciliation evidence names an absent replacement order"
-                )
-        elif (
-            evidence.replacement_client_order_id != self.replacement_order.client_order_id
-            or evidence.replacement_status is not self.replacement_order.status
-        ):
-            raise ValueError(
-                "ReplacementResult: reconciliation evidence disagrees with replacement order"
-            )
+        _require_evidence_matches_orders(
+            prefix, self.reconciliation_evidence, self.target_order, self.replacement_order
+        )
 
         if self.outcome is ReplacementOutcome.CONFIRMED:
             if self.target_order.status is not OrderStatus.CANCELED:
-                raise ValueError(
-                    "ReplacementResult: CONFIRMED requires target_order.status == CANCELED"
-                )
+                raise ValueError(f"{prefix}: CONFIRMED requires target_order.status == CANCELED")
             if self.replacement_order is None:
-                raise ValueError("ReplacementResult: CONFIRMED requires a replacement_order")
+                raise ValueError(f"{prefix}: CONFIRMED requires a replacement_order")
             if self.replacement_order.status is not OrderStatus.SUBMITTED:
                 raise ValueError(
-                    "ReplacementResult: CONFIRMED requires replacement_order.status == SUBMITTED"
+                    f"{prefix}: CONFIRMED requires replacement_order.status == SUBMITTED"
                 )
-            if self.replacement_order.client_order_id == self.target_order.client_order_id:
-                raise ValueError(
-                    "ReplacementResult: replacement_order must not share the target order's "
-                    "own client_order_id"
-                )
-            replacement = self.replacement_order
             if (
-                self.target_order.side is not OrderSide.SELL
-                or self.target_order.order_type not in (OrderType.STOP, OrderType.STOP_LIMIT)
-                or replacement.side is not OrderSide.SELL
-                or replacement.order_type is not OrderType.MARKET
-                or replacement.limit_price is not None
-                or replacement.stop_price is not None
-                or not _is_canonical_identifier(replacement.client_order_id)
-                or not _is_canonical_identifier(replacement.symbol)
-                or replacement.symbol != self.target_order.symbol
-                or replacement.time_in_force is not self.target_order.time_in_force
-                or type(replacement.quantity) is not float
-                or type(self.target_order.quantity) is not float
-                or not math.isfinite(replacement.quantity)
-                or not math.isfinite(self.target_order.quantity)
-                or Decimal(str(replacement.quantity)) != Decimal(str(self.target_order.quantity))
-                or not _is_canonical_identifier(self.target_order.broker_order_id)
-                or not _is_canonical_identifier(replacement.broker_order_id)
-                or self.target_order.broker_order_id == replacement.broker_order_id
-                or type(self.target_order.filled_quantity) is not float
-                or self.target_order.filled_quantity != 0.0
-                or self.target_order.filled_avg_price is not None
-                or type(replacement.filled_quantity) is not float
-                or replacement.filled_quantity != 0.0
-                or replacement.filled_avg_price is not None
+                not _is_matching_sell_market_replacement(self.target_order, self.replacement_order)
+                or not _is_zero_fill(self.target_order)
+                or not _is_zero_fill(self.replacement_order)
             ):
                 raise ValueError(
-                    "ReplacementResult: CONFIRMED requires a protective SELL stop and an "
+                    f"{prefix}: CONFIRMED requires a protective SELL stop and an "
                     "exact matching standalone SELL MARKET replacement"
                 )
         elif self.outcome is ReplacementOutcome.FILLED_INSTEAD:
             if self.target_order.status is not OrderStatus.FILLED:
-                raise ValueError(
-                    "ReplacementResult: FILLED_INSTEAD requires target_order.status == FILLED"
-                )
+                raise ValueError(f"{prefix}: FILLED_INSTEAD requires target_order.status == FILLED")
             if self.replacement_order is not None:
                 raise ValueError(
-                    "ReplacementResult: FILLED_INSTEAD must never carry a replacement_order -- "
+                    f"{prefix}: FILLED_INSTEAD must never carry a replacement_order -- "
                     "the stale replacement never submits"
                 )
         elif self.outcome is ReplacementOutcome.REJECTED_NO_CHANGE:
             if self.target_order.status is OrderStatus.FILLED:
                 raise ValueError(
-                    f"ReplacementResult: {self.outcome!r} must not report target_order.status "
+                    f"{prefix}: {self.outcome!r} must not report target_order.status "
                     "== FILLED -- that is exactly FILLED_INSTEAD"
                 )
             if (
@@ -331,12 +373,125 @@ class ReplacementResult(BaseModel):
                 and self.replacement_order.status is not OrderStatus.PENDING_SUBMIT
             ):
                 raise ValueError(
-                    f"ReplacementResult: {self.outcome!r} requires replacement_order to remain "
+                    f"{prefix}: {self.outcome!r} requires replacement_order to remain "
                     "local PENDING_SUBMIT when present"
                 )
         elif self.target_order.status is OrderStatus.FILLED and self.replacement_order is None:
             raise ValueError(
-                "ReplacementResult: a one-sided filled target with no replacement is "
+                f"{prefix}: a one-sided filled target with no replacement is "
                 "FILLED_INSTEAD, not AMBIGUOUS"
             )
+        return self
+
+
+class AmbiguityReconciliationResult(BaseModel):
+    """The frozen, neutral result of *reconciling* an already-observed
+    `AMBIGUOUS` `ReplacementResult` -- never a fresh `replace_protection(
+    ...)` observation, and never itself `AMBIGUOUS` again (a genuine,
+    broker-acknowledged replacement was already observed to reach
+    `AMBIGUOUS` in the first place, so reconciliation only ever settles what
+    became of it).
+
+    `replacement_order` is therefore always present -- never optional, as it
+    is on `ReplacementResult` -- and, together with `target_order`, is
+    hardened by the same nested-`Order` canonicalization/exact-type/finite-
+    fill machinery `ReplacementResult` uses. `outcome` is restricted to
+    `CONFIRMED` (`target_order` `CANCELED` zero-fill; `replacement_order`
+    `SUBMITTED` zero-fill -- the replacement genuinely took over),
+    `REJECTED_NO_CHANGE` (`target_order` still `SUBMITTED` zero-fill;
+    `replacement_order` reached a zero-fill terminal `CANCELED`/`REJECTED`/
+    `EXPIRED` -- the replacement never took over), or `FILLED_INSTEAD`
+    (`target_order` `FILLED` with a full, coherent fill; `replacement_order`
+    reached a zero-fill terminal `CANCELED`/`REJECTED`/`EXPIRED` -- the
+    original target filled first). In every outcome, `replacement_order`
+    remains the exact matching standalone SELL MARKET order
+    `ReplacementResult.CONFIRMED` requires, with its own canonical broker
+    identity distinct from the target's.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    outcome: ReplacementOutcome
+    target_order: Order
+    replacement_order: Order
+    observed_at: datetime
+    reconciliation_evidence: ReplacementReconciliationEvidence
+
+    @model_validator(mode="after")
+    def _validate(self) -> AmbiguityReconciliationResult:
+        prefix = "AmbiguityReconciliationResult"
+        _require_utc(f"{prefix}.observed_at", self.observed_at)
+        if self.outcome not in _AMBIGUITY_RECONCILIATION_OUTCOMES:
+            raise ValueError(
+                f"{prefix}: outcome must be one of CONFIRMED, REJECTED_NO_CHANGE, or "
+                "FILLED_INSTEAD -- an ambiguous handoff can never reconcile to ambiguous again"
+            )
+        if type(self.target_order) is not Order or type(self.replacement_order) is not Order:
+            raise ValueError(
+                f"{prefix}: target_order and replacement_order must be exact Order records"
+            )
+        _require_canonical_order(prefix, "target_order", self.target_order)
+        _require_canonical_order(prefix, "replacement_order", self.replacement_order)
+        _validate_order_evidence(prefix, "target_order", self.target_order, self.observed_at)
+        _validate_order_evidence(
+            prefix, "replacement_order", self.replacement_order, self.observed_at
+        )
+        if not _is_protective_sell_stop(self.target_order):
+            raise ValueError(
+                f"{prefix}: target_order must be exact broker-identified protective "
+                "SELL stop evidence"
+            )
+        _require_evidence_matches_orders(
+            prefix, self.reconciliation_evidence, self.target_order, self.replacement_order
+        )
+        if self.reconciliation_evidence.replacement_client_order_id is None:
+            raise ValueError(
+                f"{prefix}: reconciliation evidence must name the required replacement order"
+            )
+        if not _is_matching_sell_market_replacement(self.target_order, self.replacement_order):
+            raise ValueError(
+                f"{prefix}: replacement_order must be an exact matching standalone SELL "
+                "MARKET order distinct from target_order"
+            )
+
+        if self.outcome is ReplacementOutcome.CONFIRMED:
+            if self.target_order.status is not OrderStatus.CANCELED or not _is_zero_fill(
+                self.target_order
+            ):
+                raise ValueError(f"{prefix}: CONFIRMED requires a zero-fill canceled target_order")
+            if self.replacement_order.status is not OrderStatus.SUBMITTED or not _is_zero_fill(
+                self.replacement_order
+            ):
+                raise ValueError(
+                    f"{prefix}: CONFIRMED requires a zero-fill submitted replacement_order"
+                )
+        elif self.outcome is ReplacementOutcome.REJECTED_NO_CHANGE:
+            if self.target_order.status is not OrderStatus.SUBMITTED or not _is_zero_fill(
+                self.target_order
+            ):
+                raise ValueError(
+                    f"{prefix}: REJECTED_NO_CHANGE requires a zero-fill still-submitted "
+                    "target_order"
+                )
+            if (
+                self.replacement_order.status
+                not in _AMBIGUITY_RECONCILIATION_TERMINAL_REPLACEMENT_STATUSES
+                or not _is_zero_fill(self.replacement_order)
+            ):
+                raise ValueError(
+                    f"{prefix}: REJECTED_NO_CHANGE requires a zero-fill terminal "
+                    "(CANCELED, REJECTED, or EXPIRED) replacement_order"
+                )
+        else:
+            if self.target_order.status is not OrderStatus.FILLED:
+                raise ValueError(f"{prefix}: FILLED_INSTEAD requires a filled target_order")
+            if (
+                self.replacement_order.status
+                not in _AMBIGUITY_RECONCILIATION_TERMINAL_REPLACEMENT_STATUSES
+                or not _is_zero_fill(self.replacement_order)
+            ):
+                raise ValueError(
+                    f"{prefix}: FILLED_INSTEAD requires a zero-fill terminal "
+                    "(CANCELED, REJECTED, or EXPIRED) replacement_order"
+                )
         return self
