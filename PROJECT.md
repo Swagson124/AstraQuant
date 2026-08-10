@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1, and 5C2 are complete and approved; shared-handler compatibility remediation and Task 5C3 outcome resolution are next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-09 (Phase 8 Task 5C2 atomic handoff preparation independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1, 5C2, and the all-five shared-handler compatibility boundary are complete and approved; Task 5C3 terminal outcome resolution is in progress.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-10 (Phase 8 all-five entry/protection compatibility boundary independently approved.)
 
-> **Current checkpoint:** Task 5C2's atomic protective-exit handoff preparation and recovery authority are independently approved at `5995fdcd705c79af8fb6851e2f9aa9a97e1a6277`: real Phase 7C admission/supersession is preserved, parent/OTO/episode/order relationships are authenticated exactly, and BTC/USD uses one GTC chain while equities use DAY. Phase 9 has not started.
+> **Current checkpoint:** The all-five shared-handler compatibility boundary is independently approved at `e90c9a43f1e56eed41fb18ddcada1dc813ad6701`: SPY, QQQ, GLD, USO, and BTC/USD traverse the real Phase 7 risk/admission, v5/v6 executable-spec, T2a/T2b, simulated execution, recovery, and durable protection path without a backtest-only bypass. BTC/USD preserves exact GTC STOP_LIMIT economics while equities preserve DAY STOP economics. Task 5C3 terminal outcome resolution is in progress; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1902,3 +1902,28 @@ configured crypto path without bypassing Phase 7 risk, and OTO materialization m
 protective STOP_LIMIT limit price. Task 5C3 then owns terminal outcome resolution and Task 5C4 owns
 ambiguity/reconciliation. No credential, network, broker endpoint, paper/live operation, or Phase 9
 work occurred.
+
+## 67. Phase 8 all-five entry/protection compatibility boundary (2026-08-10)
+
+**The shared entry and protection path now supports all five configured strategies.** One validated
+configuration authority supplies entry TIF, protective order type, policy buffer, version, and hash.
+The standalone v5 executable-entry specification and v6 expected-child companion bind those terms
+exactly through real Phase 7 risk admission, reservation, T2a/T2b OTO submission, simulated
+execution, recovery, and lifecycle materialization. SPY, QQQ, GLD, and USO use DAY STOP protection;
+BTC/USD uses GTC STOP_LIMIT protection. No strategy, simulator, or test can bypass risk admission.
+
+**STOP_LIMIT execution and recovery are durable and conservative.** The simulator preserves
+persistent activation across bars, follows deterministic conservative OHLC sequencing, rejects
+unsupported shapes before mutation, and never records a post-cost SELL fill below the limit. T2b
+persists the child's exact stop and limit prices, identical recovery returns
+`ALREADY_RESOLVED_MATCHING`, and lifecycle ingestion materializes the same immutable economics in
+the protective-stop journal. Plain STOP orders continue to persist a null limit price.
+
+**Independent review is complete.** Exact pushed commit
+`e90c9a43f1e56eed41fb18ddcada1dc813ad6701` received **APPROVE — 0 Critical, 0 Important,
+0 Minor**. The owning boundary passes **1,276** tests normally and **1,276** under `python -O`;
+targeted real BTC durable-limit, recovery, lifecycle, and repaired-fixture gates pass in both
+interpreters. Ruff, Black, diff, clean-origin binding, v6 companion authority, exact scaled-price
+replay, and legacy plain-STOP compatibility are green. Task 5C3 terminal outcome resolution is the
+active boundary. No credential, network, broker endpoint, paper/live operation, or Phase 9 work
+occurred.
