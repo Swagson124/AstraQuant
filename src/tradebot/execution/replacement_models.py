@@ -495,3 +495,110 @@ class AmbiguityReconciliationResult(BaseModel):
                     "(CANCELED, REJECTED, or EXPIRED) replacement_order"
                 )
         return self
+
+
+def _require_exact_type(name: str, value: object, expected: type) -> None:
+    if type(value) is not expected:
+        raise ValueError(f"{name} must be an exact {expected.__name__}, got {type(value).__name__}")
+
+
+def _reconstruct_exact_order(prefix: str, name: str, order: object) -> Order:
+    """Authenticates one nested `Order`'s own exact runtime field types --
+    never trusting a `model_copy`/`model_construct` bypass that preserves
+    `type(order) is Order` while smuggling a coercible/subclassed field
+    value past this module's own validators (task-5c4-high-review.md
+    Important 2) -- then reconstructs a fresh, fully-revalidated instance."""
+    _require_exact_type(f"{prefix}.{name}", order, Order)
+    if not _has_exact_order_field_types(order):
+        raise ValueError(f"{prefix}: {name} contains non-exact field storage types")
+    return Order.model_validate(order.model_dump(warnings=False))
+
+
+def _reconstruct_exact_evidence(prefix: str, evidence: object) -> ReplacementReconciliationEvidence:
+    _require_exact_type(
+        f"{prefix}.reconciliation_evidence", evidence, ReplacementReconciliationEvidence
+    )
+    _require_exact_type(f"{prefix}.reconciliation_evidence.reason", evidence.reason, str)
+    _require_exact_type(
+        f"{prefix}.reconciliation_evidence.target_client_order_id",
+        evidence.target_client_order_id,
+        str,
+    )
+    _require_exact_type(
+        f"{prefix}.reconciliation_evidence.target_status", evidence.target_status, OrderStatus
+    )
+    if evidence.replacement_client_order_id is not None:
+        _require_exact_type(
+            f"{prefix}.reconciliation_evidence.replacement_client_order_id",
+            evidence.replacement_client_order_id,
+            str,
+        )
+    if evidence.replacement_status is not None:
+        _require_exact_type(
+            f"{prefix}.reconciliation_evidence.replacement_status",
+            evidence.replacement_status,
+            OrderStatus,
+        )
+    return ReplacementReconciliationEvidence(
+        reason=evidence.reason,
+        target_client_order_id=evidence.target_client_order_id,
+        target_status=evidence.target_status,
+        replacement_client_order_id=evidence.replacement_client_order_id,
+        replacement_status=evidence.replacement_status,
+    )
+
+
+def reconstruct_exact_replacement_result(value: ReplacementResult) -> ReplacementResult:
+    """Strict bottom-up reconstruction defeating a `model_copy`/
+    `model_construct` bypass of `ReplacementResult`'s own validators
+    (task-5c4-high-review.md Important 2): every nested field's exact
+    runtime type is authenticated -- never relying on `StrEnum` value
+    equality or Pydantic's own permissive revalidation, both of which a
+    plain `str` outcome or a `datetime` subclass would otherwise survive --
+    before any coercion-capable constructor call. Callers must use the
+    returned canonical instance, never the untrusted `value` itself."""
+    prefix = "ReplacementResult"
+    _require_exact_type(prefix, value, ReplacementResult)
+    _require_exact_type(f"{prefix}.outcome", value.outcome, ReplacementOutcome)
+    _require_exact_type(f"{prefix}.observed_at", value.observed_at, datetime)
+    target_order = _reconstruct_exact_order(prefix, "target_order", value.target_order)
+    replacement_order = (
+        None
+        if value.replacement_order is None
+        else _reconstruct_exact_order(prefix, "replacement_order", value.replacement_order)
+    )
+    evidence = _reconstruct_exact_evidence(prefix, value.reconciliation_evidence)
+    return ReplacementResult(
+        outcome=value.outcome,
+        target_order=target_order,
+        replacement_order=replacement_order,
+        observed_at=value.observed_at,
+        reconciliation_evidence=evidence,
+    )
+
+
+def reconstruct_exact_ambiguity_reconciliation_result(
+    value: AmbiguityReconciliationResult,
+) -> AmbiguityReconciliationResult:
+    """Strict bottom-up reconstruction defeating a `model_copy`/
+    `model_construct` bypass of `AmbiguityReconciliationResult`'s own
+    validators (task-5c4-high-review.md Important 2) -- the same hardening
+    as `reconstruct_exact_replacement_result`, applied to the required
+    (never optional) `replacement_order`. Callers must use the returned
+    canonical instance, never the untrusted `value` itself."""
+    prefix = "AmbiguityReconciliationResult"
+    _require_exact_type(prefix, value, AmbiguityReconciliationResult)
+    _require_exact_type(f"{prefix}.outcome", value.outcome, ReplacementOutcome)
+    _require_exact_type(f"{prefix}.observed_at", value.observed_at, datetime)
+    target_order = _reconstruct_exact_order(prefix, "target_order", value.target_order)
+    replacement_order = _reconstruct_exact_order(
+        prefix, "replacement_order", value.replacement_order
+    )
+    evidence = _reconstruct_exact_evidence(prefix, value.reconciliation_evidence)
+    return AmbiguityReconciliationResult(
+        outcome=value.outcome,
+        target_order=target_order,
+        replacement_order=replacement_order,
+        observed_at=value.observed_at,
+        reconciliation_evidence=evidence,
+    )
