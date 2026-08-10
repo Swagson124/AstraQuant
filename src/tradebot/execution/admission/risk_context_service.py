@@ -133,7 +133,10 @@ from tradebot.execution.admission.phase7b_models import (
     AttemptOutcome,
 )
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
-from tradebot.execution.admission.phase7b_signal_intake_models import RiskPolicySnapshotInput
+from tradebot.execution.admission.phase7b_signal_intake_models import (
+    RiskPolicySnapshotInput,
+    SignalIntakeRecord,
+)
 from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.phase7e_admission_verdict_schema import (
@@ -1898,6 +1901,47 @@ class RiskContextService:
             else:
                 conn.commit()
             return verdict
+        finally:
+            conn.close()
+
+    def record_strategy_exit_signal(
+        self,
+        *,
+        signal: Signal,
+        source_bar: Bar,
+        economic_expiry_at: datetime,
+    ) -> SignalIntakeRecord:
+        """Records exit-signal intake evidence ahead of Phase 7C close
+        admission (task5d-architecture-map.md, Slice A2). Accepts only
+        `SignalAction.EXIT_LONG`. Loads `risk_config` and builds the exact
+        `RiskPolicySnapshotInput` this service's own entry path already
+        builds (`_evaluate_and_admit_entry_in_transaction`, same
+        `SUPPORTED_RISK_EVALUATOR_VERSION` constant) -- this service is the
+        sole bootstrap-owned holder of `config_dir`/evaluator-version
+        authority; a caller never supplies or guesses one. Delegates
+        entirely to the public `Phase7BSignalIntakeStore.
+        record_strategy_signal`, which owns the trigger/envelope/policy-
+        snapshot transaction and all replay validation -- no broker/ATR
+        read, entry attempt, verdict, reservation, handler call, or raw
+        SQL write of signal evidence happens here."""
+        if signal.action != SignalAction.EXIT_LONG:
+            raise RiskContextServiceInputError(
+                f"record_strategy_exit_signal only accepts EXIT_LONG signals, "
+                f"got {signal.action!r}"
+            )
+        risk_config = load_risk_config(self._config_dir)
+        policy_snapshot_input = RiskPolicySnapshotInput(
+            evaluator_version=SUPPORTED_RISK_EVALUATOR_VERSION, policy=risk_config
+        )
+        conn = open_connection(self._db_path)
+        try:
+            self._ensure_schema(conn)
+            return Phase7BSignalIntakeStore(conn).record_strategy_signal(
+                signal=signal,
+                source_bar=source_bar,
+                policy_snapshot=policy_snapshot_input,
+                economic_expiry_at=economic_expiry_at,
+            )
         finally:
             conn.close()
 
