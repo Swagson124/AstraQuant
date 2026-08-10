@@ -3,7 +3,7 @@
 > **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, and the all-five shared-handler compatibility boundary are complete and approved; Task 5D shared admission/execution gateway is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
 > **Last updated:** 2026-08-10 (Phase 8 Task 5C4 ambiguity reconciliation independently approved.)
 
-> **Current checkpoint:** Task 5C4 ambiguity quarantine and reconciliation is independently approved and integrated at `6ea0b1b`: append-only v9 preserves sealed v1–v8 authority, exact durable caller evidence is authenticated bottom-up, and terminal ambiguity releases remain atomic, replay-safe, and zero-DML on conflict. Task 5D shared admission/execution gateway is next; Phase 9 has not started.
+> **Current checkpoint:** Task 5D's authoritative exit-target resolver and service-owned EXIT signal-intake seams are independently approved and integrated at `f1838a0`. The shared admission/execution gateway is the active boundary; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1987,3 +1987,28 @@ passes 29 cases in each interpreter plus independent real-SQLite hostile boundar
 Black, diff, typed zero-DML failures, and clean origin binding are green. Task 5D shared
 admission/execution gateway is next. No credential, network, broker endpoint, paper/live operation,
 or Phase 9 work occurred.
+
+## 70. Phase 8 Task 5D prerequisites — authoritative exit routing seams (2026-08-10)
+
+**EXIT routing no longer guesses protective ownership or policy evidence.**
+`ProtectiveExitHandoffStore.resolve_live_target_for_exit()` maps one persisted `EXIT_LONG` trigger
+to exactly one production-authoritative live protective target, or to its already-durable PREPARED,
+AMBIGUOUS, or terminal handoff. Fresh resolution authenticates the complete entry, episode, fill,
+reservation, stop, CPA, OTO, v6 companion, parent-order, and target-order graph; exact equity
+STOP/DAY and BTC/USD STOP_LIMIT/GTC shapes are enforced. The resolver is SELECT-only and never
+calls a handler or broker.
+
+**Risk policy snapshot authority remains inside RiskContextService.**
+`record_strategy_exit_signal()` accepts only an exact `EXIT_LONG` Signal/Bar/UTC boundary before
+any config or SQLite I/O, constructs the approved evaluator/config snapshot from the service-owned
+`config_dir`, and delegates persistence and replay to the public Phase 7B signal-intake store.
+Callers cannot supply, load, or infer a policy snapshot. Hostile copied/constructed models and
+datetime subclasses fail typed before I/O.
+
+**Independent reviews are complete.** Exact resolver commit `f215eb0` and exit-intake candidate
+`74da92c8bf5147542e9313f3bb226313ff005ea1`, integrated at `f1838a0`, each received
+**APPROVE — 0 Critical, 0 Important, 0 Minor**. Resolver focused gates pass **30** tests normally
+and under `python -O`; the exit-intake owning class passes **15** in both interpreters. Hostile
+real-SQLite capital drift, instrument-shape, pre-I/O model, replay, Ruff, Black, diff, and clean
+origin-binding gates are green. The shared Task 5D gateway remains the active boundary. No
+credential, network, broker endpoint, paper/live operation, or Phase 9 work occurred.
