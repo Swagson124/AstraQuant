@@ -99,6 +99,7 @@ try:
         ProtectiveExitHandoffStateError,
         ProtectiveExitHandoffTargetEvidenceMismatchError,
         ProtectiveExitHandoffValidationError,
+        ResolvedLiveTargetForExit,
     )
 except ImportError:
     PreparedProtectiveExitHandoff = None
@@ -112,6 +113,7 @@ except ImportError:
     ProtectiveExitHandoffStateError = None
     ProtectiveExitHandoffTargetEvidenceMismatchError = None
     ProtectiveExitHandoffValidationError = None
+    ResolvedLiveTargetForExit = None
 
 try:
     from tradebot.execution.admission.protective_exit_handoff_store import (
@@ -6968,3 +6970,348 @@ class TestReconcileAmbiguity:
         assert "tradebot.execution.handler" not in modules
         assert "tradebot.execution.admission.execution_lifecycle_store" not in modules
         assert "tradebot.backtest" not in modules
+
+
+# ---------------------------------------------------------------------------
+# Task 5D Slice A: the select-only EXIT_LONG trigger -> still-live protective
+# target resolver. Real SQLite, the existing production-shaped `_seed_baseline`
+# graph -- no new state-machine matrix duplicated here.
+# ---------------------------------------------------------------------------
+
+
+class _ExplodingBroker(BrokerInterface):
+    """Every method raises -- `resolve_live_target_for_exit` must be provably
+    select-only and must never touch the broker at all."""
+
+    def health_check(self) -> HealthCheckResult:  # pragma: no cover - unused
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def get_account(self) -> AccountInfo:
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def get_positions(self) -> list[Position]:
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def submit_order(self, order: Order) -> Order:
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def cancel_order(self, client_order_id: str) -> Order:
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def get_order(self, client_order_id: str):  # pragma: no cover - unused
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def list_open_orders(self) -> list[Order]:
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def get_nested_order(self, broker_order_id: str):  # pragma: no cover - unused
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+    def query_order_history(self, query):  # pragma: no cover - unused
+        raise AssertionError("resolve_live_target_for_exit must never touch the broker")
+
+
+class TestResolveLiveTargetForExit:
+    def test_fresh_graph_resolves_the_exact_live_target(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-fresh")
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            resolved = store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+
+            assert type(resolved) is ResolvedLiveTargetForExit
+            assert resolved.trigger_key == evidence["exit_trigger_key"]
+            assert (
+                resolved.protective_close_reservation_id
+                == evidence["protective_close_reservation_id"]
+            )
+            assert resolved.position_episode_id == evidence["position_episode_id"]
+            assert resolved.strategy_id == evidence["strategy_id"]
+            assert resolved.symbol == evidence["symbol"]
+            assert resolved.existing_handoff is None
+            assert type(resolved.target) is Order
+            assert resolved.target == _target_order(evidence)
+        finally:
+            conn.close()
+
+    def test_resolution_is_select_only_and_never_mutates(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-select-only")
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            before = conn.total_changes
+            try:
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            finally:
+                conn.set_trace_callback(None)
+            after = conn.total_changes
+
+            assert after == before, "resolve_live_target_for_exit must make zero DML"
+            dml_prefixes = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ", "BEGIN", "COMMIT")
+            assert [
+                statement
+                for statement in statements
+                if statement.lstrip().upper().startswith(dml_prefixes)
+            ] == []
+        finally:
+            conn.close()
+
+    def test_unknown_trigger_key_raises_not_found(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffNotFoundError):
+                store.resolve_live_target_for_exit(trigger_key="trg-never-seeded")
+        finally:
+            conn.close()
+
+    def test_malformed_trigger_key_raises_validation_error(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.resolve_live_target_for_exit(trigger_key="   ")
+        finally:
+            conn.close()
+
+    def test_non_exit_long_envelope_action_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn, suffix="resolve-exit-short", envelope_action="exit_short"
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_zero_candidate_graph_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn, suffix="resolve-zero-candidates", protective_stop_state="SUPERSEDED"
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_two_candidate_graphs_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            first = _seed_baseline(conn, suffix="resolve-dup-a")
+            second = _seed_baseline(
+                conn,
+                suffix="resolve-dup-b",
+                strategy_id=first["strategy_id"],
+                symbol=first["symbol"],
+                decision_time_iso="2026-08-09T16:00:00+00:00",
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.resolve_live_target_for_exit(trigger_key=second["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_protective_stop_disagreeing_with_close_reservation_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-stop-mismatch")
+            conn.execute(
+                "UPDATE protective_stops SET covered_quantity = covered_quantity + 1 "
+                "WHERE protective_stop_id = ?",
+                (evidence["protective_stop_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_target_order_disagreeing_with_protective_stop_economics_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-target-mismatch")
+            conn.execute(
+                "UPDATE orders SET stop_price = stop_price + 1.0 WHERE client_order_id = ?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_parent_entry_reservation_disagreeing_with_graph_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-parent-mismatch")
+            conn.execute(
+                "UPDATE entry_reservations SET quantity_scale = quantity_scale + 1 "
+                "WHERE entry_reservation_id = ?",
+                (evidence["entry_reservation_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_contingent_authorization_disagreeing_with_graph_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-cpa-mismatch")
+            conn.execute(
+                "UPDATE contingent_protective_authorizations SET parent_client_order_id = ? "
+                "WHERE contingent_authorization_id = ?",
+                (evidence["target_client_order_id"], evidence["contingent_authorization_id"]),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_oto_expected_child_disagreeing_with_graph_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-oto-mismatch")
+            conn.execute(
+                "UPDATE oto_expected_children SET max_quantity = max_quantity + 1 "
+                "WHERE expected_child_spec_id = (SELECT expected_child_spec_id FROM oto_children "
+                "WHERE child_client_order_id = ?)",
+                (evidence["target_client_order_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_malformed_envelope_economic_expiry_raises_integrity_error(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-malformed-time")
+            conn.execute(
+                "UPDATE trigger_signal_envelopes SET economic_expiry_at = 'not-a-time' "
+                "WHERE trigger_key = ?",
+                (evidence["exit_trigger_key"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+        finally:
+            conn.close()
+
+    def test_prepared_handoff_replays_the_same_still_live_target(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-prepared-replay")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            resolved = ProtectiveExitHandoffStore(
+                conn, _ExplodingBroker()
+            ).resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+
+            assert resolved.existing_handoff is not None
+            assert resolved.existing_handoff.handoff_id == prepared.record.handoff_id
+            assert resolved.existing_handoff.state == "PREPARED"
+            assert (
+                resolved.protective_close_reservation_id
+                == evidence["protective_close_reservation_id"]
+            )
+            assert resolved.position_episode_id == evidence["position_episode_id"]
+            assert type(resolved.target) is Order
+            assert resolved.target == _target_order(evidence)
+        finally:
+            conn.close()
+
+    def test_confirmed_terminal_handoff_returns_no_target(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-confirmed-terminal")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            resolved_at = EVALUATED_AT + timedelta(seconds=3)
+            _stage_confirmed_projection(conn, evidence, prepared)
+            store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=_result(evidence, ReplacementOutcome.CONFIRMED, observed_at=resolved_at),
+                resolved_at=resolved_at,
+            )
+
+            resolved = ProtectiveExitHandoffStore(
+                conn, _ExplodingBroker()
+            ).resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+
+            assert resolved.existing_handoff is not None
+            assert resolved.existing_handoff.state == "CONFIRMED"
+            assert resolved.target is None
+        finally:
+            conn.close()
+
+    def test_ambiguous_handoff_returns_no_target(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-ambiguous-terminal")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            _stage_ambiguous_projection(conn, evidence, prepared, "submitted")
+            store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=_result(evidence, ReplacementOutcome.AMBIGUOUS, observed_at=EVALUATED_AT),
+                resolved_at=EVALUATED_AT + timedelta(seconds=1),
+            )
+
+            resolved = ProtectiveExitHandoffStore(
+                conn, _ExplodingBroker()
+            ).resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+
+            assert resolved.existing_handoff is not None
+            assert resolved.existing_handoff.state == "AMBIGUOUS"
+            assert resolved.target is None
+        finally:
+            conn.close()
+
+    def test_wrong_trigger_to_handoff_relation_is_a_replay_conflict(self, tmp_path):
+        """The strategy-exit close reservation linking a trigger_key to its
+        prepared handoff is immutable, so the only way this durable link can
+        end up disagreeing with its own trigger's envelope identity is a
+        corrupted envelope row. `get()`'s own pre-existing referenced-graph
+        authority proof (task 5C) already re-authenticates the strategy-exit
+        reservation's envelope against the persisted handoff's frozen
+        strategy/symbol snapshot and fails closed first -- an unrelated or
+        mismatched handoff can never surface as an alternative live-target
+        candidate for this trigger_key."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-wrong-link")
+            store = _store(conn, evidence=evidence)
+            store.prepare(**_prepare_kwargs(evidence))
+
+            conn.execute(
+                "UPDATE trigger_signal_envelopes SET strategy_id = 'btc_mean_reversion', "
+                "symbol = 'BTC/USD' WHERE trigger_key = ?",
+                (evidence["exit_trigger_key"],),
+            )
+            conn.commit()
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                ProtectiveExitHandoffStore(conn, _ExplodingBroker()).resolve_live_target_for_exit(
+                    trigger_key=evidence["exit_trigger_key"]
+                )
+        finally:
+            conn.close()

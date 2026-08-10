@@ -15,6 +15,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
+from tradebot.core.models import Order
 from tradebot.execution.instruction_models import AdmittedOrderInstruction
 
 
@@ -50,6 +51,28 @@ class ProtectiveExitHandoffRecord(BaseModel):
     canonical_ambiguity_reconciliation_json: str | None
     canonical_json: str
     content_hash: str
+
+
+class ResolvedLiveTargetForExit(BaseModel):
+    """One `ProtectiveExitHandoffStore.resolve_live_target_for_exit()`
+    result: the still-live protective target for an `EXIT_LONG` trigger, or
+    the durable handoff that already governs it.
+
+    `existing_handoff is None` requires `target` to be an exact, freshly
+    re-authenticated live target. A `PREPARED` `existing_handoff` requires
+    that same still-live target. A terminal or `AMBIGUOUS` `existing_handoff`
+    always has `target is None` -- a caller must never attempt a second
+    replace against it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    trigger_key: str
+    protective_close_reservation_id: str
+    position_episode_id: str
+    strategy_id: str
+    symbol: str
+    target: Order | None
+    existing_handoff: ProtectiveExitHandoffRecord | None
 
 
 class PreparedProtectiveExitHandoff(BaseModel):

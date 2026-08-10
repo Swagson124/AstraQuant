@@ -38,7 +38,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from tradebot.core.models import Order, OrderSide, OrderType, TimeInForce
+from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
 from tradebot.core.portfolio_snapshot import BrokerOnlyEvidence
 from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
 from tradebot.execution.admission.phase7b_close_reservation_models import (
@@ -69,6 +69,7 @@ from tradebot.execution.admission.protective_exit_handoff_models import (
     ProtectiveExitHandoffStateError,
     ProtectiveExitHandoffTargetEvidenceMismatchError,
     ProtectiveExitHandoffValidationError,
+    ResolvedLiveTargetForExit,
 )
 from tradebot.execution.broker_evidence_adapter import (
     DEFAULT_MAX_SNAPSHOT_RETRIES,
@@ -239,6 +240,36 @@ def _order_object_projection(order: Order) -> dict[str, object]:
         "submitted_at": order.submitted_at,
         "updated_at": order.updated_at,
     }
+
+
+def _reconstruct_target_order_from_row(row: sqlite3.Row) -> Order:
+    """Reconstructs the live protective target `Order` strictly from its own
+    durable `orders` row projection -- the row's own stored values, never a
+    recomputed/rounded conversion derived from a different table's scaled
+    economics (`resolve_live_target_for_exit`'s own row-projection rule)."""
+    projection = _order_row_projection(row)
+    try:
+        return Order(
+            client_order_id=row["client_order_id"],
+            symbol=projection["symbol"],
+            side=OrderSide(projection["side"]),
+            quantity=projection["quantity"],
+            order_type=OrderType(projection["order_type"]),
+            time_in_force=TimeInForce(projection["time_in_force"]),
+            status=OrderStatus(projection["status"]),
+            limit_price=projection["limit_price"],
+            stop_price=projection["stop_price"],
+            broker_order_id=projection["broker_order_id"],
+            filled_quantity=projection["filled_quantity"],
+            filled_avg_price=projection["filled_avg_price"],
+            submitted_at=projection["submitted_at"],
+            updated_at=projection["updated_at"],
+        )
+    except ValueError as exc:
+        raise ProtectiveExitHandoffIntegrityError(
+            f"target order {row['client_order_id']!r} could not be reconstructed from its own "
+            f"durable row: {exc}"
+        ) from exc
 
 
 def _status_matches(actual: str, expected: str | frozenset[str]) -> bool:
@@ -2824,3 +2855,309 @@ class ProtectiveExitHandoffStore:
             source_bar_end=source_bar_end,
         )
         return PreparedProtectiveExitHandoff(record=record, replacement=replacement)
+
+    def resolve_live_target_for_exit(self, *, trigger_key: str) -> ResolvedLiveTargetForExit:
+        """The one SELECT-only authoritative resolution of an `EXIT_LONG`
+        trigger's still-live protective target -- or the durable handoff
+        that already governs it. Performs no unit of work, DML, broker
+        read, clock, handler, or cache access; `total_changes` and
+        transaction state are unchanged by this call. First invokes
+        `verify_v9_schema_authority`, then re-authenticates every row this
+        resolution binds together -- never trusting a referenced row's
+        identity/economics merely because the row it points at exists."""
+        trigger_key = _require_nonempty_str("trigger_key", trigger_key)
+        conn = self._conn
+        verify_v9_schema_authority(conn)
+
+        trigger_row = conn.execute(
+            "SELECT * FROM triggers WHERE trigger_key = ?", (trigger_key,)
+        ).fetchone()
+        if trigger_row is None:
+            raise ProtectiveExitHandoffNotFoundError(
+                f"no triggers row for trigger_key {trigger_key!r}"
+            )
+        envelope_row = conn.execute(
+            "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
+        ).fetchone()
+        if envelope_row is None:
+            raise ProtectiveExitHandoffNotFoundError(
+                f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
+            )
+        if (
+            trigger_row["trigger_type"] != "strategy_signal"
+            or trigger_row["control_epoch_id"] is not None
+            or trigger_row["liquidation_batch_id"] is not None
+        ):
+            raise ProtectiveExitHandoffStateError(
+                f"trigger_key {trigger_key!r} does not name an eligible strategy-signal trigger"
+            )
+        if envelope_row["action"] != "exit_long":
+            raise ProtectiveExitHandoffStateError(
+                f"trigger_key {trigger_key!r}'s envelope action is not EXIT_LONG"
+            )
+        strategy_id = envelope_row["strategy_id"]
+        symbol = envelope_row["symbol"]
+        if type(strategy_id) is not str or not strategy_id or type(symbol) is not str or not symbol:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"trigger_signal_envelopes row for {trigger_key!r} has a malformed "
+                "strategy_id/symbol"
+            )
+        _parse_persisted_utc(
+            envelope_row["decision_time"],
+            "exit envelope decision_time",
+            ProtectiveExitHandoffIntegrityError,
+        )
+        _parse_persisted_utc(
+            envelope_row["economic_expiry_at"],
+            "exit envelope economic_expiry_at",
+            ProtectiveExitHandoffIntegrityError,
+        )
+
+        existing_handoff = self._find_existing_handoff_for_exit(
+            trigger_key, strategy_id=strategy_id, symbol=symbol
+        )
+        if existing_handoff is not None and existing_handoff.state != "PREPARED":
+            return ResolvedLiveTargetForExit(
+                trigger_key=trigger_key,
+                protective_close_reservation_id=existing_handoff.superseded_close_reservation_id,
+                position_episode_id=existing_handoff.position_episode_id,
+                strategy_id=existing_handoff.strategy_id,
+                symbol=existing_handoff.symbol,
+                target=None,
+                existing_handoff=existing_handoff,
+            )
+        if existing_handoff is not None:
+            target_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (existing_handoff.target_client_order_id,),
+                f"target_client_order_id {existing_handoff.target_client_order_id!r} in orders",
+            )
+            return ResolvedLiveTargetForExit(
+                trigger_key=trigger_key,
+                protective_close_reservation_id=existing_handoff.superseded_close_reservation_id,
+                position_episode_id=existing_handoff.position_episode_id,
+                strategy_id=existing_handoff.strategy_id,
+                symbol=existing_handoff.symbol,
+                target=_reconstruct_target_order_from_row(target_row),
+                existing_handoff=existing_handoff,
+            )
+
+        candidate_rows = conn.execute(
+            "SELECT pe.position_episode_id AS episode_id, "
+            "pe.quantity_scale AS episode_quantity_scale, "
+            "pe.price_scale AS episode_price_scale, "
+            "cr.close_reservation_id AS close_reservation_id, "
+            "cr.parent_entry_reservation_id AS parent_entry_reservation_id, "
+            "cr.originating_contingent_authorization_id AS contingent_authorization_id, "
+            "cr.quantity_scale AS cr_quantity_scale, cr.price_scale AS cr_price_scale, "
+            "cr.strategy_id AS cr_strategy_id, cr.symbol AS cr_symbol, "
+            "cr.granted_quantity AS granted_quantity, "
+            "cr.claimed_client_order_id AS target_client_order_id, "
+            "ps.protective_stop_id AS protective_stop_id, "
+            "ps.position_episode_id AS stop_episode_id, "
+            "ps.parent_entry_reservation_id AS stop_parent_entry_reservation_id, "
+            "ps.covered_quantity AS stop_covered_quantity, "
+            "ps.quantity_scale AS stop_quantity_scale, ps.price_scale AS stop_price_scale, "
+            "ps.stop_price AS stop_price_scaled, ps.limit_price AS stop_limit_price_scaled "
+            "FROM position_episodes pe "
+            "JOIN close_reservations cr ON cr.position_episode_id = pe.position_episode_id "
+            "JOIN protective_stops ps ON ps.close_reservation_id = cr.close_reservation_id "
+            "WHERE pe.state = 'OPEN' AND pe.strategy_id = ? AND pe.symbol = ? "
+            "AND cr.reservation_kind = 'protective_stop' AND cr.state = 'SUBMITTED' "
+            "AND cr.remaining_quantity > 0 AND cr.claimed_client_order_id IS NOT NULL "
+            "AND ps.state = 'ACTIVE'",
+            (strategy_id, symbol),
+        ).fetchall()
+        if len(candidate_rows) == 0:
+            raise ProtectiveExitHandoffStateError(
+                f"no live eligible protective target found for trigger_key {trigger_key!r}"
+            )
+        if len(candidate_rows) > 1:
+            raise ProtectiveExitHandoffStateError(
+                f"multiple candidate live protective target graphs found for trigger_key "
+                f"{trigger_key!r}"
+            )
+        candidate = candidate_rows[0]
+        if (
+            candidate["cr_quantity_scale"] != candidate["episode_quantity_scale"]
+            or candidate["cr_price_scale"] != candidate["episode_price_scale"]
+            or candidate["cr_strategy_id"] != strategy_id
+            or candidate["cr_symbol"] != symbol
+            or candidate["stop_episode_id"] != candidate["episode_id"]
+            or candidate["stop_parent_entry_reservation_id"]
+            != candidate["parent_entry_reservation_id"]
+            or candidate["stop_covered_quantity"] != candidate["granted_quantity"]
+            or candidate["stop_quantity_scale"] != candidate["episode_quantity_scale"]
+            or candidate["stop_price_scale"] != candidate["episode_price_scale"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"protective_stops {candidate['protective_stop_id']!r} disagrees with its own "
+                f"close_reservations/position_episodes for trigger_key {trigger_key!r}"
+            )
+
+        quantity_scale = candidate["episode_quantity_scale"]
+        price_scale = candidate["episode_price_scale"]
+        expected_quantity_units = float(
+            from_scaled_int(candidate["granted_quantity"], quantity_scale)
+        )
+        expected_stop_price = float(from_scaled_int(candidate["stop_price_scaled"], price_scale))
+        expected_limit_price = (
+            None
+            if candidate["stop_limit_price_scaled"] is None
+            else float(from_scaled_int(candidate["stop_limit_price_scaled"], price_scale))
+        )
+
+        target_row = _require_row(
+            conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (candidate["target_client_order_id"],),
+            f"claimed_client_order_id {candidate['target_client_order_id']!r} in orders",
+        )
+        if (
+            target_row["strategy_id"] != strategy_id
+            or target_row["symbol"] != symbol
+            or target_row["side"] != "sell"
+            or target_row["status"] != "submitted"
+            or target_row["filled_quantity"] != 0.0
+            or target_row["order_type"] not in ("stop", "stop_limit")
+            or target_row["time_in_force"] != _resolve_time_in_force(symbol)
+            or not _is_canonical_identifier_value(target_row["broker_order_id"])
+            or target_row["quantity"] != expected_quantity_units
+            or target_row["stop_price"] != expected_stop_price
+            or target_row["limit_price"] != expected_limit_price
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"target order {candidate['target_client_order_id']!r} disagrees with its own "
+                f"protective_stops/close_reservations economics for trigger_key {trigger_key!r}"
+            )
+
+        parent_reservation_row = _require_row(
+            conn,
+            "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
+            (candidate["parent_entry_reservation_id"],),
+            f"parent_entry_reservation_id {candidate['parent_entry_reservation_id']!r} in "
+            "entry_reservations",
+        )
+        if (
+            parent_reservation_row["strategy_id"] != strategy_id
+            or parent_reservation_row["symbol"] != symbol
+            or parent_reservation_row["state"] != "FILLED"
+            or parent_reservation_row["position_episode_id"] != candidate["episode_id"]
+            or parent_reservation_row["quantity_scale"] != quantity_scale
+            or parent_reservation_row["price_scale"] != price_scale
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"entry_reservations {candidate['parent_entry_reservation_id']!r} disagrees "
+                f"with the live protective graph for trigger_key {trigger_key!r}"
+            )
+
+        cpa_row = _require_row(
+            conn,
+            "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id = ?",
+            (candidate["parent_entry_reservation_id"],),
+            f"parent_entry_reservation_id {candidate['parent_entry_reservation_id']!r} in "
+            "contingent_protective_authorizations",
+        )
+        if (
+            cpa_row["state"] != "CONVERTED"
+            or cpa_row["strategy_id"] != strategy_id
+            or cpa_row["symbol"] != symbol
+            or cpa_row["position_episode_id"] != candidate["episode_id"]
+            or cpa_row["quantity_scale"] != quantity_scale
+            or cpa_row["parent_client_order_id"]
+            != parent_reservation_row["claimed_client_order_id"]
+            or cpa_row["contingent_authorization_id"] != candidate["contingent_authorization_id"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"contingent_protective_authorizations {cpa_row['contingent_authorization_id']!r} "
+                f"disagrees with the live protective graph for trigger_key {trigger_key!r}"
+            )
+
+        child_row = conn.execute(
+            "SELECT oec.*, lim.protective_order_type, lim.limit_price AS companion_limit, "
+            "lim.parent_client_order_id AS companion_parent_client_order_id "
+            "FROM oto_children oc "
+            "JOIN oto_expected_children oec "
+            "ON oec.expected_child_spec_id = oc.expected_child_spec_id "
+            "JOIN oto_expected_child_protective_limits lim "
+            "ON lim.expected_child_spec_id = oec.expected_child_spec_id "
+            "WHERE oc.child_client_order_id = ?",
+            (candidate["target_client_order_id"],),
+        ).fetchone()
+        if (
+            child_row is None
+            or child_row["contingent_authorization_id"] != cpa_row["contingent_authorization_id"]
+            or child_row["parent_client_order_id"]
+            != parent_reservation_row["claimed_client_order_id"]
+            or child_row["symbol"] != symbol
+            or child_row["side"] != "sell"
+            or child_row["quantity_scale"] != quantity_scale
+            or child_row["price_scale"] != price_scale
+            or child_row["max_quantity"] != candidate["granted_quantity"]
+            or child_row["order_type"] != target_row["order_type"]
+            or child_row["time_in_force"] != target_row["time_in_force"]
+            or child_row["stop_price"] != candidate["stop_price_scaled"]
+            or child_row["protective_order_type"] != target_row["order_type"]
+            or child_row["companion_limit"] != candidate["stop_limit_price_scaled"]
+            or child_row["companion_parent_client_order_id"]
+            != parent_reservation_row["claimed_client_order_id"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"resolved OTO child for target order {candidate['target_client_order_id']!r} "
+                f"disagrees with the live protective graph for trigger_key {trigger_key!r}"
+            )
+
+        return ResolvedLiveTargetForExit(
+            trigger_key=trigger_key,
+            protective_close_reservation_id=candidate["close_reservation_id"],
+            position_episode_id=candidate["episode_id"],
+            strategy_id=strategy_id,
+            symbol=symbol,
+            target=_reconstruct_target_order_from_row(target_row),
+            existing_handoff=None,
+        )
+
+    def _find_existing_handoff_for_exit(
+        self, trigger_key: str, *, strategy_id: str, symbol: str
+    ) -> ProtectiveExitHandoffRecord | None:
+        """At most one `strategy_exit` close reservation may carry
+        `trigger_key`; joins it to `protective_exit_handoffs` and returns
+        the fully re-authenticated record via `get()` -- an unrelated or
+        mismatched handoff is a replay conflict, never an alternative
+        candidate."""
+        conn = self._conn
+        exit_reservation_rows = conn.execute(
+            "SELECT close_reservation_id FROM close_reservations "
+            "WHERE reservation_kind = 'strategy_exit' AND trigger_key = ?",
+            (trigger_key,),
+        ).fetchall()
+        if len(exit_reservation_rows) == 0:
+            return None
+        if len(exit_reservation_rows) > 1:
+            raise ProtectiveExitHandoffReplayConflictError(
+                f"multiple strategy-exit close reservations found for trigger_key {trigger_key!r}"
+            )
+        handoff_id_row = conn.execute(
+            "SELECT handoff_id FROM protective_exit_handoffs "
+            "WHERE strategy_exit_close_reservation_id = ?",
+            (exit_reservation_rows[0]["close_reservation_id"],),
+        ).fetchone()
+        if handoff_id_row is None:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"strategy-exit close_reservation "
+                f"{exit_reservation_rows[0]['close_reservation_id']!r} for trigger_key "
+                f"{trigger_key!r} has no matching protective_exit_handoffs row"
+            )
+        record = self.get(handoff_id_row["handoff_id"])
+        if record is None:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"protective_exit_handoffs {handoff_id_row['handoff_id']!r} disappeared during "
+                "resolution"
+            )
+        if record.strategy_id != strategy_id or record.symbol != symbol:
+            raise ProtectiveExitHandoffReplayConflictError(
+                f"existing handoff {record.handoff_id!r} disagrees with trigger_key "
+                f"{trigger_key!r}'s own envelope identity"
+            )
+        return record
