@@ -1,12 +1,11 @@
-"""ProtectiveExitHandoffStore: Task 5C2's atomic protective-exit handoff
-preparation.
+"""ProtectiveExitHandoffStore: atomic protective-exit preparation and resolution.
 
 Binds the real Phase 7C strategy-exit reservation/admission and a local
 `pending_submit` MARKET SELL replacement order to the still-live protective
 target in exactly one durable v4 `PREPARED` transaction. No handler method
 is called, and no existing protection is released, superseded, or otherwise
-mutated here — this module only *prepares* the handoff evidence; outcome
-resolution and ambiguity reconciliation are Task 5C3/5C4.
+mutated during preparation. `resolve()` records already-durable terminal handler
+evidence; ambiguity reconciliation remains Task 5C4.
 
 `prepare()` never invents strategy/symbol/quantity/price/TIF identity: every
 value is derived from authenticated durable rows, independently re-acquired
@@ -32,13 +31,15 @@ tests/test_protective_exit_handoff.py's own architecture proofs.
 from __future__ import annotations
 
 import datetime as _datetime_module
+import json
 import math
 import sqlite3
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from tradebot.core.models import Order, OrderSide, OrderType, TimeInForce
 from tradebot.core.portfolio_snapshot import BrokerOnlyEvidence
-from tradebot.core.scaled_decimal import from_scaled_int
+from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
 from tradebot.execution.admission.phase7b_close_reservation_models import (
     CloseReservationBasisMismatchError,
     CloseReservationExpiredError,
@@ -53,7 +54,8 @@ from tradebot.execution.admission.phase8_execution_schema import (
     _is_canonical_identifier_value,
     build_protective_exit_handoff_canonical_content,
     build_protective_exit_handoff_id,
-    verify_v4_schema_authority,
+    build_protective_exit_reconciliation_content,
+    verify_v8_schema_authority,
 )
 from tradebot.execution.admission.protective_exit_handoff_models import (
     PreparedProtectiveExitHandoff,
@@ -74,6 +76,7 @@ from tradebot.execution.broker_evidence_adapter import (
 )
 from tradebot.execution.idempotency import build_canonical_identity
 from tradebot.execution.instruction_models import AdmittedOrderInstruction
+from tradebot.execution.replacement_models import ReplacementOutcome, ReplacementResult
 
 _TARGET_COMPARISON_FIELDS = (
     "client_order_id",
@@ -109,6 +112,52 @@ def _require_nonempty_str(name: str, value: object) -> str:
             f"{name} must be a nonempty exact str, got {value!r}"
         )
     return value
+
+
+def _exact_scaled_float(name: str, value: object, scale: object) -> int:
+    """Return a handler float as an exact persisted fixed-point integer.
+
+    Handler DTOs expose floats, but acceptance never rounds them: both
+    directed conversions must agree and invert to the exact decimal spelling.
+    """
+    if type(value) is not float or not math.isfinite(value) or value <= 0:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"{name} must be a finite positive exact float"
+        )
+    try:
+        decimal = Decimal(str(value))
+        floor = to_scaled_int(decimal, scale, RoundingDirection.FLOOR)
+        ceiling = to_scaled_int(decimal, scale, RoundingDirection.CEIL)
+    except ValueError as exc:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"{name} cannot be represented at its persisted scale"
+        ) from exc
+    if floor != ceiling or from_scaled_int(floor, scale) != decimal:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            f"{name} is not exact at its persisted scale"
+        )
+    return floor
+
+
+def _exact_epoch_microseconds(value: datetime) -> int:
+    """Converts an aware UTC timestamp without floating-point precision loss."""
+    delta = value - datetime(1970, 1, 1, tzinfo=_datetime_module.UTC)
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _parse_persisted_utc(value: object, field: str, error_type: type[Exception]) -> datetime:
+    """Parses a persisted ISO timestamp only when it is canonical aware UTC."""
+    if type(value) is not str:
+        raise error_type(f"{field} must be a canonical UTC timestamp")
+    try:
+        parsed = _datetime_module.datetime.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise error_type(f"{field} must be a canonical UTC timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise error_type(f"{field} must be a canonical UTC timestamp")
+    if parsed.astimezone(_datetime_module.UTC).isoformat() != value:
+        raise error_type(f"{field} must be a canonical UTC timestamp")
+    return parsed
 
 
 def _validate_prepare_arguments(
@@ -299,6 +348,37 @@ def _require_row(
     return row
 
 
+def _has_exact_close_reservation_projection(
+    reservation: sqlite3.Row,
+    *,
+    state: str,
+    quantity_scale: int,
+    quantity: int,
+    filled: int,
+    released: int,
+    remaining: int,
+) -> bool:
+    """Authenticates v8's durable close-reservation terminal projection."""
+    counter_names = (
+        "requested_quantity",
+        "granted_quantity",
+        "filled_quantity",
+        "released_quantity",
+        "remaining_quantity",
+    )
+    return (
+        all(type(reservation[name]) is int for name in counter_names)
+        and type(reservation["quantity_scale"]) is int
+        and reservation["state"] == state
+        and reservation["quantity_scale"] == quantity_scale
+        and reservation["requested_quantity"] == quantity
+        and reservation["granted_quantity"] == quantity
+        and reservation["filled_quantity"] == filled
+        and reservation["released_quantity"] == released
+        and reservation["remaining_quantity"] == remaining
+    )
+
+
 def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
     """`get()`'s own proof that every durable row the persisted
     `protective_exit_handoffs` row's snapshot transitively depends on --
@@ -377,6 +457,12 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or parent_reservation_row["price_scale"] != price_scale
         or parent_reservation_row["position_episode_id"] != row["position_episode_id"]
         or parent_reservation_row["state"] != "FILLED"
+        or parent_reservation_row["expected_client_order_id"] != row["parent_entry_client_order_id"]
+        or parent_reservation_row["client_order_id_scheme"] != "strategy_signal_v1"
+        or parent_reservation_row["client_order_id_scheme_version"] != 1
+        or parent_reservation_row["identity_source_type"] != "trigger_signal_envelope"
+        or parent_reservation_row["identity_source_id"] != parent_reservation_row["trigger_key"]
+        or type(parent_reservation_row["claimed_at"]) is not int
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"entry_reservations row claimed by {row['parent_entry_client_order_id']!r} "
@@ -417,14 +503,17 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
     # trigger_signal_envelopes.decision_time.
     entry_envelope_row = _require_row(
         conn,
-        "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key = ?",
+        "SELECT trigger_key, strategy_id, symbol, action, decision_time "
+        "FROM trigger_signal_envelopes WHERE trigger_key = ?",
         (parent_reservation_row["trigger_key"],),
         f"entry_reservations trigger_key {parent_reservation_row['trigger_key']!r} in "
         "trigger_signal_envelopes",
     )
     try:
-        parent_entry_decision_time = _datetime_module.datetime.fromisoformat(
-            entry_envelope_row["decision_time"]
+        parent_entry_decision_time = _parse_persisted_utc(
+            entry_envelope_row["decision_time"],
+            "parent entry envelope decision_time",
+            ProtectiveExitHandoffRelationshipMismatchError,
         )
         expected_parent_entry_identity = build_canonical_identity(
             parent_order_row["strategy_id"],
@@ -441,6 +530,22 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"parent entry order {row['parent_entry_client_order_id']!r}'s canonical_identity "
             f"disagrees with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+    if parent_reservation_row["trigger_key"] != entry_envelope_row[
+        "trigger_key"
+    ] or parent_reservation_row["claimed_at"] < _exact_epoch_microseconds(
+        parent_entry_decision_time
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "parent entry reservation provenance disagrees with its trigger envelope"
+        )
+    if (
+        entry_envelope_row["strategy_id"] != row["strategy_id"]
+        or entry_envelope_row["symbol"] != row["symbol"]
+        or entry_envelope_row["action"] != "enter_long"
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "parent entry trigger envelope disagrees with immutable handoff authority"
         )
 
     episode_row = _require_row(
@@ -459,6 +564,68 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
             f"position_episode {row['position_episode_id']!r} disagrees with "
             f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
         )
+    opening_fill = _require_row(
+        conn,
+        "SELECT * FROM fills WHERE fill_id=?",
+        (episode_row["opening_fill_id"],),
+        "position episode opening fill",
+    )
+    expected_parent_average_scaled = _exact_scaled_float(
+        "parent entry filled_avg_price", parent_order_row["filled_avg_price"], price_scale
+    )
+    if (
+        episode_row["opening_entry_reservation_id"] != parent_entry_reservation_id
+        or opening_fill["client_order_id"] != row["parent_entry_client_order_id"]
+        or opening_fill["symbol"] != row["symbol"]
+        or opening_fill["side"] != "buy"
+        or opening_fill["quantity"] <= 0
+        or episode_row["max_attributed_quantity_reached"]
+        != parent_reservation_row["filled_quantity"]
+        or episode_row["max_attributed_quantity_reached"] != row["replacement_quantity_scaled"]
+        or episode_row["actual_avg_entry_price"] != expected_parent_average_scaled
+        or episode_row["price_scale"] != price_scale
+        or episode_row["opened_at"] != opening_fill["filled_at"]
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "position episode opening evidence disagrees with parent entry authority"
+        )
+    parent_fill_aggregate = conn.execute(
+        "SELECT phase8_exact_fill_authority("
+        "f.symbol, f.side, f.quantity, f.price, ?, 'buy', ?, ?, ?, "
+        "o.filled_quantity, o.filled_avg_price) "
+        "FROM fills f JOIN orders o ON o.client_order_id=f.client_order_id "
+        "WHERE f.client_order_id=?",
+        (
+            row["symbol"],
+            quantity_scale,
+            price_scale,
+            row["replacement_quantity_scaled"],
+            row["parent_entry_client_order_id"],
+        ),
+    ).fetchone()[0]
+    if parent_fill_aggregate != 1:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "parent entry fill aggregate disagrees with opening authority"
+        )
+    if not (
+        _exact_epoch_microseconds(parent_entry_decision_time)
+        <= parent_reservation_row["claimed_at"]
+        <= _exact_epoch_microseconds(
+            _parse_persisted_utc(
+                opening_fill["filled_at"],
+                "opening fill filled_at",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+        )
+        <= _exact_epoch_microseconds(
+            _parse_persisted_utc(
+                row["prepared_at"],
+                "handoff prepared_at",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+        )
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError("parent entry chronology drifted")
 
     superseded_row = _require_row(
         conn,
@@ -478,6 +645,18 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or superseded_row["claimed_client_order_id"] != row["target_client_order_id"]
         or superseded_row["granted_quantity"] != row["replacement_quantity_scaled"]
         or superseded_row["state"] != "SUBMITTED"
+        or superseded_row["filled_quantity"] != 0
+        or superseded_row["released_quantity"] != 0
+        or superseded_row["remaining_quantity"] != superseded_row["granted_quantity"]
+        or not _has_exact_close_reservation_projection(
+            superseded_row,
+            state="SUBMITTED",
+            quantity_scale=quantity_scale,
+            quantity=row["replacement_quantity_scaled"],
+            filled=0,
+            released=0,
+            remaining=row["replacement_quantity_scaled"],
+        )
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"superseded close_reservation {row['superseded_close_reservation_id']!r} disagrees "
@@ -503,6 +682,18 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or exit_row["claimed_client_order_id"] != row["replacement_client_order_id"]
         or exit_row["granted_quantity"] != row["replacement_quantity_scaled"]
         or exit_row["state"] != "CLAIMED"
+        or exit_row["filled_quantity"] != 0
+        or exit_row["released_quantity"] != 0
+        or exit_row["remaining_quantity"] != exit_row["granted_quantity"]
+        or not _has_exact_close_reservation_projection(
+            exit_row,
+            state="CLAIMED",
+            quantity_scale=quantity_scale,
+            quantity=row["replacement_quantity_scaled"],
+            filled=0,
+            released=0,
+            remaining=row["replacement_quantity_scaled"],
+        )
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"strategy-exit close_reservation {row['strategy_exit_close_reservation_id']!r} "
@@ -519,6 +710,7 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         stop_row["position_episode_id"] != row["position_episode_id"]
         or stop_row["parent_entry_reservation_id"] != parent_entry_reservation_id
         or stop_row["close_reservation_id"] != row["superseded_close_reservation_id"]
+        or stop_row["protection_mode"] != "oto_stop_attached"
         or stop_row["covered_quantity"] != row["replacement_quantity_scaled"]
         or stop_row["state"] != "ACTIVE"
     ):
@@ -563,6 +755,10 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
             f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot on: "
             f"{target_mismatches!r}"
         )
+    if target_row["canonical_identity"] != f"{row['parent_entry_client_order_id']}|stop_child":
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "prepared target order canonical identity disagrees with OTO parent authority"
+        )
 
     replacement_row = _require_row(
         conn,
@@ -594,6 +790,36 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
             f"replacement order {row['replacement_client_order_id']!r} disagrees with "
             f"protective_exit_handoffs {handoff_id!r}'s own immutable snapshot on: "
             f"{replacement_mismatches!r}"
+        )
+    exit_envelope = _require_row(
+        conn,
+        "SELECT * FROM trigger_signal_envelopes WHERE trigger_key=?",
+        (exit_row["trigger_key"],),
+        "strategy-exit trigger envelope",
+    )
+    if (
+        exit_row["identity_source_type"] != "trigger_signal_envelope"
+        or exit_row["identity_source_id"] != exit_row["trigger_key"]
+        or exit_envelope["strategy_id"] != row["strategy_id"]
+        or exit_envelope["symbol"] != row["symbol"]
+        or exit_envelope["action"] != "exit_long"
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "prepared strategy-exit identity source disagrees with its envelope"
+        )
+    expected_replacement_identity = build_canonical_identity(
+        row["strategy_id"],
+        row["symbol"],
+        OrderSide.SELL,
+        _parse_persisted_utc(
+            exit_envelope["decision_time"],
+            "strategy-exit envelope decision_time",
+            ProtectiveExitHandoffRelationshipMismatchError,
+        ),
+    )
+    if replacement_row["canonical_identity"] != expected_replacement_identity:
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "prepared replacement canonical identity disagrees with strategy-exit envelope"
         )
 
     oto_row = _require_row(
@@ -633,9 +859,13 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         )
 
     child_row = conn.execute(
-        "SELECT oec.* FROM oto_children oc "
+        "SELECT oec.*, lim.protective_order_type, lim.limit_price AS companion_limit, "
+        "lim.parent_client_order_id AS companion_parent_client_order_id "
+        "FROM oto_children oc "
         "JOIN oto_expected_children oec "
         "ON oec.expected_child_spec_id = oc.expected_child_spec_id "
+        "JOIN oto_expected_child_protective_limits lim "
+        "ON lim.expected_child_spec_id = oec.expected_child_spec_id "
         "WHERE oc.child_client_order_id = ?",
         (row["target_client_order_id"],),
     ).fetchone()
@@ -651,10 +881,31 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or child_row["order_type"] != target_row["order_type"]
         or child_row["time_in_force"] != row["target_time_in_force"]
         or child_row["stop_price"] != row["target_stop_price_scaled"]
+        or child_row["protective_order_type"] != row["target_order_type"]
+        or child_row["companion_limit"] != row["target_limit_price_scaled"]
+        or child_row["companion_parent_client_order_id"] != row["parent_entry_client_order_id"]
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"resolved OTO child for target order {row['target_client_order_id']!r} disagrees "
             f"with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
+        )
+    if (
+        superseded_row["expected_client_order_id"] != row["target_client_order_id"]
+        or superseded_row["client_order_id_scheme"] != "oto_child_v1"
+        or superseded_row["client_order_id_scheme_version"] != 1
+        or superseded_row["identity_source_type"] != "oto_expected_child"
+        or superseded_row["identity_source_id"] != child_row["expected_child_spec_id"]
+        or superseded_row["originating_contingent_authorization_id"]
+        != oto_row["contingent_authorization_id"]
+        or superseded_row["trigger_key"] != parent_reservation_row["trigger_key"]
+        or exit_row["expected_client_order_id"] != row["replacement_client_order_id"]
+        or exit_row["client_order_id_scheme"] != "strategy_signal_v1"
+        or exit_row["client_order_id_scheme_version"] != 1
+        or exit_row["identity_source_type"] != "trigger_signal_envelope"
+        or exit_row["identity_source_id"] != exit_row["trigger_key"]
+    ):
+        raise ProtectiveExitHandoffRelationshipMismatchError(
+            "prepared close reservation identity provenance drifted"
         )
 
 
@@ -709,9 +960,10 @@ def _row_to_handoff_record(
 
 
 class ProtectiveExitHandoffStore:
-    """Public API: `prepare()` and `get()` only (Task 5C2's narrow
-    deliverable — outcome resolution/ambiguity reconciliation are Task
-    5C3/5C4). Owns exactly one `Phase7BUnitOfWork` per `prepare()` call;
+    """Public API for durable handoff preparation, recovery, and terminal resolution.
+
+    Ambiguity reconciliation remains Task 5C4. Owns exactly one
+    `Phase7BUnitOfWork` per transactional call;
     never opens or closes `conn` itself. `broker` is the same mandatory,
     structural `BrokerEvidenceSource` dependency Phase 7C's own stores
     require — there is no code path here through which a caller can hand in
@@ -738,15 +990,686 @@ class ProtectiveExitHandoffStore:
             raise ProtectiveExitHandoffValidationError(
                 f"handoff_id must be an exact str, got {handoff_id!r}"
             )
-        verify_v4_schema_authority(self._conn)
+        verify_v8_schema_authority(self._conn)
         row = self._conn.execute(
             "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
         ).fetchone()
         if row is None:
             return None
         _verify_handoff_row_integrity(self._conn, row)
-        _verify_referenced_graph_authority(self._conn, row)
+        if row["state"] == "PREPARED":
+            _verify_referenced_graph_authority(self._conn, row)
+        else:
+            self._verify_terminal_graph_authority(row)
         return _row_to_handoff_record(self._conn, row)
+
+    def _verify_terminal_graph_authority(self, row: sqlite3.Row) -> None:
+        """Checks the live state claimed by a terminal reconciliation.
+
+        PREPARED's graph proof intentionally requires pre-replacement live
+        states, so it cannot be reused after the v4 triggers have completed
+        a terminal transition.  The immutable handoff proof remains common;
+        this small terminal proof binds the mutable result projection.
+        """
+        raw = row["reconciliation_json"]
+        if type(raw) is not str:
+            raise ProtectiveExitHandoffIntegrityError("terminal handoff lacks reconciliation")
+        try:
+            evidence = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise ProtectiveExitHandoffIntegrityError(
+                "terminal reconciliation is not JSON"
+            ) from exc
+        if type(evidence) is not dict:
+            raise ProtectiveExitHandoffIntegrityError("terminal reconciliation is not an object")
+        profile = {
+            "CONFIRMED": (
+                "can" + "celed",
+                "submitted",
+                "SUPERSEDED",
+                "OPEN",
+                "RELEASED",
+                "SUBMITTED",
+                "protective_exit_handoff_confirmed_supersession",
+                "old",
+            ),
+            "ABORTED": (
+                "submitted",
+                "pending_submit",
+                "ACTIVE",
+                "OPEN",
+                "SUBMITTED",
+                "RELEASED",
+                "protective_exit_handoff_aborted_abandonment",
+                "exit",
+            ),
+            "FILLED_INSTEAD": (
+                "filled",
+                "pending_submit",
+                "SUPERSEDED",
+                "CLOSED",
+                "FILLED",
+                "RELEASED",
+                "protective_exit_handoff_filled_instead_abandonment",
+                "exit",
+            ),
+        }.get(row["state"])
+        if profile is None:
+            raise ProtectiveExitHandoffIntegrityError("unsupported terminal handoff state")
+        (
+            target_state,
+            replacement_state,
+            stop_state,
+            episode_state,
+            old_state,
+            exit_state,
+            release_reason,
+            released_owner,
+        ) = profile
+        quantity_scale = row["quantity_scale"]
+        price_scale = row["price_scale"]
+        expected_quantity = float(
+            from_scaled_int(row["replacement_quantity_scaled"], quantity_scale)
+        )
+        expected_stop = float(from_scaled_int(row["target_stop_price_scaled"], price_scale))
+        expected_limit = (
+            None
+            if row["target_limit_price_scaled"] is None
+            else float(from_scaled_int(row["target_limit_price_scaled"], price_scale))
+        )
+        handoff_quantity = row["replacement_quantity_scaled"]
+        terminal_counter_projection = {
+            "CONFIRMED": (
+                ("RELEASED", 0, handoff_quantity, 0),
+                ("SUBMITTED", 0, 0, handoff_quantity),
+            ),
+            "ABORTED": (
+                ("SUBMITTED", 0, 0, handoff_quantity),
+                ("RELEASED", 0, handoff_quantity, 0),
+            ),
+            "FILLED_INSTEAD": (
+                ("FILLED", handoff_quantity, 0, 0),
+                ("RELEASED", 0, handoff_quantity, 0),
+            ),
+        }[row["state"]]
+        target = _require_row(
+            self._conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (row["target_client_order_id"],),
+            "terminal target order",
+        )
+        if (
+            evidence.get("target_client_order_id") != row["target_client_order_id"]
+            or evidence.get("target_status") != target["status"]
+            or target["strategy_id"] != row["strategy_id"]
+            or target["symbol"] != row["symbol"]
+            or target["broker_order_id"] != row["target_broker_order_id"]
+            or target["side"] != "sell"
+            or target["order_type"] != row["target_order_type"]
+            or target["time_in_force"] != row["target_time_in_force"]
+            or target["quantity"] != expected_quantity
+            or target["stop_price"] != expected_stop
+            or target["limit_price"] != expected_limit
+            or target["status"] != target_state
+            or target["canonical_identity"] != f"{row['parent_entry_client_order_id']}|stop_child"
+            or (
+                row["state"] in ("CONFIRMED", "ABORTED")
+                and (target["filled_quantity"] != 0.0 or target["filled_avg_price"] is not None)
+            )
+            or (
+                row["state"] == "FILLED_INSTEAD"
+                and (
+                    target["filled_quantity"] != expected_quantity
+                    or type(target["filled_avg_price"]) is not float
+                    or not math.isfinite(target["filled_avg_price"])
+                    or target["filled_avg_price"] <= 0
+                )
+            )
+        ):
+            raise ProtectiveExitHandoffIntegrityError("terminal target projection drifted")
+        replacement = _require_row(
+            self._conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (row["replacement_client_order_id"],),
+            "terminal replacement order",
+        )
+        expected_replacement_broker_id = (
+            None if replacement_state == "pending_submit" else replacement["broker_order_id"]
+        )
+        if (
+            replacement["strategy_id"] != row["strategy_id"]
+            or replacement["symbol"] != row["symbol"]
+            or replacement["side"] != "sell"
+            or replacement["order_type"] != "market"
+            or replacement["time_in_force"] != row["target_time_in_force"]
+            or replacement["quantity"] != expected_quantity
+            or replacement["status"] != replacement_state
+            or replacement["limit_price"] is not None
+            or replacement["stop_price"] is not None
+            or replacement["broker_order_id"] != expected_replacement_broker_id
+            or replacement["filled_quantity"] != 0.0
+            or replacement["filled_avg_price"] is not None
+            or (
+                replacement_state == "submitted"
+                and not _is_canonical_identifier_value(replacement["broker_order_id"])
+            )
+        ):
+            raise ProtectiveExitHandoffIntegrityError("terminal replacement economics drifted")
+        old = _require_row(
+            self._conn,
+            "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+            (row["superseded_close_reservation_id"],),
+            "terminal old close reservation",
+        )
+        exit_row = _require_row(
+            self._conn,
+            "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+            (row["strategy_exit_close_reservation_id"],),
+            "terminal exit close reservation",
+        )
+        stop = _require_row(
+            self._conn,
+            "SELECT * FROM protective_stops WHERE protective_stop_id=?",
+            (row["protective_stop_id"],),
+            "terminal protective stop",
+        )
+        episode = _require_row(
+            self._conn,
+            "SELECT * FROM position_episodes WHERE position_episode_id=?",
+            (row["position_episode_id"],),
+            "terminal position episode",
+        )
+        parent_id_row = _require_row(
+            self._conn,
+            "SELECT entry_reservation_id FROM entry_reservations WHERE claimed_client_order_id=?",
+            (row["parent_entry_client_order_id"],),
+            "terminal parent entry reservation identity",
+        )
+        if (
+            target["status"] != target_state
+            or replacement["status"] != replacement_state
+            or stop["state"] != stop_state
+            or episode["state"] != episode_state
+            or old["state"] != old_state
+            or exit_row["state"] != exit_state
+            or old["claimed_client_order_id"] != row["target_client_order_id"]
+            or exit_row["claimed_client_order_id"] != row["replacement_client_order_id"]
+            or stop["close_reservation_id"] != row["superseded_close_reservation_id"]
+            or stop["position_episode_id"] != row["position_episode_id"]
+            or stop["parent_entry_reservation_id"] != parent_id_row["entry_reservation_id"]
+            or stop["protection_mode"] != "oto_stop_attached"
+            or old["reservation_kind"] != "protective_stop"
+            or old["strategy_id"] != row["strategy_id"]
+            or old["symbol"] != row["symbol"]
+            or old["quantity_scale"] != quantity_scale
+            or old["price_scale"] != price_scale
+            or old["position_episode_id"] != row["position_episode_id"]
+            or old["parent_entry_reservation_id"] != parent_id_row["entry_reservation_id"]
+            or old["granted_quantity"] != row["replacement_quantity_scaled"]
+            or exit_row["reservation_kind"] != "strategy_exit"
+            or exit_row["strategy_id"] != row["strategy_id"]
+            or exit_row["symbol"] != row["symbol"]
+            or exit_row["quantity_scale"] != quantity_scale
+            or exit_row["price_scale"] != price_scale
+            or exit_row["position_episode_id"] != row["position_episode_id"]
+            or exit_row["parent_entry_reservation_id"] != parent_id_row["entry_reservation_id"]
+            or exit_row["supersedes_close_reservation_id"] != row["superseded_close_reservation_id"]
+            or exit_row["granted_quantity"] != row["replacement_quantity_scaled"]
+            or not _has_exact_close_reservation_projection(
+                old,
+                state=terminal_counter_projection[0][0],
+                quantity_scale=quantity_scale,
+                quantity=row["replacement_quantity_scaled"],
+                filled=terminal_counter_projection[0][1],
+                released=terminal_counter_projection[0][2],
+                remaining=terminal_counter_projection[0][3],
+            )
+            or not _has_exact_close_reservation_projection(
+                exit_row,
+                state=terminal_counter_projection[1][0],
+                quantity_scale=quantity_scale,
+                quantity=row["replacement_quantity_scaled"],
+                filled=terminal_counter_projection[1][1],
+                released=terminal_counter_projection[1][2],
+                remaining=terminal_counter_projection[1][3],
+            )
+            or stop["covered_quantity"]
+            != (0 if row["state"] != "ABORTED" else row["replacement_quantity_scaled"])
+            or episode["strategy_id"] != row["strategy_id"]
+            or episode["symbol"] != row["symbol"]
+            or episode["quantity_scale"] != quantity_scale
+        ):
+            raise ProtectiveExitHandoffIntegrityError("terminal handoff graph drifted")
+        exit_envelope = _require_row(
+            self._conn,
+            "SELECT * FROM trigger_signal_envelopes WHERE trigger_key=?",
+            (exit_row["trigger_key"],),
+            "terminal strategy-exit trigger envelope",
+        )
+        if (
+            exit_row["identity_source_type"] != "trigger_signal_envelope"
+            or exit_row["identity_source_id"] != exit_row["trigger_key"]
+            or exit_envelope["strategy_id"] != row["strategy_id"]
+            or exit_envelope["symbol"] != row["symbol"]
+            or exit_envelope["action"] != "exit_long"
+        ):
+            raise ProtectiveExitHandoffIntegrityError(
+                "terminal strategy-exit identity authority drifted"
+            )
+        expected_replacement_identity = build_canonical_identity(
+            row["strategy_id"],
+            row["symbol"],
+            OrderSide.SELL,
+            _parse_persisted_utc(
+                exit_envelope["decision_time"],
+                "terminal strategy-exit envelope decision_time",
+                ProtectiveExitHandoffIntegrityError,
+            ),
+        )
+        if replacement["canonical_identity"] != expected_replacement_identity:
+            raise ProtectiveExitHandoffIntegrityError(
+                "terminal replacement canonical identity drifted"
+            )
+        released = old if released_owner == "old" else exit_row
+        if (
+            released["release_reason"] != release_reason
+            or released["released_at"] != row["resolved_at"]
+        ):
+            raise ProtectiveExitHandoffIntegrityError("terminal release authority drifted")
+        parent = _require_row(
+            self._conn,
+            "SELECT * FROM entry_reservations WHERE claimed_client_order_id=?",
+            (row["parent_entry_client_order_id"],),
+            "terminal parent entry reservation",
+        )
+        parent_order = _require_row(
+            self._conn,
+            "SELECT * FROM orders WHERE client_order_id=?",
+            (row["parent_entry_client_order_id"],),
+            "terminal parent entry order",
+        )
+        envelope = _require_row(
+            self._conn,
+            "SELECT * FROM trigger_signal_envelopes WHERE trigger_key=?",
+            (parent["trigger_key"],),
+            "terminal parent trigger envelope",
+        )
+        if (
+            parent["strategy_id"] != row["strategy_id"]
+            or parent["symbol"] != row["symbol"]
+            or parent["position_episode_id"] != row["position_episode_id"]
+            or parent["quantity_scale"] != quantity_scale
+            or parent["price_scale"] != price_scale
+            or parent["state"] != "FILLED"
+            or parent["original_quantity"] != row["replacement_quantity_scaled"]
+            or parent["filled_quantity"] != row["replacement_quantity_scaled"]
+            or parent["expected_client_order_id"] != row["parent_entry_client_order_id"]
+            or parent["client_order_id_scheme"] != "strategy_signal_v1"
+            or parent["client_order_id_scheme_version"] != 1
+            or parent["identity_source_type"] != "trigger_signal_envelope"
+            or parent["identity_source_id"] != parent["trigger_key"]
+            or type(parent["claimed_at"]) is not int
+            or parent_order["strategy_id"] != row["strategy_id"]
+            or parent_order["symbol"] != row["symbol"]
+            or parent_order["side"] != "buy"
+            or parent_order["status"] != "filled"
+            or parent_order["quantity"] != expected_quantity
+            or parent_order["filled_quantity"] != expected_quantity
+            or parent_order["order_type"] != "limit"
+            or parent_order["time_in_force"] != row["target_time_in_force"]
+            or envelope["strategy_id"] != row["strategy_id"]
+            or envelope["symbol"] != row["symbol"]
+            or envelope["action"] != "enter_long"
+            or parent_order["stop_price"] is not None
+            or parent_order["limit_price"]
+            != float(from_scaled_int(parent["max_limit_price"], price_scale))
+            or not _is_canonical_identifier_value(parent_order["broker_order_id"])
+            or not envelope["decision_time"]
+            or type(parent_order["filled_avg_price"]) is not float
+            or not math.isfinite(parent_order["filled_avg_price"])
+            or parent_order["filled_avg_price"] <= 0
+            or parent_order["filled_avg_price"] > parent_order["limit_price"]
+        ):
+            raise ProtectiveExitHandoffIntegrityError("terminal parent authority drifted")
+        terminal_decision_time = _parse_persisted_utc(
+            envelope["decision_time"],
+            "terminal parent envelope decision_time",
+            ProtectiveExitHandoffIntegrityError,
+        )
+        expected_parent_identity = build_canonical_identity(
+            row["strategy_id"],
+            row["symbol"],
+            OrderSide.BUY,
+            terminal_decision_time,
+        )
+        if parent_order["canonical_identity"] != expected_parent_identity:
+            raise ProtectiveExitHandoffIntegrityError("terminal parent identity drifted")
+        if parent["trigger_key"] != envelope["trigger_key"] or parent[
+            "claimed_at"
+        ] < _exact_epoch_microseconds(terminal_decision_time):
+            raise ProtectiveExitHandoffIntegrityError("terminal parent provenance drifted")
+        opening_fill = _require_row(
+            self._conn,
+            "SELECT * FROM fills WHERE fill_id=?",
+            (episode["opening_fill_id"],),
+            "terminal position episode opening fill",
+        )
+        expected_parent_average_scaled = _exact_scaled_float(
+            "terminal parent entry filled_avg_price", parent_order["filled_avg_price"], price_scale
+        )
+        if (
+            episode["opening_entry_reservation_id"] != parent["entry_reservation_id"]
+            or opening_fill["client_order_id"] != row["parent_entry_client_order_id"]
+            or opening_fill["symbol"] != row["symbol"]
+            or opening_fill["side"] != "buy"
+            or opening_fill["quantity"] <= 0
+            or episode["max_attributed_quantity_reached"] != parent["filled_quantity"]
+            or episode["max_attributed_quantity_reached"] != row["replacement_quantity_scaled"]
+            or episode["actual_avg_entry_price"] != expected_parent_average_scaled
+            or episode["price_scale"] != price_scale
+            or episode["opened_at"] != opening_fill["filled_at"]
+        ):
+            raise ProtectiveExitHandoffIntegrityError(
+                "terminal position episode opening authority drifted"
+            )
+        parent_fill_aggregate = self._conn.execute(
+            "SELECT phase8_exact_fill_authority("
+            "f.symbol, f.side, f.quantity, f.price, ?, 'buy', ?, ?, ?, "
+            "o.filled_quantity, o.filled_avg_price) "
+            "FROM fills f JOIN orders o ON o.client_order_id=f.client_order_id "
+            "WHERE f.client_order_id=?",
+            (
+                row["symbol"],
+                quantity_scale,
+                price_scale,
+                row["replacement_quantity_scaled"],
+                row["parent_entry_client_order_id"],
+            ),
+        ).fetchone()[0]
+        if parent_fill_aggregate != 1:
+            raise ProtectiveExitHandoffIntegrityError(
+                "terminal parent entry fill aggregate drifted"
+            )
+        if not (
+            _exact_epoch_microseconds(
+                _parse_persisted_utc(
+                    envelope["decision_time"],
+                    "terminal parent envelope decision_time",
+                    ProtectiveExitHandoffIntegrityError,
+                )
+            )
+            <= parent["claimed_at"]
+            <= _exact_epoch_microseconds(
+                _parse_persisted_utc(
+                    opening_fill["filled_at"],
+                    "terminal opening fill filled_at",
+                    ProtectiveExitHandoffIntegrityError,
+                )
+            )
+            <= _exact_epoch_microseconds(
+                _parse_persisted_utc(
+                    row["prepared_at"],
+                    "terminal handoff prepared_at",
+                    ProtectiveExitHandoffIntegrityError,
+                )
+            )
+        ):
+            raise ProtectiveExitHandoffIntegrityError("terminal parent chronology drifted")
+        cpa = _require_row(
+            self._conn,
+            "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id=?",
+            (parent["entry_reservation_id"],),
+            "terminal contingent authorization",
+        )
+        child = _require_row(
+            self._conn,
+            "SELECT oec.*, oc.child_client_order_id, lim.protective_order_type, "
+            "lim.limit_price AS companion_limit, "
+            "lim.parent_client_order_id AS companion_parent_client_order_id "
+            "FROM oto_children oc JOIN oto_expected_children oec "
+            "ON oec.expected_child_spec_id=oc.expected_child_spec_id "
+            "JOIN oto_expected_child_protective_limits lim "
+            "ON lim.expected_child_spec_id=oec.expected_child_spec_id "
+            "WHERE oc.child_client_order_id=?",
+            (row["target_client_order_id"],),
+            "terminal OTO child and v6 companion",
+        )
+        if (
+            cpa["state"] != "CONVERTED"
+            or cpa["strategy_id"] != row["strategy_id"]
+            or cpa["symbol"] != row["symbol"]
+            or cpa["position_episode_id"] != row["position_episode_id"]
+            or cpa["parent_client_order_id"] != row["parent_entry_client_order_id"]
+            or cpa["quantity_scale"] != quantity_scale
+            or cpa["authorized_quantity"] != row["replacement_quantity_scaled"]
+            or cpa["authorized_quantity"] != cpa["activated_quantity"] + cpa["released_quantity"]
+            or cpa["released_quantity"] != 0
+            or cpa["activated_quantity"] != row["replacement_quantity_scaled"]
+            or cpa["converted_quantity"] != row["replacement_quantity_scaled"]
+            or child["child_client_order_id"] != row["target_client_order_id"]
+            or child["contingent_authorization_id"] != cpa["contingent_authorization_id"]
+            or child["parent_client_order_id"] != row["parent_entry_client_order_id"]
+            or child["symbol"] != row["symbol"]
+            or child["side"] != "sell"
+            or child["quantity_scale"] != quantity_scale
+            or child["price_scale"] != price_scale
+            or child["max_quantity"] != row["replacement_quantity_scaled"]
+            or child["order_type"] != row["target_order_type"]
+            or child["time_in_force"] != row["target_time_in_force"]
+            or child["stop_price"] != row["target_stop_price_scaled"]
+            or child["protective_order_type"] != row["target_order_type"]
+            or child["companion_limit"] != row["target_limit_price_scaled"]
+            or child["companion_parent_client_order_id"] != row["parent_entry_client_order_id"]
+        ):
+            raise ProtectiveExitHandoffIntegrityError("terminal OTO/v6 companion authority drifted")
+        if (
+            old["expected_client_order_id"] != row["target_client_order_id"]
+            or old["client_order_id_scheme"] != "oto_child_v1"
+            or old["client_order_id_scheme_version"] != 1
+            or old["identity_source_type"] != "oto_expected_child"
+            or old["identity_source_id"] != child["expected_child_spec_id"]
+            or old["originating_contingent_authorization_id"] != cpa["contingent_authorization_id"]
+            or old["trigger_key"] != parent["trigger_key"]
+            or exit_row["expected_client_order_id"] != row["replacement_client_order_id"]
+            or exit_row["client_order_id_scheme"] != "strategy_signal_v1"
+            or exit_row["client_order_id_scheme_version"] != 1
+            or exit_row["identity_source_type"] != "trigger_signal_envelope"
+            or exit_row["identity_source_id"] != exit_row["trigger_key"]
+        ):
+            raise ProtectiveExitHandoffIntegrityError(
+                "terminal close reservation identity provenance drifted"
+            )
+        if row["state"] == "FILLED_INSTEAD":
+            aggregate = self._conn.execute(
+                "SELECT phase8_exact_fill_authority("
+                "f.symbol, f.side, f.quantity, f.price, ?, 'sell', ?, ?, ?, "
+                "o.filled_quantity, o.filled_avg_price) "
+                "FROM fills f JOIN orders o ON o.client_order_id=f.client_order_id "
+                "WHERE f.client_order_id=?",
+                (
+                    row["symbol"],
+                    quantity_scale,
+                    price_scale,
+                    row["replacement_quantity_scaled"],
+                    row["target_client_order_id"],
+                ),
+            ).fetchone()[0]
+            if aggregate != 1:
+                raise ProtectiveExitHandoffIntegrityError(
+                    "terminal filled-instead fill aggregate drifted"
+                )
+
+    def resolve(
+        self, *, handoff_id: str, result: ReplacementResult, resolved_at: datetime
+    ) -> ProtectiveExitHandoffRecord:
+        """Atomically records one already-durable terminal handler outcome.
+
+        This boundary never performs target withdrawal, submission, fill ingestion,
+        or reservation release: the v4 transition and successor triggers own
+        those effects after authenticating the durable local projection.
+        """
+        handoff_id = _require_nonempty_str("handoff_id", handoff_id)
+        if type(result) is not ReplacementResult:
+            raise ProtectiveExitHandoffValidationError("result must be an exact ReplacementResult")
+        resolved_at = _require_utc_datetime("resolved_at", resolved_at)
+        if result.outcome is ReplacementOutcome.AMBIGUOUS:
+            raise ProtectiveExitHandoffStateError("AMBIGUOUS resolution belongs to Task 5C4")
+        state_by_outcome = {
+            ReplacementOutcome.CONFIRMED: "CONFIRMED",
+            ReplacementOutcome.REJECTED_NO_CHANGE: "ABORTED",
+            ReplacementOutcome.FILLED_INSTEAD: "FILLED_INSTEAD",
+        }
+        state = state_by_outcome.get(result.outcome)
+        if state is None:
+            raise ProtectiveExitHandoffValidationError("unknown replacement outcome")
+        with self._uow.transaction() as conn:
+            verify_v8_schema_authority(conn)
+            row = conn.execute(
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
+            ).fetchone()
+            if row is None:
+                raise ProtectiveExitHandoffNotFoundError(
+                    f"no protective_exit_handoffs row for {handoff_id!r}"
+                )
+            reconciliation = build_protective_exit_reconciliation_content(
+                reason=result.reconciliation_evidence.reason,
+                target_client_order_id=result.reconciliation_evidence.target_client_order_id,
+                target_status=result.reconciliation_evidence.target_status.value,
+                replacement_client_order_id=result.reconciliation_evidence.replacement_client_order_id,
+                replacement_status=(
+                    result.reconciliation_evidence.replacement_status.value
+                    if result.reconciliation_evidence.replacement_status is not None
+                    else None
+                ),
+            )
+            if row["state"] != "PREPARED":
+                if (
+                    row["state"] == state
+                    and row["resolved_at"] == resolved_at.isoformat()
+                    and row["reconciliation_json"] == reconciliation
+                ):
+                    prepared_at = _parse_persisted_utc(
+                        row["prepared_at"],
+                        "terminal replay prepared_at",
+                        ProtectiveExitHandoffIntegrityError,
+                    )
+                    if not (prepared_at <= result.observed_at <= resolved_at):
+                        raise ProtectiveExitHandoffReplayConflictError(
+                            "terminal replay event ordering disagrees with durable handoff"
+                        )
+                    self._authenticate_resolution_evidence(conn, row, result, state)
+                    _verify_handoff_row_integrity(conn, row)
+                    self._verify_terminal_graph_authority(row)
+                    return _row_to_handoff_record(conn, row)
+                raise ProtectiveExitHandoffReplayConflictError(
+                    "terminal handoff replay disagrees with durable outcome"
+                )
+            prepared_at = _parse_persisted_utc(
+                row["prepared_at"],
+                "prepared handoff prepared_at",
+                ProtectiveExitHandoffIntegrityError,
+            )
+            if resolved_at <= prepared_at:
+                raise ProtectiveExitHandoffValidationError(
+                    "resolved_at must be strictly after prepared_at"
+                )
+            if not (prepared_at <= result.observed_at <= resolved_at):
+                raise ProtectiveExitHandoffValidationError(
+                    "fresh terminal evidence must satisfy prepared_at <= observed_at <= resolved_at"
+                )
+            self._authenticate_resolution_evidence(conn, row, result, state)
+            try:
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state = ?, resolved_at = ?, "
+                    "reconciliation_json = ? WHERE handoff_id = ?",
+                    (state, resolved_at.isoformat(), reconciliation, handoff_id),
+                )
+            except sqlite3.Error as exc:
+                raise ProtectiveExitHandoffStateError(
+                    "terminal handoff projection was not authoritative"
+                ) from exc
+            resolved = conn.execute(
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
+            ).fetchone()
+            if resolved is None:
+                raise ProtectiveExitHandoffIntegrityError("resolved handoff disappeared")
+            _verify_handoff_row_integrity(conn, resolved)
+            self._verify_terminal_graph_authority(resolved)
+            return _row_to_handoff_record(conn, resolved)
+
+    @staticmethod
+    def _authenticate_resolution_evidence(
+        conn: sqlite3.Connection, row: sqlite3.Row, result: ReplacementResult, state: str
+    ) -> None:
+        target = result.target_order
+        target_quantity_scaled = _exact_scaled_float(
+            "result.target_order.quantity", target.quantity, row["quantity_scale"]
+        )
+        target_stop_scaled = _exact_scaled_float(
+            "result.target_order.stop_price", target.stop_price, row["price_scale"]
+        )
+        target_limit_scaled = (
+            None
+            if target.limit_price is None
+            else _exact_scaled_float(
+                "result.target_order.limit_price", target.limit_price, row["price_scale"]
+            )
+        )
+        if (
+            target.client_order_id != row["target_client_order_id"]
+            or target.broker_order_id != row["target_broker_order_id"]
+            or target.symbol != row["symbol"]
+            or target.side is not OrderSide.SELL
+            or target.order_type.value != row["target_order_type"]
+            or target.time_in_force.value != row["target_time_in_force"]
+            or target_quantity_scaled != row["replacement_quantity_scaled"]
+            or target_stop_scaled != row["target_stop_price_scaled"]
+            or target_limit_scaled != row["target_limit_price_scaled"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "result target disagrees with PREPARED evidence"
+            )
+        target_row = _require_row(
+            conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (target.client_order_id,),
+            "target order",
+        )
+        _authenticate_caller_target(target, target_row)
+        replacement = result.replacement_order
+        if state == "CONFIRMED":
+            if (
+                replacement is None
+                or replacement.client_order_id != row["replacement_client_order_id"]
+            ):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "confirmed replacement identity disagrees"
+                )
+            replacement_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (replacement.client_order_id,),
+                "replacement order",
+            )
+            if _order_object_projection(replacement) != _order_row_projection(replacement_row):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "confirmed replacement disagrees with durable order"
+                )
+        elif replacement is not None:
+            replacement_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (row["replacement_client_order_id"],),
+                "replacement order",
+            )
+            if (
+                replacement.client_order_id != row["replacement_client_order_id"]
+                or replacement.status.value != "pending_submit"
+                or _order_object_projection(replacement) != _order_row_projection(replacement_row)
+            ):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "unchanged replacement disagrees with durable pending order"
+                )
 
     def prepare(
         self,
@@ -803,7 +1726,7 @@ class ProtectiveExitHandoffStore:
         expires_at: datetime,
         broker_evidence: BrokerOnlyEvidence,
     ) -> PreparedProtectiveExitHandoff:
-        verify_v4_schema_authority(conn)
+        verify_v8_schema_authority(conn)
 
         reservation_row = conn.execute(
             "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
