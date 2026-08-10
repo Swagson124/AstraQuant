@@ -43,14 +43,23 @@ from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase7b_signal_intake_models import RiskPolicySnapshotInput
 from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
 from tradebot.execution.admission.phase8_execution_schema import (
+    _ABORTED_RELEASE_TRIGGER_NAME,
+    _CONFIRMED_RELEASE_TRIGGER_NAME,
+    _FILLED_INSTEAD_RELEASE_TRIGGER_NAME,
     _HANDOFF_ABORTED_RELEASE_REASON,
     _HANDOFF_CONFIRMED_RELEASE_REASON,
     _HANDOFF_FILLED_INSTEAD_RELEASE_REASON,
     _OUTCOME_TRANSITION_TRIGGER_NAME,
+    _PREDECESSOR_ABORTED_RELEASE_TRIGGER_FINGERPRINT_V8,
+    _PREDECESSOR_CONFIRMED_RELEASE_TRIGGER_FINGERPRINT_V8,
+    _PREDECESSOR_FILLED_INSTEAD_RELEASE_TRIGGER_FINGERPRINT_V8,
     _PREDECESSOR_OUTCOME_TRANSITION_TRIGGER_FINGERPRINT_V7,
     _SUCCESSOR_V4_FINGERPRINT_UNDER_V7,
+    _SUCCESSOR_V4_FINGERPRINT_UNDER_V8,
     _V6_OWNED_TABLE_NAME,
     _V6_OWNED_TRIGGER_NAMES,
+    _V8_RELEASE_TRIGGER_NAMES,
+    DROP_RELEASE_TRIGGER_DDL_V8,
     EXECUTION_POLICY_HASH_SCHEMA_VERSION,
     INDEX_DDL_V4,
     MIGRATION_CHECKSUM,
@@ -59,6 +68,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_CHECKSUM_V4,
     MIGRATION_CHECKSUM_V5,
     MIGRATION_CHECKSUM_V6,
+    MIGRATION_CHECKSUM_V7,
     MIGRATION_VERSION,
     MIGRATION_VERSION_V2,
     MIGRATION_VERSION_V3,
@@ -66,12 +76,16 @@ from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_VERSION_V5,
     MIGRATION_VERSION_V6,
     MIGRATION_VERSION_V7,
+    MIGRATION_VERSION_V8,
     NEW_TABLE_DDL_V4,
     OUTCOME_TRANSITION_TRIGGER_DDL_V7,
     OWNED_SCHEMA_FINGERPRINT_V3,
     OWNED_SCHEMA_FINGERPRINT_V4,
     OWNED_SCHEMA_FINGERPRINT_V5,
     OWNED_SCHEMA_FINGERPRINT_V6,
+    OWNED_SCHEMA_FINGERPRINT_V7,
+    OWNED_SCHEMA_FINGERPRINT_V8,
+    RELEASE_TRIGGER_DDL_V8,
     TRIGGER_DDL_V4,
     InjectedPhase8ExecutionMigrationFailure,
     Phase8ExecutionSchemaConfigPolicyError,
@@ -83,6 +97,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     Phase8ExecutionSchemaV5PrerequisiteError,
     Phase8ExecutionSchemaV6PrerequisiteError,
     Phase8ExecutionSchemaV7PrerequisiteError,
+    Phase8ExecutionSchemaV8PrerequisiteError,
     build_executable_entry_protective_spec_canonical_content,
     build_executable_entry_protective_spec_id,
     build_executable_entry_spec_canonical_content,
@@ -95,6 +110,8 @@ from tradebot.execution.admission.phase8_execution_schema import (
     compute_owned_schema_fingerprint_v4,
     compute_owned_schema_fingerprint_v5,
     compute_owned_schema_fingerprint_v6,
+    compute_owned_schema_fingerprint_v7,
+    compute_owned_schema_fingerprint_v8,
     compute_protective_stop_limit_price_scaled,
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
@@ -103,6 +120,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema_v5,
     migrate_phase8_execution_schema_v6,
     migrate_phase8_execution_schema_v7,
+    migrate_phase8_execution_schema_v8,
     register_phase8_execution_sql_functions,
     resolve_expected_entry_execution_terms,
     resolve_expected_target_time_in_force,
@@ -112,6 +130,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     verify_v5_schema_authority,
     verify_v6_schema_authority,
     verify_v7_schema_authority,
+    verify_v8_schema_authority,
 )
 from tradebot.execution.admission.risk_context_service import (
     AdmissionVerdict,
@@ -7652,6 +7671,24 @@ def _v7_prerequisite_connection(tmp_path, name: str = "phase8_v7.sqlite3"):
     return conn
 
 
+def _v8_prerequisite_connection(tmp_path, name: str = "phase8_v8.sqlite3"):
+    conn = _v7_prerequisite_connection(tmp_path, name)
+    migrate_phase8_execution_schema_v7(conn)
+    return conn
+
+
+# Source-pinned v4-owned release-trigger predecessor fingerprints, keyed by
+# trigger name -- built from the same individually-imported constants
+# `migrate_phase8_execution_schema_v8` itself checks against, mirroring
+# `_PREDECESSOR_RELEASE_TRIGGER_FINGERPRINTS_V8` one layer down without
+# importing that module-private dict directly.
+_V8_PREDECESSOR_FINGERPRINT_BY_NAME: dict[str, str] = {
+    _CONFIRMED_RELEASE_TRIGGER_NAME: _PREDECESSOR_CONFIRMED_RELEASE_TRIGGER_FINGERPRINT_V8,
+    _ABORTED_RELEASE_TRIGGER_NAME: _PREDECESSOR_ABORTED_RELEASE_TRIGGER_FINGERPRINT_V8,
+    _FILLED_INSTEAD_RELEASE_TRIGGER_NAME: _PREDECESSOR_FILLED_INSTEAD_RELEASE_TRIGGER_FINGERPRINT_V8,  # noqa: E501
+}
+
+
 class TestV7FreshInstall:
     def test_creates_expected_successor_trigger(self, tmp_path):
         conn = _v7_prerequisite_connection(tmp_path)
@@ -8139,5 +8176,922 @@ class TestProtectiveExitHandoffsV7AbortedReplacementAuthority:
                 )
             conn.rollback()
             self._assert_still_prepared(conn, handoff_id)
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Task 5C4 v8: counters-are-authoritative close-reservation release. The
+# three v4-owned release triggers move to v8's own namespace with an added
+# counters-authoritative UPDATE (`released_quantity`/`remaining_quantity`)
+# guarded by the released row's exact predecessor identity/state/untouched
+# counters -- proven directly against the real migrated v8 schema.
+# ---------------------------------------------------------------------------
+
+
+class TestV8FreshInstall:
+    def test_creates_expected_release_triggers(self, tmp_path):
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            assert migrate_phase8_execution_schema_v8(conn) == "APPLIED"
+            assert set(_V8_RELEASE_TRIGGER_NAMES) <= _trigger_names(conn)
+            verify_v8_schema_authority(conn)
+        finally:
+            conn.close()
+
+    def test_v4_ledger_pin_is_untouched(self, tmp_path):
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            before = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            ).fetchone()
+            migrate_phase8_execution_schema_v8(conn)
+            after = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            ).fetchone()
+            assert (
+                after["migration_checksum"] == before["migration_checksum"] == MIGRATION_CHECKSUM_V4
+            )
+            assert (
+                after["schema_fingerprint"]
+                == before["schema_fingerprint"]
+                == OWNED_SCHEMA_FINGERPRINT_V4
+            )
+        finally:
+            conn.close()
+
+    def test_v4_live_aggregate_moves_to_v8_sanctioned_successor(self, tmp_path):
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v8(conn)
+            assert compute_owned_schema_fingerprint_v4(conn) == _SUCCESSOR_V4_FINGERPRINT_UNDER_V8
+        finally:
+            conn.close()
+
+    def test_v1_v2_v3_v5_v6_v7_ledger_and_live_objects_are_untouched(self, tmp_path):
+        versions_checksums = {
+            MIGRATION_VERSION: MIGRATION_CHECKSUM,
+            MIGRATION_VERSION_V2: MIGRATION_CHECKSUM_V2,
+            MIGRATION_VERSION_V3: MIGRATION_CHECKSUM_V3,
+            MIGRATION_VERSION_V5: MIGRATION_CHECKSUM_V5,
+            MIGRATION_VERSION_V6: MIGRATION_CHECKSUM_V6,
+            MIGRATION_VERSION_V7: MIGRATION_CHECKSUM_V7,
+        }
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            before = {
+                version: conn.execute(
+                    "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                    "WHERE migration_version=?",
+                    (version,),
+                ).fetchone()
+                for version in versions_checksums
+            }
+            before_live_v5 = compute_owned_schema_fingerprint_v5(conn)
+            before_live_v6 = compute_owned_schema_fingerprint_v6(conn)
+            before_live_v7 = compute_owned_schema_fingerprint_v7(conn)
+
+            migrate_phase8_execution_schema_v8(conn)
+
+            for version, checksum in versions_checksums.items():
+                row = conn.execute(
+                    "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                    "WHERE migration_version=?",
+                    (version,),
+                ).fetchone()
+                assert (
+                    row["migration_checksum"] == before[version]["migration_checksum"] == checksum
+                )
+                assert row["schema_fingerprint"] == before[version]["schema_fingerprint"]
+            assert (
+                compute_owned_schema_fingerprint_v5(conn)
+                == before_live_v5
+                == OWNED_SCHEMA_FINGERPRINT_V5
+            )
+            assert (
+                compute_owned_schema_fingerprint_v6(conn)
+                == before_live_v6
+                == OWNED_SCHEMA_FINGERPRINT_V6
+            )
+            assert (
+                compute_owned_schema_fingerprint_v7(conn)
+                == before_live_v7
+                == OWNED_SCHEMA_FINGERPRINT_V7
+            )
+        finally:
+            conn.close()
+
+    def test_first_apply_touches_no_data_rows(self, tmp_path):
+        """v8's own DDL is drop/replace of three triggers only -- proving
+        `migrate_phase8_execution_schema_v8` itself writes no row to any
+        data table (only `sqlite_master` trigger objects and one `schema_
+        migrations` ledger row)."""
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            data_tables = (
+                "position_episodes",
+                "entry_reservations",
+                "close_reservations",
+                "protective_stops",
+                "orders",
+                "protective_exit_handoffs",
+                "triggers",
+            )
+            before_counts = {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in data_tables
+            }
+            assert migrate_phase8_execution_schema_v8(conn) == "APPLIED"
+            for table in data_tables:
+                assert (
+                    conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    == before_counts[table]
+                )
+        finally:
+            conn.close()
+
+
+class TestV8Prerequisite:
+    def test_rejects_missing_v7(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            with pytest.raises(Phase8ExecutionSchemaV8PrerequisiteError):
+                migrate_phase8_execution_schema_v8(conn)
+        finally:
+            conn.close()
+
+
+class TestV8PredecessorFingerprint:
+    def test_pinned_predecessor_fingerprints_match_real_v7_migrated_schema(self, tmp_path):
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            for name, expected in _V8_PREDECESSOR_FINGERPRINT_BY_NAME.items():
+                row = conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                    (name,),
+                ).fetchone()
+                live_fingerprint = hashlib.sha256(
+                    f"{row['name']}:{row['sql']}".encode()
+                ).hexdigest()
+                assert live_fingerprint == expected
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "trigger_name",
+        [
+            _CONFIRMED_RELEASE_TRIGGER_NAME,
+            _ABORTED_RELEASE_TRIGGER_NAME,
+            _FILLED_INSTEAD_RELEASE_TRIGGER_NAME,
+        ],
+    )
+    def test_rejects_tampered_predecessor_trigger_with_zero_dml(self, tmp_path, trigger_name):
+        conn = _v8_prerequisite_connection(tmp_path, f"v8-tampered-{trigger_name}.sqlite3")
+        try:
+            conn.execute(f'DROP TRIGGER "{trigger_name}"')
+            conn.execute(f"""
+                CREATE TRIGGER {trigger_name}
+                AFTER UPDATE OF state ON protective_exit_handoffs
+                WHEN 1 = 0
+                BEGIN
+                    SELECT RAISE(ABORT, 'tampered predecessor');
+                END
+                """)
+            conn.commit()
+            tampered_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (trigger_name,),
+            ).fetchone()["sql"]
+            with pytest.raises(Phase8ExecutionSchemaPrerequisiteError):
+                migrate_phase8_execution_schema_v8(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V8,),
+                ).fetchone()
+                is None
+            )
+            live_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (trigger_name,),
+            ).fetchone()["sql"]
+            assert live_sql == tampered_sql
+        finally:
+            conn.close()
+
+
+class TestV8UnledgeredSuccessor:
+    def test_rejects_live_v8_shaped_triggers_with_no_ledger_row(self, tmp_path):
+        """Live triggers that already match v8's own sanctioned
+        `RELEASE_TRIGGER_DDL_V8` byte-for-byte, but with no `schema_
+        migrations` row for `MIGRATION_VERSION_V8` -- first-apply must never
+        silently adopt them as already-applied; the predecessor fingerprint
+        check must reject them as an unexpected predecessor."""
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            for stmt in DROP_RELEASE_TRIGGER_DDL_V8:
+                conn.execute(stmt)
+            for stmt in RELEASE_TRIGGER_DDL_V8:
+                conn.execute(stmt)
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaPrerequisiteError):
+                migrate_phase8_execution_schema_v8(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V8,),
+                ).fetchone()
+                is None
+            )
+        finally:
+            conn.close()
+
+
+class TestV8Rollback:
+    @pytest.mark.parametrize("fail_at", ["after_triggers", "after_ledger"])
+    def test_injected_failure_rolls_back_atomically(self, tmp_path, fail_at):
+        conn = _v8_prerequisite_connection(tmp_path, f"v8-rollback-{fail_at}.sqlite3")
+        try:
+            with pytest.raises(InjectedPhase8ExecutionMigrationFailure):
+                migrate_phase8_execution_schema_v8(conn, fail_at=fail_at)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V8,),
+                ).fetchone()
+                is None
+            )
+            for name, expected in _V8_PREDECESSOR_FINGERPRINT_BY_NAME.items():
+                live_sql = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                    (name,),
+                ).fetchone()["sql"]
+                assert hashlib.sha256(f"{name}:{live_sql}".encode()).hexdigest() == expected
+            assert migrate_phase8_execution_schema_v8(conn) == "APPLIED"
+        finally:
+            conn.close()
+
+
+class TestV8Noop:
+    def test_second_call_is_noop_and_touches_no_rows(self, tmp_path):
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v8(conn)
+            before = conn.execute(
+                "SELECT * FROM schema_migrations ORDER BY migration_version"
+            ).fetchall()
+            assert migrate_phase8_execution_schema_v8(conn) == "NOOP_ALREADY_APPLIED"
+            after = conn.execute(
+                "SELECT * FROM schema_migrations ORDER BY migration_version"
+            ).fetchall()
+            assert [tuple(r) for r in after] == [tuple(r) for r in before]
+        finally:
+            conn.close()
+
+    def test_noop_rejects_predecessor_v7_drift(self, tmp_path):
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v8(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V7,),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v8(conn)
+        finally:
+            conn.close()
+
+    def test_noop_rejects_live_ledger_source_drift(self, tmp_path):
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v8(conn)
+            conn.execute(f'DROP TRIGGER "{_CONFIRMED_RELEASE_TRIGGER_NAME}"')
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v8(conn)
+        finally:
+            conn.close()
+
+    def test_noop_rejects_v4_successor_aggregate_drift(self, tmp_path):
+        """After v8 applies, mutating one release trigger's live content
+        (without touching the v8 ledger row) must be caught by
+        `_verify_v7_authority_under_v8`'s own v4-successor-aggregate check,
+        not just v8's own owned-fingerprint check."""
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v8(conn)
+            conn.execute(f'DROP TRIGGER "{_ABORTED_RELEASE_TRIGGER_NAME}"')
+            conn.execute(f"""
+                CREATE TRIGGER {_ABORTED_RELEASE_TRIGGER_NAME}
+                AFTER UPDATE OF state ON protective_exit_handoffs
+                WHEN 1 = 0
+                BEGIN
+                    SELECT RAISE(ABORT, 'tampered successor');
+                END
+                """)
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v8(conn)
+        finally:
+            conn.close()
+
+    def test_noop_rejects_coordinated_ledger_and_live_drift(self, tmp_path):
+        """A coordinated tamper: both the ledger's recorded fingerprint and
+        the live trigger content are rewritten to a new, mutually-consistent
+        value that still disagrees with the immutable source-pinned
+        `OWNED_SCHEMA_FINGERPRINT_V8` -- the three-way live == ledger ==
+        pinned check must still reject it, proving the check never degrades
+        to a mere live == ledger comparison a coordinated schema+ledger
+        tamper could otherwise forge consistently."""
+        conn = _v8_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v8(conn)
+            conn.execute(f'DROP TRIGGER "{_FILLED_INSTEAD_RELEASE_TRIGGER_NAME}"')
+            conn.execute(f"""
+                CREATE TRIGGER {_FILLED_INSTEAD_RELEASE_TRIGGER_NAME}
+                AFTER UPDATE OF state ON protective_exit_handoffs
+                WHEN 1 = 0
+                BEGIN
+                    SELECT RAISE(ABORT, 'coordinated tamper');
+                END
+                """)
+            coordinated_fingerprint = compute_owned_schema_fingerprint_v8(conn)
+            assert coordinated_fingerprint != OWNED_SCHEMA_FINGERPRINT_V8
+            conn.execute(
+                "UPDATE schema_migrations SET schema_fingerprint=? WHERE migration_version=?",
+                (coordinated_fingerprint, MIGRATION_VERSION_V8),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v8(conn)
+        finally:
+            conn.close()
+
+
+class TestProtectiveExitHandoffsV8ReleaseCountersAuthority:
+    """Task 5C4: v8's counters-are-authoritative release triggers. Each
+    terminal handoff outcome must atomically set the released `close_
+    reservations` row's own `released_quantity` to its exact predecessor
+    `remaining_quantity` and zero `remaining_quantity` itself -- guarded by
+    the released row's exact predecessor identity, state, and untouched
+    counters -- never a partial/ambiguous release, a caller-issued second
+    UPDATE, or a direct forged release with no genuine owning handoff
+    transition."""
+
+    def _v8_conn(self, tmp_path, name):
+        conn = _v8_prerequisite_connection(tmp_path, name)
+        migrate_phase8_execution_schema_v8(conn)
+        return conn
+
+    def _prepare(self, conn, suffix="1"):
+        evidence = _seed_protective_exit_handoff_evidence(conn, suffix=suffix)
+        handoff_id = _insert_matching_handoff(conn, evidence)
+        conn.commit()
+        return evidence, handoff_id
+
+    # --- CONFIRMED: releases the superseded protective close reservation ---
+
+    def test_confirmed_release_sets_counters_state_reason_time(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-confirmed-positive.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='CONFIRMED', resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, release_reason, released_at, filled_quantity, "
+                "released_quantity, remaining_quantity, granted_quantity "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["release_reason"] == _HANDOFF_CONFIRMED_RELEASE_REASON
+            assert row["released_at"] == resolved_at
+            assert row["filled_quantity"] == 0
+            assert row["released_quantity"] == row["granted_quantity"] == 100
+            assert row["remaining_quantity"] == 0
+        finally:
+            conn.close()
+
+    def test_confirmed_rejects_nonzero_predecessor_fill(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-confirmed-nonzero-fill.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            conn.execute(
+                "UPDATE close_reservations SET filled_quantity=10, remaining_quantity=90 "
+                "WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='CONFIRMED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state, filled_quantity, released_quantity, remaining_quantity "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "SUBMITTED"
+            assert row["filled_quantity"] == 0
+            assert row["released_quantity"] == 0
+            assert row["remaining_quantity"] == 100
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (handoff_id,),
+                ).fetchone()["state"]
+                == "PREPARED"
+            )
+        finally:
+            conn.close()
+
+    def test_confirmed_rejects_partial_predecessor_release(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-confirmed-partial.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            conn.execute(
+                "UPDATE close_reservations SET released_quantity=20, remaining_quantity=80 "
+                "WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='CONFIRMED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_confirmed_rejects_wrong_remaining_granted_quantity_shape(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-confirmed-wrong-shape.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            conn.execute(
+                "UPDATE close_reservations SET filled_quantity=5, released_quantity=5, "
+                "remaining_quantity=90 WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="canceled",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='CONFIRMED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_confirmed_rejects_direct_release_forgery_without_matching_handoff(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-confirmed-forgery.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:05:00+00:00', release_reason=?, "
+                    "released_quantity=remaining_quantity, remaining_quantity=0 "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_CONFIRMED_RELEASE_REASON,
+                        evidence["protective_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+            row = conn.execute(
+                "SELECT state, filled_quantity, released_quantity, remaining_quantity "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "SUBMITTED"
+            assert row["released_quantity"] == 0
+            assert row["remaining_quantity"] == 100
+        finally:
+            conn.close()
+
+    # --- ABORTED: releases the CLAIMED strategy-exit close reservation ---
+
+    def test_aborted_release_sets_counters_state_reason_time(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-aborted-positive.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replace rejected, protective stop remains active",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='ABORTED', resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, release_reason, released_at, filled_quantity, "
+                "released_quantity, remaining_quantity, granted_quantity "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["release_reason"] == _HANDOFF_ABORTED_RELEASE_REASON
+            assert row["released_at"] == resolved_at
+            assert row["filled_quantity"] == 0
+            assert row["released_quantity"] == row["granted_quantity"] == 100
+            assert row["remaining_quantity"] == 0
+        finally:
+            conn.close()
+
+    def test_aborted_rejects_nonzero_predecessor_fill(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-aborted-nonzero-fill.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE close_reservations SET filled_quantity=10, remaining_quantity=90 "
+                "WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replace rejected, protective stop remains active",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_aborted_rejects_partial_predecessor_release(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-aborted-partial.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE close_reservations SET released_quantity=20, remaining_quantity=80 "
+                "WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replace rejected, protective stop remains active",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_aborted_rejects_wrong_remaining_granted_quantity_shape(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-aborted-wrong-shape.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE close_reservations SET filled_quantity=5, released_quantity=5, "
+                "remaining_quantity=90 WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="replace rejected, protective stop remains active",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_aborted_rejects_direct_release_forgery_without_matching_handoff(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-aborted-forgery.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:05:00+00:00', release_reason=?, "
+                    "released_quantity=remaining_quantity, remaining_quantity=0 "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_ABORTED_RELEASE_REASON,
+                        evidence["strategy_exit_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    # --- FILLED_INSTEAD: releases the CLAIMED strategy-exit close reservation ---
+
+    def test_filled_instead_release_sets_counters_state_reason_time(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-filled-instead-positive.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="target already filled",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            resolved_at = "2026-08-09T00:05:00+00:00"
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', resolved_at=?, "
+                "reconciliation_json=? WHERE handoff_id=?",
+                (resolved_at, reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state, release_reason, released_at, filled_quantity, "
+                "released_quantity, remaining_quantity, granted_quantity "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            ).fetchone()
+            assert row["state"] == "RELEASED"
+            assert row["release_reason"] == _HANDOFF_FILLED_INSTEAD_RELEASE_REASON
+            assert row["released_at"] == resolved_at
+            assert row["filled_quantity"] == 0
+            assert row["released_quantity"] == row["granted_quantity"] == 100
+            assert row["remaining_quantity"] == 0
+        finally:
+            conn.close()
+
+    def test_filled_instead_rejects_nonzero_predecessor_fill(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-filled-instead-nonzero-fill.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            conn.execute(
+                "UPDATE close_reservations SET filled_quantity=10, remaining_quantity=90 "
+                "WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="target already filled",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_filled_instead_rejects_partial_predecessor_release(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-filled-instead-partial.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            conn.execute(
+                "UPDATE close_reservations SET released_quantity=20, remaining_quantity=80 "
+                "WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="target already filled",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_filled_instead_rejects_wrong_remaining_granted_quantity_shape(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-filled-instead-wrong-shape.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            conn.execute(
+                "UPDATE close_reservations SET filled_quantity=5, released_quantity=5, "
+                "remaining_quantity=90 WHERE close_reservation_id=?",
+                (evidence["strategy_exit_close_reservation_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="target already filled",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="filled",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='FILLED_INSTEAD', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_filled_instead_rejects_direct_release_forgery_without_matching_handoff(self, tmp_path):
+        conn = self._v8_conn(tmp_path, "v8-filled-instead-forgery.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                conn, evidence
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE close_reservations SET state='RELEASED', "
+                    "released_at='2026-08-09T00:05:00+00:00', release_reason=?, "
+                    "released_quantity=remaining_quantity, remaining_quantity=0 "
+                    "WHERE close_reservation_id=?",
+                    (
+                        _HANDOFF_FILLED_INSTEAD_RELEASE_REASON,
+                        evidence["strategy_exit_close_reservation_id"],
+                    ),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("outcome", ["CONFIRMED", "ABORTED", "FILLED_INSTEAD"])
+    @pytest.mark.parametrize("drift", ["integer", "real", "quantity_scale"])
+    def test_terminal_release_rejects_coordinated_economic_or_storage_drift(
+        self, tmp_path, outcome, drift
+    ):
+        """Every v8 successor authenticates its predecessor's stored economics.
+
+        A coordinated quantity rewrite can preserve the old v4 counter shape;
+        REAL storage and a changed scale can do the same.  The terminal update
+        must still reject atomically, leaving both the handoff and reservation
+        at their pre-transition state.
+        """
+        conn = self._v8_conn(tmp_path, f"v8-{outcome.lower()}-{drift}-drift.sqlite3")
+        try:
+            evidence, handoff_id = self._prepare(conn)
+            reservation_id = (
+                evidence["protective_close_reservation_id"]
+                if outcome == "CONFIRMED"
+                else evidence["strategy_exit_close_reservation_id"]
+            )
+            conn.execute("BEGIN IMMEDIATE")
+            if outcome == "CONFIRMED":
+                TestProtectiveExitHandoffsOutcomeTransition._mark_confirmed_evidence(conn, evidence)
+                reconciliation_json = build_protective_exit_reconciliation_content(
+                    reason="handler observed outcome",
+                    target_client_order_id=evidence["target_client_order_id"],
+                    target_status="canceled",
+                    replacement_client_order_id=evidence["replacement_client_order_id"],
+                    replacement_status="submitted",
+                )
+            elif outcome == "ABORTED":
+                reconciliation_json = build_protective_exit_reconciliation_content(
+                    reason="replace rejected, protective stop remains active",
+                    target_client_order_id=evidence["target_client_order_id"],
+                    target_status="submitted",
+                )
+            else:
+                TestProtectiveExitHandoffsOutcomeTransition._mark_filled_instead_evidence(
+                    conn, evidence
+                )
+                reconciliation_json = build_protective_exit_reconciliation_content(
+                    reason="target already filled",
+                    target_client_order_id=evidence["target_client_order_id"],
+                    target_status="filled",
+                )
+
+            if drift == "quantity_scale":
+                conn.execute(
+                    "UPDATE close_reservations SET quantity_scale=3 "
+                    "WHERE close_reservation_id=?",
+                    (reservation_id,),
+                )
+            else:
+                value = 99 if drift == "integer" else 99.5
+                conn.execute(
+                    "UPDATE close_reservations SET requested_quantity=?, "
+                    "granted_quantity=?, remaining_quantity=? "
+                    "WHERE close_reservation_id=?",
+                    (value, value, value, reservation_id),
+                )
+
+            with pytest.raises(sqlite3.IntegrityError, match="counters/identity mismatch"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state=?, "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (outcome, reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+
+            reservation = conn.execute(
+                "SELECT state, requested_quantity, granted_quantity, filled_quantity, "
+                "released_quantity, remaining_quantity, quantity_scale "
+                "FROM close_reservations WHERE close_reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+            assert reservation["state"] == ("SUBMITTED" if outcome == "CONFIRMED" else "CLAIMED")
+            assert (
+                reservation["requested_quantity"],
+                reservation["granted_quantity"],
+                reservation["filled_quantity"],
+                reservation["released_quantity"],
+                reservation["remaining_quantity"],
+                reservation["quantity_scale"],
+            ) == (100, 100, 0, 0, 100, 0)
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (handoff_id,),
+                ).fetchone()["state"]
+                == "PREPARED"
+            )
         finally:
             conn.close()
