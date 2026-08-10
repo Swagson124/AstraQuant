@@ -147,6 +147,18 @@ def _build_phase8_v6_conn(tmp_path: Path):
     return conn
 
 
+def _build_phase8_v7_conn(tmp_path: Path):
+    """Applies the exact v1-v7/Phase 7B/7D/7E predecessor chain
+    `RiskContextService._ensure_schema`'s own fresh path applies, stopping
+    at v7 -- mirrors that production chain exactly so this fixture proves
+    nothing about the connection setup itself, only the store's own v7 -> v8
+    upgrade behavior."""
+    conn = _build_phase8_v6_conn(tmp_path)
+    phase8_execution_schema.migrate_phase8_execution_schema_v7(conn, config_dir=DEFAULT_CONFIG_DIR)
+    conn.commit()
+    return conn
+
+
 def _build_phase8_v2_conn(tmp_path: Path):
     """A DB with only the Phase 8 v1/v2 predecessor chain applied -- never
     v3 or later -- so `ExecutionLifecycleStore.__init__`'s legacy branch
@@ -234,6 +246,84 @@ def test_ingestion_rejects_drifted_v7_schema_authority(tmp_path):
             "UPDATE schema_migrations SET migration_checksum='tampered' "
             "WHERE migration_version=?",
             (phase8_execution_schema.MIGRATION_VERSION_V7,),
+        )
+        conn.commit()
+
+        event_at = datetime.now(UTC)
+        with pytest.raises(phase8_execution_schema.Phase8ExecutionSchemaDriftError):
+            store.ingest_execution_batch(
+                fills=(),
+                orders=(_unlinked_order(),),
+                event_at=event_at,
+                protection_expires_at=event_at + timedelta(hours=1),
+            )
+    finally:
+        conn.close()
+
+
+def test_initializer_upgrades_exact_v7_db_to_v8(tmp_path):
+    conn = _build_phase8_v7_conn(tmp_path)
+    try:
+        v8_row_before = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+            (phase8_execution_schema.MIGRATION_VERSION_V8,),
+        ).fetchone()
+        assert v8_row_before is None
+
+        store = ExecutionLifecycleStore(conn)
+        assert store._uses_v6_authority is True  # noqa: SLF001
+
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (phase8_execution_schema.MIGRATION_VERSION_V8,),
+        ).fetchone()
+        assert row is not None
+        assert row["migration_checksum"] == phase8_execution_schema.MIGRATION_CHECKSUM_V8
+        assert row[
+            "schema_fingerprint"
+        ] == phase8_execution_schema.compute_owned_schema_fingerprint_v8(conn)
+
+        # Constructing a second store on the same already-v8 connection is
+        # an idempotent NOOP, not a re-application.
+        ExecutionLifecycleStore(conn)
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM schema_migrations WHERE migration_version=?",
+            (phase8_execution_schema.MIGRATION_VERSION_V8,),
+        ).fetchone()["n"]
+        assert count == 1
+    finally:
+        conn.close()
+
+
+def test_ingestion_verifies_v8_schema_authority_before_linking(tmp_path):
+    conn = _build_phase8_v7_conn(tmp_path)
+    try:
+        store = ExecutionLifecycleStore(conn)
+        event_at = datetime.now(UTC)
+        with pytest.raises(ExecutionLifecycleNotFoundError):
+            store.ingest_execution_batch(
+                fills=(),
+                orders=(_unlinked_order(),),
+                event_at=event_at,
+                protection_expires_at=event_at + timedelta(hours=1),
+            )
+    finally:
+        conn.close()
+
+
+def test_ingestion_rejects_drifted_v8_schema_authority(tmp_path):
+    """Once upgraded, ingestion must check v8's own authority, not stop at
+    v7 -- a v8-only drift must surface as a schema-authority failure, never
+    silently pass through to the ordinary `ExecutionLifecycleNotFoundError`
+    ingestion would otherwise raise for this same unlinked order."""
+    conn = _build_phase8_v7_conn(tmp_path)
+    try:
+        store = ExecutionLifecycleStore(conn)
+        conn.execute(
+            "UPDATE schema_migrations SET migration_checksum='tampered' "
+            "WHERE migration_version=?",
+            (phase8_execution_schema.MIGRATION_VERSION_V8,),
         )
         conn.commit()
 
