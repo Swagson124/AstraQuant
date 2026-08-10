@@ -48,6 +48,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
     _prepare_protective_exit_supersession_on_connection,
+    _resolve_market_type,
     _resolve_time_in_force,
 )
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
@@ -85,6 +86,26 @@ from tradebot.execution.replacement_models import (
     reconstruct_exact_ambiguity_reconciliation_result,
     reconstruct_exact_replacement_result,
 )
+
+_MARKET_TYPE_PROTECTIVE_ORDER_TYPE: dict[str, str] = {
+    "equity": "stop",
+    "crypto": "stop_limit",
+}
+
+
+def _resolve_expected_protective_order_type(symbol: str) -> str | None:
+    """Resolves the exact protective target `order_type` this resolver
+    accepts for `symbol` from the committed config/settings.yaml
+    market_type -- the closed five-symbol production policy (equities:
+    plain STOP; BTC/USD: STOP_LIMIT) -- never a value merely internally
+    consistent with a possibly-corrupted `protective_stops` row
+    (task5d-slice-a-high-review.md Important 2). Returns `None` for an
+    unmapped market_type; callers already call `_resolve_time_in_force`
+    (raising `UnsupportedMarketTypeForCloseAdmissionError`) against the
+    same symbol in the same authority check, so an unmapped market_type
+    never silently reaches a `None`-vs-order_type comparison undetected."""
+    return _MARKET_TYPE_PROTECTIVE_ORDER_TYPE.get(_resolve_market_type(symbol))
+
 
 _TARGET_COMPARISON_FIELDS = (
     "client_order_id",
@@ -2902,7 +2923,7 @@ class ProtectiveExitHandoffStore:
                 f"trigger_signal_envelopes row for {trigger_key!r} has a malformed "
                 "strategy_id/symbol"
             )
-        _parse_persisted_utc(
+        exit_decision_time = _parse_persisted_utc(
             envelope_row["decision_time"],
             "exit envelope decision_time",
             ProtectiveExitHandoffIntegrityError,
@@ -2998,9 +3019,8 @@ class ProtectiveExitHandoffStore:
 
         quantity_scale = candidate["episode_quantity_scale"]
         price_scale = candidate["episode_price_scale"]
-        expected_quantity_units = float(
-            from_scaled_int(candidate["granted_quantity"], quantity_scale)
-        )
+        granted_quantity = candidate["granted_quantity"]
+        expected_quantity_units = float(from_scaled_int(granted_quantity, quantity_scale))
         expected_stop_price = float(from_scaled_int(candidate["stop_price_scaled"], price_scale))
         expected_limit_price = (
             None
@@ -3008,28 +3028,61 @@ class ProtectiveExitHandoffStore:
             else float(from_scaled_int(candidate["stop_limit_price_scaled"], price_scale))
         )
 
-        target_row = _require_row(
+        # Full re-authenticated rows (never merely the joined candidate's own
+        # projection) for every table this resolution binds together, at the
+        # exact same rigor `_verify_referenced_graph_authority` requires of a
+        # PREPARED handoff's frozen snapshot -- adapted to the pre-handoff
+        # state, which has no strategy-exit reservation/replacement order yet
+        # (task5d-slice-a-high-review.md Important 1).
+        reservation_row = _require_row(
             conn,
-            "SELECT * FROM orders WHERE client_order_id = ?",
-            (candidate["target_client_order_id"],),
-            f"claimed_client_order_id {candidate['target_client_order_id']!r} in orders",
+            "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+            (candidate["close_reservation_id"],),
+            f"close_reservation_id {candidate['close_reservation_id']!r} in close_reservations",
         )
         if (
-            target_row["strategy_id"] != strategy_id
-            or target_row["symbol"] != symbol
-            or target_row["side"] != "sell"
-            or target_row["status"] != "submitted"
-            or target_row["filled_quantity"] != 0.0
-            or target_row["order_type"] not in ("stop", "stop_limit")
-            or target_row["time_in_force"] != _resolve_time_in_force(symbol)
-            or not _is_canonical_identifier_value(target_row["broker_order_id"])
-            or target_row["quantity"] != expected_quantity_units
-            or target_row["stop_price"] != expected_stop_price
-            or target_row["limit_price"] != expected_limit_price
+            reservation_row["reservation_kind"] != "protective_stop"
+            or reservation_row["strategy_id"] != strategy_id
+            or reservation_row["symbol"] != symbol
+            or reservation_row["price_scale"] != price_scale
+            or reservation_row["position_episode_id"] != candidate["episode_id"]
+            or reservation_row["parent_entry_reservation_id"]
+            != candidate["parent_entry_reservation_id"]
+            or reservation_row["claimed_client_order_id"] != candidate["target_client_order_id"]
+            or reservation_row["granted_quantity"] != granted_quantity
+            or not _has_exact_close_reservation_projection(
+                reservation_row,
+                state="SUBMITTED",
+                quantity_scale=quantity_scale,
+                quantity=granted_quantity,
+                filled=0,
+                released=0,
+                remaining=granted_quantity,
+            )
         ):
             raise ProtectiveExitHandoffRelationshipMismatchError(
-                f"target order {candidate['target_client_order_id']!r} disagrees with its own "
-                f"protective_stops/close_reservations economics for trigger_key {trigger_key!r}"
+                f"close_reservation {candidate['close_reservation_id']!r} disagrees with its own "
+                f"live protective graph for trigger_key {trigger_key!r}"
+            )
+
+        stop_full_row = _require_row(
+            conn,
+            "SELECT * FROM protective_stops WHERE protective_stop_id = ?",
+            (candidate["protective_stop_id"],),
+            f"protective_stop_id {candidate['protective_stop_id']!r} in protective_stops",
+        )
+        if (
+            stop_full_row["position_episode_id"] != candidate["episode_id"]
+            or stop_full_row["parent_entry_reservation_id"]
+            != candidate["parent_entry_reservation_id"]
+            or stop_full_row["close_reservation_id"] != candidate["close_reservation_id"]
+            or stop_full_row["protection_mode"] != "oto_stop_attached"
+            or stop_full_row["covered_quantity"] != granted_quantity
+            or stop_full_row["state"] != "ACTIVE"
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"protective_stops {candidate['protective_stop_id']!r} disagrees with its own "
+                f"live close reservation for trigger_key {trigger_key!r}"
             )
 
         parent_reservation_row = _require_row(
@@ -3046,10 +3099,45 @@ class ProtectiveExitHandoffStore:
             or parent_reservation_row["position_episode_id"] != candidate["episode_id"]
             or parent_reservation_row["quantity_scale"] != quantity_scale
             or parent_reservation_row["price_scale"] != price_scale
+            or parent_reservation_row["claimed_client_order_id"] is None
+            or parent_reservation_row["remaining_quantity"] != 0
+            or parent_reservation_row["released_quantity"] != 0
+            or parent_reservation_row["filled_quantity"]
+            != parent_reservation_row["original_quantity"]
+            or parent_reservation_row["original_quantity"] != granted_quantity
         ):
             raise ProtectiveExitHandoffRelationshipMismatchError(
                 f"entry_reservations {candidate['parent_entry_reservation_id']!r} disagrees "
                 f"with the live protective graph for trigger_key {trigger_key!r}"
+            )
+        parent_entry_client_order_id = parent_reservation_row["claimed_client_order_id"]
+
+        expected_order_type = _resolve_expected_protective_order_type(symbol)
+        expected_time_in_force = _resolve_time_in_force(symbol)
+        target_row = _require_row(
+            conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (candidate["target_client_order_id"],),
+            f"claimed_client_order_id {candidate['target_client_order_id']!r} in orders",
+        )
+        if (
+            target_row["strategy_id"] != strategy_id
+            or target_row["symbol"] != symbol
+            or target_row["side"] != "sell"
+            or target_row["status"] != "submitted"
+            or target_row["filled_quantity"] != 0.0
+            or target_row["filled_avg_price"] is not None
+            or target_row["order_type"] != expected_order_type
+            or target_row["time_in_force"] != expected_time_in_force
+            or not _is_canonical_identifier_value(target_row["broker_order_id"])
+            or target_row["quantity"] != expected_quantity_units
+            or target_row["stop_price"] != expected_stop_price
+            or target_row["limit_price"] != expected_limit_price
+            or target_row["canonical_identity"] != f"{parent_entry_client_order_id}|stop_child"
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"target order {candidate['target_client_order_id']!r} disagrees with its own "
+                f"protective_stops/close_reservations economics for trigger_key {trigger_key!r}"
             )
 
         cpa_row = _require_row(
@@ -3065,13 +3153,148 @@ class ProtectiveExitHandoffStore:
             or cpa_row["symbol"] != symbol
             or cpa_row["position_episode_id"] != candidate["episode_id"]
             or cpa_row["quantity_scale"] != quantity_scale
-            or cpa_row["parent_client_order_id"]
-            != parent_reservation_row["claimed_client_order_id"]
+            or cpa_row["parent_client_order_id"] != parent_entry_client_order_id
             or cpa_row["contingent_authorization_id"] != candidate["contingent_authorization_id"]
+            or cpa_row["authorized_quantity"] != granted_quantity
+            or cpa_row["activated_quantity"] != granted_quantity
+            or cpa_row["released_quantity"] != 0
+            or cpa_row["converted_quantity"] != granted_quantity
         ):
             raise ProtectiveExitHandoffRelationshipMismatchError(
                 f"contingent_protective_authorizations {cpa_row['contingent_authorization_id']!r} "
                 f"disagrees with the live protective graph for trigger_key {trigger_key!r}"
+            )
+
+        episode_full_row = _require_row(
+            conn,
+            "SELECT * FROM position_episodes WHERE position_episode_id = ?",
+            (candidate["episode_id"],),
+            f"position_episode_id {candidate['episode_id']!r} in position_episodes",
+        )
+        if (
+            episode_full_row["strategy_id"] != strategy_id
+            or episode_full_row["symbol"] != symbol
+            or episode_full_row["quantity_scale"] != quantity_scale
+            or episode_full_row["price_scale"] != price_scale
+            or episode_full_row["state"] != "OPEN"
+            or episode_full_row["opening_entry_reservation_id"]
+            != candidate["parent_entry_reservation_id"]
+            or episode_full_row["max_attributed_quantity_reached"] != granted_quantity
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"position_episode {candidate['episode_id']!r} disagrees with the live "
+                f"protective graph for trigger_key {trigger_key!r}"
+            )
+
+        opening_fill_row = _require_row(
+            conn,
+            "SELECT * FROM fills WHERE fill_id = ?",
+            (episode_full_row["opening_fill_id"],),
+            "position episode opening fill",
+        )
+        parent_order_row = _require_row(
+            conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (parent_entry_client_order_id,),
+            f"parent_entry_client_order_id {parent_entry_client_order_id!r} in orders",
+        )
+        parent_filled_avg_price = parent_order_row["filled_avg_price"]
+        if (
+            parent_order_row["strategy_id"] != strategy_id
+            or parent_order_row["symbol"] != symbol
+            or parent_order_row["side"] != "buy"
+            or parent_order_row["status"] != "filled"
+            or parent_order_row["quantity"] != expected_quantity_units
+            or parent_order_row["filled_quantity"] != parent_order_row["quantity"]
+            or parent_order_row["order_type"] != "limit"
+            or parent_order_row["time_in_force"] != expected_time_in_force
+            or parent_order_row["stop_price"] is not None
+            or parent_order_row["limit_price"] is None
+            or not _is_canonical_identifier_value(parent_order_row["broker_order_id"])
+            or type(parent_filled_avg_price) is not float
+            or not math.isfinite(parent_filled_avg_price)
+            or parent_filled_avg_price <= 0
+            or parent_filled_avg_price > parent_order_row["limit_price"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"parent entry order {parent_entry_client_order_id!r} disagrees with the live "
+                f"protective graph for trigger_key {trigger_key!r}"
+            )
+        expected_parent_average_scaled = _exact_scaled_float(
+            "parent entry filled_avg_price", parent_filled_avg_price, price_scale
+        )
+        if (
+            opening_fill_row["client_order_id"] != parent_entry_client_order_id
+            or opening_fill_row["symbol"] != symbol
+            or opening_fill_row["side"] != "buy"
+            or opening_fill_row["quantity"] <= 0
+            or episode_full_row["actual_avg_entry_price"] != expected_parent_average_scaled
+            or episode_full_row["opened_at"] != opening_fill_row["filled_at"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "position episode opening evidence disagrees with parent entry authority for "
+                f"trigger_key {trigger_key!r}"
+            )
+        parent_fill_aggregate = conn.execute(
+            "SELECT phase8_exact_fill_authority("
+            "f.symbol, f.side, f.quantity, f.price, ?, 'buy', ?, ?, ?, "
+            "o.filled_quantity, o.filled_avg_price) "
+            "FROM fills f JOIN orders o ON o.client_order_id=f.client_order_id "
+            "WHERE f.client_order_id=?",
+            (symbol, quantity_scale, price_scale, granted_quantity, parent_entry_client_order_id),
+        ).fetchone()[0]
+        if parent_fill_aggregate != 1:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"parent entry fill aggregate disagrees with opening authority for trigger_key "
+                f"{trigger_key!r}"
+            )
+
+        entry_envelope_row = _require_row(
+            conn,
+            "SELECT trigger_key, strategy_id, symbol, action, decision_time "
+            "FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (parent_reservation_row["trigger_key"],),
+            f"entry_reservations trigger_key {parent_reservation_row['trigger_key']!r} in "
+            "trigger_signal_envelopes",
+        )
+        parent_entry_decision_time = _parse_persisted_utc(
+            entry_envelope_row["decision_time"],
+            "parent entry envelope decision_time",
+            ProtectiveExitHandoffRelationshipMismatchError,
+        )
+        expected_parent_entry_identity = build_canonical_identity(
+            parent_order_row["strategy_id"],
+            parent_order_row["symbol"],
+            OrderSide.BUY,
+            parent_entry_decision_time,
+        )
+        if (
+            parent_order_row["canonical_identity"] != expected_parent_entry_identity
+            or parent_reservation_row["trigger_key"] != entry_envelope_row["trigger_key"]
+            or type(parent_reservation_row["claimed_at"]) is not int
+            or parent_reservation_row["claimed_at"]
+            < _exact_epoch_microseconds(parent_entry_decision_time)
+            or entry_envelope_row["strategy_id"] != strategy_id
+            or entry_envelope_row["symbol"] != symbol
+            or entry_envelope_row["action"] != "enter_long"
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"parent entry order {parent_entry_client_order_id!r}'s provenance disagrees "
+                f"with its own trigger envelope for trigger_key {trigger_key!r}"
+            )
+        opening_fill_time = _parse_persisted_utc(
+            opening_fill_row["filled_at"],
+            "opening fill filled_at",
+            ProtectiveExitHandoffRelationshipMismatchError,
+        )
+        if not (
+            _exact_epoch_microseconds(parent_entry_decision_time)
+            <= parent_reservation_row["claimed_at"]
+            <= _exact_epoch_microseconds(opening_fill_time)
+            <= _exact_epoch_microseconds(exit_decision_time)
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"parent entry chronology drifted for trigger_key {trigger_key!r}"
             )
 
         child_row = conn.execute(

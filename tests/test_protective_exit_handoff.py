@@ -7315,3 +7315,219 @@ class TestResolveLiveTargetForExit:
                 )
         finally:
             conn.close()
+
+    # -----------------------------------------------------------------
+    # Task 5D Slice A remediation (task5d-slice-a-high-review.md).
+    #
+    # I1 -- fresh resolution must authenticate the complete live authority
+    # graph (exact zero-fill/zero-release close/entry/CPA/episode
+    # counters, target canonical identity, and zero-fill target
+    # economics), never merely a SUBMITTED/remaining>0 state check on one
+    # row. Each of these mutations was accepted by the rejected candidate
+    # and must now be a typed, zero-DML rejection.
+    # -----------------------------------------------------------------
+
+    def test_partial_close_reservation_release_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-cr-partial-release")
+            conn.execute(
+                "UPDATE close_reservations SET released_quantity = 1, "
+                "remaining_quantity = granted_quantity - 1 WHERE close_reservation_id = ?",
+                (evidence["protective_close_reservation_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_cpa_partial_release_and_conversion_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-cpa-partial-release")
+            conn.execute(
+                "UPDATE contingent_protective_authorizations SET released_quantity = 1, "
+                "activated_quantity = authorized_quantity - 1, "
+                "converted_quantity = authorized_quantity - 1 "
+                "WHERE contingent_authorization_id = ?",
+                (evidence["contingent_authorization_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_entry_reservation_partial_release_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-entry-partial-release")
+            conn.execute(
+                "UPDATE entry_reservations SET filled_quantity = original_quantity - 1, "
+                "released_quantity = 1 WHERE entry_reservation_id = ?",
+                (evidence["entry_reservation_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_episode_max_attributed_quantity_understated_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-episode-counter-drift")
+            conn.execute(
+                "UPDATE position_episodes SET max_attributed_quantity_reached = "
+                "max_attributed_quantity_reached - 1 WHERE position_episode_id = ?",
+                (evidence["position_episode_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_target_canonical_identity_drift_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-target-canonical-drift")
+            conn.execute(
+                "UPDATE orders SET canonical_identity = 'wrong|stop_child' "
+                "WHERE client_order_id = ?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_target_nonnull_filled_avg_price_at_zero_fill_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-target-filled-avg-price")
+            conn.execute(
+                "UPDATE orders SET filled_avg_price = 500.0 WHERE client_order_id = ?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # I2 -- the resolver must require the exact production order-type/TIF
+    # pair the committed instrument config resolves for the symbol
+    # (equities: DAY STOP; BTC/USD: GTC STOP_LIMIT), never merely internal
+    # agreement between the target order and its own (possibly corrupted)
+    # protective_stops row.
+    # -----------------------------------------------------------------
+
+    def test_equity_stop_limit_shape_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="resolve-equity-wrong-shape",
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                target_order_type="stop_limit",
+                target_time_in_force="day",
+                limit_price_scaled=1950,
+                parent_entry_time_in_force="day",
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_crypto_plain_stop_shape_rejected(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="resolve-crypto-wrong-shape",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop",
+                target_time_in_force="gtc",
+                limit_price_scaled=None,
+                parent_entry_time_in_force="gtc",
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_equity_day_stop_positive_for_all_equity_symbols(self, tmp_path):
+        """SPY/QQQ/GLD/USO all resolve config market_type=equity -> DAY STOP."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            for symbol in ("SPY", "QQQ", "GLD", "USO"):
+                evidence = _seed_baseline(
+                    conn,
+                    suffix=f"resolve-equity-positive-{symbol.lower()}",
+                    strategy_id=f"{symbol.lower()}_mean_reversion",
+                    symbol=symbol,
+                    target_order_type="stop",
+                    target_time_in_force="day",
+                    limit_price_scaled=None,
+                    parent_entry_time_in_force="day",
+                )
+                store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+                resolved = store.resolve_live_target_for_exit(
+                    trigger_key=evidence["exit_trigger_key"]
+                )
+                assert type(resolved.target) is Order
+                assert resolved.target.order_type == OrderType.STOP
+                assert resolved.target.time_in_force == TimeInForce.DAY
+        finally:
+            conn.close()
+
+    def test_btc_usd_gtc_stop_limit_positive(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix="resolve-btc-positive",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                limit_price_scaled=1950,
+                parent_entry_time_in_force="gtc",
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            resolved = store.resolve_live_target_for_exit(trigger_key=evidence["exit_trigger_key"])
+            assert type(resolved.target) is Order
+            assert resolved.target.order_type == OrderType.STOP_LIMIT
+            assert resolved.target.time_in_force == TimeInForce.GTC
+        finally:
+            conn.close()
