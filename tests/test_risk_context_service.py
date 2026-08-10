@@ -304,7 +304,7 @@ def _reset_service():
     RiskContextService._reset_for_testing()
 
 
-def test_ensure_schema_applies_v1_through_v8_in_order(tmp_path):
+def test_ensure_schema_applies_v1_through_v9_in_order(tmp_path):
     service = RiskContextService.bootstrap(
         db_path=tmp_path / "j.sqlite3", broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
     )
@@ -324,6 +324,7 @@ def test_ensure_schema_applies_v1_through_v8_in_order(tmp_path):
         rcs.phase8_execution_schema.MIGRATION_VERSION_V6,
         rcs.phase8_execution_schema.MIGRATION_VERSION_V7,
         rcs.phase8_execution_schema.MIGRATION_VERSION_V8,
+        rcs.phase8_execution_schema.MIGRATION_VERSION_V9,
     ]
     applied_ats = [r["applied_at"] for r in rows]
     assert applied_ats == sorted(applied_ats)
@@ -333,7 +334,7 @@ def test_ensure_schema_applies_v1_through_v8_in_order(tmp_path):
         "SELECT COUNT(*) AS n FROM schema_migrations "
         "WHERE migration_version LIKE 'phase_8_execution_v%'"
     ).fetchone()
-    assert rows_second["n"] == 8
+    assert rows_second["n"] == 9
 
 
 def test_ensure_schema_upgrades_existing_v6_db_to_v8(tmp_path):
@@ -459,6 +460,61 @@ def test_ensure_schema_upgrades_existing_v7_db_to_v8(tmp_path):
         count = conn.execute(
             "SELECT COUNT(*) AS n FROM schema_migrations WHERE migration_version=?",
             (rcs.phase8_execution_schema.MIGRATION_VERSION_V8,),
+        ).fetchone()["n"]
+        assert count == 1
+    finally:
+        conn.close()
+
+
+def _build_phase8_v8_only_conn(db_path: Path):
+    """A DB with the full v1-v8/Phase 7B/7D/7E predecessor chain applied --
+    never v9 -- so `RiskContextService._ensure_schema`'s fast path is the
+    one exercised for a genuine v8 -> v9 upgrade, not merely a NOOP
+    re-verification of an already-v9 chain."""
+    conn = _build_phase8_v7_only_conn(db_path)
+    rcs.phase8_execution_schema.migrate_phase8_execution_schema_v8(
+        conn, config_dir=DEFAULT_CONFIG_DIR
+    )
+    conn.commit()
+    return conn
+
+
+def test_ensure_schema_upgrades_existing_v8_db_to_v9(tmp_path):
+    """A process restart against a DB whose Phase 8 execution schema chain
+    stopped exactly at v8 must reach v9 through the fast (`phase8_started`)
+    path -- never the fresh-chain branch, and never re-invoking v6/v7's own
+    NOOP re-verification once v9 has since applied (which would (correctly)
+    report v4's live aggregate as drifted a third time)."""
+    db_path = tmp_path / "j.sqlite3"
+    conn = _build_phase8_v8_only_conn(db_path)
+    try:
+        v9_row_before = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+            (rcs.phase8_execution_schema.MIGRATION_VERSION_V9,),
+        ).fetchone()
+        assert v9_row_before is None
+
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        service._ensure_schema(conn)  # noqa: SLF001
+
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (rcs.phase8_execution_schema.MIGRATION_VERSION_V9,),
+        ).fetchone()
+        assert row is not None
+        assert row["migration_checksum"] == rcs.phase8_execution_schema.MIGRATION_CHECKSUM_V9
+        assert row[
+            "schema_fingerprint"
+        ] == rcs.phase8_execution_schema.compute_owned_schema_fingerprint_v9(conn)
+
+        # Idempotent re-invocation on the same already-v9 connection.
+        service._ensure_schema(conn)  # noqa: SLF001
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM schema_migrations WHERE migration_version=?",
+            (rcs.phase8_execution_schema.MIGRATION_VERSION_V9,),
         ).fetchone()["n"]
         assert count == 1
     finally:
@@ -3989,6 +4045,67 @@ class TestExecutableEntrySpecPersistenceAndResolver:
 
         with pytest.raises(rcs.ExecutableEntrySpecSchemaAuthorityError):
             rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_resolver_rejects_drifted_v9_schema_authority(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (rcs.phase8_execution_schema.MIGRATION_VERSION_V9,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(rcs.ExecutableEntrySpecSchemaAuthorityError):
+            rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+    def test_resolver_uses_v9_authority_not_superseded_v8(self, tmp_path):
+        """After v9 applies, v8's own chain (independently) reports v4's
+        live aggregate as drifted a third time -- proving the resolver
+        must call `verify_v9_schema_authority`, never the superseded
+        `verify_v8_schema_authority`, or every ordinary admitted entry
+        would fail closed."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+        conn = open_connection(db_path)
+        try:
+            with pytest.raises(rcs.phase8_execution_schema.Phase8ExecutionSchemaDriftError):
+                rcs.phase8_execution_schema.verify_v8_schema_authority(conn)
+        finally:
+            conn.close()
+
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        assert spec.trigger_key == trigger_key
 
     def test_resolver_uses_v8_authority_not_superseded_v7(self, tmp_path):
         """After v8 applies, v7's own chain (independently) reports v4's
