@@ -26,10 +26,12 @@ from tradebot.execution.admission.oto_protection_store import (
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_VERSION_V6,
+    MIGRATION_VERSION_V7,
     migrate_phase8_execution_schema_v3,
     migrate_phase8_execution_schema_v6,
+    migrate_phase8_execution_schema_v7,
     verify_v3_schema_authority,
-    verify_v6_schema_authority,
+    verify_v7_schema_authority,
 )
 
 _ORDER_TRANSITIONS = {
@@ -220,7 +222,22 @@ class ExecutionLifecycleStore:
             is not None
         )
         if self._uses_v6_authority:
-            migrate_phase8_execution_schema_v6(conn)
+            # v7's own sanctioned successor-trigger ownership transfer
+            # changes v4's live owned-object aggregate, which v6's own
+            # NOOP re-verification (unaware of v7) would then (correctly)
+            # treat as drift -- so once v7 has already applied, v6's
+            # migration is never re-invoked; only v7's own NOOP
+            # re-verification (already ownership-transfer-aware) runs.
+            uses_v7_authority = (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V7,),
+                ).fetchone()
+                is not None
+            )
+            if not uses_v7_authority:
+                migrate_phase8_execution_schema_v6(conn)
+            migrate_phase8_execution_schema_v7(conn)
         else:
             migrate_phase8_execution_schema_v3(conn)
 
@@ -245,7 +262,7 @@ class ExecutionLifecycleStore:
 
         with self._uow.transaction() as conn:
             if self._uses_v6_authority:
-                verify_v6_schema_authority(conn)
+                verify_v7_schema_authority(conn)
             else:
                 verify_v3_schema_authority(conn)
             replay = conn.execute(
