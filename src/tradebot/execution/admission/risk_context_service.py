@@ -1332,18 +1332,19 @@ def _verify_executable_entry_protective_spec_admission_linkage_using_connection(
         )
 
 
-def _verify_phase8_v8_schema_authority_using_connection(conn: sqlite3.Connection) -> None:
-    """Verifies the exact source-pinned Phase 8 v8 execution-schema
-    ledger/live fingerprint authority (its full v1-v7/Phase 7B predecessor
-    chain, re-verified under v8's own sanctioned release-trigger ownership
-    transfer) before any persisted `executable_entry_specs` row is ever
-    trusted -- never a caller-supplied or assumed authority. Never the
-    superseded `verify_v7_schema_authority`: once v8 has applied, v7's own
-    chain correctly reports v4's live aggregate as drifted a second time
-    (v8 sanctionedly transferred three more triggers away from v4), so only
-    the latest successor's own verifier is ever authoritative here."""
+def _verify_phase8_v9_schema_authority_using_connection(conn: sqlite3.Connection) -> None:
+    """Verifies the exact source-pinned Phase 8 v9 execution-schema
+    ledger/live fingerprint authority (its full v1-v8/Phase 7B predecessor
+    chain, re-verified under v9's own sanctioned ambiguous-reconciliation
+    trigger ownership transfer) before any persisted `executable_entry_specs`
+    row is ever trusted -- never a caller-supplied or assumed authority.
+    Never the superseded `verify_v8_schema_authority`: once v9 has applied,
+    v8's own chain correctly reports v4's live aggregate as drifted a third
+    time (v9 sanctionedly transferred the ambiguous-reconciliation trigger
+    away from v4), so only the latest successor's own verifier is ever
+    authoritative here."""
     try:
-        phase8_execution_schema.verify_v8_schema_authority(conn)
+        phase8_execution_schema.verify_v9_schema_authority(conn)
     except phase8_execution_schema.Phase8ExecutionSchemaError as exc:
         raise ExecutableEntrySpecSchemaAuthorityError(str(exc)) from exc
 
@@ -1351,7 +1352,7 @@ def _verify_phase8_v8_schema_authority_using_connection(conn: sqlite3.Connection
 def _resolve_executable_entry_protective_spec_using_connection(
     conn: sqlite3.Connection, trigger_key: str
 ) -> ExecutableEntrySubmissionSpec:
-    _verify_phase8_v8_schema_authority_using_connection(conn)
+    _verify_phase8_v9_schema_authority_using_connection(conn)
     rows = conn.execute(
         "SELECT * FROM executable_entry_protective_specs WHERE trigger_key = ?", (trigger_key,)
     ).fetchall()
@@ -1622,46 +1623,68 @@ class RiskContextService:
             is not None
         )
         if phase8_started:
-            # v8's own sanctioned release-trigger ownership transfer changes
-            # v4's live owned-object aggregate a second time (v7 already
-            # changed it once), which v6/v7's own NOOP re-verification
-            # (unaware of v8) would then (correctly) treat as drift. Once
-            # v8 has already applied, re-invoking v6/v7's migrations is
-            # skipped entirely -- only v8's own NOOP re-verification
-            # (`verify_v8_schema_authority`, which already accounts for its
-            # own ownership transfer) ever re-checks this connection.
-            v8_started = (
+            # v9's own sanctioned ambiguous-reconciliation trigger ownership
+            # transfer changes v4's live owned-object aggregate a third time
+            # (v7 and v8 each already changed it once), which v6/v7/v8's own
+            # NOOP re-verification (unaware of v9) would then (correctly)
+            # treat as drift. Once v9 has already applied, re-invoking
+            # v6/v7/v8's migrations is skipped entirely -- only v9's own
+            # NOOP re-verification (`verify_v9_schema_authority`, which
+            # already accounts for its own ownership transfer) ever
+            # re-checks this connection.
+            v9_started = (
                 conn.execute(
                     "SELECT 1 FROM schema_migrations WHERE migration_version=?",
-                    (phase8_execution_schema.MIGRATION_VERSION_V8,),
+                    (phase8_execution_schema.MIGRATION_VERSION_V9,),
                 ).fetchone()
                 is not None
             )
-            if not v8_started:
-                # v7's own sanctioned successor-trigger ownership transfer
-                # changes v4's live owned-object aggregate, which v6's own
-                # NOOP re-verification (`verify_v6_schema_authority`,
-                # unaware of v7) would then (correctly) treat as drift.
-                # Once v7 has already applied, re-invoking v6's migration
-                # is skipped entirely -- only v7's own NOOP re-verification
-                # (`verify_v7_schema_authority`, which already accounts for
-                # its own ownership transfer) ever re-checks this
-                # connection.
-                v7_started = (
+            if not v9_started:
+                # v8's own sanctioned release-trigger ownership transfer
+                # changes v4's live owned-object aggregate a second time (v7
+                # already changed it once), which v6/v7's own NOOP
+                # re-verification (unaware of v8) would then (correctly)
+                # treat as drift. Once v8 has already applied, re-invoking
+                # v6/v7's migrations is skipped entirely -- only v8's own
+                # NOOP re-verification (`verify_v8_schema_authority`, which
+                # already accounts for its own ownership transfer) ever
+                # re-checks this connection.
+                v8_started = (
                     conn.execute(
                         "SELECT 1 FROM schema_migrations WHERE migration_version=?",
-                        (phase8_execution_schema.MIGRATION_VERSION_V7,),
+                        (phase8_execution_schema.MIGRATION_VERSION_V8,),
                     ).fetchone()
                     is not None
                 )
-                if not v7_started:
-                    phase8_execution_schema.migrate_phase8_execution_schema_v6(
+                if not v8_started:
+                    # v7's own sanctioned successor-trigger ownership
+                    # transfer changes v4's live owned-object aggregate,
+                    # which v6's own NOOP re-verification
+                    # (`verify_v6_schema_authority`, unaware of v7) would
+                    # then (correctly) treat as drift. Once v7 has already
+                    # applied, re-invoking v6's migration is skipped
+                    # entirely -- only v7's own NOOP re-verification
+                    # (`verify_v7_schema_authority`, which already accounts
+                    # for its own ownership transfer) ever re-checks this
+                    # connection.
+                    v7_started = (
+                        conn.execute(
+                            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                            (phase8_execution_schema.MIGRATION_VERSION_V7,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if not v7_started:
+                        phase8_execution_schema.migrate_phase8_execution_schema_v6(
+                            conn, config_dir=self._config_dir
+                        )
+                    phase8_execution_schema.migrate_phase8_execution_schema_v7(
                         conn, config_dir=self._config_dir
                     )
-                phase8_execution_schema.migrate_phase8_execution_schema_v7(
+                phase8_execution_schema.migrate_phase8_execution_schema_v8(
                     conn, config_dir=self._config_dir
                 )
-            phase8_execution_schema.migrate_phase8_execution_schema_v8(
+            phase8_execution_schema.migrate_phase8_execution_schema_v9(
                 conn, config_dir=self._config_dir
             )
             return
@@ -1700,6 +1723,9 @@ class RiskContextService:
             conn, config_dir=self._config_dir
         )
         phase8_execution_schema.migrate_phase8_execution_schema_v8(
+            conn, config_dir=self._config_dir
+        )
+        phase8_execution_schema.migrate_phase8_execution_schema_v9(
             conn, config_dir=self._config_dir
         )
 
