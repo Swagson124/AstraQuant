@@ -17,7 +17,7 @@ import pytest
 
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
-from tradebot.core.config import DEFAULT_CONFIG_DIR
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config
 from tradebot.core.identity import (
     build_atr_evidence_identity,
     build_atr_evidence_stable_identity,
@@ -41,6 +41,7 @@ from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission import phase7b_schema
 from tradebot.execution.admission import risk_context_service as rcs
+from tradebot.execution.admission.phase7b_signal_intake_models import EnvelopeConflictError
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.risk_context_service import (
     AdmissionVerdict,
@@ -56,6 +57,7 @@ from tradebot.execution.admission.risk_context_service import (
     RiskContextServiceNotBootstrappedError,
 )
 from tradebot.execution.journal import OrderJournal
+from tradebot.risk.policy_authority import SUPPORTED_RISK_EVALUATOR_VERSION, build_canonical_policy
 
 TIMEFRAME = Timeframe(amount=4, unit=TimeframeUnit.HOUR, anchor=AnchorMode.SESSION_OPEN)
 BAR_END = datetime(2026, 7, 20, 16, 0, tzinfo=UTC)
@@ -4489,3 +4491,143 @@ class TestExecutableEntrySpecPersistenceAndResolver:
             assert conn.execute("SELECT COUNT(*) FROM entry_reservations").fetchone()[0] == 0
         finally:
             conn.close()
+
+
+class TestRecordStrategyExitSignal:
+    """Slice A2 (task5d-architecture-map.md): the smallest addition to the
+    existing bootstrap-owned policy authority -- delegates entirely to the
+    public `Phase7BSignalIntakeStore.record_strategy_signal` after this
+    service's own `_ensure_schema`. No broker/ATR/verdict/reservation/
+    handler/raw SQL write of signal evidence; EXIT_LONG only."""
+
+    def _trigger_key(self, signal: Signal) -> str:
+        return build_trigger_key_for_signal(
+            signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
+        )
+
+    def test_records_exit_intake_with_configured_policy_and_evaluator(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal(action=SignalAction.EXIT_LONG)
+        record = service.record_strategy_exit_signal(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+        )
+        assert record.trigger_key == self._trigger_key(signal)
+        assert record.action == SignalAction.EXIT_LONG
+        assert record.economic_expiry_at == FAR_FUTURE_ECONOMIC_EXPIRY
+        expected_policy_hash = build_canonical_policy(
+            load_risk_config(DEFAULT_CONFIG_DIR), SUPPORTED_RISK_EVALUATOR_VERSION
+        ).policy_hash
+        assert record.policy_hash == expected_policy_hash
+
+        conn = open_connection(db_path)
+        try:
+            trigger_count = conn.execute(
+                "SELECT COUNT(*) FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+            ).fetchone()[0]
+            envelope_count = conn.execute(
+                "SELECT COUNT(*) FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (record.trigger_key,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert trigger_count == 1
+        assert envelope_count == 1
+
+    def test_replay_returns_exact_record_with_zero_duplicate_rows(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal(action=SignalAction.EXIT_LONG)
+        kwargs = dict(
+            signal=signal, source_bar=_bar(), economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY
+        )
+        first = service.record_strategy_exit_signal(**kwargs)
+        second = service.record_strategy_exit_signal(**kwargs)
+        assert first == second
+
+        conn = open_connection(db_path)
+        try:
+            trigger_count = conn.execute(
+                "SELECT COUNT(*) FROM triggers WHERE trigger_key = ?", (first.trigger_key,)
+            ).fetchone()[0]
+            envelope_count = conn.execute(
+                "SELECT COUNT(*) FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (first.trigger_key,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert trigger_count == 1
+        assert envelope_count == 1
+
+    def test_changed_expiry_on_replay_raises_existing_intake_conflict(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal(action=SignalAction.EXIT_LONG)
+        service.record_strategy_exit_signal(
+            signal=signal, source_bar=_bar(), economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY
+        )
+        with pytest.raises(EnvelopeConflictError):
+            service.record_strategy_exit_signal(
+                signal=signal,
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY + timedelta(days=1),
+            )
+
+    @pytest.mark.parametrize(
+        "action", [SignalAction.ENTER_LONG, SignalAction.EXIT_SHORT, SignalAction.ENTER_SHORT]
+    )
+    def test_rejects_non_exit_long_action_before_any_connection(
+        self, tmp_path, monkeypatch, action
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+
+        def _fail_if_opened(*_args, **_kwargs):
+            raise AssertionError("must never open a SQLite connection for a rejected action")
+
+        monkeypatch.setattr(rcs, "open_connection", _fail_if_opened)
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=_signal(action=action),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+    def test_non_default_config_dir_is_honored(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        risk_text = (DEFAULT_CONFIG_DIR / "risk.yaml").read_text()
+        (config_dir / "risk.yaml").write_text(
+            risk_text.replace("risk_per_trade_pct: 1.0", "risk_per_trade_pct: 2.0")
+        )
+        shutil.copy2(DEFAULT_CONFIG_DIR / "settings.yaml", config_dir / "settings.yaml")
+        shutil.copytree(DEFAULT_CONFIG_DIR / "strategies", config_dir / "strategies")
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(),
+            config_dir=config_dir,
+        )
+        signal = _signal(action=SignalAction.EXIT_LONG)
+        record = service.record_strategy_exit_signal(
+            signal=signal, source_bar=_bar(), economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY
+        )
+        expected_policy_hash = build_canonical_policy(
+            load_risk_config(config_dir), SUPPORTED_RISK_EVALUATOR_VERSION
+        ).policy_hash
+        default_policy_hash = build_canonical_policy(
+            load_risk_config(DEFAULT_CONFIG_DIR), SUPPORTED_RISK_EVALUATOR_VERSION
+        ).policy_hash
+        assert record.policy_hash == expected_policy_hash
+        assert record.policy_hash != default_policy_hash
