@@ -14,7 +14,9 @@ import pytest
 from phase7b_admission_testkit import (
     Phase7BAdmissionIdentity,
     Phase7BV5AdmissionCase,
-    phase7b_v5_admission_case,
+)
+from phase7b_admission_testkit import (
+    phase7b_v5_admission_case as _phase7b_v5_admission_case,
 )
 from pydantic import ValidationError
 
@@ -22,11 +24,13 @@ import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.identity import build_expected_child_spec_id
 from tradebot.core.models import OrderStatus
 from tradebot.core.sqlite_util import open_connection
+from tradebot.execution.admission import phase7d_schema, phase8_execution_schema
 from tradebot.execution.admission.models import (
     ExpectedChildSpec,
     ResolvedChildEvidence,
     T2bIngestionOutcome,
 )
+from tradebot.execution.admission.phase7b_attempt_store import Phase7BAttemptStore
 from tradebot.execution.admission.phase7b_entry_reservation_models import (
     ContingentAuthorizationConflictError,
 )
@@ -35,6 +39,25 @@ from tradebot.execution.admission.phase7b_entry_reservation_store import (
 )
 from tradebot.execution.admission.phase7b_schema import (
     migrate_phase7b_schema,
+)
+from tradebot.execution.admission.phase7e_admission_verdict_schema import (
+    migrate_phase7e_schema,
+    migrate_phase7e_schema_v2,
+    migrate_phase7e_schema_v3,
+)
+from tradebot.execution.admission.phase8_execution_schema import (
+    migrate_phase8_execution_schema,
+    migrate_phase8_execution_schema_v2,
+    migrate_phase8_execution_schema_v3,
+    migrate_phase8_execution_schema_v4,
+    migrate_phase8_execution_schema_v5,
+    migrate_phase8_execution_schema_v6,
+)
+from tradebot.execution.admission.risk_context_service import (
+    AdmissionVerdict,
+    _build_canonical_verdict_content,
+    _persist_executable_entry_protective_spec_using_connection,
+    _persist_verdict_using_connection,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import (
@@ -48,9 +71,9 @@ from tradebot.execution.admission.store import (
     StrategySignalEnvelopePrerequisiteError,
     T2aBindingViolationError,
     UnsupportedMarketTypeForEntryExecutionError,
+    V6CompanionSchemaAuthorityMissingError,
     resolve_entry_execution_terms,
 )
-from tradebot.execution.journal import OrderJournal
 
 
 def test_resolve_entry_execution_terms_all_five_symbols():
@@ -169,6 +192,8 @@ class MigratedOtoCase:
     entry_store: Phase7BEntryReservationStore
     admission_store: AdmissionStore
     t2a_kwargs: dict
+    production_case: Phase7BV5AdmissionCase
+    identity: Phase7BAdmissionIdentity
 
     def scalar(self, sql: str, *params):
         conn = open_connection(self.db_path)
@@ -207,12 +232,15 @@ def migrated_oto_case(tmp_path) -> MigratedOtoCase:
         entry_store=entry_store,
         admission_store=production_case.store,
         t2a_kwargs=t2a_kwargs,
+        production_case=production_case,
+        identity=identity,
     )
 
 
 def test_t2a_adopts_phase7b_claim_without_reinserting_parent(migrated_oto_case):
     case = migrated_oto_case
     case.entry_store.admit_entry_reservation(case.entry_reservation_id)
+    _seed_phase8_admission_evidence(case.production_case, case.identity)
     expected_id = case.admission_store.t2a_presubmit_admission(**case.t2a_kwargs)
     assert expected_id == build_expected_child_spec_id(case.parent_client_order_id, "stop_child")
     assert (
@@ -260,6 +288,168 @@ def _t2a_kwargs(
     }
     kwargs.update(overrides)
     return kwargs
+
+
+def _migrate_existing_case_through_phase8_v6(case: Phase7BV5AdmissionCase) -> None:
+    """Mirror RiskContextService._ensure_schema for a Phase7B fixture connection."""
+    conn = open_connection(case.db_path)
+    try:
+        phase7d_schema.migrate_phase7d_schema(conn)
+        phase7d_schema.migrate_phase7d_schema_v2(conn)
+        phase7d_schema.migrate_phase7d_schema_v3(conn)
+        phase7d_schema.migrate_phase7d_schema_v4(conn)
+        phase7d_schema.migrate_phase7d_schema_v5(conn)
+        phase7d_schema.migrate_phase7d_schema_v6(conn)
+        phase7d_schema.migrate_phase7d_schema_v7(conn)
+        migrate_phase7b_schema(conn)
+        migrate_phase7e_schema(conn)
+        migrate_phase7e_schema_v2(conn)
+        migrate_phase7e_schema_v3(conn)
+        migrate_phase8_execution_schema(conn)
+        migrate_phase8_execution_schema_v2(conn)
+        migrate_phase8_execution_schema_v3(conn)
+        migrate_phase8_execution_schema_v4(conn)
+        migrate_phase8_execution_schema_v5(conn, config_dir=case.store._config_dir)
+        migrate_phase8_execution_schema_v6(conn, config_dir=case.store._config_dir)
+    finally:
+        conn.close()
+
+
+def _seed_phase8_admission_evidence(
+    case: Phase7BV5AdmissionCase, identity: Phase7BAdmissionIdentity
+) -> None:
+    """Install the Phase 8 evidence only after the real Phase 7 admission path.
+
+    The Phase 7 testkit remains deliberately Phase-7-only.  This local bridge
+    first lets its real ``.admit()`` method write intake, T1, and the claim,
+    then uses the production attempt, canonical-content, and persistence seams
+    to install the v5 prerequisites required by T2a/T2b's v6 preflight.
+    """
+    conn = open_connection(case.db_path)
+    try:
+        phase8_execution_schema.register_phase8_execution_sql_functions(
+            conn, config_dir=case.store._config_dir  # noqa: SLF001
+        )
+        attempt = Phase7BAttemptStore(conn).claim_attempt(
+            trigger_key=identity.trigger_key,
+            ownership_token=f"phase8-test-{identity.alias}",
+            lease_duration_us=60_000_000,
+        )
+        policy = conn.execute(
+            "SELECT policy_hash, schema_version, evaluator_version "
+            "FROM risk_policy_snapshots ORDER BY first_recorded_at LIMIT 1",
+        ).fetchone()
+        if policy is None:
+            raise AssertionError("real Phase 7 intake did not persist a policy snapshot")
+        reservation = conn.execute(
+            "SELECT original_quantity, max_limit_price, price_scale FROM entry_reservations "
+            "WHERE entry_reservation_id = ?",
+            (identity.entry_reservation_id,),
+        ).fetchone()
+        if reservation is None:
+            raise AssertionError("real Phase 7 admission did not persist its entry reservation")
+        evaluated_at = identity.decision_time
+        canonical_json, verdict_hash = _build_canonical_verdict_content(
+            trigger_key=identity.trigger_key,
+            policy_hash=policy["policy_hash"],
+            policy_schema_version=policy["schema_version"],
+            evaluator_version=policy["evaluator_version"],
+            account_snapshot_identity=f"fixture-account-{identity.alias}",
+            exposure_ledger_snapshot_identity=f"fixture-ledger-{identity.alias}",
+            market_context_bar_identity=f"fixture-bar-{identity.alias}",
+            candidate_symbol=identity.symbol,
+            candidate_quantity_scaled=reservation["original_quantity"],
+            candidate_notional_scaled=(
+                reservation["original_quantity"] * reservation["max_limit_price"]
+            ),
+            candidate_risk_amount_scaled=1,
+            quantity_scale=identity.expected_child.quantity_scale,
+            price_scale=reservation["price_scale"],
+            money_scale=4,
+            guard_findings=(),
+            outcome="ADMITTED",
+            rejection_reason=None,
+            entry_reservation_id=identity.entry_reservation_id,
+            contingent_authorization_id=identity.contingent_authorization_id,
+            control_epoch_id=None,
+            liquidation_batch_id=None,
+            atr_evidence_identity=None,
+            atr_evidence_acquired_at=None,
+            atr_stable_evidence_identity=None,
+            evaluated_at=evaluated_at,
+        )
+        from tradebot.core.identity import build_admission_verdict_id
+
+        verdict = AdmissionVerdict(
+            verdict_id=build_admission_verdict_id(identity.trigger_key),
+            trigger_key=identity.trigger_key,
+            attempt_id=attempt.attempt_id,
+            policy_hash=policy["policy_hash"],
+            policy_schema_version=policy["schema_version"],
+            evaluator_version=policy["evaluator_version"],
+            account_snapshot_identity=f"fixture-account-{identity.alias}",
+            exposure_ledger_snapshot_identity=f"fixture-ledger-{identity.alias}",
+            market_context_bar_identity=f"fixture-bar-{identity.alias}",
+            candidate_symbol=identity.symbol,
+            candidate_quantity_scaled=reservation["original_quantity"],
+            candidate_notional_scaled=(
+                reservation["original_quantity"] * reservation["max_limit_price"]
+            ),
+            candidate_risk_amount_scaled=1,
+            quantity_scale=identity.expected_child.quantity_scale,
+            price_scale=reservation["price_scale"],
+            money_scale=4,
+            guard_findings=(),
+            outcome="ADMITTED",
+            rejection_reason=None,
+            entry_reservation_id=identity.entry_reservation_id,
+            contingent_authorization_id=identity.contingent_authorization_id,
+            control_epoch_id=None,
+            liquidation_batch_id=None,
+            atr_evidence_identity=None,
+            atr_evidence_acquired_at=None,
+            atr_stable_evidence_identity=None,
+            canonical_json=canonical_json,
+            verdict_hash=verdict_hash,
+            evaluated_at=evaluated_at,
+        )
+        _persist_verdict_using_connection(conn, verdict)
+        _persist_executable_entry_protective_spec_using_connection(
+            conn,
+            trigger_key=identity.trigger_key,
+            verdict=verdict,
+            entry_reservation_id=identity.entry_reservation_id,
+            contingent_authorization_id=identity.contingent_authorization_id,
+            parent_client_order_id=identity.parent_client_order_id,
+            canonical_identity=identity.canonical_identity,
+            strategy_id=identity.strategy_id,
+            symbol=identity.symbol,
+            quantity_scale=identity.expected_child.quantity_scale,
+            price_scale=reservation["price_scale"],
+            entry_quantity_scaled=reservation["original_quantity"],
+            entry_limit_price_scaled=reservation["max_limit_price"],
+            protective_stop_price_scaled=identity.expected_child.stop_price,
+            config_dir=case.store._config_dir,  # noqa: SLF001
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def phase7b_v5_admission_case(tmp_path: Path) -> Phase7BV5AdmissionCase:
+    """Return a Phase-8-ready wrapper around the untouched Phase 7 fixture."""
+    case = _phase7b_v5_admission_case(tmp_path)
+    _migrate_existing_case_through_phase8_v6(case)
+    real_admit = case.admit
+
+    def admit(*args, **kwargs):
+        identity = real_admit(*args, **kwargs)
+        if kwargs.get("claim", True):
+            _seed_phase8_admission_evidence(case, identity)
+        return identity
+
+    case.admit = admit
+    return case
 
 
 # --- T1 ---
@@ -1293,17 +1483,25 @@ def test_t2b_journals_resolved_child_quantity_and_stop_price_in_real_units(tmp_p
     )
     assert result.outcome == T2bIngestionOutcome.RESOLVED
 
-    journal = OrderJournal(db_path=tmp_path / "journal.sqlite3")
-    child_order = journal.get_order("alpaca-child-xyz")
-    assert child_order is not None
-    assert child_order.quantity == 5.0
-    assert child_order.stop_price == 182.0
-    assert child_order.status == OrderStatus.HELD
-
-    parent_order = journal.get_order(store.parent_client_order_id)
-    assert parent_order is not None
-    assert parent_order.quantity == 5.0
-    assert parent_order.limit_price == 250.00
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        child_order = conn.execute(
+            "SELECT quantity, stop_price, status FROM orders WHERE client_order_id = ?",
+            ("alpaca-child-xyz",),
+        ).fetchone()
+        assert child_order is not None
+        assert child_order["quantity"] == 5.0
+        assert child_order["stop_price"] == 182.0
+        assert child_order["status"] == OrderStatus.HELD
+        parent_order = conn.execute(
+            "SELECT quantity, limit_price FROM orders WHERE client_order_id = ?",
+            (store.parent_client_order_id,),
+        ).fetchone()
+        assert parent_order is not None
+        assert parent_order["quantity"] == 5.0
+        assert parent_order["limit_price"] == 250.00
+    finally:
+        conn.close()
 
 
 # --- item 2: _block_trigger must never silently no-op ---
@@ -2198,14 +2396,14 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
             store, tmp_path, max_quantity=100, quantity_scale=6
         )
 
-        result = store.t2b_response_ingestion(
-            parent_client_order_id=store.parent_client_order_id,
-            parent_broker_order_id="alpaca-parent-abc",
-            parent_status="accepted",
-            parent_filled_quantity=0.0,
-            children=[_resolved_child(quantity=100)],
-        )
-        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+        with pytest.raises(T2aBindingViolationError):
+            store.t2b_response_ingestion(
+                parent_client_order_id=store.parent_client_order_id,
+                parent_broker_order_id="alpaca-parent-abc",
+                parent_status="accepted",
+                parent_filled_quantity=0.0,
+                children=[_resolved_child(quantity=100)],
+            )
 
         cpa = _cpa_row(tmp_path)
         assert cpa["state"] == "CLAIMED"
@@ -2237,14 +2435,14 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
             store, tmp_path, max_quantity=200_000_000, quantity_scale=6
         )
 
-        result = store.t2b_response_ingestion(
-            parent_client_order_id=store.parent_client_order_id,
-            parent_broker_order_id="alpaca-parent-abc",
-            parent_status="accepted",
-            parent_filled_quantity=0.0,
-            children=[_resolved_child(quantity=200_000_000)],
-        )
-        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+        with pytest.raises(T2aBindingViolationError):
+            store.t2b_response_ingestion(
+                parent_client_order_id=store.parent_client_order_id,
+                parent_broker_order_id="alpaca-parent-abc",
+                parent_status="accepted",
+                parent_filled_quantity=0.0,
+                children=[_resolved_child(quantity=200_000_000)],
+            )
         cpa = _cpa_row(tmp_path)
         assert cpa["state"] == "CLAIMED"
 
@@ -2263,14 +2461,14 @@ class TestCpaExpectedChildQuantityBindingClosesThirteenthRoundFinding2:
             store, tmp_path, max_quantity=100, quantity_scale=0
         )
 
-        result = store.t2b_response_ingestion(
-            parent_client_order_id=store.parent_client_order_id,
-            parent_broker_order_id="alpaca-parent-abc",
-            parent_status="accepted",
-            parent_filled_quantity=0.0,
-            children=[_resolved_child(quantity=100, quantity_scale=0)],
-        )
-        assert result.outcome == T2bIngestionOutcome.INTEGRITY_BLOCKED_SPEC_MISMATCH
+        with pytest.raises(T2aBindingViolationError):
+            store.t2b_response_ingestion(
+                parent_client_order_id=store.parent_client_order_id,
+                parent_broker_order_id="alpaca-parent-abc",
+                parent_status="accepted",
+                parent_filled_quantity=0.0,
+                children=[_resolved_child(quantity=100, quantity_scale=0)],
+            )
         cpa = _cpa_row(tmp_path)
         assert cpa["state"] == "CLAIMED"
 
@@ -2412,6 +2610,7 @@ class TestT2aBindingViolationClosesFourteenthRoundFinding1:
         _admit_decision_with_entry_reservation(store, trigger_key="trg-1")
         conn = open_connection(tmp_path / "journal.sqlite3")
         try:
+            conn.execute("PRAGMA foreign_keys = OFF")
             conn.execute(
                 "DELETE FROM contingent_protective_authorizations "
                 "WHERE entry_reservation_id = 'er-trg-1'"
@@ -3731,11 +3930,16 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
             children=[_resolved_child()],
         )
         assert result.outcome == T2bIngestionOutcome.RESOLVED
-        parent = OrderJournal(db_path=tmp_path / "journal.sqlite3").get_order(
-            store.parent_client_order_id
-        )
+        conn = open_connection(tmp_path / "journal.sqlite3")
+        try:
+            parent = conn.execute(
+                "SELECT status FROM orders WHERE client_order_id = ?",
+                (store.parent_client_order_id,),
+            ).fetchone()
+        finally:
+            conn.close()
         assert parent is not None
-        assert parent.status == OrderStatus.SUBMITTED
+        assert parent["status"] == OrderStatus.SUBMITTED
 
     def test_positive_control_legitimate_filled_evidence_still_resolves(self, tmp_path):
         store = phase7b_v5_admission_case(tmp_path)
@@ -4359,3 +4563,34 @@ class TestT2bBrokerOrderIdentityOwnershipClosesNineteenthRoundFinding:
         )
 
         assert result.outcome == T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING
+
+
+def test_t2a_rejects_typed_when_v6_authority_is_absent_before_writes(tmp_path):
+    """The v6 preflight runs before any fresh-T2a mutation."""
+    case = _phase7b_v5_admission_case(tmp_path)
+    case.admit("trg-1")
+
+    with pytest.raises(V6CompanionSchemaAuthorityMissingError):
+        case.store.t2a_presubmit_admission(**_t2a_kwargs(case))
+
+    conn = open_connection(case.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM oto_expected_children").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_local_phase8_migration_fixture_reaches_v6_exactly(tmp_path):
+    """The Task 3B fixture reproduces the runtime predecessor chain."""
+    case = _phase7b_v5_admission_case(tmp_path)
+    _migrate_existing_case_through_phase8_v6(case)
+
+    conn = open_connection(case.db_path)
+    try:
+        row = conn.execute(
+            "SELECT migration_version FROM schema_migrations WHERE migration_version = ?",
+            ("phase_8_execution_v6",),
+        ).fetchone()
+        assert row is not None
+    finally:
+        conn.close()

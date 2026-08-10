@@ -61,25 +61,7 @@ else (e.g. a broker-side rejection code passed through unchecked, or an
 outright hostile value) is never legitimate parent evidence at this stage."""
 
 _LEGITIMATE_CHILD_BROKER_STATUSES: frozenset[str] = frozenset({"held"})
-"""17th-round independent-review remediation, Finding 3 (IMPORTANT): the one
-status a freshly-submitted OTO stop-loss child can legitimately report --
-core.models.OrderStatus.HELD's own documented meaning ("accepted by the
-broker but not yet live/workable because its parent hasn't reached the fill
-condition that activates it"). Mirrors this module's existing single-
-legitimate-value pattern for order_type ("stop") and time_in_force
-(_EQUITY_OTO_TIME_IN_FORCE below) — no production call site ever constructs
-anything else for a child at this stage."""
-
-_EQUITY_OTO_TIME_IN_FORCE = "day"
-"""Sole production time_in_force value t2a_presubmit_admission's equity-only
-OTO entry path (and the stop-loss child it presubmits) ever uses --
-matching order_type="limit" (already hardcoded in t2a_presubmit_admission)
-and phase7b_entry_reservation_store._MARKET_TYPE_EXECUTION_TERMS's own
-("limit", "day") equity mapping. Not imported from that module directly:
-phase7b_entry_reservation_store imports CONTINGENT_AUTHORIZATION_TRANSITIONS
-from this one, so the reverse import would be circular. This is the same
-literal value, not a second, independently-drifting source of truth
-(14th-round independent-review remediation, Finding 1)."""
+"""The only legitimate freshly-submitted OTO child broker status."""
 
 # --- contingent_protective_authorizations exact transition table
 # (architecture review, this implementation round, item 4). Public (no
@@ -296,6 +278,61 @@ class MigratedT2aOrderingError(T2aBindingViolationError):
     """T2a was called before the migrated entry-admission authority."""
 
 
+class V6CompanionSchemaAuthorityMissingError(T2aBindingViolationError):
+    """The Phase 8 v6 companion schema is absent before T2a or T2b."""
+
+
+class V6CompanionSchemaAuthorityDriftError(T2aBindingViolationError):
+    """The live, ledger, and source-pinned v6 schema authorities disagree."""
+
+
+def _require_v6_companion_schema_authority(conn: sqlite3.Connection) -> None:
+    """Fail closed unless the complete v6 schema matches its immutable authority."""
+    if (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+        ).fetchone()
+        is None
+    ):
+        raise V6CompanionSchemaAuthorityMissingError(
+            "v6 companion schema authority missing: schema_migrations does not exist"
+        )
+    ledger_row = conn.execute(
+        "SELECT schema_fingerprint FROM schema_migrations WHERE migration_version = ?",
+        (MIGRATION_VERSION_V6,),
+    ).fetchone()
+    table_row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (_V6_OWNED_TABLE_NAME,),
+    ).fetchone()
+    trigger_rows = {
+        name: conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)
+        ).fetchone()
+        for name in _V6_OWNED_TRIGGER_NAMES
+    }
+    missing = [
+        label
+        for label, row in (
+            ("ledger", ledger_row),
+            ("table", table_row),
+            *((f"trigger:{name}", row) for name, row in trigger_rows.items()),
+        )
+        if row is None
+    ]
+    if missing:
+        raise V6CompanionSchemaAuthorityMissingError(
+            f"v6 companion schema authority missing: {missing!r}"
+        )
+    live = compute_owned_schema_fingerprint_v6(conn)
+    ledger = ledger_row["schema_fingerprint"]
+    if not (live == ledger == OWNED_SCHEMA_FINGERPRINT_V6):
+        raise V6CompanionSchemaAuthorityDriftError(
+            f"v6 companion schema authority drift: live={live!r} ledger={ledger!r} "
+            f"source-pinned={OWNED_SCHEMA_FINGERPRINT_V6!r}"
+        )
+
+
 class StrategySignalEnvelopePrerequisiteError(AdmissionRowMissingError):
     """Raised when T1 cannot prove its required strategy-signal envelope
     (Phase 7B Slice 5). Phase7BSignalIntakeStore.record_strategy_signal
@@ -321,8 +358,11 @@ class StrategySignalEntryReservationActionMismatchError(Exception):
 
 
 class AdmissionStore:
-    def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
+    def __init__(
+        self, db_path: Path = DEFAULT_DB_PATH, *, config_dir: Path = DEFAULT_CONFIG_DIR
+    ) -> None:
         self._db_path = db_path
+        self._config_dir = config_dir
 
     @contextmanager
     def _unit_of_work(self):
@@ -668,6 +708,7 @@ class AdmissionStore:
         validation precedes the RPC.
         """
         with self._unit_of_work() as conn:
+            _require_v6_companion_schema_authority(conn)
             # 18th-round remediation (Phase 7 audit, Task 1): `SELECT *`
             # rather than a fixed column list, so this one query works
             # unchanged against both the legacy pre-migration schema and
@@ -718,7 +759,12 @@ class AdmissionStore:
             self._require_cpa_matches_reservation(entry_reservation_id, reservation, cpa_row)
 
             existing_expected = conn.execute(
-                "SELECT * FROM oto_expected_children WHERE parent_client_order_id = ?",
+                "SELECT oec.*, ocpl.protective_order_type AS expected_protective_order_type, "
+                "ocpl.limit_price AS expected_limit_price "
+                "FROM oto_expected_children oec "
+                "LEFT JOIN oto_expected_child_protective_limits ocpl "
+                "ON ocpl.expected_child_spec_id = oec.expected_child_spec_id "
+                "WHERE oec.parent_client_order_id = ?",
                 (parent_client_order_id,),
             ).fetchone()
 
@@ -859,6 +905,7 @@ class AdmissionStore:
                     contingent_authorization_id=contingent_authorization_id,
                     expected_child=expected_child,
                 )
+                self._insert_verified_companion(conn, expected_child_spec_id, expected_child)
                 return expected_child_spec_id
 
             # --- explicitly named legacy/pre-migration path: T2a itself
@@ -961,7 +1008,61 @@ class AdmissionStore:
                 contingent_authorization_id=contingent_authorization_id,
                 expected_child=expected_child,
             )
+            self._insert_verified_companion(conn, expected_child_spec_id, expected_child)
             return expected_child_spec_id
+
+    @staticmethod
+    def _insert_oto_expected_child_protective_limit(
+        conn: sqlite3.Connection,
+        *,
+        expected_child_spec_id: str,
+        parent_client_order_id: str,
+        protective_order_type: str,
+        protective_limit_price_scaled: int | None,
+    ) -> None:
+        """Insert the v6 companion through one transaction-local seam."""
+        conn.execute(
+            "INSERT INTO oto_expected_child_protective_limits "
+            "(expected_child_spec_id, parent_client_order_id, protective_order_type, limit_price) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                expected_child_spec_id,
+                parent_client_order_id,
+                protective_order_type,
+                protective_limit_price_scaled,
+            ),
+        )
+
+    def _insert_verified_companion(
+        self,
+        conn: sqlite3.Connection,
+        expected_child_spec_id: str,
+        expected_child: ExpectedChildSpec,
+    ) -> None:
+        row = self._verify_oec_binds_to_v5(
+            conn, parent_client_order_id=expected_child.parent_client_order_id
+        )
+        mismatches = {
+            field: (row[field], getattr(expected_child, field))
+            for field in ("order_type", "stop_price", "price_scale")
+            if row[field] != getattr(expected_child, field)
+        }
+        if row["protective_limit_price_scaled"] != expected_child.limit_price:
+            mismatches["limit_price"] = (
+                row["protective_limit_price_scaled"],
+                expected_child.limit_price,
+            )
+        if mismatches:
+            raise T2aBindingViolationError(
+                f"fresh T2a expected child disagrees with v5 authority: {mismatches!r}"
+            )
+        self._insert_oto_expected_child_protective_limit(
+            conn,
+            expected_child_spec_id=expected_child_spec_id,
+            parent_client_order_id=expected_child.parent_client_order_id,
+            protective_order_type=expected_child.order_type,
+            protective_limit_price_scaled=expected_child.limit_price,
+        )
 
     @staticmethod
     def _insert_oto_expected_children_row(
@@ -1000,7 +1101,71 @@ class AdmissionStore:
         )
 
     @staticmethod
+    def _verify_oec_binds_to_v5(
+        conn: sqlite3.Connection, *, parent_client_order_id: str
+    ) -> sqlite3.Row:
+        """Read and authenticate the complete OEC/v5/companion relationship graph."""
+        row = conn.execute(
+            "SELECT oec.expected_child_spec_id, oec.parent_client_order_id, "
+            "oec.contingent_authorization_id, oec.symbol, oec.side, oec.max_quantity, "
+            "oec.quantity_scale, oec.stop_price, oec.price_scale, oec.order_type, "
+            "oec.time_in_force, xep.contingent_authorization_id AS v5_contingent_authorization_id, "
+            "xep.symbol AS v5_symbol, xep.entry_quantity_scaled, "
+            "xep.quantity_scale AS v5_quantity_scale, xep.protective_stop_price_scaled, "
+            "xep.price_scale AS v5_price_scale, xep.protective_order_type, "
+            "xep.entry_time_in_force, xep.protective_limit_price_scaled, "
+            "ocpl.protective_order_type AS companion_protective_order_type, "
+            "ocpl.limit_price AS companion_limit_price "
+            "FROM oto_expected_children oec "
+            "JOIN executable_entry_protective_specs xep "
+            "ON xep.parent_client_order_id = oec.parent_client_order_id "
+            "LEFT JOIN oto_expected_child_protective_limits ocpl "
+            "ON ocpl.expected_child_spec_id = oec.expected_child_spec_id "
+            "WHERE oec.parent_client_order_id = ?",
+            (parent_client_order_id,),
+        ).fetchone()
+        if row is None:
+            raise AdmissionRowMissingError(
+                f"no executable_entry_protective_specs (v5) row for {parent_client_order_id!r}"
+            )
+        checks = (
+            (
+                "contingent_authorization_id",
+                row["contingent_authorization_id"],
+                row["v5_contingent_authorization_id"],
+            ),
+            ("symbol", row["symbol"], row["v5_symbol"]),
+            ("order_type", row["order_type"], row["protective_order_type"]),
+            ("price_scale", row["price_scale"], row["v5_price_scale"]),
+            ("side", row["side"], "sell"),
+            ("max_quantity", row["max_quantity"], row["entry_quantity_scaled"]),
+            ("quantity_scale", row["quantity_scale"], row["v5_quantity_scale"]),
+            ("stop_price", row["stop_price"], row["protective_stop_price_scaled"]),
+            ("time_in_force", row["time_in_force"], row["entry_time_in_force"]),
+        )
+        mismatches = {
+            name: (actual, expected) for name, actual, expected in checks if actual != expected
+        }
+        if row["companion_protective_order_type"] is not None:
+            if row["companion_protective_order_type"] != row["protective_order_type"]:
+                mismatches["companion_protective_order_type"] = (
+                    row["companion_protective_order_type"],
+                    row["protective_order_type"],
+                )
+            if row["companion_limit_price"] != row["protective_limit_price_scaled"]:
+                mismatches["companion_limit_price"] = (
+                    row["companion_limit_price"],
+                    row["protective_limit_price_scaled"],
+                )
+        if mismatches:
+            raise T2aBindingViolationError(
+                "oto_expected_children for "
+                f"{parent_client_order_id!r} disagrees with v5: {mismatches!r}"
+            )
+        return row
+
     def _require_t2a_replay_matches_persisted(
+        self,
         conn: sqlite3.Connection,
         *,
         contingent_authorization_id: str,
@@ -1028,6 +1193,11 @@ class AdmissionStore:
         method (and therefore OtoSubmitter.submit's one broker RPC, which
         always runs strictly after t2a_presubmit_admission returns) can
         ever proceed."""
+        self._verify_oec_binds_to_v5(conn, parent_client_order_id=parent_client_order_id)
+        if existing_expected["expected_protective_order_type"] is None:
+            raise AdmissionRowMissingError(
+                f"T2a replay has no v6 companion row for {parent_client_order_id!r}"
+            )
         order_row = conn.execute(
             "SELECT canonical_identity, strategy_id, symbol, side, quantity, order_type, "
             "time_in_force, limit_price FROM orders WHERE client_order_id = ?",
@@ -1071,9 +1241,14 @@ class AdmissionStore:
             "stop_price",
             "price_scale",
             "order_type",
+            "limit_price",
             "time_in_force",
         ):
-            persisted_value = existing_expected[field]
+            persisted_value = (
+                existing_expected["expected_limit_price"]
+                if field == "limit_price"
+                else existing_expected[field]
+            )
             caller_value = getattr(expected_child, field)
             if persisted_value != caller_value:
                 mismatches[f"expected_child.{field}"] = (persisted_value, caller_value)
@@ -1084,8 +1259,8 @@ class AdmissionStore:
                 f"already-persisted admission: {mismatches!r}"
             )
 
-    @staticmethod
     def _require_phase7b_parent_adoption(
+        self,
         conn: sqlite3.Connection,
         *,
         reservation: sqlite3.Row,
@@ -1155,7 +1330,7 @@ class AdmissionStore:
             contingent_authorization_id=cpa_row["contingent_authorization_id"],
             expected_parent_client_order_id=parent_client_order_id,
         )
-        AdmissionStore._require_parent_order_terms_agree(
+        self._require_parent_order_terms_agree(
             reservation,
             strategy_id=strategy_id,
             symbol=symbol,
@@ -1622,8 +1797,8 @@ class AdmissionStore:
                 f"{label} {value!r} carries precision beyond its own price scale {scale!r}"
             )
 
-    @staticmethod
     def _require_parent_order_terms_agree(
+        self,
         reservation: sqlite3.Row,
         *,
         strategy_id: str,
@@ -1689,11 +1864,13 @@ class AdmissionStore:
                 f"limit_price {limit_price!r} exceeds entry_reservation's own max_limit_price "
                 f"ceiling {max_limit_price!r} (scale {reservation['price_scale']!r})"
             )
-        if time_in_force != _EQUITY_OTO_TIME_IN_FORCE:
+        expected_time_in_force = resolve_entry_execution_terms(symbol, config_dir=self._config_dir)[
+            1
+        ]
+        if time_in_force != expected_time_in_force:
             raise T2aBindingViolationError(
-                f"time_in_force {time_in_force!r} disagrees with the one production "
-                f"time_in_force this equity-only OTO entry path ever uses, "
-                f"{_EQUITY_OTO_TIME_IN_FORCE!r}"
+                f"time_in_force {time_in_force!r} disagrees with configured entry "
+                f"time_in_force {expected_time_in_force!r}"
             )
         expected_prefix = f"{reservation['strategy_id']}|{reservation['symbol']}|buy|"
         if not canonical_identity.startswith(expected_prefix):
@@ -1702,8 +1879,8 @@ class AdmissionStore:
                 f"strategy_id|symbol|side prefix {expected_prefix!r}"
             )
 
-    @staticmethod
     def _require_expected_child_binds_to_cpa(
+        self,
         reservation: sqlite3.Row,
         cpa_row: sqlite3.Row,
         expected_child: dict,
@@ -1781,7 +1958,10 @@ class AdmissionStore:
                 f"{protectable_quantity!r} (authorized {cpa_row['authorized_quantity']!r} minus "
                 f"released {cpa_row['released_quantity']!r})"
             )
-        if expected_child["order_type"] != "stop":
+        _entry_order_type, expected_time_in_force, expected_protective_order_type = (
+            resolve_entry_execution_terms(expected_child["symbol"], config_dir=self._config_dir)
+        )
+        if expected_child["order_type"] != expected_protective_order_type:
             raise T2aBindingViolationError(
                 f"expected_child order_type {expected_child['order_type']!r} disagrees with the "
                 "one order_type OtoSubmitter.submit ever constructs, 'stop'. (No production "
@@ -1789,11 +1969,11 @@ class AdmissionStore:
                 "nothing to validate here — this check rejects it outright rather than silently "
                 "admitting an order shape nothing downstream is proven to handle.)"
             )
-        if expected_child["time_in_force"] != _EQUITY_OTO_TIME_IN_FORCE:
+        if expected_child["time_in_force"] != expected_time_in_force:
             raise T2aBindingViolationError(
                 f"expected_child time_in_force {expected_child['time_in_force']!r} disagrees "
                 f"with the one production time_in_force this equity-only OTO path ever uses, "
-                f"{_EQUITY_OTO_TIME_IN_FORCE!r}"
+                f"{expected_time_in_force!r}"
             )
         if expected_child["price_scale"] != reservation["price_scale"]:
             raise T2aBindingViolationError(
@@ -1817,6 +1997,26 @@ class AdmissionStore:
                 "actually entering at"
             )
 
+        if expected_protective_order_type == "stop_limit":
+            if expected_child["limit_price"] is None:
+                raise T2aBindingViolationError(
+                    "expected_child limit_price is required for a stop_limit child"
+                )
+            real_limit_price = float(
+                from_scaled_int(expected_child["limit_price"], expected_child["price_scale"])
+            )
+            self._require_finite_positive_at_scale(
+                "expected_child limit_price", real_limit_price, expected_child["price_scale"]
+            )
+            if real_limit_price >= real_stop_price:
+                raise T2aBindingViolationError(
+                    "expected_child limit_price must be strictly below its own stop_price"
+                )
+        elif expected_child["limit_price"] is not None:
+            raise T2aBindingViolationError(
+                "expected_child limit_price must be None for a stop child"
+            )
+
     # --- T2b: oto_response_ingestion ---
 
     def t2b_response_ingestion(
@@ -1838,8 +2038,15 @@ class AdmissionStore:
         same expected spec) is never silently overwritten.
         """
         with self._unit_of_work() as conn:
+            _require_v6_companion_schema_authority(conn)
+            self._verify_oec_binds_to_v5(conn, parent_client_order_id=parent_client_order_id)
             expected_row = conn.execute(
-                "SELECT * FROM oto_expected_children WHERE parent_client_order_id = ?",
+                "SELECT oec.*, ocpl.protective_order_type AS expected_protective_order_type, "
+                "ocpl.limit_price AS expected_limit_price, ocpl.limit_price "
+                "FROM oto_expected_children oec "
+                "JOIN oto_expected_child_protective_limits ocpl "
+                "ON ocpl.expected_child_spec_id = oec.expected_child_spec_id "
+                "WHERE oec.parent_client_order_id = ?",
                 (parent_client_order_id,),
             ).fetchone()
             if expected_row is None:
@@ -2378,6 +2585,7 @@ class AdmissionStore:
             ("quantity", expected_row["max_quantity"], child.quantity),
             ("quantity_scale", expected_row["quantity_scale"], child.quantity_scale),
             ("stop_price", expected_row["stop_price"], child.stop_price),
+            ("limit_price", expected_row["expected_limit_price"], child.limit_price),
             ("price_scale", expected_row["price_scale"], child.price_scale),
             ("order_type", expected_row["order_type"], child.order_type),
             ("time_in_force", expected_row["time_in_force"], child.time_in_force),
@@ -2432,7 +2640,11 @@ class AdmissionStore:
             "order_type": child.order_type,
             "time_in_force": child.time_in_force,
             "status": child.status,
-            "limit_price": None,
+            "limit_price": (
+                float(from_scaled_int(child.limit_price, child.price_scale))
+                if child.limit_price is not None
+                else None
+            ),
             "stop_price": float(from_scaled_int(child.stop_price, child.price_scale)),
             "broker_order_id": child.broker_child_order_id,
             "filled_quantity": 0.0,
