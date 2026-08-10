@@ -46,6 +46,9 @@ from tradebot.execution.admission.phase8_execution_schema import (
     _HANDOFF_ABORTED_RELEASE_REASON,
     _HANDOFF_CONFIRMED_RELEASE_REASON,
     _HANDOFF_FILLED_INSTEAD_RELEASE_REASON,
+    _OUTCOME_TRANSITION_TRIGGER_NAME,
+    _PREDECESSOR_OUTCOME_TRANSITION_TRIGGER_FINGERPRINT_V7,
+    _SUCCESSOR_V4_FINGERPRINT_UNDER_V7,
     _V6_OWNED_TABLE_NAME,
     _V6_OWNED_TRIGGER_NAMES,
     EXECUTION_POLICY_HASH_SCHEMA_VERSION,
@@ -54,24 +57,32 @@ from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_CHECKSUM_V2,
     MIGRATION_CHECKSUM_V3,
     MIGRATION_CHECKSUM_V4,
+    MIGRATION_CHECKSUM_V5,
+    MIGRATION_CHECKSUM_V6,
     MIGRATION_VERSION,
     MIGRATION_VERSION_V2,
     MIGRATION_VERSION_V3,
     MIGRATION_VERSION_V4,
     MIGRATION_VERSION_V5,
     MIGRATION_VERSION_V6,
+    MIGRATION_VERSION_V7,
     NEW_TABLE_DDL_V4,
+    OUTCOME_TRANSITION_TRIGGER_DDL_V7,
     OWNED_SCHEMA_FINGERPRINT_V3,
     OWNED_SCHEMA_FINGERPRINT_V4,
+    OWNED_SCHEMA_FINGERPRINT_V5,
+    OWNED_SCHEMA_FINGERPRINT_V6,
     TRIGGER_DDL_V4,
     InjectedPhase8ExecutionMigrationFailure,
     Phase8ExecutionSchemaConfigPolicyError,
     Phase8ExecutionSchemaDriftError,
+    Phase8ExecutionSchemaPrerequisiteError,
     Phase8ExecutionSchemaTimeInForceAuthorityError,
     Phase8ExecutionSchemaV2PrerequisiteError,
     Phase8ExecutionSchemaV4PrerequisiteError,
     Phase8ExecutionSchemaV5PrerequisiteError,
     Phase8ExecutionSchemaV6PrerequisiteError,
+    Phase8ExecutionSchemaV7PrerequisiteError,
     build_executable_entry_protective_spec_canonical_content,
     build_executable_entry_protective_spec_id,
     build_executable_entry_spec_canonical_content,
@@ -81,6 +92,9 @@ from tradebot.execution.admission.phase8_execution_schema import (
     build_protective_exit_handoff_canonical_content,
     build_protective_exit_handoff_id,
     build_protective_exit_reconciliation_content,
+    compute_owned_schema_fingerprint_v4,
+    compute_owned_schema_fingerprint_v5,
+    compute_owned_schema_fingerprint_v6,
     compute_protective_stop_limit_price_scaled,
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
@@ -88,6 +102,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema_v4,
     migrate_phase8_execution_schema_v5,
     migrate_phase8_execution_schema_v6,
+    migrate_phase8_execution_schema_v7,
     register_phase8_execution_sql_functions,
     resolve_expected_entry_execution_terms,
     resolve_expected_target_time_in_force,
@@ -96,6 +111,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     verify_v4_schema_authority,
     verify_v5_schema_authority,
     verify_v6_schema_authority,
+    verify_v7_schema_authority,
 )
 from tradebot.execution.admission.risk_context_service import (
     AdmissionVerdict,
@@ -7617,3 +7633,511 @@ def test_v5_v6_ensure_schema_applies_in_order(tmp_path):
     }
     assert migrate_phase8_execution_schema_v5(conn) == "NOOP_ALREADY_APPLIED"
     assert migrate_phase8_execution_schema_v6(conn) == "NOOP_ALREADY_APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# Task 5C3 v7: `migrate_phase8_execution_schema_v7`'s sanctioned drop/replace
+# ownership transfer of `trg_protective_exit_handoffs_outcome_transition`
+# from v4's namespace to v7's own -- mirrors the exact V5/V6 fresh-install/
+# prerequisite/rollback/noop test shape above, one layer further down the
+# chain. `verify_v7_schema_authority` re-verifies v4 (and its full
+# predecessor chain) against the new sanctioned aggregate, v5 and v6 the
+# ordinary three-way way.
+# ---------------------------------------------------------------------------
+
+
+def _v7_prerequisite_connection(tmp_path, name: str = "phase8_v7.sqlite3"):
+    conn = _v6_prerequisite_connection(tmp_path, name)
+    migrate_phase8_execution_schema_v6(conn)
+    return conn
+
+
+class TestV7FreshInstall:
+    def test_creates_expected_successor_trigger(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            assert migrate_phase8_execution_schema_v7(conn) == "APPLIED"
+            assert _OUTCOME_TRANSITION_TRIGGER_NAME in _trigger_names(conn)
+            verify_v7_schema_authority(conn)
+        finally:
+            conn.close()
+
+    def test_v4_ledger_pin_is_untouched(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            before = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            ).fetchone()
+            migrate_phase8_execution_schema_v7(conn)
+            after = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            ).fetchone()
+            assert (
+                after["migration_checksum"] == before["migration_checksum"] == MIGRATION_CHECKSUM_V4
+            )
+            assert (
+                after["schema_fingerprint"]
+                == before["schema_fingerprint"]
+                == OWNED_SCHEMA_FINGERPRINT_V4
+            )
+        finally:
+            conn.close()
+
+    def test_v5_and_v6_ledger_and_live_objects_are_untouched(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            before_v5 = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V5,),
+            ).fetchone()
+            before_v6 = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V6,),
+            ).fetchone()
+            before_live_v5 = compute_owned_schema_fingerprint_v5(conn)
+            before_live_v6 = compute_owned_schema_fingerprint_v6(conn)
+
+            migrate_phase8_execution_schema_v7(conn)
+
+            after_v5 = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V5,),
+            ).fetchone()
+            after_v6 = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V6,),
+            ).fetchone()
+            assert (
+                after_v5["migration_checksum"]
+                == before_v5["migration_checksum"]
+                == MIGRATION_CHECKSUM_V5
+            )
+            assert (
+                after_v5["schema_fingerprint"]
+                == before_v5["schema_fingerprint"]
+                == OWNED_SCHEMA_FINGERPRINT_V5
+            )
+            assert (
+                after_v6["migration_checksum"]
+                == before_v6["migration_checksum"]
+                == MIGRATION_CHECKSUM_V6
+            )
+            assert (
+                after_v6["schema_fingerprint"]
+                == before_v6["schema_fingerprint"]
+                == OWNED_SCHEMA_FINGERPRINT_V6
+            )
+            assert compute_owned_schema_fingerprint_v5(conn) == before_live_v5
+            assert compute_owned_schema_fingerprint_v6(conn) == before_live_v6
+        finally:
+            conn.close()
+
+    def test_v4_live_aggregate_moves_to_sanctioned_successor(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v7(conn)
+            assert compute_owned_schema_fingerprint_v4(conn) == _SUCCESSOR_V4_FINGERPRINT_UNDER_V7
+        finally:
+            conn.close()
+
+
+class TestV7Prerequisite:
+    def test_rejects_missing_v6(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            with pytest.raises(Phase8ExecutionSchemaV7PrerequisiteError):
+                migrate_phase8_execution_schema_v7(conn)
+        finally:
+            conn.close()
+
+
+class TestV7PredecessorFingerprint:
+    def test_rejects_tampered_predecessor_trigger_with_zero_dml(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            conn.execute(f'DROP TRIGGER "{_OUTCOME_TRANSITION_TRIGGER_NAME}"')
+            conn.execute(f"""
+                CREATE TRIGGER {_OUTCOME_TRANSITION_TRIGGER_NAME}
+                BEFORE UPDATE ON protective_exit_handoffs
+                WHEN 1 = 0
+                BEGIN
+                    SELECT RAISE(ABORT, 'tampered predecessor');
+                END
+                """)
+            conn.commit()
+            tampered_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (_OUTCOME_TRANSITION_TRIGGER_NAME,),
+            ).fetchone()["sql"]
+            with pytest.raises(Phase8ExecutionSchemaPrerequisiteError):
+                migrate_phase8_execution_schema_v7(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V7,),
+                ).fetchone()
+                is None
+            )
+            live_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (_OUTCOME_TRANSITION_TRIGGER_NAME,),
+            ).fetchone()["sql"]
+            assert live_sql == tampered_sql
+        finally:
+            conn.close()
+
+
+class TestV7UnledgeredSuccessor:
+    def test_rejects_live_v7_shaped_trigger_with_no_ledger_row(self, tmp_path):
+        """A live trigger that already matches v7's own sanctioned
+        `OUTCOME_TRANSITION_TRIGGER_DDL_V7` byte-for-byte, but with no
+        `schema_migrations` row for `MIGRATION_VERSION_V7` -- first-apply
+        must never silently adopt it as already-applied; the predecessor
+        fingerprint check must reject it as an unexpected predecessor,
+        exactly as it would any other untrusted live trigger content."""
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            conn.execute(f'DROP TRIGGER "{_OUTCOME_TRANSITION_TRIGGER_NAME}"')
+            conn.execute(OUTCOME_TRANSITION_TRIGGER_DDL_V7)
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaPrerequisiteError):
+                migrate_phase8_execution_schema_v7(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V7,),
+                ).fetchone()
+                is None
+            )
+        finally:
+            conn.close()
+
+
+class TestV7Rollback:
+    @pytest.mark.parametrize("fail_at", ["after_trigger", "after_ledger"])
+    def test_injected_failure_rolls_back_atomically(self, tmp_path, fail_at):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            with pytest.raises(InjectedPhase8ExecutionMigrationFailure):
+                migrate_phase8_execution_schema_v7(conn, fail_at=fail_at)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V7,),
+                ).fetchone()
+                is None
+            )
+            live_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (_OUTCOME_TRANSITION_TRIGGER_NAME,),
+            ).fetchone()["sql"]
+            assert (
+                hashlib.sha256(
+                    f"{_OUTCOME_TRANSITION_TRIGGER_NAME}:{live_sql}".encode()
+                ).hexdigest()
+                == _PREDECESSOR_OUTCOME_TRANSITION_TRIGGER_FINGERPRINT_V7
+            )
+            assert migrate_phase8_execution_schema_v7(conn) == "APPLIED"
+        finally:
+            conn.close()
+
+
+class TestV7Noop:
+    def test_second_call_is_noop(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v7(conn)
+            assert migrate_phase8_execution_schema_v7(conn) == "NOOP_ALREADY_APPLIED"
+        finally:
+            conn.close()
+
+    def test_noop_rejects_predecessor_v6_drift(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v7(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V6,),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v7(conn)
+        finally:
+            conn.close()
+
+    def test_noop_rejects_live_ledger_source_drift(self, tmp_path):
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v7(conn)
+            conn.execute(f'DROP TRIGGER "{_OUTCOME_TRANSITION_TRIGGER_NAME}"')
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v7(conn)
+        finally:
+            conn.close()
+
+    def test_noop_rejects_v4_successor_aggregate_drift(self, tmp_path):
+        """After v7 applies, mutating the successor trigger's live content
+        (without touching the v7 ledger row) must be caught by
+        `_verify_v6_authority_under_v7`'s own v4-successor-aggregate check,
+        not just v7's own owned-fingerprint check."""
+        conn = _v7_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v7(conn)
+            conn.execute(f'DROP TRIGGER "{_OUTCOME_TRANSITION_TRIGGER_NAME}"')
+            conn.execute(f"""
+                CREATE TRIGGER {_OUTCOME_TRANSITION_TRIGGER_NAME}
+                BEFORE UPDATE ON protective_exit_handoffs
+                WHEN 1 = 0
+                BEGIN
+                    SELECT RAISE(ABORT, 'tampered successor');
+                END
+                """)
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v7(conn)
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Task 5C3 v7 ABORTED evidence matrix: the sanctioned successor trigger's
+# only behavioral change over v4's own -- proven directly against the real
+# migrated v7 trigger. NULL/NULL and exact-id/`pending_submit` replacement
+# claims are legal; partial, wrong-identity, wrong-status, broker-live, and
+# non-pending live replacement evidence are each illegal, with zero DML.
+# ---------------------------------------------------------------------------
+
+
+class TestProtectiveExitHandoffsV7AbortedReplacementAuthority:
+    def _prepare(self, conn, suffix="1"):
+        evidence = _seed_protective_exit_handoff_evidence(conn, suffix=suffix)
+        handoff_id = _insert_matching_handoff(conn, evidence)
+        conn.commit()
+        return evidence, handoff_id
+
+    def _v7_conn(self, tmp_path, name):
+        conn = _v7_prerequisite_connection(tmp_path, name)
+        migrate_phase8_execution_schema_v7(conn)
+        return conn
+
+    def _assert_still_prepared(self, conn, handoff_id):
+        row = conn.execute(
+            "SELECT state, reconciliation_json FROM protective_exit_handoffs " "WHERE handoff_id=?",
+            (handoff_id,),
+        ).fetchone()
+        assert row["state"] == "PREPARED"
+        assert row["reconciliation_json"] is None
+
+    def test_null_replacement_is_accepted(self, tmp_path):
+        conn = self._v7_conn(tmp_path, "aborted-v7-null.sqlite3")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "ABORTED"
+        finally:
+            conn.close()
+
+    def test_exact_pending_replacement_is_accepted(self, tmp_path):
+        conn = self._v7_conn(tmp_path, "aborted-v7-pending.sqlite3")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="pending_submit",
+            )
+            conn.execute(
+                "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                "WHERE handoff_id=?",
+                (reconciliation_json, handoff_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "ABORTED"
+        finally:
+            conn.close()
+
+    def test_partial_replacement_claim_is_rejected(self, tmp_path):
+        conn = self._v7_conn(tmp_path, "aborted-v7-partial.sqlite3")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = json.dumps(
+                {
+                    "reason": "handler observed outcome",
+                    "replacement_client_order_id": evidence["replacement_client_order_id"],
+                    "replacement_status": None,
+                    "target_client_order_id": evidence["target_client_order_id"],
+                    "target_status": "submitted",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            self._assert_still_prepared(conn, handoff_id)
+        finally:
+            conn.close()
+
+    def test_wrong_replacement_identity_is_rejected(self, tmp_path):
+        conn = self._v7_conn(tmp_path, "aborted-v7-wrong-id.sqlite3")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id="tb-some-other-order",
+                replacement_status="pending_submit",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            self._assert_still_prepared(conn, handoff_id)
+        finally:
+            conn.close()
+
+    def test_wrong_replacement_status_is_rejected(self, tmp_path):
+        """Self-consistent with a genuinely `submitted` live replacement
+        order, but the v7 ABORTED clause only ever accepts the literal
+        `pending_submit` status -- that evidence shape is AMBIGUOUS's own,
+        never ABORTED's."""
+        conn = self._v7_conn(tmp_path, "aborted-v7-wrong-status.sqlite3")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET status='submitted', broker_order_id=? WHERE client_order_id=?",
+                (
+                    f"broker-{evidence['replacement_client_order_id']}",
+                    evidence["replacement_client_order_id"],
+                ),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            self._assert_still_prepared(conn, handoff_id)
+        finally:
+            conn.close()
+
+    def test_broker_live_replacement_is_rejected(self, tmp_path):
+        """Claims `pending_submit` while the live replacement order has
+        already acquired a broker identity -- `_UNCHANGED_LIVE_EVIDENCE_SQL`
+        requires `broker_order_id IS NULL`, so a genuinely broker-live
+        replacement can never satisfy the v7 ABORTED claim even while the
+        JSON still (falsely) asserts `pending_submit`."""
+        conn = self._v7_conn(tmp_path, "aborted-v7-broker-live.sqlite3")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET broker_order_id=? WHERE client_order_id=?",
+                (
+                    f"broker-{evidence['replacement_client_order_id']}",
+                    evidence["replacement_client_order_id"],
+                ),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="pending_submit",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            self._assert_still_prepared(conn, handoff_id)
+        finally:
+            conn.close()
+
+    def test_nonpending_live_replacement_is_rejected(self, tmp_path):
+        """Claims `pending_submit` while the live replacement order's own
+        status column has already moved on -- the shared per-claimed-status
+        live check inside `_typed_reconciliation_authority_clause`
+        (independent of `_UNCHANGED_LIVE_EVIDENCE_SQL`) requires the live
+        `orders.status` to equal the claimed status."""
+        conn = self._v7_conn(tmp_path, "aborted-v7-nonpending.sqlite3")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence, handoff_id = self._prepare(conn)
+            conn.execute(
+                "UPDATE orders SET status='held' WHERE client_order_id=?",
+                (evidence["replacement_client_order_id"],),
+            )
+            reconciliation_json = build_protective_exit_reconciliation_content(
+                reason="handler observed outcome",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="submitted",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="pending_submit",
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="illegal"):
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state='ABORTED', "
+                    "resolved_at='2026-08-09T00:05:00+00:00', reconciliation_json=? "
+                    "WHERE handoff_id=?",
+                    (reconciliation_json, handoff_id),
+                )
+            conn.rollback()
+            self._assert_still_prepared(conn, handoff_id)
+        finally:
+            conn.close()

@@ -1813,7 +1813,9 @@ _UNCHANGED_LIVE_EVIDENCE_SQL = f"""(
     )"""
 
 
-def _typed_reconciliation_authority_clause(json_column: str) -> str:
+def _typed_reconciliation_authority_clause(
+    json_column: str, *, allow_pending_replacement_in_aborted: bool = False
+) -> str:
     """Shared typed, state-specific, evidence-bound legality clause for one
     resolution JSON column (`reconciliation_json` for the ordinary PREPARED
     resolution; `ambiguity_reconciliation_json` for the reconciliation-only
@@ -1836,8 +1838,32 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
     projection to be compatible with a genuine handler-owned order: a
     canonical non-NULL broker identity and a live status other than local
     `pending_submit` -- truthful evidence for the untouched, PREPARE-time
-    local replacement row is never itself observed ambiguity."""
+    local replacement row is never itself observed ambiguity. Task 5C3 v7
+    successor (`allow_pending_replacement_in_aborted`): the ordinary
+    outcome-transition trigger additionally accepts an ABORTED claim that
+    truthfully names the handoff's own still-`pending_submit` replacement
+    order (a genuine race where the replacement was locally minted before
+    the handler observed `REJECTED_NO_CHANGE`) -- never a partial claim
+    (one of the pair present, the other absent), a claim naming a
+    different order, or a claim asserting any status other than
+    `pending_submit`. The default (`False`) preserves the exact v4-sealed
+    NULL/NULL-only clause byte-for-byte, including for the v4-owned
+    ambiguous-reconciliation trigger, which never opts in."""
     j = json_column
+    if allow_pending_replacement_in_aborted:
+        _aborted_replacement_clause = f"""(
+                (
+                    json_extract({j}, '$.replacement_client_order_id') IS NULL
+                    AND json_extract({j}, '$.replacement_status') IS NULL
+                )
+                OR (
+                    json_extract({j}, '$.replacement_client_order_id')
+                        = NEW.replacement_client_order_id
+                    AND json_extract({j}, '$.replacement_status') = 'pending_submit'
+                )
+            )"""
+    else:
+        _aborted_replacement_clause = f"json_extract({j}, '$.replacement_client_order_id') IS NULL"
     return f"""(
             {j} IS NOT NULL
             AND typeof(json_extract({j}, '$.reason')) = 'text'
@@ -1978,7 +2004,7 @@ def _typed_reconciliation_authority_clause(json_column: str) -> str:
                 NEW.state != 'ABORTED'
                 OR (
                     json_extract({j}, '$.target_status') = '{_ABORTED_TARGET_ORDER_STATUS}'
-                    AND json_extract({j}, '$.replacement_client_order_id') IS NULL
+                    AND {_aborted_replacement_clause}
                     AND {_UNCHANGED_LIVE_EVIDENCE_SQL}
                 )
             )
@@ -3827,6 +3853,305 @@ def migrate_phase8_execution_schema_v6(
             (
                 MIGRATION_VERSION_V6,
                 MIGRATION_CHECKSUM_V6,
+                fingerprint,
+                _exact_epoch_microseconds(applied_at),
+                "phase-8",
+            ),
+        )
+        if fail_at == "after_ledger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_ledger")
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+# --- v7: sanctioned drop/replace successor of v4's own
+# `trg_protective_exit_handoffs_outcome_transition` (Task 5C3 terminal
+# outcome resolution). Mirrors the same ownership-transfer convention v1
+# already uses for Phase 7B's event-time trigger and v4 already uses for
+# `_CLOSE_STATE_TRIGGER_NAME` (v3 -> v4): one trigger is dropped and
+# recreated under an identical name, its predecessor/successor fingerprints
+# are source-pinned, and the owning aggregate (`compute_owned_schema_
+# fingerprint_v4`, which enumerates this trigger by name) legitimately
+# disagrees with `OWNED_SCHEMA_FINGERPRINT_V4` once this migration applies
+# -- `_verify_v6_authority_under_v7` is the one place that correctly
+# re-verifies v4 (and its full v1-v3/Phase 7B/7D/7E predecessor chain)
+# against the new sanctioned aggregate, mirroring `_verify_v2_authority_
+# under_v3`/`_verify_v3_authority_under_v4`'s exact same pattern one layer
+# further down the chain. No sealed v1-v6 DDL, checksum, or fingerprint is
+# edited; v5/v6's own owned objects are untouched and disjoint from this
+# trigger.
+#
+# The only behavioral change: the reconciliation JSON an ABORTED outcome
+# carries may now truthfully name the handoff's own still-`pending_submit`
+# replacement order (a genuine race where the local replacement order was
+# already minted before the handler observed `REJECTED_NO_CHANGE`), in
+# addition to the original NULL/NULL claim -- never a partial claim, a
+# claim naming a different order, or a claim asserting any status other
+# than `pending_submit`. See `_typed_reconciliation_authority_clause`'s own
+# `allow_pending_replacement_in_aborted` parameter above, which this is the
+# only caller of with that flag set `True`.
+
+MIGRATION_VERSION_V7 = "phase_8_execution_v7"
+_OUTCOME_TRANSITION_TRIGGER_NAME = "trg_protective_exit_handoffs_outcome_transition"
+
+DROP_OUTCOME_TRANSITION_TRIGGER_DDL_V7 = f"DROP TRIGGER {_OUTCOME_TRANSITION_TRIGGER_NAME}"
+
+OUTCOME_TRANSITION_TRIGGER_DDL_V7 = f"""
+CREATE TRIGGER {_OUTCOME_TRANSITION_TRIGGER_NAME}
+BEFORE UPDATE ON protective_exit_handoffs
+WHEN OLD.state != 'AMBIGUOUS' AND NOT (
+    OLD.state = 'PREPARED'
+    AND NEW.state IN ('CONFIRMED', 'ABORTED', 'FILLED_INSTEAD', 'AMBIGUOUS')
+    AND NEW.handoff_id = OLD.handoff_id
+    AND NEW.strategy_exit_close_reservation_id = OLD.strategy_exit_close_reservation_id
+    AND NEW.superseded_close_reservation_id = OLD.superseded_close_reservation_id
+    AND NEW.protective_stop_id = OLD.protective_stop_id
+    AND NEW.position_episode_id = OLD.position_episode_id
+    AND NEW.parent_entry_client_order_id = OLD.parent_entry_client_order_id
+    AND NEW.strategy_id = OLD.strategy_id
+    AND NEW.symbol = OLD.symbol
+    AND NEW.quantity_scale = OLD.quantity_scale
+    AND NEW.price_scale = OLD.price_scale
+    AND NEW.replacement_quantity_scaled = OLD.replacement_quantity_scaled
+    AND NEW.target_client_order_id = OLD.target_client_order_id
+    AND NEW.target_broker_order_id = OLD.target_broker_order_id
+    AND NEW.target_order_type = OLD.target_order_type
+    AND NEW.target_time_in_force = OLD.target_time_in_force
+    AND NEW.target_stop_price_scaled = OLD.target_stop_price_scaled
+    AND NEW.target_limit_price_scaled IS OLD.target_limit_price_scaled
+    AND NEW.replacement_client_order_id = OLD.replacement_client_order_id
+    AND NEW.prepared_at = OLD.prepared_at
+    AND NEW.canonical_json = OLD.canonical_json
+    AND NEW.content_hash = OLD.content_hash
+    AND NEW.ambiguity_reconciled_at IS NULL
+    AND NEW.ambiguity_reconciliation_json IS NULL
+    AND NEW.resolved_at IS NOT NULL
+    AND NEW.resolved_at > OLD.prepared_at
+    AND {_typed_reconciliation_authority_clause(
+        "NEW.reconciliation_json", allow_pending_replacement_in_aborted=True
+    )}
+)
+BEGIN
+    SELECT RAISE(ABORT, 'illegal protective_exit_handoffs state transition or mutation');
+END
+"""  # noqa: E501
+
+MIGRATION_CHECKSUM_V7: str = hashlib.sha256(
+    (DROP_OUTCOME_TRANSITION_TRIGGER_DDL_V7 + "\n" + OUTCOME_TRANSITION_TRIGGER_DDL_V7).encode(
+        "utf-8"
+    )
+).hexdigest()
+
+# Source-pinned predecessor/successor fingerprints, computed once from the
+# live schema and pinned here, mirroring every other such constant in this
+# module (`_PREDECESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4`/
+# `_SUCCESSOR_CLOSE_STATE_TRIGGER_FINGERPRINT_V4`/
+# `_SUCCESSOR_V3_FINGERPRINT_UNDER_V4` above).
+_PREDECESSOR_OUTCOME_TRANSITION_TRIGGER_FINGERPRINT_V7 = (
+    "72dbd0e5c36688617aaa080486426646993a9a172c0af4565b83317abebae1d2"
+)
+OWNED_SCHEMA_FINGERPRINT_V7 = "f2023a31977a304d0fd31e2d92cbe609cffee14b1af563f2c7c29d7827b0ebe9"
+_SUCCESSOR_V4_FINGERPRINT_UNDER_V7 = (
+    "ebcdb928d2b46d4e0f2855bee14218d39732a845d725cd3cd7e4adab314799b6"
+)
+
+
+class Phase8ExecutionSchemaV7PrerequisiteError(Phase8ExecutionSchemaError):
+    """Raised when `migrate_phase8_execution_schema_v7` runs before v6's full authority chain
+    has already applied on this connection."""
+
+
+def compute_owned_schema_fingerprint_v7(conn: sqlite3.Connection) -> str:
+    """Hashes only v7's own owned object -- the single successor trigger, mirroring v1's own
+    `compute_owned_schema_fingerprint` (a single-object aggregate, unlike v3-v6's multi-object
+    `sqlite_master`-driven convention)."""
+    row = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+        (_OUTCOME_TRANSITION_TRIGGER_NAME,),
+    ).fetchone()
+    material = "" if row is None else f"{row['name']}:{row['sql']}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _verify_v6_authority_under_v7(conn: sqlite3.Connection) -> None:
+    """Verify v4 (and its full v1-v3/Phase 7B/7D/7E predecessor chain), v5, and v6 after v7's
+    sanctioned ownership transfer of `_OUTCOME_TRANSITION_TRIGGER_NAME` changed v4's own live
+    aggregate fingerprint -- mirrors the `_verify_v2_authority_under_v3` and
+    `_verify_v3_authority_under_v4` pattern one layer further down the chain. v4's historical
+    ledger row is
+    authenticated against its original, unchanged `OWNED_SCHEMA_FINGERPRINT_V4` (the ledger row
+    itself is never rewritten by v7); only the *live* recomputation is re-verified against the new
+    sanctioned successor aggregate. v5 and v6 own no object v7 touches, so their own ledger/live
+    fingerprints are authenticated the ordinary three-way way, disjoint from v7's own change."""
+    _verify_v3_authority_under_v4(conn)
+    v4_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V4,),
+    ).fetchone()
+    if (
+        v4_row is None
+        or v4_row["migration_checksum"] != MIGRATION_CHECKSUM_V4
+        or v4_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V4
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v4 ledger authority has drifted under v7")
+    live_v4 = compute_owned_schema_fingerprint_v4(conn)
+    if live_v4 != _SUCCESSOR_V4_FINGERPRINT_UNDER_V7:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v4's sanctioned owned-object aggregate has drifted under v7's trigger "
+            "successor"
+        )
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V5,),
+    ).fetchone()
+    live_v5 = compute_owned_schema_fingerprint_v5(conn)
+    if (
+        v5_row is None
+        or v5_row["migration_checksum"] != MIGRATION_CHECKSUM_V5
+        or not (v5_row["schema_fingerprint"] == live_v5 == OWNED_SCHEMA_FINGERPRINT_V5)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v5 authority has drifted under v7")
+    v6_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V6,),
+    ).fetchone()
+    live_v6 = compute_owned_schema_fingerprint_v6(conn)
+    if (
+        v6_row is None
+        or v6_row["migration_checksum"] != MIGRATION_CHECKSUM_V6
+        or not (v6_row["schema_fingerprint"] == live_v6 == OWNED_SCHEMA_FINGERPRINT_V6)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v6 authority has drifted under v7")
+
+
+def verify_v7_schema_authority(conn: sqlite3.Connection) -> None:
+    """The one public, SELECT-only verification of Phase 8 execution v7's full schema-authority
+    chain, mirroring `verify_v4_schema_authority`. Calls `_verify_v6_authority_under_v7` rather
+    than `verify_v6_schema_authority` directly: v7's own sanctioned ownership transfer of
+    `_OUTCOME_TRANSITION_TRIGGER_NAME` changed that trigger's live content, which `verify_v6_
+    schema_authority` (via its own `verify_v4_schema_authority` -> `compute_owned_schema_
+    fingerprint_v4` chain) would otherwise (correctly) treat as drift."""
+    _verify_v6_authority_under_v7(conn)
+    v7_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V7,),
+    ).fetchone()
+    if v7_row is None:
+        raise Phase8ExecutionSchemaV7PrerequisiteError(
+            f"missing {MIGRATION_VERSION_V7!r} ledger evidence"
+        )
+    if v7_row["migration_checksum"] != MIGRATION_CHECKSUM_V7:
+        raise Phase8ExecutionSchemaDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V7!r} has checksum "
+            f"{v7_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V7!r}"
+        )
+    live_fingerprint = compute_owned_schema_fingerprint_v7(conn)
+    if not (live_fingerprint == v7_row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V7):
+        raise Phase8ExecutionSchemaDriftError(
+            f"live {MIGRATION_VERSION_V7!r} schema fingerprint {live_fingerprint!r}, ledger "
+            f"fingerprint {v7_row['schema_fingerprint']!r}, and the immutable source-pinned "
+            f"fingerprint {OWNED_SCHEMA_FINGERPRINT_V7!r} do not all three agree"
+        )
+
+
+def migrate_phase8_execution_schema_v7(
+    conn: sqlite3.Connection,
+    *,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    fail_at: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Idempotent Phase 8 execution schema v7 migration entry point.
+
+    Requires `migrate_phase8_execution_schema_v6` (and its full v1-v5/Phase 7B/Phase 7D/Phase 7E
+    authority chain) to have already applied on this connection -- raises
+    `Phase8ExecutionSchemaV7PrerequisiteError`/`Phase8ExecutionSchemaDriftError` fail-closed
+    otherwise. Returns `"APPLIED"` the first time it runs, `"NOOP_ALREADY_APPLIED"` on every
+    subsequent call. `now`/`fail_at` mirror v1-v6's own injectable clock/failure seams.
+    `config_dir` is threaded into `register_phase8_execution_sql_functions`, registered
+    unconditionally on every call even though v7's own DDL needs no UDF itself -- mirroring v5/v6's
+    same unconditional registration. Drops and recreates only
+    `trg_protective_exit_handoffs_outcome_transition` (Task 5C3); no new table, index, or other
+    trigger, and no v1-v6 DDL/checksum/fingerprint byte is edited.
+    """
+    applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+    register_phase8_execution_sql_functions(conn, config_dir=config_dir)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V7,),
+        ).fetchone()
+        if existing is not None:
+            verify_v7_schema_authority(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+
+        # Predecessor identity is checked before v6's full authority chain
+        # (rather than after) so an unexpected/tampered/already-successor
+        # predecessor trigger is always reported as exactly that -- a
+        # narrow, specific `Phase8ExecutionSchemaPrerequisiteError` --
+        # rather than being masked by the broader, less specific v6-chain
+        # failure `compute_owned_schema_fingerprint_v4` would otherwise
+        # (also correctly, but less informatively) raise first, since this
+        # trigger is itself one of v4's own owned objects.
+        predecessor = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            (_OUTCOME_TRANSITION_TRIGGER_NAME,),
+        ).fetchone()
+        predecessor_material = (
+            "" if predecessor is None else f"{predecessor['name']}:{predecessor['sql']}"
+        )
+        predecessor_fingerprint = hashlib.sha256(predecessor_material.encode("utf-8")).hexdigest()
+        if predecessor_fingerprint != _PREDECESSOR_OUTCOME_TRANSITION_TRIGGER_FINGERPRINT_V7:
+            raise Phase8ExecutionSchemaPrerequisiteError(
+                "unexpected protective_exit_handoffs outcome-transition predecessor trigger "
+                f"fingerprint {predecessor_fingerprint!r}"
+            )
+        try:
+            verify_v6_schema_authority(conn)
+        except Phase8ExecutionSchemaError as exc:
+            raise Phase8ExecutionSchemaV7PrerequisiteError(
+                f"migrate_phase8_execution_schema_v7 requires v6's full authority chain: {exc}"
+            ) from exc
+
+        conn.execute(DROP_OUTCOME_TRANSITION_TRIGGER_DDL_V7)
+        conn.execute(OUTCOME_TRANSITION_TRIGGER_DDL_V7)
+        if fail_at == "after_trigger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_trigger")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"phase8 execution v7 migration produced FK violations: {violations}"
+            )
+
+        live_v4 = compute_owned_schema_fingerprint_v4(conn)
+        if live_v4 != _SUCCESSOR_V4_FINGERPRINT_UNDER_V7:
+            raise Phase8ExecutionSchemaDriftError(
+                "new v7 successor trigger does not produce the sanctioned v4-under-v7 aggregate"
+            )
+        fingerprint = compute_owned_schema_fingerprint_v7(conn)
+        if fingerprint != OWNED_SCHEMA_FINGERPRINT_V7:
+            raise Phase8ExecutionSchemaDriftError(
+                f"new {MIGRATION_VERSION_V7!r} fingerprint {fingerprint!r} does not match "
+                "the source-pinned owned-schema fingerprint"
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V7,
+                MIGRATION_CHECKSUM_V7,
                 fingerprint,
                 _exact_epoch_microseconds(applied_at),
                 "phase-8",
