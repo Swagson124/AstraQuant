@@ -302,6 +302,36 @@ def _reset_service():
     RiskContextService._reset_for_testing()
 
 
+def test_ensure_schema_applies_v1_through_v6_in_order(tmp_path):
+    service = RiskContextService.bootstrap(
+        db_path=tmp_path / "j.sqlite3", broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+    )
+    conn = open_connection(tmp_path / "j.sqlite3")
+    service._ensure_schema(conn)  # noqa: SLF001
+    rows = conn.execute(
+        "SELECT migration_version, applied_at FROM schema_migrations "
+        "WHERE migration_version LIKE 'phase_8_execution_v%' ORDER BY applied_at"
+    ).fetchall()
+    versions = [r["migration_version"] for r in rows]
+    assert versions == [
+        rcs.phase8_execution_schema.MIGRATION_VERSION,
+        rcs.phase8_execution_schema.MIGRATION_VERSION_V2,
+        rcs.phase8_execution_schema.MIGRATION_VERSION_V3,
+        rcs.phase8_execution_schema.MIGRATION_VERSION_V4,
+        rcs.phase8_execution_schema.MIGRATION_VERSION_V5,
+        rcs.phase8_execution_schema.MIGRATION_VERSION_V6,
+    ]
+    applied_ats = [r["applied_at"] for r in rows]
+    assert applied_ats == sorted(applied_ats)
+    # calling twice is idempotent
+    service._ensure_schema(conn)  # noqa: SLF001
+    rows_second = conn.execute(
+        "SELECT COUNT(*) AS n FROM schema_migrations "
+        "WHERE migration_version LIKE 'phase_8_execution_v%'"
+    ).fetchone()
+    assert rows_second["n"] == 6
+
+
 class TestBootstrapContract:
     def test_instance_before_bootstrap_raises(self):
         with pytest.raises(RiskContextServiceNotBootstrappedError):

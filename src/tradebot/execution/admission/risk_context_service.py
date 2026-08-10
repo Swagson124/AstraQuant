@@ -1523,6 +1523,18 @@ class RiskContextService:
             ).fetchone()
             is not None
         )
+        phase8_started = migration_ledger_exists and (
+            conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                (phase8_execution_schema.MIGRATION_VERSION,),
+            ).fetchone()
+            is not None
+        )
+        if phase8_started:
+            phase8_execution_schema.migrate_phase8_execution_schema_v6(
+                conn, config_dir=self._config_dir
+            )
+            return
         phase7d_started = migration_ledger_exists and (
             conn.execute(
                 "SELECT 1 FROM schema_migrations WHERE migration_version=?",
@@ -1546,6 +1558,14 @@ class RiskContextService:
         migrate_phase7e_schema_v3(conn)
         migrate_phase8_execution_schema(conn)
         phase8_execution_schema.migrate_phase8_execution_schema_v2(conn)
+        phase8_execution_schema.migrate_phase8_execution_schema_v3(conn)
+        phase8_execution_schema.migrate_phase8_execution_schema_v4(conn)
+        phase8_execution_schema.migrate_phase8_execution_schema_v5(
+            conn, config_dir=self._config_dir
+        )
+        phase8_execution_schema.migrate_phase8_execution_schema_v6(
+            conn, config_dir=self._config_dir
+        )
 
     def _resolve_strategy_parameters(self, strategy_id: str):
         for strategy_config in load_strategy_configs(self._config_dir):
