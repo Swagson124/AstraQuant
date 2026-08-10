@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import decimal
 import math
+import statistics
 import subprocess
 import sys
 import textwrap
@@ -396,6 +397,103 @@ class TestIrregularTimeSpacing:
         assert result.equity.max_drawdown.peak_at == NOW
         assert result.equity.max_drawdown.trough_at == NOW + timedelta(minutes=1)
         assert result.equity.max_drawdown.recovery_at == NOW + timedelta(days=30)
+
+
+# ---------------------------------------------------------------------------
+# Effective annualization derived from actual equity-point spacing (see
+# module docstring: Sharpe/Sortino must not blindly apply
+# config.annualization_factor to a curve appended once per processed bar).
+# ---------------------------------------------------------------------------
+
+
+class TestEffectiveAnnualizationFromSpacing:
+    def test_identical_returns_scale_differently_at_daily_vs_15_minute_spacing(self) -> None:
+        values = [100000, 101000, 99000, 103000, 102000]
+        daily = tuple(_equity_point(NOW + timedelta(days=i), v, v) for i, v in enumerate(values))
+        fifteen_min = tuple(
+            _equity_point(NOW + timedelta(minutes=15 * i), v, v) for i, v in enumerate(values)
+        )
+        daily_result = compute_metrics(_result(equity_curve=daily))
+        fine_result = compute_metrics(_result(equity_curve=fifteen_min))
+        # Same return sequence, but 15-minute spacing implies 96x more
+        # periods per year than daily spacing (86400s / 900s = 96).
+        assert daily_result.equity.sharpe_ratio.value != pytest.approx(
+            fine_result.equity.sharpe_ratio.value
+        )
+        assert fine_result.equity.sharpe_ratio.value == pytest.approx(
+            daily_result.equity.sharpe_ratio.value * math.sqrt(96.0)
+        )
+        assert fine_result.equity.sortino_ratio.value == pytest.approx(
+            daily_result.equity.sortino_ratio.value * math.sqrt(96.0)
+        )
+
+    def test_irregular_spacing_uses_median_gap_deterministically(self) -> None:
+        values = [100000, 101000, 99000, 104000]
+        curve = (
+            _equity_point(NOW, values[0], values[0]),
+            _equity_point(NOW + timedelta(days=1), values[1], values[1]),
+            _equity_point(NOW + timedelta(days=4), values[2], values[2]),
+            _equity_point(NOW + timedelta(days=11), values[3], values[3]),
+        )
+        result = compute_metrics(_result(equity_curve=curve))
+
+        returns = [
+            (values[1] - values[0]) / values[0],
+            (values[2] - values[1]) / values[1],
+            (values[3] - values[2]) / values[2],
+        ]
+        gaps_seconds = [86400.0, 259200.0, 604800.0]
+        median_gap_seconds = statistics.median(gaps_seconds)
+        expected_factor = (365.0 * 86400.0) / median_gap_seconds
+        expected_sharpe = (statistics.fmean(returns) / statistics.stdev(returns)) * math.sqrt(
+            expected_factor
+        )
+        assert result.equity.sharpe_ratio.value == pytest.approx(expected_sharpe)
+
+        # Deterministic: recomputing from the same input is stable.
+        again = compute_metrics(_result(equity_curve=curve))
+        assert again.equity.sharpe_ratio.value == result.equity.sharpe_ratio.value
+
+    def test_zero_spacing_fails_closed_with_stable_reason(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW, 101000, 101000),
+            _equity_point(NOW, 99000, 99000),
+        )
+        result = compute_metrics(_result(equity_curve=curve))
+        assert result.equity.sharpe_ratio.value is None
+        assert result.equity.sharpe_ratio.undefined_reason
+        assert result.equity.sortino_ratio.value is None
+        assert result.equity.sortino_ratio.undefined_reason
+
+    def test_non_increasing_spacing_reason_is_stable_across_calls(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW, 101000, 101000),
+            _equity_point(NOW, 99000, 99000),
+        )
+        first = compute_metrics(_result(equity_curve=curve))
+        second = compute_metrics(_result(equity_curve=curve))
+        assert (
+            first.equity.sharpe_ratio.undefined_reason
+            == second.equity.sharpe_ratio.undefined_reason
+        )
+        assert (
+            first.equity.sortino_ratio.undefined_reason
+            == second.equity.sortino_ratio.undefined_reason
+        )
+
+    def test_no_nan_or_inf_under_extreme_high_frequency_spacing(self) -> None:
+        # Minute-level spacing (not second-level): keeps elapsed_days large
+        # enough that the pre-existing, out-of-scope _annualized_return
+        # power computation does not itself overflow, while still driving
+        # the effective annualization factor for Sharpe/Sortino very high
+        # (31536000 / 60 = 525600).
+        values = [100000, 100100, 99950, 100200, 100050]
+        curve = tuple(_equity_point(NOW + timedelta(minutes=i), v, v) for i, v in enumerate(values))
+        result = compute_metrics(_result(equity_curve=curve))
+        assert math.isfinite(result.equity.sharpe_ratio.value)
+        assert math.isfinite(result.equity.sortino_ratio.value)
 
 
 # ---------------------------------------------------------------------------
