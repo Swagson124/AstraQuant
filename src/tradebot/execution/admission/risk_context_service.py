@@ -2005,6 +2005,42 @@ class RiskContextService:
         finally:
             conn.close()
 
+    def resolve_executable_entry_submission_spec(
+        self, *, trigger_key: str
+    ) -> ExecutableEntrySubmissionSpec:
+        """The one gateway-facing accessor for a persisted executable
+        entry-submission specification (task5d-architecture-map.md, B2).
+        Delegates entirely to the module-level `resolve_executable_entry_
+        submission_spec`, using this service's own bootstrap-owned
+        `_db_path` -- a caller never supplies or reads a raw database
+        path here."""
+        return resolve_executable_entry_submission_spec(self._db_path, trigger_key)
+
+    def new_admission_store(self) -> AdmissionStore:
+        """Builds an `AdmissionStore` bound to this service's own
+        bootstrap-owned `_db_path`/`_config_dir` (task5d-architecture-
+        map.md, B2) -- a caller never supplies a raw database path or
+        config directory, and can never target a different journal."""
+        return AdmissionStore(db_path=self._db_path, config_dir=self._config_dir)
+
+    def open_execution_connection(self) -> sqlite3.Connection:
+        """Opens one fully schema-initialized, caller-owned SQLite
+        connection against this service's own bootstrap-owned `_db_path`
+        (task5d-architecture-map.md, B2) -- the sole seam a future
+        gateway uses to build its own `ExecutionLifecycleStore`/
+        `ProtectiveExitHandoffStore` against the same journal this
+        service itself uses, never a raw path. The caller owns closing
+        this connection; if schema initialization itself fails, the
+        connection is closed here first so no caller ever receives a
+        half-initialized, leaked connection."""
+        conn = open_connection(self._db_path)
+        try:
+            self._ensure_schema(conn)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
     def _synchronize_high_water_mark_checkpoint(
         self, conn: sqlite3.Connection, *, broker_evidence, evaluated_at: datetime
     ) -> None:

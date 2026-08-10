@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import json
 import shutil
 import sqlite3
@@ -39,7 +40,7 @@ from tradebot.core.models import (
 from tradebot.core.scaled_decimal import RoundingDirection, to_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
-from tradebot.execution.admission import phase7b_schema
+from tradebot.execution.admission import phase7b_schema, phase8_execution_schema
 from tradebot.execution.admission import risk_context_service as rcs
 from tradebot.execution.admission.phase7b_signal_intake_models import EnvelopeConflictError
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
@@ -56,6 +57,7 @@ from tradebot.execution.admission.risk_context_service import (
     RiskContextServiceInputError,
     RiskContextServiceNotBootstrappedError,
 )
+from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.journal import OrderJournal
 from tradebot.risk.policy_authority import SUPPORTED_RISK_EVALUATOR_VERSION, build_canonical_policy
 
@@ -4792,3 +4794,178 @@ class TestRecordStrategyExitSignal:
                 source_bar=_bar(),
                 economic_expiry_at=hostile_expiry,
             )
+
+
+class TestServiceOwnedDatabaseAuthority:
+    """Task5D B2 (task5d-architecture-map.md): the three narrow public
+    accessors a future gateway uses instead of ever reading
+    `RiskContextService._db_path`/`_config_dir`, accepting a raw path, or
+    constructing a store/connection against a different journal."""
+
+    def _trigger_key(self, signal: Signal) -> str:
+        return build_trigger_key_for_signal(
+            signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
+        )
+
+    def test_resolve_executable_entry_submission_spec_matches_module_resolver_for_admitted_evidence(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        verdict = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+        trigger_key = self._trigger_key(signal)
+
+        via_service = service.resolve_executable_entry_submission_spec(trigger_key=trigger_key)
+        via_module = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        assert via_service == via_module
+
+    def test_resolve_executable_entry_submission_spec_matches_module_resolver_for_missing_trigger(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        # An unrelated admitted entry first brings this database's schema to
+        # its full v9 authority -- exactly like every other real caller of
+        # this resolver -- so this proves the "no row for this trigger_key"
+        # typed failure itself, not a merely-uninitialized database.
+        service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        hostile_trigger_key = "no-such-trigger-key"
+
+        with pytest.raises(rcs.MissingExecutableEntrySpecError):
+            service.resolve_executable_entry_submission_spec(trigger_key=hostile_trigger_key)
+        with pytest.raises(rcs.MissingExecutableEntrySpecError):
+            rcs.resolve_executable_entry_submission_spec(db_path, hostile_trigger_key)
+
+    def test_new_admission_store_operates_against_same_service_database(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        store = service.new_admission_store()
+        assert isinstance(store, AdmissionStore)
+
+        applied = store.apply_account_activity_page([], "cursor-xyz")
+        assert applied == 0
+
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT opaque_cursor FROM account_activity_cursor WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row["opaque_cursor"] == "cursor-xyz"
+
+    def test_new_admission_store_honors_non_default_config_dir(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        risk_text = (DEFAULT_CONFIG_DIR / "risk.yaml").read_text()
+        (config_dir / "risk.yaml").write_text(
+            risk_text.replace("risk_per_trade_pct: 1.0", "risk_per_trade_pct: 2.0")
+        )
+        shutil.copy2(DEFAULT_CONFIG_DIR / "settings.yaml", config_dir / "settings.yaml")
+        shutil.copytree(DEFAULT_CONFIG_DIR / "strategies", config_dir / "strategies")
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(),
+            config_dir=config_dir,
+        )
+        store = service.new_admission_store()
+        assert store._config_dir == config_dir
+        assert store._config_dir != DEFAULT_CONFIG_DIR
+        assert store._db_path == db_path
+
+    def test_open_execution_connection_returns_open_caller_owned_v9_connection_with_data(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        trigger_key = self._trigger_key(signal)
+
+        conn = service.open_execution_connection()
+        assert type(conn) is sqlite3.Connection
+        phase8_execution_schema.verify_v9_schema_authority(conn)
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM executable_entry_protective_specs WHERE trigger_key = ?",
+            (trigger_key,),
+        ).fetchone()["c"]
+        assert count == 1
+        conn.close()
+
+    def test_open_execution_connection_closes_connection_on_schema_initialization_failure(
+        self, tmp_path, monkeypatch
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        real_open_connection = rcs.open_connection
+        captured: list[sqlite3.Connection] = []
+
+        def _capturing_open_connection(path):
+            conn = real_open_connection(path)
+            captured.append(conn)
+            return conn
+
+        def _fail_init_schema(conn):
+            raise RuntimeError("forced schema initialization failure")
+
+        monkeypatch.setattr(rcs, "open_connection", _capturing_open_connection)
+        monkeypatch.setattr(rcs, "init_schema", _fail_init_schema)
+
+        with pytest.raises(RuntimeError, match="forced schema initialization failure"):
+            service.open_execution_connection()
+
+        assert len(captured) == 1
+        with pytest.raises(sqlite3.ProgrammingError):
+            captured[0].execute("SELECT 1")
+
+    def test_public_methods_expose_no_raw_db_or_config_parameter(self):
+        resolve_params = inspect.signature(
+            RiskContextService.resolve_executable_entry_submission_spec
+        ).parameters
+        assert set(resolve_params) == {"self", "trigger_key"}
+
+        new_store_params = inspect.signature(RiskContextService.new_admission_store).parameters
+        assert set(new_store_params) == {"self"}
+
+        open_conn_params = inspect.signature(
+            RiskContextService.open_execution_connection
+        ).parameters
+        assert set(open_conn_params) == {"self"}
