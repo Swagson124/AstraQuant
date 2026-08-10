@@ -23,6 +23,7 @@ database mechanics; nothing calls out to a broker.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import sqlite3
 from contextlib import contextmanager
@@ -251,6 +252,44 @@ def resolve_entry_execution_terms(
             f"support (supported market types: {sorted(MARKET_TYPE_TO_ENTRY_EXECUTION_TERMS)})"
         )
     return terms
+
+
+# --- v6 (`oto_expected_child_protective_limits`) owned-object authority.
+# Owned here, the lowest of the three layers (Section 1/4 of the all-five
+# entry protection design), so both this module's own future T2a/T2b
+# preflight and phase8_execution_schema.py's migration/verifier import the
+# identical constants and fingerprint function -- no duplicate literal, no
+# import cycle (phase8_execution_schema.py already imports
+# resolve_entry_execution_terms from this module; this direction is never
+# inverted).
+
+MIGRATION_VERSION_V6 = "phase_8_execution_v6"
+_V6_OWNED_TABLE_NAME = "oto_expected_child_protective_limits"
+_V6_OWNED_TRIGGER_NAMES = (
+    "trg_oto_expected_child_protective_limits_immutable_update",
+    "trg_oto_expected_child_protective_limits_immutable_delete",
+    "trg_oto_expected_child_protective_limits_relationship_shape",
+)
+OWNED_SCHEMA_FINGERPRINT_V6 = "4a962e4d71896134a60154bb2538a1e88c96f1e476b95dce6cd335d17acdd368"
+
+
+def compute_owned_schema_fingerprint_v6(conn: sqlite3.Connection) -> str:
+    """sha256 hex over the live sqlite_master `sql` text of exactly the v6-owned table and its
+    three triggers (_V6_OWNED_TABLE_NAME, _V6_OWNED_TRIGGER_NAMES), ordered deterministically --
+    mirrors every compute_owned_schema_fingerprint_v*'s existing shape in
+    phase8_execution_schema.py, scoped to v6's own four object names only, and defined here (not
+    phase8_execution_schema.py) so both this module's own T2a/T2b preflight and
+    phase8_execution_schema.py's migration/verifier read the identical function -- no duplicate
+    literal, no import cycle."""
+    names = (_V6_OWNED_TABLE_NAME, *_V6_OWNED_TRIGGER_NAMES)
+    placeholders = ",".join("?" * len(names))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        names,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
 
 
 class MigratedT2aOrderingError(T2aBindingViolationError):

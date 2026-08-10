@@ -831,6 +831,46 @@ def register_phase8_execution_sql_functions(
         _make_sqlite_expected_time_in_force_for_symbol(symbol_time_in_force_map),
         deterministic=True,
     )
+    entry_time_in_force_map, protective_order_type_map = _resolve_entry_execution_terms_maps(
+        config_dir
+    )
+    conn.create_function(
+        _EXPECTED_ENTRY_TIME_IN_FORCE_FUNCTION,
+        1,
+        _make_sqlite_expected_entry_time_in_force_for_symbol(entry_time_in_force_map),
+        deterministic=True,
+    )
+    conn.create_function(
+        _EXPECTED_ENTRY_PROTECTIVE_ORDER_TYPE_FUNCTION,
+        1,
+        _make_sqlite_expected_entry_protective_order_type_for_symbol(protective_order_type_map),
+        deterministic=True,
+    )
+    _, policy_buffer_bps, config_policy_hash = build_execution_policy_canonical_content(config_dir)
+    conn.create_function(
+        _EXPECTED_PROTECTIVE_LIMIT_BUFFER_BPS_FUNCTION,
+        0,
+        lambda buffer_bps=policy_buffer_bps: buffer_bps,
+        deterministic=True,
+    )
+    conn.create_function(
+        _EXPECTED_CONFIG_POLICY_HASH_FUNCTION,
+        0,
+        lambda config_hash=config_policy_hash: config_hash,
+        deterministic=True,
+    )
+    conn.create_function(
+        _EXPECTED_CONFIG_POLICY_SCHEMA_VERSION_FUNCTION,
+        0,
+        lambda: EXECUTION_POLICY_HASH_SCHEMA_VERSION,
+        deterministic=True,
+    )
+    conn.create_function(
+        _COMPUTE_PROTECTIVE_STOP_LIMIT_PRICE_SCALED_FUNCTION,
+        2,
+        compute_protective_stop_limit_price_scaled,
+        deterministic=True,
+    )
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -2940,6 +2980,853 @@ def migrate_phase8_execution_schema_v4(
             (
                 MIGRATION_VERSION_V4,
                 MIGRATION_CHECKSUM_V4,
+                fingerprint,
+                _exact_epoch_microseconds(applied_at),
+                "phase-8",
+            ),
+        )
+        if fail_at == "after_ledger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_ledger")
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+# --- v5: standalone `executable_entry_protective_specs` (all-five entry
+# protection, Task 1B). Complete, disjoint replacement writer for v2's own
+# `executable_entry_specs`, which is frozen from all new writes but keeps its
+# exact DDL/checksum/fingerprint untouched -- no FK/JOIN dependency on it
+# anywhere below. Genuinely new, standalone table/triggers; touches no
+# existing v1-v4 DDL, checksum, or fingerprint.
+
+from tradebot.execution.admission.store import (  # noqa: E402
+    _V6_OWNED_TABLE_NAME,
+    _V6_OWNED_TRIGGER_NAMES,
+    MIGRATION_VERSION_V6,
+    OWNED_SCHEMA_FINGERPRINT_V6,
+    UnsupportedMarketTypeForEntryExecutionError,
+    compute_owned_schema_fingerprint_v6,
+    resolve_entry_execution_terms,
+)
+
+
+def compute_protective_stop_limit_price_scaled(
+    protective_stop_price_scaled: int, buffer_bps: int
+) -> int:
+    """Exact, deterministic Python-integer floor: floor(stop * (10_000 - buffer_bps) / 10_000).
+    Pure integer arithmetic (`*`, `//`) on Python's arbitrary-precision int -- exact for every value
+    in the schema's declared domain (protective_stop_price_scaled up to 4_503_599_627_370_495, i.e.
+    2**52 - 1; the product with a bps factor up to 9_999 is ~4.5e19, far beyond SQLite's signed
+    64-bit INTEGER range of ~9.22e18 -- this is why the SQL-side check cannot use naive INTEGER
+    multiplication). Fail-closed (raises ValueError, never clamps) unless the result is strictly
+    between 0 and protective_stop_price_scaled."""
+    _require_positive_int("protective_stop_price_scaled", protective_stop_price_scaled)
+    _require_positive_int("buffer_bps", buffer_bps)
+    if buffer_bps >= 10_000:
+        raise ValueError(f"buffer_bps must be strictly less than 10,000, got {buffer_bps!r}")
+    limit = protective_stop_price_scaled * (10_000 - buffer_bps) // 10_000
+    if not (0 < limit < protective_stop_price_scaled):
+        raise ValueError(
+            f"computed limit {limit!r} is not strictly between 0 and "
+            f"protective_stop_price_scaled {protective_stop_price_scaled!r}"
+        )
+    return limit
+
+
+class Phase8ExecutionSchemaConfigPolicyError(Phase8ExecutionSchemaError, ValueError):
+    """Raised by `build_execution_policy_canonical_content` on a `config/settings.yaml` load
+    failure -- fail-closed, never a silently-defaulted policy."""
+
+
+EXECUTION_POLICY_HASH_SCHEMA_VERSION = 1
+"""Bumped only if the canonical-content shape below changes; persisted per row
+(config_policy_schema_version) so a historical row's hash can always be recomputed and
+authenticated from its own persisted (buffer_bps, schema_version) pair, independent of live config
+config/settings.yaml currently contains."""
+
+
+def build_execution_policy_canonical_content_from_persisted(
+    buffer_bps: int, schema_version: int
+) -> tuple[str, str]:
+    """The same (canonical_json, config_policy_hash) pair `build_execution_policy_canonical_content`
+    returns, computed purely from a row's own already-persisted (policy_buffer_bps, schema_version)
+    columns -- no config_dir, no I/O. Can never disagree with the live builder for a row minted
+    under the same schema_version, because both build the identical canonical_json shape from the
+    identical field set."""
+    canonical_json = json.dumps(
+        {
+            "domain": "phase8_execution_policy",
+            "schema_version": schema_version,
+            "crypto_protective_stop_limit_buffer_bps": buffer_bps,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return canonical_json, _sqlite_sha256_hex(canonical_json)
+
+
+def build_execution_policy_canonical_content(
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+) -> tuple[str, int, str]:
+    """Returns (canonical_json, buffer_bps, config_policy_hash) for the committed
+    config/settings.yaml `execution:` section, at EXECUTION_POLICY_HASH_SCHEMA_VERSION. Raises
+    Phase8ExecutionSchemaConfigPolicyError fail-closed on a config-load failure."""
+    try:
+        settings = load_settings(config_dir)
+    except Exception as exc:  # noqa: BLE001 -- deliberately catches any config-load failure
+        raise Phase8ExecutionSchemaConfigPolicyError(
+            f"failed to load config/settings.yaml execution policy from {config_dir!r}: {exc!r}"
+        ) from exc
+    buffer_bps = settings.execution.crypto_protective_stop_limit_buffer_bps
+    canonical_json, config_policy_hash = build_execution_policy_canonical_content_from_persisted(
+        buffer_bps, EXECUTION_POLICY_HASH_SCHEMA_VERSION
+    )
+    return canonical_json, buffer_bps, config_policy_hash
+
+
+def resolve_expected_entry_execution_terms(
+    symbol: str, config_dir: Path = DEFAULT_CONFIG_DIR
+) -> tuple[str, str, str]:
+    """Thin re-export of `store.resolve_entry_execution_terms` -- the one committed
+    `config/settings.yaml`-derived (entry_order_type, entry_time_in_force,
+    protective_order_type) authority, owned in `store.py` (the lowest of the layers that need it)
+    and re-exported here so callers of this module never need a second import."""
+    return resolve_entry_execution_terms(symbol, config_dir=config_dir)
+
+
+MIGRATION_VERSION_V5 = "phase_8_execution_v5"
+_PROTECTIVE_ENTRY_SPEC_TABLE = "executable_entry_protective_specs"
+_PROTECTIVE_ENTRY_SPEC_ID_PREFIX = "xep-"
+_PROTECTIVE_ENTRY_TIME_IN_FORCE_VALUES: frozenset[str] = frozenset({"day", "gtc"})
+_PROTECTIVE_ORDER_TYPE_VALUES: frozenset[str] = frozenset({"stop", "stop_limit"})
+
+NEW_TABLE_DDL_V5: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS executable_entry_protective_specs (
+        spec_id TEXT PRIMARY KEY,
+        trigger_key TEXT NOT NULL UNIQUE REFERENCES triggers(trigger_key),
+        verdict_id TEXT NOT NULL UNIQUE REFERENCES admission_verdicts(verdict_id),
+        verdict_hash TEXT NOT NULL CHECK (length(verdict_hash) = 64),
+        entry_reservation_id TEXT NOT NULL UNIQUE
+            REFERENCES entry_reservations(entry_reservation_id),
+        contingent_authorization_id TEXT NOT NULL UNIQUE
+            REFERENCES contingent_protective_authorizations(contingent_authorization_id),
+        parent_client_order_id TEXT NOT NULL UNIQUE REFERENCES orders(client_order_id),
+        canonical_identity TEXT NOT NULL,
+        strategy_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        quantity_scale INTEGER NOT NULL CHECK (typeof(quantity_scale) = 'integer' AND quantity_scale BETWEEN 0 AND 8),
+        price_scale INTEGER NOT NULL CHECK (typeof(price_scale) = 'integer' AND price_scale BETWEEN 0 AND 8),
+        entry_quantity_scaled INTEGER NOT NULL CHECK (typeof(entry_quantity_scaled) = 'integer' AND entry_quantity_scaled BETWEEN 1 AND 4503599627370495),
+        entry_limit_price_scaled INTEGER NOT NULL CHECK (typeof(entry_limit_price_scaled) = 'integer' AND entry_limit_price_scaled BETWEEN 1 AND 4503599627370495),
+        protective_stop_price_scaled INTEGER NOT NULL CHECK (typeof(protective_stop_price_scaled) = 'integer' AND protective_stop_price_scaled BETWEEN 1 AND 4503599627370495),
+        entry_time_in_force TEXT NOT NULL CHECK (entry_time_in_force IN ('day', 'gtc')),
+        protective_order_type TEXT NOT NULL CHECK (protective_order_type IN ('stop', 'stop_limit')),
+        protective_limit_price_scaled INTEGER CHECK (
+            (protective_limit_price_scaled IS NULL AND protective_order_type = 'stop')
+            OR (protective_order_type = 'stop_limit'
+                AND typeof(protective_limit_price_scaled) = 'integer'
+                AND protective_limit_price_scaled BETWEEN 1 AND 4503599627370495)
+        ),
+        policy_buffer_bps INTEGER NOT NULL
+            CHECK (typeof(policy_buffer_bps) = 'integer' AND policy_buffer_bps BETWEEN 1 AND 9999),
+        config_policy_schema_version INTEGER NOT NULL
+            CHECK (typeof(config_policy_schema_version) = 'integer' AND config_policy_schema_version >= 1),
+        config_policy_hash TEXT NOT NULL
+            CHECK (length(config_policy_hash) = 64 AND config_policy_hash NOT GLOB '*[^0-9a-f]*'),
+        canonical_json TEXT NOT NULL CHECK (json_valid(canonical_json)),
+        spec_hash TEXT NOT NULL CHECK (length(spec_hash) = 64 AND spec_hash NOT GLOB '*[^0-9a-f]*'),
+        created_at TEXT NOT NULL CHECK (is_canonical_utc_iso(created_at) = 1),
+        CHECK (protective_stop_price_scaled < entry_limit_price_scaled),
+        CHECK (protective_order_type = 'stop' OR protective_limit_price_scaled < protective_stop_price_scaled),
+        CHECK (entry_time_in_force = 'day' OR protective_order_type = 'stop_limit')
+    )
+    """,  # noqa: E501
+]
+
+TRIGGER_DDL_V5: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_executable_entry_protective_specs_immutable_update
+    BEFORE UPDATE ON executable_entry_protective_specs
+    BEGIN
+        SELECT RAISE(ABORT,
+            'executable_entry_protective_specs is append-only: UPDATE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_executable_entry_protective_specs_immutable_delete
+    BEFORE DELETE ON executable_entry_protective_specs
+    BEGIN
+        SELECT RAISE(ABORT,
+            'executable_entry_protective_specs is append-only: DELETE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_executable_entry_protective_specs_relationship_shape
+    BEFORE INSERT ON executable_entry_protective_specs
+    WHEN NEW.spec_id != ('xep-' || NEW.trigger_key)
+    OR NEW.canonical_json IS NOT json_object(
+        'canonical_identity', NEW.canonical_identity,
+        'config_policy_hash', NEW.config_policy_hash,
+        'config_policy_schema_version', NEW.config_policy_schema_version,
+        'contingent_authorization_id', NEW.contingent_authorization_id,
+        'created_at', NEW.created_at,
+        'entry_limit_price_scaled', NEW.entry_limit_price_scaled,
+        'entry_quantity_scaled', NEW.entry_quantity_scaled,
+        'entry_reservation_id', NEW.entry_reservation_id,
+        'entry_time_in_force', NEW.entry_time_in_force,
+        'parent_client_order_id', NEW.parent_client_order_id,
+        'policy_buffer_bps', NEW.policy_buffer_bps,
+        'price_scale', NEW.price_scale,
+        'protective_limit_price_scaled', NEW.protective_limit_price_scaled,
+        'protective_order_type', NEW.protective_order_type,
+        'protective_stop_price_scaled', NEW.protective_stop_price_scaled,
+        'quantity_scale', NEW.quantity_scale,
+        'spec_id', NEW.spec_id,
+        'strategy_id', NEW.strategy_id,
+        'symbol', NEW.symbol,
+        'trigger_key', NEW.trigger_key,
+        'verdict_hash', NEW.verdict_hash,
+        'verdict_id', NEW.verdict_id
+    )
+    OR NEW.spec_hash != sha256_hex(NEW.canonical_json)
+    OR NOT EXISTS (
+        SELECT 1 FROM entry_reservations
+        WHERE entry_reservation_id = NEW.entry_reservation_id
+          AND trigger_key = NEW.trigger_key
+          AND strategy_id = NEW.strategy_id
+          AND symbol = NEW.symbol
+          AND quantity_scale = NEW.quantity_scale
+          AND price_scale = NEW.price_scale
+          AND original_quantity = NEW.entry_quantity_scaled
+          AND max_limit_price = NEW.entry_limit_price_scaled
+    ) OR NOT EXISTS (
+        SELECT 1 FROM admission_verdicts
+        WHERE verdict_id = NEW.verdict_id
+          AND trigger_key = NEW.trigger_key
+          AND verdict_hash = NEW.verdict_hash
+          AND entry_reservation_id = NEW.entry_reservation_id
+          AND contingent_authorization_id = NEW.contingent_authorization_id
+          AND outcome = 'ADMITTED'
+          AND candidate_symbol = NEW.symbol
+          AND candidate_quantity_scaled = NEW.entry_quantity_scaled
+          AND quantity_scale = NEW.quantity_scale
+          AND price_scale = NEW.price_scale
+    ) OR NOT EXISTS (
+        SELECT 1 FROM contingent_protective_authorizations
+        WHERE contingent_authorization_id = NEW.contingent_authorization_id
+          AND entry_reservation_id = NEW.entry_reservation_id
+          AND symbol = NEW.symbol
+          AND strategy_id = NEW.strategy_id
+          AND quantity_scale = NEW.quantity_scale
+          AND authorized_quantity = NEW.entry_quantity_scaled
+          AND parent_client_order_id = NEW.parent_client_order_id
+          AND state = 'CLAIMED'
+    ) OR NOT EXISTS (
+        SELECT 1 FROM orders
+        WHERE client_order_id = NEW.parent_client_order_id
+          AND canonical_identity = NEW.canonical_identity
+          AND strategy_id = NEW.strategy_id
+          AND symbol = NEW.symbol
+          AND side = 'buy'
+          AND order_type = 'limit'
+          AND time_in_force = NEW.entry_time_in_force
+          AND status = 'pending_submit'
+          AND quantity = CAST(NEW.entry_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
+          AND limit_price = CAST(NEW.entry_limit_price_scaled AS REAL) / POW(10, NEW.price_scale)
+    )
+    OR NEW.protective_order_type != phase8_expected_entry_protective_order_type_for_symbol(NEW.symbol)
+    OR NEW.entry_time_in_force != phase8_expected_entry_time_in_force_for_symbol(NEW.symbol)
+    OR NEW.policy_buffer_bps != phase8_expected_protective_limit_buffer_bps()
+    OR NEW.config_policy_hash != phase8_expected_config_policy_hash()
+    OR NEW.config_policy_schema_version != phase8_expected_config_policy_schema_version()
+    OR (NEW.protective_order_type = 'stop_limit'
+        AND NEW.protective_limit_price_scaled != phase8_compute_protective_stop_limit_price_scaled(
+            NEW.protective_stop_price_scaled, NEW.policy_buffer_bps))
+    BEGIN
+        SELECT RAISE(ABORT,
+            'executable_entry_protective_specs row does not match its referenced admission evidence');
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V5: str = hashlib.sha256(
+    "\n".join(NEW_TABLE_DDL_V5 + TRIGGER_DDL_V5).encode("utf-8")
+).hexdigest()
+
+EXPECTED_NEW_TABLES_V5: set[str] = {_PROTECTIVE_ENTRY_SPEC_TABLE}
+EXPECTED_ACTIVE_TRIGGERS_V5: set[str] = {
+    "trg_executable_entry_protective_specs_immutable_update",
+    "trg_executable_entry_protective_specs_immutable_delete",
+    "trg_executable_entry_protective_specs_relationship_shape",
+}
+_NO_FIRST_APPLY_ADOPTION_CHECK_NAMES_V5: set[str] = (
+    EXPECTED_NEW_TABLES_V5 | EXPECTED_ACTIVE_TRIGGERS_V5
+)
+OWNED_SCHEMA_FINGERPRINT_V5 = "80ea7ce17e6f072d16200a2a3d3fe06c6f7d4c7e8136268b644cf0b64fbc0c6d"
+
+
+class Phase8ExecutionSchemaV5PrerequisiteError(Phase8ExecutionSchemaError):
+    """Raised when `migrate_phase8_execution_schema_v5` runs before v4's full authority chain
+    has already applied on this connection."""
+
+
+def build_executable_entry_protective_spec_id(trigger_key: str) -> str:
+    """Deterministic identity for the one `executable_entry_protective_specs` row an admitted
+    trigger mints -- keyed by `trigger_key` alone, matching that column's own `UNIQUE(trigger_key)`
+    constraint. A fresh, disjoint id derivation from v2's own `'xes-'` scheme."""
+    _require_no_delimiter("trigger_key", trigger_key)
+    return f"{_PROTECTIVE_ENTRY_SPEC_ID_PREFIX}{trigger_key}"
+
+
+def build_executable_entry_protective_spec_canonical_content(
+    *,
+    spec_id: str,
+    trigger_key: str,
+    verdict_id: str,
+    verdict_hash: str,
+    entry_reservation_id: str,
+    contingent_authorization_id: str,
+    parent_client_order_id: str,
+    canonical_identity: str,
+    strategy_id: str,
+    symbol: str,
+    quantity_scale: int,
+    price_scale: int,
+    entry_quantity_scaled: int,
+    entry_limit_price_scaled: int,
+    protective_stop_price_scaled: int,
+    entry_time_in_force: str,
+    protective_order_type: str,
+    protective_limit_price_scaled: int | None,
+    policy_buffer_bps: int,
+    config_policy_schema_version: int,
+    config_policy_hash: str,
+    created_at: str,
+) -> tuple[str, str]:
+    """Pure canonical-JSON + SHA-256 content binding for one executable entry-and-protective
+    submission specification. Returns `(canonical_json, spec_hash)`. No I/O, no SQLite -- every
+    value is exactly what the caller passes in, never reconstructed later."""
+    for name, value in (
+        ("spec_id", spec_id),
+        ("trigger_key", trigger_key),
+        ("verdict_id", verdict_id),
+        ("entry_reservation_id", entry_reservation_id),
+        ("contingent_authorization_id", contingent_authorization_id),
+        ("parent_client_order_id", parent_client_order_id),
+        ("strategy_id", strategy_id),
+        ("symbol", symbol),
+    ):
+        _require_no_delimiter(name, value)
+    _require_text("canonical_identity", canonical_identity)
+    _require_canonical_utc_iso("created_at", created_at)
+    if spec_id != build_executable_entry_protective_spec_id(trigger_key):
+        raise ValueError("spec_id must match the deterministic trigger-derived identity")
+    for name, value in (("verdict_hash", verdict_hash), ("config_policy_hash", config_policy_hash)):
+        if (
+            type(value) is not str
+            or len(value) != 64
+            or any(char not in "0123456789abcdef" for char in value)
+        ):
+            raise ValueError(f"{name} must be a 64-character hex digest, got {value!r}")
+    if entry_time_in_force not in _PROTECTIVE_ENTRY_TIME_IN_FORCE_VALUES:
+        allowed_time_in_force = sorted(_PROTECTIVE_ENTRY_TIME_IN_FORCE_VALUES)
+        raise ValueError(
+            f"entry_time_in_force must be one of {allowed_time_in_force!r}, "
+            f"got {entry_time_in_force!r}"
+        )
+    if protective_order_type not in _PROTECTIVE_ORDER_TYPE_VALUES:
+        raise ValueError(
+            f"protective_order_type must be one of {sorted(_PROTECTIVE_ORDER_TYPE_VALUES)!r}, "
+            f"got {protective_order_type!r}"
+        )
+    if entry_time_in_force != "day" and protective_order_type != "stop_limit":
+        raise ValueError(
+            "protective_order_type must be 'stop_limit' whenever entry_time_in_force is not 'day'"
+        )
+    _require_scale("quantity_scale", quantity_scale)
+    _require_scale("price_scale", price_scale)
+    _require_positive_int("entry_quantity_scaled", entry_quantity_scaled)
+    _require_positive_int("entry_limit_price_scaled", entry_limit_price_scaled)
+    _require_positive_int("protective_stop_price_scaled", protective_stop_price_scaled)
+    for name, value in (
+        ("entry_quantity_scaled", entry_quantity_scaled),
+        ("entry_limit_price_scaled", entry_limit_price_scaled),
+        ("protective_stop_price_scaled", protective_stop_price_scaled),
+    ):
+        if value > _MAX_INJECTIVE_SCALED_REAL_INTEGER:
+            raise ValueError(f"{name} exceeds injective SQLite REAL scaling limit")
+    if protective_stop_price_scaled >= entry_limit_price_scaled:
+        raise ValueError(
+            "protective_stop_price_scaled must be strictly less than entry_limit_price_scaled, "
+            f"got {protective_stop_price_scaled!r} >= {entry_limit_price_scaled!r}"
+        )
+    if protective_order_type == "stop":
+        if protective_limit_price_scaled is not None:
+            raise ValueError(
+                "protective_limit_price_scaled must be None when protective_order_type is 'stop'"
+            )
+    else:
+        if protective_limit_price_scaled is None:
+            raise ValueError(
+                "protective_limit_price_scaled is required when protective_order_type is "
+                "'stop_limit'"
+            )
+        _require_positive_int("protective_limit_price_scaled", protective_limit_price_scaled)
+        if protective_limit_price_scaled > _MAX_INJECTIVE_SCALED_REAL_INTEGER:
+            raise ValueError(
+                "protective_limit_price_scaled exceeds injective SQLite REAL scaling limit"
+            )
+        if protective_limit_price_scaled >= protective_stop_price_scaled:
+            raise ValueError(
+                "protective_limit_price_scaled must be strictly less than "
+                f"protective_stop_price_scaled, got {protective_limit_price_scaled!r} >= "
+                f"{protective_stop_price_scaled!r}"
+            )
+    _require_positive_int("policy_buffer_bps", policy_buffer_bps)
+    if policy_buffer_bps >= 10_000:
+        raise ValueError(
+            f"policy_buffer_bps must be strictly less than 10,000, got {policy_buffer_bps!r}"
+        )
+    _require_positive_int("config_policy_schema_version", config_policy_schema_version)
+
+    payload = {
+        "spec_id": spec_id,
+        "trigger_key": trigger_key,
+        "verdict_id": verdict_id,
+        "verdict_hash": verdict_hash,
+        "entry_reservation_id": entry_reservation_id,
+        "contingent_authorization_id": contingent_authorization_id,
+        "parent_client_order_id": parent_client_order_id,
+        "canonical_identity": canonical_identity,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "quantity_scale": quantity_scale,
+        "price_scale": price_scale,
+        "entry_quantity_scaled": entry_quantity_scaled,
+        "entry_limit_price_scaled": entry_limit_price_scaled,
+        "protective_stop_price_scaled": protective_stop_price_scaled,
+        "entry_time_in_force": entry_time_in_force,
+        "protective_order_type": protective_order_type,
+        "protective_limit_price_scaled": protective_limit_price_scaled,
+        "policy_buffer_bps": policy_buffer_bps,
+        "config_policy_schema_version": config_policy_schema_version,
+        "config_policy_hash": config_policy_hash,
+        "created_at": created_at,
+    }
+    canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    spec_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    return canonical_json, spec_hash
+
+
+_EXPECTED_ENTRY_TIME_IN_FORCE_FUNCTION = "phase8_expected_entry_time_in_force_for_symbol"
+_EXPECTED_ENTRY_PROTECTIVE_ORDER_TYPE_FUNCTION = (
+    "phase8_expected_entry_protective_order_type_for_symbol"
+)
+_EXPECTED_PROTECTIVE_LIMIT_BUFFER_BPS_FUNCTION = "phase8_expected_protective_limit_buffer_bps"
+_EXPECTED_CONFIG_POLICY_HASH_FUNCTION = "phase8_expected_config_policy_hash"
+_EXPECTED_CONFIG_POLICY_SCHEMA_VERSION_FUNCTION = "phase8_expected_config_policy_schema_version"
+_COMPUTE_PROTECTIVE_STOP_LIMIT_PRICE_SCALED_FUNCTION = (
+    "phase8_compute_protective_stop_limit_price_scaled"
+)
+
+
+def _resolve_entry_execution_terms_maps(
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Builds the `{symbol: entry_time_in_force}` and `{symbol: protective_order_type}` maps used
+    to close `register_phase8_execution_sql_functions`'s two entry-shape UDFs over the committed
+    `config/settings.yaml`, resolved once per configured symbol via `resolve_entry_execution_terms`
+    (`store.py`'s own market-type authority) -- never a caller-supplied override. Propagates
+    `UnsupportedMarketTypeForEntryExecutionError` fail-closed on any config-load failure, duplicated
+    symbol, or unsupported `market_type`."""
+    try:
+        settings = load_settings(config_dir)
+    except Exception as exc:  # noqa: BLE001 -- deliberately catches any config-load failure
+        raise UnsupportedMarketTypeForEntryExecutionError(
+            f"failed to load config/settings.yaml from {config_dir!r}: {exc!r}"
+        ) from exc
+    entry_time_in_force_map: dict[str, str] = {}
+    protective_order_type_map: dict[str, str] = {}
+    for entry in settings.symbols:
+        _, entry_time_in_force, protective_order_type = resolve_entry_execution_terms(
+            entry.symbol, config_dir=config_dir
+        )
+        entry_time_in_force_map[entry.symbol] = entry_time_in_force
+        protective_order_type_map[entry.symbol] = protective_order_type
+    return entry_time_in_force_map, protective_order_type_map
+
+
+def _make_sqlite_expected_entry_time_in_force_for_symbol(symbol_map: dict[str, str]):
+    """Mirrors `_make_sqlite_expected_time_in_force_for_symbol`'s existing closure-over-a-
+    precomputed-map pattern exactly, just under a new name and a new source authority
+    (`resolve_entry_execution_terms`, not `_MARKET_TYPE_TO_TARGET_TIME_IN_FORCE`)."""
+
+    def _expected_entry_time_in_force_for_symbol(symbol: object) -> str | None:
+        if type(symbol) is not str:
+            return None
+        return symbol_map.get(symbol)
+
+    return _expected_entry_time_in_force_for_symbol
+
+
+def _make_sqlite_expected_entry_protective_order_type_for_symbol(symbol_map: dict[str, str]):
+    """Same closure pattern as `_make_sqlite_expected_entry_time_in_force_for_symbol`, for the
+    entry's own protective-order-type authority."""
+
+    def _expected_entry_protective_order_type_for_symbol(symbol: object) -> str | None:
+        if type(symbol) is not str:
+            return None
+        return symbol_map.get(symbol)
+
+    return _expected_entry_protective_order_type_for_symbol
+
+
+def compute_owned_schema_fingerprint_v5(conn: sqlite3.Connection) -> str:
+    """Hashes only v5's own owned table/triggers -- disjoint from every object v1-v4's own
+    fingerprint functions hash -- mirroring `compute_owned_schema_fingerprint_v2`'s exact
+    enumerated-object convention."""
+    owned = sorted(EXPECTED_NEW_TABLES_V5 | EXPECTED_ACTIVE_TRIGGERS_V5)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def verify_v5_schema_authority(conn: sqlite3.Connection) -> None:
+    """The one public, SELECT-only verification of Phase 8 execution v5's full schema-authority
+    chain, mirroring `verify_v2_schema_authority`/`verify_v4_schema_authority`. Chains through
+    `verify_v4_schema_authority` first, then v5's own ledger checksum plus a three-way comparison
+    of its live fingerprint, its recorded ledger fingerprint, and the immutable source-pinned
+    `OWNED_SCHEMA_FINGERPRINT_V5` -- never executes DDL/DML."""
+    verify_v4_schema_authority(conn)
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V5,),
+    ).fetchone()
+    if v5_row is None:
+        raise Phase8ExecutionSchemaV5PrerequisiteError(
+            f"missing {MIGRATION_VERSION_V5!r} ledger evidence"
+        )
+    if v5_row["migration_checksum"] != MIGRATION_CHECKSUM_V5:
+        raise Phase8ExecutionSchemaDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V5!r} has checksum "
+            f"{v5_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V5!r}"
+        )
+    live_fingerprint = compute_owned_schema_fingerprint_v5(conn)
+    if not (live_fingerprint == v5_row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V5):
+        raise Phase8ExecutionSchemaDriftError(
+            f"live {MIGRATION_VERSION_V5!r} schema fingerprint {live_fingerprint!r}, ledger "
+            f"fingerprint {v5_row['schema_fingerprint']!r}, and the immutable source-pinned "
+            f"fingerprint {OWNED_SCHEMA_FINGERPRINT_V5!r} do not all three agree"
+        )
+
+
+def migrate_phase8_execution_schema_v5(
+    conn: sqlite3.Connection,
+    *,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    fail_at: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Idempotent Phase 8 execution schema v5 migration entry point.
+
+    Requires `migrate_phase8_execution_schema_v4` (and its full v1/v2/v3/Phase 7B/Phase 7D/Phase
+    7E authority chain) to have already applied on this connection -- raises
+    `Phase8ExecutionSchemaV5PrerequisiteError`/`Phase8ExecutionSchemaDriftError` fail-closed
+    otherwise. Returns `"APPLIED"` the first time it runs, `"NOOP_ALREADY_APPLIED"` on every
+    subsequent call. `now`/`fail_at` mirror v1-v4's own injectable clock/failure seams. `config_dir`
+    (defaults to the committed `config/settings.yaml` directory) is threaded into
+    `register_phase8_execution_sql_functions`, which this migration's own trigger authority
+    depends on (`resolve_entry_execution_terms`) -- registered unconditionally on every call
+    (APPLY, NOOP, and any later runtime connection), never skipped on the NOOP branch.
+    """
+    applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+    register_phase8_execution_sql_functions(conn, config_dir=config_dir)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V5,),
+        ).fetchone()
+        if existing is not None:
+            verify_v5_schema_authority(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+        try:
+            verify_v4_schema_authority(conn)
+        except Phase8ExecutionSchemaError as exc:
+            raise Phase8ExecutionSchemaV5PrerequisiteError(
+                f"migrate_phase8_execution_schema_v5 requires v4's full authority chain: {exc}"
+            ) from exc
+
+        owned_names = sorted(_NO_FIRST_APPLY_ADOPTION_CHECK_NAMES_V5)
+        placeholders = ",".join("?" * len(owned_names))
+        preexisting = conn.execute(
+            f"SELECT name FROM sqlite_master WHERE name IN ({placeholders})", owned_names
+        ).fetchall()
+        if preexisting:
+            raise Phase8ExecutionSchemaDriftError(
+                f"{MIGRATION_VERSION_V5!r}-owned object(s) "
+                f"{sorted(r['name'] for r in preexisting)!r} already exist before this "
+                "migration's first APPLY -- refusing to adopt a precreated object"
+            )
+
+        for stmt in NEW_TABLE_DDL_V5:
+            conn.execute(stmt)
+        if fail_at == "after_table":
+            raise InjectedPhase8ExecutionMigrationFailure("after_table")
+
+        for stmt in TRIGGER_DDL_V5:
+            conn.execute(stmt)
+        if fail_at == "after_triggers":
+            raise InjectedPhase8ExecutionMigrationFailure("after_triggers")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"phase8 execution v5 migration produced FK violations: {violations}"
+            )
+
+        fingerprint = compute_owned_schema_fingerprint_v5(conn)
+        if fingerprint != OWNED_SCHEMA_FINGERPRINT_V5:
+            raise Phase8ExecutionSchemaDriftError(
+                f"new {MIGRATION_VERSION_V5!r} fingerprint {fingerprint!r} does not match "
+                "the source-pinned owned-schema fingerprint"
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V5,
+                MIGRATION_CHECKSUM_V5,
+                fingerprint,
+                _exact_epoch_microseconds(applied_at),
+                "phase-8",
+            ),
+        )
+        if fail_at == "after_ledger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_ledger")
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+# --- v6: minimal native-SQL companion `oto_expected_child_protective_limits`
+# (all-five entry protection, Task 1C). Phase 7-owned `oto_expected_children`
+# (schema.py:289-303, sealed) is never ALTERed or rewritten. This table is
+# owned by Phase 8's own ledgered migration system; its owned-object name
+# constants and fingerprint function are owned by store.py (the lowest of
+# the three layers that need them) and imported at this module's top --
+# see the `from tradebot.execution.admission.store import (...)` block
+# above. Exactly four columns -- no canonical_json/content_hash/created_at:
+# every fact this table carries is already re-derivable at read time by
+# rejoining the immutable oto_expected_children row and the immutable v5
+# row its parent_client_order_id FK points at (design Section 4, Finding
+# F1/F2 fix).
+
+NEW_TABLE_DDL_V6: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS oto_expected_child_protective_limits (
+        expected_child_spec_id TEXT PRIMARY KEY
+            REFERENCES oto_expected_children(expected_child_spec_id),
+        parent_client_order_id TEXT NOT NULL UNIQUE
+            REFERENCES executable_entry_protective_specs(parent_client_order_id),
+        protective_order_type TEXT NOT NULL CHECK (protective_order_type IN ('stop', 'stop_limit')),
+        limit_price INTEGER CHECK (
+            (limit_price IS NULL AND protective_order_type = 'stop')
+            OR (protective_order_type = 'stop_limit'
+                AND typeof(limit_price) = 'integer' AND limit_price BETWEEN 1 AND 4503599627370495)
+        )
+    )
+    """,  # noqa: E501
+]
+
+TRIGGER_DDL_V6: list[str] = [
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_oto_expected_child_protective_limits_immutable_update
+    BEFORE UPDATE ON oto_expected_child_protective_limits
+    BEGIN
+        SELECT RAISE(ABORT,
+            'oto_expected_child_protective_limits is append-only: UPDATE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_oto_expected_child_protective_limits_immutable_delete
+    BEFORE DELETE ON oto_expected_child_protective_limits
+    BEGIN
+        SELECT RAISE(ABORT,
+            'oto_expected_child_protective_limits is append-only: DELETE is never permitted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_oto_expected_child_protective_limits_relationship_shape
+    BEFORE INSERT ON oto_expected_child_protective_limits
+    WHEN NOT EXISTS (
+        SELECT 1
+        FROM oto_expected_children oec
+        JOIN executable_entry_protective_specs xep
+          ON xep.parent_client_order_id = NEW.parent_client_order_id
+        WHERE oec.expected_child_spec_id = NEW.expected_child_spec_id
+          AND oec.parent_client_order_id = NEW.parent_client_order_id
+          AND oec.contingent_authorization_id = xep.contingent_authorization_id
+          AND oec.symbol = xep.symbol
+          AND oec.order_type = NEW.protective_order_type
+          AND xep.protective_order_type = NEW.protective_order_type
+          AND xep.protective_limit_price_scaled IS NEW.limit_price
+          AND oec.price_scale = xep.price_scale
+          AND oec.side = 'sell'
+          AND oec.max_quantity = xep.entry_quantity_scaled
+          AND oec.quantity_scale = xep.quantity_scale
+          AND oec.stop_price = xep.protective_stop_price_scaled
+          AND oec.time_in_force = xep.entry_time_in_force
+          AND (
+              NEW.protective_order_type != 'stop_limit'
+              OR NEW.limit_price < oec.stop_price
+          )
+    )
+    BEGIN
+        SELECT RAISE(ABORT,
+            'oto_expected_child_protective_limits: NEW row does not bind to the required OEC/v5 relationship shape');
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V6: str = hashlib.sha256(
+    "\n".join(NEW_TABLE_DDL_V6 + TRIGGER_DDL_V6).encode("utf-8")
+).hexdigest()
+
+_NO_FIRST_APPLY_ADOPTION_CHECK_NAMES_V6: set[str] = {
+    _V6_OWNED_TABLE_NAME,
+    *_V6_OWNED_TRIGGER_NAMES,
+}
+
+
+class Phase8ExecutionSchemaV6PrerequisiteError(Phase8ExecutionSchemaError):
+    """Raised when `migrate_phase8_execution_schema_v6` runs before v5's full authority chain
+    has already applied on this connection."""
+
+
+def verify_v6_schema_authority(conn: sqlite3.Connection) -> None:
+    """The one public, SELECT-only verification of Phase 8 execution v6's full schema-authority
+    chain, mirroring `verify_v5_schema_authority`. Chains through `verify_v5_schema_authority`
+    first, then v6's own ledger checksum plus a three-way comparison of its live fingerprint
+    (`store.compute_owned_schema_fingerprint_v6`), its recorded ledger fingerprint, and the
+    immutable source-pinned `store.OWNED_SCHEMA_FINGERPRINT_V6` -- never executes DDL/DML."""
+    verify_v5_schema_authority(conn)
+    v6_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V6,),
+    ).fetchone()
+    if v6_row is None:
+        raise Phase8ExecutionSchemaV6PrerequisiteError(
+            f"missing {MIGRATION_VERSION_V6!r} ledger evidence"
+        )
+    if v6_row["migration_checksum"] != MIGRATION_CHECKSUM_V6:
+        raise Phase8ExecutionSchemaDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V6!r} has checksum "
+            f"{v6_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V6!r}"
+        )
+    live_fingerprint = compute_owned_schema_fingerprint_v6(conn)
+    if not (live_fingerprint == v6_row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V6):
+        raise Phase8ExecutionSchemaDriftError(
+            f"live {MIGRATION_VERSION_V6!r} schema fingerprint {live_fingerprint!r}, ledger "
+            f"fingerprint {v6_row['schema_fingerprint']!r}, and the immutable source-pinned "
+            f"fingerprint {OWNED_SCHEMA_FINGERPRINT_V6!r} do not all three agree"
+        )
+
+
+def migrate_phase8_execution_schema_v6(
+    conn: sqlite3.Connection,
+    *,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    fail_at: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Idempotent Phase 8 execution schema v6 migration entry point.
+
+    Requires `migrate_phase8_execution_schema_v5` (and its full v1-v4/Phase 7B/Phase 7D/Phase 7E
+    authority chain) to have already applied on this connection -- raises
+    `Phase8ExecutionSchemaV6PrerequisiteError`/`Phase8ExecutionSchemaDriftError` fail-closed
+    otherwise. Returns `"APPLIED"` the first time it runs, `"NOOP_ALREADY_APPLIED"` on every
+    subsequent call. `now`/`fail_at` mirror v1-v5's own injectable clock/failure seams.
+    `config_dir` is threaded into `register_phase8_execution_sql_functions`, registered
+    unconditionally on every call even though v6's own DDL needs no UDF itself -- mirroring v5's
+    same unconditional registration.
+    """
+    applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+    register_phase8_execution_sql_functions(conn, config_dir=config_dir)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V6,),
+        ).fetchone()
+        if existing is not None:
+            verify_v6_schema_authority(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+        try:
+            verify_v5_schema_authority(conn)
+        except Phase8ExecutionSchemaError as exc:
+            raise Phase8ExecutionSchemaV6PrerequisiteError(
+                f"migrate_phase8_execution_schema_v6 requires v5's full authority chain: {exc}"
+            ) from exc
+
+        owned_names = sorted(_NO_FIRST_APPLY_ADOPTION_CHECK_NAMES_V6)
+        placeholders = ",".join("?" * len(owned_names))
+        preexisting = conn.execute(
+            f"SELECT name FROM sqlite_master WHERE name IN ({placeholders})", owned_names
+        ).fetchall()
+        if preexisting:
+            raise Phase8ExecutionSchemaDriftError(
+                f"{MIGRATION_VERSION_V6!r}-owned object(s) "
+                f"{sorted(r['name'] for r in preexisting)!r} already exist before this "
+                "migration's first APPLY -- refusing to adopt a precreated object"
+            )
+
+        for stmt in NEW_TABLE_DDL_V6:
+            conn.execute(stmt)
+        if fail_at == "after_table":
+            raise InjectedPhase8ExecutionMigrationFailure("after_table")
+
+        for stmt in TRIGGER_DDL_V6:
+            conn.execute(stmt)
+        if fail_at == "after_triggers":
+            raise InjectedPhase8ExecutionMigrationFailure("after_triggers")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"phase8 execution v6 migration produced FK violations: {violations}"
+            )
+
+        fingerprint = compute_owned_schema_fingerprint_v6(conn)
+        if fingerprint != OWNED_SCHEMA_FINGERPRINT_V6:
+            raise Phase8ExecutionSchemaDriftError(
+                f"new {MIGRATION_VERSION_V6!r} fingerprint {fingerprint!r} does not match "
+                "the source-pinned owned-schema fingerprint"
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V6,
+                MIGRATION_CHECKSUM_V6,
                 fingerprint,
                 _exact_epoch_microseconds(applied_at),
                 "phase-8",

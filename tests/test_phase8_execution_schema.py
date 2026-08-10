@@ -44,6 +44,9 @@ from tradebot.execution.admission.phase8_execution_schema import (
     _HANDOFF_ABORTED_RELEASE_REASON,
     _HANDOFF_CONFIRMED_RELEASE_REASON,
     _HANDOFF_FILLED_INSTEAD_RELEASE_REASON,
+    _V6_OWNED_TABLE_NAME,
+    _V6_OWNED_TRIGGER_NAMES,
+    EXECUTION_POLICY_HASH_SCHEMA_VERSION,
     INDEX_DDL_V4,
     MIGRATION_CHECKSUM,
     MIGRATION_CHECKSUM_V2,
@@ -53,29 +56,44 @@ from tradebot.execution.admission.phase8_execution_schema import (
     MIGRATION_VERSION_V2,
     MIGRATION_VERSION_V3,
     MIGRATION_VERSION_V4,
+    MIGRATION_VERSION_V5,
+    MIGRATION_VERSION_V6,
     NEW_TABLE_DDL_V4,
     OWNED_SCHEMA_FINGERPRINT_V3,
     OWNED_SCHEMA_FINGERPRINT_V4,
     TRIGGER_DDL_V4,
     InjectedPhase8ExecutionMigrationFailure,
+    Phase8ExecutionSchemaConfigPolicyError,
     Phase8ExecutionSchemaDriftError,
     Phase8ExecutionSchemaTimeInForceAuthorityError,
     Phase8ExecutionSchemaV2PrerequisiteError,
     Phase8ExecutionSchemaV4PrerequisiteError,
+    Phase8ExecutionSchemaV5PrerequisiteError,
+    Phase8ExecutionSchemaV6PrerequisiteError,
+    build_executable_entry_protective_spec_canonical_content,
+    build_executable_entry_protective_spec_id,
     build_executable_entry_spec_canonical_content,
     build_executable_entry_spec_id,
+    build_execution_policy_canonical_content,
+    build_execution_policy_canonical_content_from_persisted,
     build_protective_exit_handoff_canonical_content,
     build_protective_exit_handoff_id,
     build_protective_exit_reconciliation_content,
+    compute_protective_stop_limit_price_scaled,
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
     migrate_phase8_execution_schema_v3,
     migrate_phase8_execution_schema_v4,
+    migrate_phase8_execution_schema_v5,
+    migrate_phase8_execution_schema_v6,
     register_phase8_execution_sql_functions,
+    resolve_expected_entry_execution_terms,
     resolve_expected_target_time_in_force,
     resolve_symbol_time_in_force_map,
     verify_v3_schema_authority,
     verify_v4_schema_authority,
+    verify_v5_schema_authority,
+    verify_v6_schema_authority,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
@@ -121,7 +139,9 @@ def _write_settings_yaml(tmp_path: Path, symbols_yaml: str) -> Path:
         "  provider: alpaca\n"
         "  feed_tier: iex\n"
         "logging:\n"
-        "  level: INFO\n",
+        "  level: INFO\n"
+        "execution:\n"
+        "  crypto_protective_stop_limit_buffer_bps: 50\n",
         encoding="utf-8",
     )
     return config_dir
@@ -410,6 +430,7 @@ def _seed_admission_evidence(
     price_scale: int = 2,
     strategy_id: str = "spy_mean_reversion",
     symbol: str = "SPY",
+    time_in_force: str = "day",
 ) -> dict[str, str]:
     """Seeds the minimal, mutually-consistent upstream evidence
     `executable_entry_specs`'s FKs and relationship-shape trigger require:
@@ -449,8 +470,15 @@ def _seed_admission_evidence(
     conn.execute(
         "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
         "side, quantity, order_type, time_in_force, status, limit_price, created_at) "
-        "VALUES (?, ?, ?, ?, 'buy', 100, 'limit', 'day', 'pending_submit', 25.0, ?)",
-        (parent_client_order_id, canonical_identity, strategy_id, symbol, _ADMISSION_EVIDENCE_ISO),
+        "VALUES (?, ?, ?, ?, 'buy', 100, 'limit', ?, 'pending_submit', 25.0, ?)",
+        (
+            parent_client_order_id,
+            canonical_identity,
+            strategy_id,
+            symbol,
+            time_in_force,
+            _ADMISSION_EVIDENCE_ISO,
+        ),
     )
     conn.execute(
         "INSERT INTO entry_reservations ("
@@ -6432,3 +6460,1027 @@ def test_v4_time_in_force_authority_python_dash_o_regression(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Task 1B RED suite: standalone v5 (`executable_entry_protective_specs`) and
+# v6 (`oto_expected_child_protective_limits`) schema/economics authority.
+#
+# None of the v5/v6 production symbols referenced below
+# (`compute_protective_stop_limit_price_scaled`,
+# `build_execution_policy_canonical_content`,
+# `build_execution_policy_canonical_content_from_persisted`,
+# `Phase8ExecutionSchemaConfigPolicyError`, `migrate_phase8_execution_schema_v5`,
+# `verify_v5_schema_authority`, `Phase8ExecutionSchemaV5PrerequisiteError`,
+# `build_executable_entry_protective_spec_id`,
+# `build_executable_entry_protective_spec_canonical_content`,
+# `migrate_phase8_execution_schema_v6`, `verify_v6_schema_authority`,
+# `Phase8ExecutionSchemaV6PrerequisiteError`, `compute_owned_schema_fingerprint_v6`,
+# `resolve_expected_entry_execution_terms`, `_insert_matching_v6_companion`,
+# `EXECUTION_POLICY_HASH_SCHEMA_VERSION`, `MIGRATION_VERSION_V5`,
+# `MIGRATION_VERSION_V6`, `_V6_OWNED_TABLE_NAME`, `_V6_OWNED_TRIGGER_NAMES`)
+# exist yet in `phase8_execution_schema.py` or `store.py`. Every reference
+# below is a bare name, never imported at module scope, so a missing symbol
+# raises NameError/AttributeError only when the specific test executes --
+# collection of this module, and every existing v1-v4 test in it, is
+# unaffected.
+# ---------------------------------------------------------------------------
+
+_V5_POLICY_BUFFER_BPS = 50
+_V5_CONFIG_POLICY_SCHEMA_VERSION = 1
+_V5_LOCAL_COLUMNS = (
+    "spec_id",
+    "trigger_key",
+    "verdict_id",
+    "verdict_hash",
+    "entry_reservation_id",
+    "contingent_authorization_id",
+    "parent_client_order_id",
+    "canonical_identity",
+    "strategy_id",
+    "symbol",
+    "quantity_scale",
+    "price_scale",
+    "entry_quantity_scaled",
+    "entry_limit_price_scaled",
+    "protective_stop_price_scaled",
+    "entry_time_in_force",
+    "protective_order_type",
+    "protective_limit_price_scaled",
+    "policy_buffer_bps",
+    "config_policy_schema_version",
+    "config_policy_hash",
+    "canonical_json",
+    "spec_hash",
+    "created_at",
+)
+_V5_REFERENCED_GRAPH_MUTATIONS = (
+    ("triggers", "trigger_key"),
+    ("admission_verdicts", "verdict_id"),
+    ("admission_verdicts", "verdict_hash"),
+    ("entry_reservations", "entry_reservation_id"),
+    ("entry_reservations", "strategy_id"),
+    ("entry_reservations", "symbol"),
+    ("contingent_protective_authorizations", "contingent_authorization_id"),
+    ("contingent_protective_authorizations", "strategy_id"),
+    ("contingent_protective_authorizations", "symbol"),
+    ("orders", "client_order_id"),
+    ("orders", "strategy_id"),
+    ("orders", "symbol"),
+    ("orders", "order_type"),
+    ("orders", "time_in_force"),
+    ("orders", "quantity"),
+    ("orders", "limit_price"),
+)
+
+
+def _v6_prerequisite_connection(tmp_path, name: str = "phase8_v6.sqlite3"):
+    conn = _v4_prerequisite_connection(tmp_path, name)
+    migrate_phase8_execution_schema_v4(conn)
+    migrate_phase8_execution_schema_v5(conn)
+    return conn
+
+
+def _insert_matching_v5_spec(conn, evidence, *, spec_id: str | None = None) -> str:
+    """Inserts a v5 `executable_entry_protective_specs` row matching
+    `evidence` (from `_seed_admission_evidence`) via the real v5 canonical
+    builders -- never a hand-built `canonical_json`. Crypto evidence gets a
+    `stop_limit` protective child computed through the real economics
+    function; every other symbol gets a plain `stop` child, mirroring
+    `resolve_entry_execution_terms`'s own equity/crypto split."""
+    entry_time_in_force, protective_order_type = "day", "stop"
+    protective_stop_price_scaled = 2000
+    entry_limit_price_scaled = 2500
+    protective_limit_price_scaled = None
+    if evidence["symbol"] == "BTC/USD":
+        entry_time_in_force, protective_order_type = "gtc", "stop_limit"
+        protective_limit_price_scaled = compute_protective_stop_limit_price_scaled(
+            protective_stop_price_scaled, _V5_POLICY_BUFFER_BPS
+        )
+    spec_id = spec_id or build_executable_entry_protective_spec_id(evidence["trigger_key"])
+    canonical_json, spec_hash = build_executable_entry_protective_spec_canonical_content(
+        spec_id=spec_id,
+        trigger_key=evidence["trigger_key"],
+        verdict_id=evidence["verdict_id"],
+        verdict_hash=evidence["verdict_hash"],
+        entry_reservation_id=evidence["entry_reservation_id"],
+        contingent_authorization_id=evidence["contingent_authorization_id"],
+        parent_client_order_id=evidence["parent_client_order_id"],
+        canonical_identity=evidence["canonical_identity"],
+        strategy_id=evidence["strategy_id"],
+        symbol=evidence["symbol"],
+        quantity_scale=evidence["quantity_scale"],
+        price_scale=evidence["price_scale"],
+        entry_quantity_scaled=100,
+        entry_limit_price_scaled=entry_limit_price_scaled,
+        protective_stop_price_scaled=protective_stop_price_scaled,
+        entry_time_in_force=entry_time_in_force,
+        protective_order_type=protective_order_type,
+        protective_limit_price_scaled=protective_limit_price_scaled,
+        policy_buffer_bps=_V5_POLICY_BUFFER_BPS,
+        config_policy_schema_version=_V5_CONFIG_POLICY_SCHEMA_VERSION,
+        config_policy_hash=build_execution_policy_canonical_content_from_persisted(
+            _V5_POLICY_BUFFER_BPS, _V5_CONFIG_POLICY_SCHEMA_VERSION
+        )[1],
+        created_at=_ADMISSION_EVIDENCE_ISO,
+    )
+    conn.execute(
+        "INSERT INTO executable_entry_protective_specs ("
+        "spec_id, trigger_key, verdict_id, verdict_hash, entry_reservation_id, "
+        "contingent_authorization_id, parent_client_order_id, canonical_identity, "
+        "strategy_id, symbol, quantity_scale, price_scale, entry_quantity_scaled, "
+        "entry_limit_price_scaled, protective_stop_price_scaled, entry_time_in_force, "
+        "protective_order_type, protective_limit_price_scaled, policy_buffer_bps, "
+        "config_policy_schema_version, config_policy_hash, canonical_json, spec_hash, "
+        "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, "
+        "?, ?, ?, ?, ?, ?)",
+        (
+            spec_id,
+            evidence["trigger_key"],
+            evidence["verdict_id"],
+            evidence["verdict_hash"],
+            evidence["entry_reservation_id"],
+            evidence["contingent_authorization_id"],
+            evidence["parent_client_order_id"],
+            evidence["canonical_identity"],
+            evidence["strategy_id"],
+            evidence["symbol"],
+            evidence["quantity_scale"],
+            evidence["price_scale"],
+            entry_limit_price_scaled,
+            protective_stop_price_scaled,
+            entry_time_in_force,
+            protective_order_type,
+            protective_limit_price_scaled,
+            _V5_POLICY_BUFFER_BPS,
+            _V5_CONFIG_POLICY_SCHEMA_VERSION,
+            build_execution_policy_canonical_content_from_persisted(
+                _V5_POLICY_BUFFER_BPS, _V5_CONFIG_POLICY_SCHEMA_VERSION
+            )[1],
+            canonical_json,
+            spec_hash,
+            _ADMISSION_EVIDENCE_ISO,
+        ),
+    )
+    return spec_id
+
+
+def _insert_matching_v6_companion(
+    conn,
+    real_parent_client_order_id: str,
+    parent_client_order_id: str,
+    expected_child_spec_id: str,
+    protective_order_type: str,
+    protective_limit_price_scaled: int | None,
+) -> None:
+    """Inserts one matching `oto_expected_children` row (Phase 7-owned, sealed --
+    never seeded elsewhere in this file) plus its `oto_expected_child_protective_limits`
+    companion. The `oto_expected_children` row is always built from the real, already-inserted v5
+    `executable_entry_protective_specs` row for `real_parent_client_order_id` -- never from the
+    possibly-tampered `parent_client_order_id` argument the v6 companion row itself is inserted
+    with -- so a hostile-mismatch test that passes a tampered `parent_client_order_id` (or
+    `expected_child_spec_id`/`protective_order_type`/`protective_limit_price_scaled`) only ever
+    desyncs the v6 row itself, exactly one field at a time, rather than crashing this helper's own
+    OEC-seeding lookup."""
+    xep = conn.execute(
+        "SELECT * FROM executable_entry_protective_specs WHERE parent_client_order_id=?",
+        (real_parent_client_order_id,),
+    ).fetchone()
+    conn.execute(
+        "INSERT INTO oto_expected_children ("
+        "expected_child_spec_id, parent_client_order_id, contingent_authorization_id, "
+        "symbol, side, max_quantity, quantity_scale, stop_price, price_scale, "
+        "order_type, time_in_force, created_at"
+        ") VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?)",
+        (
+            xep["spec_id"],
+            real_parent_client_order_id,
+            xep["contingent_authorization_id"],
+            xep["symbol"],
+            xep["entry_quantity_scaled"],
+            xep["quantity_scale"],
+            xep["protective_stop_price_scaled"],
+            xep["price_scale"],
+            xep["protective_order_type"],
+            xep["entry_time_in_force"],
+            _ADMISSION_EVIDENCE_ISO,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO oto_expected_child_protective_limits ("
+        "expected_child_spec_id, parent_client_order_id, protective_order_type, limit_price"
+        ") VALUES (?, ?, ?, ?)",
+        (
+            expected_child_spec_id,
+            parent_client_order_id,
+            protective_order_type,
+            protective_limit_price_scaled,
+        ),
+    )
+
+
+def _mutate_referenced_value_bypassing_immutability(conn, table: str, column: str, value) -> None:
+    """Drops `table`'s own triggers, raw-UPDATEs `column` on its single seeded
+    row, then restores every dropped trigger from its captured `sqlite_master`
+    DDL text -- the hostile-raw-SQL seam Task 1B's referenced-graph-mutation
+    matrix uses to desynchronize one upstream value without disturbing that
+    table's own schema shape for any later assertion in the same test."""
+    trigger_ddl = [
+        row["sql"]
+        for row in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? AND sql IS NOT NULL",
+            (table,),
+        ).fetchall()
+    ]
+    for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=?", (table,)
+    ).fetchall():
+        conn.execute(f'DROP TRIGGER "{row["name"]}"')
+    # `column` is sometimes the referenced table's own primary key (e.g.
+    # triggers.trigger_key, orders.client_order_id), which other real,
+    # unrelated tables already hold live FOREIGN KEY references to --
+    # deferring FK enforcement for just this one raw UPDATE (reverted
+    # immediately after) lets the desync happen without an unrelated FK
+    # violation on *this* statement; the later, real assertion under test
+    # (the v5 INSERT this seam exists to set up) still checks its own FKs
+    # immediately, since defer_foreign_keys is turned back off before it runs.
+    conn.execute("PRAGMA defer_foreign_keys = ON")
+    conn.execute(f"UPDATE {table} SET {column} = ?", (value,))
+    conn.execute("PRAGMA defer_foreign_keys = OFF")
+    for ddl in trigger_ddl:
+        conn.execute(ddl)
+
+
+# --- Economics: exact formula and 2^52 boundary exactness -----------------
+
+
+def test_compute_protective_stop_limit_price_scaled_at_max_scaled_int_boundary():
+    from fractions import Fraction
+
+    protective_stop_price_scaled = 4_503_599_627_370_495  # 2**52 - 1
+    buffer_bps = 9_999
+    expected = int(Fraction(protective_stop_price_scaled) * Fraction(10_000 - buffer_bps, 10_000))
+    assert (
+        compute_protective_stop_limit_price_scaled(protective_stop_price_scaled, buffer_bps)
+        == expected
+    )
+
+
+def test_naive_sql_integer_multiplication_overflows_at_this_boundary():
+    conn = sqlite3.connect(":memory:")
+    try:
+        row = conn.execute("SELECT typeof(4503599627370495 * 9999)").fetchone()
+        assert row[0] == "real"
+    finally:
+        conn.close()
+
+
+def test_compute_protective_stop_limit_price_scaled_rejects_buffer_at_or_above_ten_thousand():
+    with pytest.raises(ValueError):
+        compute_protective_stop_limit_price_scaled(2000, 10_000)
+
+
+def test_compute_protective_stop_limit_price_scaled_rejects_non_positive_stop():
+    with pytest.raises(ValueError):
+        compute_protective_stop_limit_price_scaled(0, 50)
+
+
+# --- Policy canonical/hash builders ----------------------------------------
+
+
+def test_build_execution_policy_canonical_content_matches_from_persisted(tmp_path):
+    config_dir = _write_settings_yaml(tmp_path, "  - symbol: SPY\n    market_type: equity\n")
+    canonical_json, buffer_bps, config_policy_hash = build_execution_policy_canonical_content(
+        config_dir=config_dir
+    )
+    replay_json, replay_hash = build_execution_policy_canonical_content_from_persisted(
+        buffer_bps, EXECUTION_POLICY_HASH_SCHEMA_VERSION
+    )
+    assert replay_json == canonical_json
+    assert replay_hash == config_policy_hash
+    assert json.loads(canonical_json)["crypto_protective_stop_limit_buffer_bps"] == buffer_bps
+
+
+def test_build_execution_policy_canonical_content_disagrees_on_different_buffer_bps():
+    _, first_hash = build_execution_policy_canonical_content_from_persisted(
+        50, EXECUTION_POLICY_HASH_SCHEMA_VERSION
+    )
+    _, second_hash = build_execution_policy_canonical_content_from_persisted(
+        51, EXECUTION_POLICY_HASH_SCHEMA_VERSION
+    )
+    assert first_hash != second_hash
+
+
+def test_build_execution_policy_canonical_content_fails_closed_on_missing_config(tmp_path):
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(Phase8ExecutionSchemaConfigPolicyError):
+        build_execution_policy_canonical_content(config_dir=empty_dir)
+
+
+# --- All-five resolver/UDF parity ------------------------------------------
+
+
+def test_v5_sql_udf_and_python_resolver_agree_for_all_five_symbols(tmp_path):
+    conn = _v6_prerequisite_connection(tmp_path)
+    register_phase8_execution_sql_functions(conn)
+    for symbol in ("SPY", "QQQ", "GLD", "USO", "BTC/USD"):
+        udf_result = conn.execute(
+            "SELECT phase8_expected_entry_protective_order_type_for_symbol(?)", (symbol,)
+        ).fetchone()[0]
+        assert udf_result == resolve_expected_entry_execution_terms(symbol)[2]
+
+
+def test_v5_entry_time_in_force_udf_and_python_resolver_agree_for_all_five_symbols(tmp_path):
+    conn = _v6_prerequisite_connection(tmp_path)
+    register_phase8_execution_sql_functions(conn)
+    for symbol in ("SPY", "QQQ", "GLD", "USO", "BTC/USD"):
+        udf_result = conn.execute(
+            "SELECT phase8_expected_entry_time_in_force_for_symbol(?)", (symbol,)
+        ).fetchone()[0]
+        assert udf_result == resolve_expected_entry_execution_terms(symbol)[1]
+
+
+def test_register_phase8_execution_sql_functions_preserves_v4_exit_side_function_name(tmp_path):
+    conn = _v6_prerequisite_connection(tmp_path)
+    register_phase8_execution_sql_functions(conn)
+    day_result = conn.execute("SELECT phase8_expected_time_in_force_for_symbol('SPY')").fetchone()[
+        0
+    ]
+    gtc_result = conn.execute(
+        "SELECT phase8_expected_time_in_force_for_symbol('BTC/USD')"
+    ).fetchone()[0]
+    assert day_result == "day"
+    assert gtc_result == "gtc"
+
+
+def test_v5_config_policy_udfs_match_python_builder(tmp_path):
+    conn = _v6_prerequisite_connection(tmp_path)
+    register_phase8_execution_sql_functions(conn)
+    _, buffer_bps, config_policy_hash = build_execution_policy_canonical_content()
+    assert (
+        conn.execute("SELECT phase8_expected_protective_limit_buffer_bps()").fetchone()[0]
+        == buffer_bps
+    )
+    assert (
+        conn.execute("SELECT phase8_expected_config_policy_hash()").fetchone()[0]
+        == config_policy_hash
+    )
+    assert (
+        conn.execute("SELECT phase8_expected_config_policy_schema_version()").fetchone()[0]
+        == EXECUTION_POLICY_HASH_SCHEMA_VERSION
+    )
+
+
+def test_v5_compute_udf_matches_python_function(tmp_path):
+    conn = _v6_prerequisite_connection(tmp_path)
+    register_phase8_execution_sql_functions(conn)
+    sql_result = conn.execute(
+        "SELECT phase8_compute_protective_stop_limit_price_scaled(2000, 50)"
+    ).fetchone()[0]
+    assert sql_result == compute_protective_stop_limit_price_scaled(2000, 50)
+
+
+def test_v5_registration_is_per_connection_and_fail_closed(tmp_path):
+    conn = _v4_prerequisite_connection(tmp_path)
+    register_phase8_execution_sql_functions(conn)
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    second = sqlite3.connect(db_path)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            second.execute("SELECT phase8_expected_entry_time_in_force_for_symbol('SPY')")
+        # register_phase8_execution_sql_functions resolves v4's sealed
+        # symbol_time_in_force_map before it ever reaches v5's own
+        # build_execution_policy_canonical_content call, so a wholly-missing
+        # config_dir fails closed via the pre-existing v4 authority error,
+        # not the new v5 one (corrected from the RED draft's inferred
+        # Phase8ExecutionSchemaConfigPolicyError, which is only ever raised
+        # by build_execution_policy_canonical_content itself).
+        with pytest.raises(Phase8ExecutionSchemaTimeInForceAuthorityError):
+            register_phase8_execution_sql_functions(second, config_dir=tmp_path / "missing")
+    finally:
+        second.close()
+
+
+# --- Migration APPLY/NOOP authority, v5 and v6 -----------------------------
+
+
+def test_ensure_v5_v6_migration_applies_and_noops(tmp_path):
+    conn = _v4_prerequisite_connection(tmp_path)
+    migrate_phase8_execution_schema_v4(conn)
+    result_v5_first = migrate_phase8_execution_schema_v5(conn)
+    assert result_v5_first == "APPLIED"
+    result_v5_second = migrate_phase8_execution_schema_v5(conn)
+    assert result_v5_second == "NOOP_ALREADY_APPLIED"
+    result_v6_first = migrate_phase8_execution_schema_v6(conn)
+    assert result_v6_first == "APPLIED"
+    result_v6_second = migrate_phase8_execution_schema_v6(conn)
+    assert result_v6_second == "NOOP_ALREADY_APPLIED"
+    verify_v5_schema_authority(conn)
+    verify_v6_schema_authority(conn)
+
+
+class TestV5FreshInstall:
+    def test_creates_expected_table_and_triggers(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            assert "executable_entry_protective_specs" in _table_names(conn)
+            triggers = _trigger_names(conn)
+            assert "trg_executable_entry_protective_specs_immutable_update" in triggers
+            assert "trg_executable_entry_protective_specs_immutable_delete" in triggers
+            assert "trg_executable_entry_protective_specs_relationship_shape" in triggers
+        finally:
+            conn.close()
+
+    def test_v4_and_every_sealed_predecessor_ledger_is_untouched(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            before = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            ).fetchone()
+            migrate_phase8_execution_schema_v5(conn)
+            after = conn.execute(
+                "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            ).fetchone()
+            assert (
+                after["migration_checksum"] == before["migration_checksum"] == MIGRATION_CHECKSUM_V4
+            )
+            assert after["schema_fingerprint"] == before["schema_fingerprint"]
+        finally:
+            conn.close()
+
+
+class TestV5Prerequisite:
+    def test_rejects_missing_v4(self, tmp_path):
+        conn = _v3_prerequisite_connection(tmp_path)
+        try:
+            with pytest.raises(Phase8ExecutionSchemaV5PrerequisiteError):
+                migrate_phase8_execution_schema_v5(conn)
+        finally:
+            conn.close()
+
+
+class TestV6Prerequisite:
+    def test_rejects_missing_v5(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            with pytest.raises(Phase8ExecutionSchemaV6PrerequisiteError):
+                migrate_phase8_execution_schema_v6(conn)
+        finally:
+            conn.close()
+
+
+class TestV5Rollback:
+    @pytest.mark.parametrize("fail_at", ["after_table", "after_triggers", "after_ledger"])
+    def test_injected_failure_rolls_back_atomically(self, tmp_path, fail_at):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            with pytest.raises(InjectedPhase8ExecutionMigrationFailure):
+                migrate_phase8_execution_schema_v5(conn, fail_at=fail_at)
+            assert "executable_entry_protective_specs" not in _table_names(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V5,),
+                ).fetchone()
+                is None
+            )
+            assert migrate_phase8_execution_schema_v5(conn) == "APPLIED"
+        finally:
+            conn.close()
+
+
+class TestV6Rollback:
+    @pytest.mark.parametrize("fail_at", ["after_table", "after_triggers", "after_ledger"])
+    def test_injected_failure_rolls_back_atomically(self, tmp_path, fail_at):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            with pytest.raises(InjectedPhase8ExecutionMigrationFailure):
+                migrate_phase8_execution_schema_v6(conn, fail_at=fail_at)
+            assert _V6_OWNED_TABLE_NAME not in _table_names(conn)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (MIGRATION_VERSION_V6,),
+                ).fetchone()
+                is None
+            )
+            assert migrate_phase8_execution_schema_v6(conn) == "APPLIED"
+        finally:
+            conn.close()
+
+
+class TestV5NoFirstApplyAdoption:
+    def test_rejects_precreated_owned_object_before_first_apply(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute(
+                "CREATE TABLE executable_entry_protective_specs (spec_id TEXT PRIMARY KEY)"
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v5(conn)
+        finally:
+            conn.close()
+
+    def test_rejects_preexisting_v5_data_before_first_apply(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            # _seed_admission_evidence permanently drops its upstream
+            # tables' own triggers to bypass their state-transition
+            # validation while seeding -- fine for tests that migrate v5
+            # first, but this test exercises v5's own v4-prerequisite
+            # check *after* seeding, so the dropped triggers must be
+            # captured and restored first or verify_v4_schema_authority
+            # sees a drifted Phase 7B fingerprint instead of the
+            # preexisting-data condition this test actually targets.
+            upstream_tables = (
+                "orders",
+                "entry_reservations",
+                "contingent_protective_authorizations",
+                "risk_evaluation_attempts",
+                "admission_verdicts",
+            )
+            placeholders = ",".join("?" * len(upstream_tables))
+            upstream_trigger_ddl = [
+                row["sql"]
+                for row in conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN "
+                    f"({placeholders}) AND sql IS NOT NULL",
+                    upstream_tables,
+                ).fetchall()
+            ]
+            evidence = _seed_admission_evidence(conn, suffix="preexist")
+            for ddl in upstream_trigger_ddl:
+                conn.execute(ddl)
+            conn.execute(
+                "CREATE TABLE executable_entry_protective_specs (spec_id TEXT PRIMARY KEY)"
+            )
+            conn.execute(
+                "INSERT INTO executable_entry_protective_specs (spec_id) VALUES (?)",
+                (build_executable_entry_protective_spec_id(evidence["trigger_key"]),),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v5(conn)
+        finally:
+            conn.close()
+
+
+class TestV6NoFirstApplyAdoption:
+    def test_rejects_precreated_owned_object_before_first_apply(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            conn.execute(
+                "CREATE TABLE oto_expected_child_protective_limits (spec_id TEXT PRIMARY KEY)"
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v6(conn)
+        finally:
+            conn.close()
+
+
+class TestV5Noop:
+    def test_second_call_is_noop(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            assert migrate_phase8_execution_schema_v5(conn) == "NOOP_ALREADY_APPLIED"
+        finally:
+            conn.close()
+
+    def test_noop_rejects_predecessor_drift(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V4,),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v5(conn)
+        finally:
+            conn.close()
+
+    def test_noop_rejects_live_ledger_source_drift(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute("DROP TRIGGER trg_executable_entry_protective_specs_immutable_update")
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v5(conn)
+        finally:
+            conn.close()
+
+
+class TestV6Noop:
+    def test_second_call_is_noop(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v6(conn)
+            assert migrate_phase8_execution_schema_v6(conn) == "NOOP_ALREADY_APPLIED"
+        finally:
+            conn.close()
+
+    def test_noop_rejects_predecessor_drift(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v6(conn)
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='tampered' "
+                "WHERE migration_version=?",
+                (MIGRATION_VERSION_V5,),
+            )
+            conn.commit()
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v6(conn)
+        finally:
+            conn.close()
+
+    def test_noop_rejects_live_ledger_source_drift(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v6(conn)
+            for trigger_name in _V6_OWNED_TRIGGER_NAMES:
+                conn.execute(f'DROP TRIGGER "{trigger_name}"')
+                break
+            with pytest.raises(Phase8ExecutionSchemaDriftError):
+                migrate_phase8_execution_schema_v6(conn)
+        finally:
+            conn.close()
+
+
+class TestV5InsertAndImmutability:
+    def test_matching_row_is_accepted_and_reads_back(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM executable_entry_protective_specs WHERE spec_id=?", (spec_id,)
+            ).fetchone()
+            assert row["trigger_key"] == evidence["trigger_key"]
+            assert row["entry_time_in_force"] == "day"
+            assert row["protective_order_type"] == "stop"
+            assert len(row["spec_hash"]) == 64
+            assert json.loads(row["canonical_json"])["spec_id"] == spec_id
+        finally:
+            conn.close()
+
+    def test_matching_crypto_row_computes_protective_limit_and_is_accepted(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(
+                conn, suffix="btc", symbol="BTC/USD", time_in_force="gtc"
+            )
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM executable_entry_protective_specs WHERE spec_id=?", (spec_id,)
+            ).fetchone()
+            assert row["entry_time_in_force"] == "gtc"
+            assert row["protective_order_type"] == "stop_limit"
+            assert row[
+                "protective_limit_price_scaled"
+            ] == compute_protective_stop_limit_price_scaled(
+                row["protective_stop_price_scaled"], row["policy_buffer_bps"]
+            )
+        finally:
+            conn.close()
+
+    def test_update_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                conn.execute(
+                    "UPDATE executable_entry_protective_specs SET entry_quantity_scaled=200 "
+                    "WHERE spec_id=?",
+                    (spec_id,),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_delete_is_rejected(self, tmp_path):
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="1")
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                conn.execute(
+                    "DELETE FROM executable_entry_protective_specs WHERE spec_id=?", (spec_id,)
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("field", _V5_LOCAL_COLUMNS)
+    def test_v5_raw_row_rejects_every_local_column_mismatch(self, tmp_path, field):
+        """Seeds one valid, matching v5 row's full evidence, then attempts a
+        raw INSERT that changes only `field` to a distinct schema-valid
+        value -- every one of the 24 actual v5 columns must be bound by the
+        relationship-shape/economics trigger, never accepted silently."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="bad-" + field)
+            spec_id = build_executable_entry_protective_spec_id(evidence["trigger_key"])
+            canonical_json, spec_hash = build_executable_entry_protective_spec_canonical_content(
+                spec_id=spec_id,
+                trigger_key=evidence["trigger_key"],
+                verdict_id=evidence["verdict_id"],
+                verdict_hash=evidence["verdict_hash"],
+                entry_reservation_id=evidence["entry_reservation_id"],
+                contingent_authorization_id=evidence["contingent_authorization_id"],
+                parent_client_order_id=evidence["parent_client_order_id"],
+                canonical_identity=evidence["canonical_identity"],
+                strategy_id=evidence["strategy_id"],
+                symbol=evidence["symbol"],
+                quantity_scale=evidence["quantity_scale"],
+                price_scale=evidence["price_scale"],
+                entry_quantity_scaled=100,
+                entry_limit_price_scaled=2500,
+                protective_stop_price_scaled=2000,
+                entry_time_in_force="day",
+                protective_order_type="stop",
+                protective_limit_price_scaled=None,
+                policy_buffer_bps=_V5_POLICY_BUFFER_BPS,
+                config_policy_schema_version=_V5_CONFIG_POLICY_SCHEMA_VERSION,
+                config_policy_hash="c" * 64,
+                created_at=_ADMISSION_EVIDENCE_ISO,
+            )
+            values = {
+                "spec_id": spec_id,
+                "trigger_key": evidence["trigger_key"],
+                "verdict_id": evidence["verdict_id"],
+                "verdict_hash": evidence["verdict_hash"],
+                "entry_reservation_id": evidence["entry_reservation_id"],
+                "contingent_authorization_id": evidence["contingent_authorization_id"],
+                "parent_client_order_id": evidence["parent_client_order_id"],
+                "canonical_identity": evidence["canonical_identity"],
+                "strategy_id": evidence["strategy_id"],
+                "symbol": evidence["symbol"],
+                "quantity_scale": evidence["quantity_scale"],
+                "price_scale": evidence["price_scale"],
+                "entry_quantity_scaled": 100,
+                "entry_limit_price_scaled": 2500,
+                "protective_stop_price_scaled": 2000,
+                "entry_time_in_force": "day",
+                "protective_order_type": "stop",
+                "protective_limit_price_scaled": None,
+                "policy_buffer_bps": _V5_POLICY_BUFFER_BPS,
+                "config_policy_schema_version": _V5_CONFIG_POLICY_SCHEMA_VERSION,
+                "config_policy_hash": "c" * 64,
+                "canonical_json": canonical_json,
+                "spec_hash": spec_hash,
+                "created_at": _ADMISSION_EVIDENCE_ISO,
+            }
+            bad_values = {
+                "spec_id": "xep-arbitrary",
+                "trigger_key": evidence["trigger_key"] + "-tampered",
+                "verdict_id": evidence["verdict_id"] + "-tampered",
+                "verdict_hash": "b" * 64,
+                "entry_reservation_id": evidence["entry_reservation_id"] + "-tampered",
+                "contingent_authorization_id": evidence["contingent_authorization_id"]
+                + "-tampered",
+                "parent_client_order_id": evidence["parent_client_order_id"] + "-tampered",
+                "canonical_identity": evidence["canonical_identity"] + "-tampered",
+                "strategy_id": evidence["strategy_id"] + "-tampered",
+                "symbol": "NOTASYMBOL",
+                "quantity_scale": evidence["quantity_scale"] + 1,
+                "price_scale": evidence["price_scale"] + 1,
+                "entry_quantity_scaled": 101,
+                "entry_limit_price_scaled": 2501,
+                "protective_stop_price_scaled": 2001,
+                "entry_time_in_force": "gtc",
+                "protective_order_type": "stop_limit",
+                "protective_limit_price_scaled": 1900,
+                "policy_buffer_bps": _V5_POLICY_BUFFER_BPS + 1,
+                "config_policy_schema_version": _V5_CONFIG_POLICY_SCHEMA_VERSION + 1,
+                "config_policy_hash": "d" * 64,
+                "canonical_json": "{}",
+                "spec_hash": "e" * 64,
+                "created_at": "not-a-time",
+            }
+            values[field] = bad_values[field]
+            columns = ", ".join(_V5_LOCAL_COLUMNS)
+            placeholders = ", ".join(f":{name}" for name in _V5_LOCAL_COLUMNS)
+            with pytest.raises((sqlite3.IntegrityError, sqlite3.OperationalError)):
+                conn.execute(
+                    f"INSERT INTO executable_entry_protective_specs ({columns}) "
+                    f"VALUES ({placeholders})",
+                    values,
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("table,column", _V5_REFERENCED_GRAPH_MUTATIONS)
+    def test_v5_rejects_every_referenced_graph_mutation(self, tmp_path, table, column):
+        """Seeds a valid full graph, desyncs exactly one referenced upstream
+        value via the hostile-raw-SQL seam, restores that table's own
+        triggers, then attempts the otherwise-matching v5 INSERT -- every
+        referenced relationship must be bound at INSERT time, not merely at
+        seed time."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            migrate_phase8_execution_schema_v5(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="graph-" + table + "-" + column)
+            replacement = {
+                "trigger_key": "trg-mismatched",
+                "verdict_id": "vrd-mismatched",
+                "verdict_hash": "f" * 64,
+                "entry_reservation_id": "er-mismatched",
+                "contingent_authorization_id": "cpa-mismatched",
+                "client_order_id": "tb-mismatched",
+                "strategy_id": "mismatched_strategy",
+                "symbol": "NOTASYMBOL",
+                "order_type": "market",
+                "time_in_force": "gtc",
+                "quantity": 999,
+                "limit_price": 999.0,
+            }[column]
+            _mutate_referenced_value_bypassing_immutability(conn, table, column, replacement)
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_matching_v5_spec(conn, evidence)
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+class TestV6InsertAndImmutability:
+    def test_matching_companion_is_accepted(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v6(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="oec")
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            _insert_matching_v6_companion(
+                conn,
+                evidence["parent_client_order_id"],
+                evidence["parent_client_order_id"],
+                spec_id,
+                "stop",
+                None,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "expected_child_spec_id",
+            "parent_client_order_id",
+            "protective_order_type",
+            "protective_limit_price_scaled",
+        ],
+    )
+    def test_v6_raw_row_rejects_every_oec_v5_relationship_mismatch(self, tmp_path, field):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v6(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="oec-" + field)
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            values = {
+                "expected_child_spec_id": spec_id,
+                "parent_client_order_id": evidence["parent_client_order_id"],
+                "protective_order_type": "stop",
+                "protective_limit_price_scaled": None,
+            }
+            bad_values = {
+                "expected_child_spec_id": "xep-tampered",
+                "parent_client_order_id": "tb-tampered",
+                "protective_order_type": "stop_limit",
+                "protective_limit_price_scaled": 1900,
+            }
+            values[field] = bad_values[field]
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert_matching_v6_companion(
+                    conn,
+                    evidence["parent_client_order_id"],
+                    values["parent_client_order_id"],
+                    values["expected_child_spec_id"],
+                    values["protective_order_type"],
+                    values["protective_limit_price_scaled"],
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_update_is_rejected(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v6(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="oec-immutable")
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            _insert_matching_v6_companion(
+                conn,
+                evidence["parent_client_order_id"],
+                evidence["parent_client_order_id"],
+                spec_id,
+                "stop",
+                None,
+            )
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                conn.execute(
+                    f"UPDATE {_V6_OWNED_TABLE_NAME} SET protective_order_type='stop_limit' "
+                    "WHERE parent_client_order_id=?",
+                    (evidence["parent_client_order_id"],),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_delete_is_rejected(self, tmp_path):
+        conn = _v6_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v6(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _seed_admission_evidence(conn, suffix="oec-delete")
+            spec_id = _insert_matching_v5_spec(conn, evidence)
+            _insert_matching_v6_companion(
+                conn,
+                evidence["parent_client_order_id"],
+                evidence["parent_client_order_id"],
+                spec_id,
+                "stop",
+                None,
+            )
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                conn.execute(
+                    f"DELETE FROM {_V6_OWNED_TABLE_NAME} WHERE parent_client_order_id=?",
+                    (evidence["parent_client_order_id"],),
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+def test_v5_v6_ensure_schema_applies_in_order(tmp_path):
+    """`RiskContextService._ensure_schema`'s exact v1..v6 call order,
+    Design Section 3's Finding 2 fix -- asserted directly against the
+    migration functions rather than through `RiskContextService` (out of
+    this task's owned paths), proving the v5/v6 ledger rows alone are
+    sufficient prerequisites for one another without a hidden v3/v4 gap."""
+    conn = _v4_prerequisite_connection(tmp_path)
+    migrate_phase8_execution_schema_v4(conn)
+    migrate_phase8_execution_schema_v5(conn, config_dir=DEFAULT_CONFIG_DIR)
+    migrate_phase8_execution_schema_v6(conn, config_dir=DEFAULT_CONFIG_DIR)
+    rows = conn.execute(
+        "SELECT migration_version FROM schema_migrations WHERE migration_version IN (?, ?)",
+        (MIGRATION_VERSION_V5, MIGRATION_VERSION_V6),
+    ).fetchall()
+    assert {row["migration_version"] for row in rows} == {
+        MIGRATION_VERSION_V5,
+        MIGRATION_VERSION_V6,
+    }
+    assert migrate_phase8_execution_schema_v5(conn) == "NOOP_ALREADY_APPLIED"
+    assert migrate_phase8_execution_schema_v6(conn) == "NOOP_ALREADY_APPLIED"
