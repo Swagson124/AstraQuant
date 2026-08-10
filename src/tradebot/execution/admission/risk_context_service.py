@@ -464,6 +464,34 @@ def _reconstruct_canonical_broker_account(value: object) -> AccountInfo | None:
         return None
 
 
+def _reconstruct_canonical_signal(value: object) -> Signal | None:
+    """Same defense as `_reconstruct_canonical_broker_account`, for
+    `Signal`: exact class match only (rejects any subclass), then a
+    strict full revalidation of every field's value -- this re-runs
+    `Signal`'s own `@model_validator(mode="after")`, which a
+    `model_copy`/`model_construct` bypass otherwise skips (e.g. a naive
+    `decision_time`), so a hostile copied field can never reach this
+    service's I/O boundary as if it were genuinely validated."""
+    if type(value) is not Signal:
+        return None
+    try:
+        field_values = {name: getattr(value, name) for name in Signal.model_fields}
+        return Signal.model_validate(field_values, strict=True)
+    except (AttributeError, TypeError, ValidationError, ValueError):
+        return None
+
+
+def _reconstruct_canonical_bar(value: object) -> Bar | None:
+    """Same defense as `_reconstruct_canonical_signal`, for `Bar`."""
+    if type(value) is not Bar:
+        return None
+    try:
+        field_values = {name: getattr(value, name) for name in Bar.model_fields}
+        return Bar.model_validate(field_values, strict=True)
+    except (AttributeError, TypeError, ValidationError, ValueError):
+        return None
+
+
 ADMISSION_GUARD_SEQUENCE: tuple[str, ...] = (
     "broker_snapshot_authority",
     "account_exclusivity",
@@ -1923,12 +1951,44 @@ class RiskContextService:
         record_strategy_signal`, which owns the trigger/envelope/policy-
         snapshot transaction and all replay validation -- no broker/ATR
         read, entry attempt, verdict, reservation, handler call, or raw
-        SQL write of signal evidence happens here."""
-        if signal.action != SignalAction.EXIT_LONG:
+        SQL write of signal evidence happens here.
+
+        Independent-review remediation (Task5D Slice A2, High): a
+        `StrEnum` raw-string action compares equal to
+        `SignalAction.EXIT_LONG`, so a `model_copy`/`model_construct`
+        bypass carrying the raw string, a `Signal`/`Bar` subclass, or a
+        hostile copied time field must all be rejected here -- before
+        `load_risk_config`/`open_connection` -- by exact type/identity
+        checks and bottom-up canonical reconstruction, never by the
+        permissive `!=` comparison alone."""
+        if type(signal) is not Signal:
+            raise RiskContextServiceInputError(
+                f"record_strategy_exit_signal requires an exact Signal instance, "
+                f"got {type(signal)!r}"
+            )
+        if type(signal.action) is not SignalAction or signal.action is not SignalAction.EXIT_LONG:
             raise RiskContextServiceInputError(
                 f"record_strategy_exit_signal only accepts EXIT_LONG signals, "
                 f"got {signal.action!r}"
             )
+        canonical_signal = _reconstruct_canonical_signal(signal)
+        if canonical_signal is None:
+            raise RiskContextServiceInputError(
+                f"record_strategy_exit_signal requires signal to satisfy canonical Signal "
+                f"semantics, got {signal!r}"
+            )
+        canonical_bar = _reconstruct_canonical_bar(source_bar)
+        if canonical_bar is None:
+            raise RiskContextServiceInputError(
+                f"record_strategy_exit_signal requires source_bar to satisfy canonical Bar "
+                f"semantics, got {source_bar!r}"
+            )
+        if type(economic_expiry_at) is not datetime:
+            raise RiskContextServiceInputError(
+                f"economic_expiry_at must be an exact datetime, got {economic_expiry_at!r}"
+            )
+        _require_utc("economic_expiry_at", economic_expiry_at)
+
         risk_config = load_risk_config(self._config_dir)
         policy_snapshot_input = RiskPolicySnapshotInput(
             evaluator_version=SUPPORTED_RISK_EVALUATOR_VERSION, policy=risk_config
@@ -1937,8 +1997,8 @@ class RiskContextService:
         try:
             self._ensure_schema(conn)
             return Phase7BSignalIntakeStore(conn).record_strategy_signal(
-                signal=signal,
-                source_bar=source_bar,
+                signal=canonical_signal,
+                source_bar=canonical_bar,
                 policy_snapshot=policy_snapshot_input,
                 economic_expiry_at=economic_expiry_at,
             )

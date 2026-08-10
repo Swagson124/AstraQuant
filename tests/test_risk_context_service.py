@@ -4631,3 +4631,164 @@ class TestRecordStrategyExitSignal:
         ).policy_hash
         assert record.policy_hash == expected_policy_hash
         assert record.policy_hash != default_policy_hash
+
+    def _forbid_io(self, monkeypatch):
+        """Independent review (Task5D Slice A2, High): a malformed/hostile
+        caller input must never reach `load_risk_config` or
+        `open_connection` -- both are patched to fail loudly instead of
+        silently permitting configuration/SQLite I/O for evidence that
+        `RiskContextServiceInputError` should have already rejected."""
+
+        def _fail(*_args, **_kwargs):
+            raise AssertionError(
+                "must never perform config/SQLite I/O for a rejected exit-signal input"
+            )
+
+        monkeypatch.setattr(rcs, "load_risk_config", _fail)
+        monkeypatch.setattr(rcs, "open_connection", _fail)
+
+    def test_rejects_action_bypassed_via_model_copy_before_any_io(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+        hostile_signal = _signal(action=SignalAction.EXIT_LONG).model_copy(
+            update={"action": "exit_long"}
+        )
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=hostile_signal,
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+    def test_rejects_action_bypassed_via_model_construct_before_any_io(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+        hostile_signal = Signal.model_construct(
+            strategy_id="gld_trend_following",
+            symbol="GLD",
+            timeframe=TIMEFRAME,
+            action="exit_long",
+            decision_time=BAR_END,
+            reason="test",
+        )
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=hostile_signal,
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+    def test_rejects_signal_subclass_before_any_io(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+
+        class _SignalLookalike(Signal):
+            pass
+
+        lookalike_signal = _SignalLookalike(
+            strategy_id="gld_trend_following",
+            symbol="GLD",
+            timeframe=TIMEFRAME,
+            action=SignalAction.EXIT_LONG,
+            decision_time=BAR_END,
+            reason="test",
+        )
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=lookalike_signal,
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+    def test_rejects_signal_with_hostile_copied_decision_time_before_any_io(
+        self, tmp_path, monkeypatch
+    ):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+        naive_decision_time = BAR_END.replace(tzinfo=None)
+        hostile_signal = _signal(action=SignalAction.EXIT_LONG).model_copy(
+            update={"decision_time": naive_decision_time}
+        )
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=hostile_signal,
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+    def test_rejects_bar_subclass_before_any_io(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+
+        class _BarLookalike(Bar):
+            pass
+
+        lookalike_bar = _BarLookalike(**{**_bar().model_dump()})
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=_signal(action=SignalAction.EXIT_LONG),
+                source_bar=lookalike_bar,
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+    def test_rejects_bar_with_hostile_copied_time_before_any_io(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+        naive_start = BAR_START.replace(tzinfo=None)
+        hostile_bar = _bar().model_copy(update={"start": naive_start})
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=_signal(action=SignalAction.EXIT_LONG),
+                source_bar=hostile_bar,
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+    def test_rejects_naive_economic_expiry_before_any_io(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+        naive_expiry = FAR_FUTURE_ECONOMIC_EXPIRY.replace(tzinfo=None)
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=_signal(action=SignalAction.EXIT_LONG),
+                source_bar=_bar(),
+                economic_expiry_at=naive_expiry,
+            )
+
+    def test_rejects_non_exact_datetime_economic_expiry_before_any_io(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        self._forbid_io(monkeypatch)
+
+        class _DatetimeLookalike(datetime):
+            pass
+
+        hostile_expiry = _DatetimeLookalike(2030, 1, 1, tzinfo=UTC)
+        with pytest.raises(RiskContextServiceInputError):
+            service.record_strategy_exit_signal(
+                signal=_signal(action=SignalAction.EXIT_LONG),
+                source_bar=_bar(),
+                economic_expiry_at=hostile_expiry,
+            )
