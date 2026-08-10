@@ -16,6 +16,7 @@ from phase7b_admission_testkit import (
     Phase7BV5AdmissionCase,
     phase7b_v5_admission_case,
 )
+from pydantic import ValidationError
 
 import tradebot.execution.admission.store as admission_store_module
 from tradebot.core.identity import build_expected_child_spec_id
@@ -61,6 +62,37 @@ def test_resolve_entry_execution_terms_all_five_symbols():
         ("BTC/USD", ("limit", "gtc", "stop_limit")),
     ):
         assert resolve_entry_execution_terms(symbol) == expected
+
+
+def test_expected_child_spec_requires_limit_price_argument():
+    with pytest.raises(ValidationError):
+        ExpectedChildSpec(
+            parent_client_order_id="parent-1",
+            symbol="SPY",
+            side="sell",
+            max_quantity=100,
+            quantity_scale=0,
+            stop_price=1000,
+            price_scale=2,
+            order_type="stop",
+            time_in_force="day",
+        )
+
+
+def test_expected_child_spec_accepts_explicit_none_limit_price():
+    spec = ExpectedChildSpec(
+        parent_client_order_id="parent-1",
+        symbol="SPY",
+        side="sell",
+        max_quantity=100,
+        quantity_scale=0,
+        stop_price=1000,
+        price_scale=2,
+        order_type="stop",
+        limit_price=None,
+        time_in_force="day",
+    )
+    assert spec.limit_price is None
 
 
 def test_resolve_entry_execution_terms_rejects_unknown_market_type(tmp_path):
@@ -344,6 +376,7 @@ def test_t2a_then_t2b_full_resolution(tmp_path):
                 stop_price=500,
                 price_scale=2,
                 order_type="stop",
+                limit_price=None,
                 time_in_force="day",
                 status="held",
                 evidence="submit_order() synchronous response, legs[0]",
@@ -460,6 +493,7 @@ def _resolved_child(**overrides) -> ResolvedChildEvidence:
         stop_price=500,
         price_scale=2,
         order_type="stop",
+        limit_price=None,
         time_in_force="day",
         status="held",
         evidence="test evidence",
@@ -1853,6 +1887,7 @@ def _run_real_t2a_then_t2b(store: AdmissionStore, *, child_quantity: int = 100_0
                 stop_price=500,
                 price_scale=2,
                 order_type="stop",
+                limit_price=None,
                 time_in_force="day",
                 status="held",
                 evidence="submit_order() synchronous response, legs[0]",
@@ -1946,6 +1981,7 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="held",
                     evidence="submit_order() synchronous response, legs[0]",
@@ -2022,6 +2058,7 @@ class TestRealT2aThenT2bAdvancesCpaToConvertedClosesTwelfthRoundFinding2:
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="held",
                     evidence="submit_order() synchronous response, legs[0]",
@@ -3207,6 +3244,7 @@ class TestT2bAlreadyResolvedReplayRevalidatesParentEvidenceClosesSixteenthRoundF
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="held",
                     evidence="submit_order() synchronous response, legs[0]",
@@ -3266,6 +3304,7 @@ class TestT2bAlreadyResolvedReplayRevalidatesParentEvidenceClosesSixteenthRoundF
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="held",
                     evidence="submit_order() synchronous response, legs[0]",
@@ -3659,6 +3698,7 @@ class TestT2bParentBrokerEvidenceValidatedClosesSeventeenthRoundFinding2:
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="held",
                     evidence="submit_order() synchronous response, legs[0]",
@@ -3744,6 +3784,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="canceled",
                     evidence="contradictory replay",
@@ -3793,6 +3834,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
             stop_price=500,
             price_scale=2,
             order_type="stop",
+            limit_price=None,
             time_in_force="day",
             status="held",
             evidence="submit_order() synchronous response, legs[0]",
@@ -3842,6 +3884,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="canceled",
                     evidence="submit_order() synchronous response, legs[0]",
@@ -3980,6 +4023,7 @@ class TestT2bChildBrokerEvidenceRevalidatedClosesSeventeenthRoundFinding3:
                     stop_price=500,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="held",
                     evidence="submit_order() synchronous response, legs[0]",

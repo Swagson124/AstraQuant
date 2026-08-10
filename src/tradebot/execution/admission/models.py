@@ -31,6 +31,7 @@ class ExpectedChildSpec(BaseModel):
     stop_price: int
     price_scale: int
     order_type: str  # "stop" | "stop_limit"
+    limit_price: int | None
     time_in_force: str
 
 
@@ -49,6 +50,7 @@ class ResolvedChildEvidence(BaseModel):
     stop_price: int
     price_scale: int
     order_type: str
+    limit_price: int | None
     time_in_force: str
     status: str
     evidence: str

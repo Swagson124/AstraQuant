@@ -249,6 +249,7 @@ class OtoRuntimeCase:
                 stop_price=40_000,
                 price_scale=2,
                 order_type="stop",
+                limit_price=None,
                 time_in_force="day",
             ),
         )
@@ -276,6 +277,7 @@ class OtoRuntimeCase:
                     stop_price=40_000,
                     price_scale=2,
                     order_type="stop",
+                    limit_price=None,
                     time_in_force="day",
                     status="held",
                     evidence="production fixture synchronous OTO response",

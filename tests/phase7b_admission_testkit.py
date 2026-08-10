@@ -208,6 +208,7 @@ class Phase7BV5AdmissionCase:
                 stop_price=expected_stop_price,
                 price_scale=2,
                 order_type="stop",
+                limit_price=None,
                 time_in_force="day",
             ),
         )
@@ -264,6 +265,7 @@ def _planned_identity(alias: str) -> Phase7BAdmissionIdentity:
             stop_price=500,
             price_scale=2,
             order_type="stop",
+            limit_price=None,
             time_in_force="day",
         ),
     )

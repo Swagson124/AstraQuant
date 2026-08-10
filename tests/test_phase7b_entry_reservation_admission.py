@@ -458,6 +458,7 @@ def test_replay_detects_corrupted_scheme_via_legacy_migration_path(tmp_path):
             stop_price=44000,
             price_scale=2,
             order_type="stop",
+            limit_price=None,
             time_in_force="day",
         ),
     )

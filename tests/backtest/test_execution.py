@@ -2238,6 +2238,7 @@ def test_replacing_the_nested_child_wholesale_does_not_affect_recover_or_retry()
         stop_price=1,
         price_scale=2,
         order_type="stop",
+        limit_price=None,
         time_in_force="day",
         status="filled",
         evidence="corrupted",

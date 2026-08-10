@@ -51,6 +51,7 @@ class _FakeOtoPort:
                 stop_price=round(kwargs["stop_price"] * 100),
                 price_scale=2,
                 order_type="stop",
+                limit_price=None,
                 time_in_force=kwargs["time_in_force"],
                 status="held",
                 evidence="fake port submit_oto response",

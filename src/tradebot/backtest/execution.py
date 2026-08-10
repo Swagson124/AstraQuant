@@ -1156,6 +1156,7 @@ class SimulatedExecutionHandler:
             stop_price=stop_units,
             price_scale=price_scale,
             order_type="stop",
+            limit_price=None,
             time_in_force=time_in_force,
             status="held",
             evidence=(

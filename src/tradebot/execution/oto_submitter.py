@@ -128,6 +128,7 @@ class OtoSubmitter:
             stop_price=stop_price,
             price_scale=price_scale,
             order_type="stop",
+            limit_price=None,
             time_in_force=time_in_force,
         )
         self._store.t2a_presubmit_admission(

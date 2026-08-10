@@ -4548,6 +4548,7 @@ def _build_genuine_protective_side(tmp_path):
             stop_price=40_000,
             price_scale=2,
             order_type="stop",
+            limit_price=None,
             time_in_force="day",
         ),
     )
@@ -4567,6 +4568,7 @@ def _build_genuine_protective_side(tmp_path):
                 stop_price=40_000,
                 price_scale=2,
                 order_type="stop",
+                limit_price=None,
                 time_in_force="day",
                 status="held",
                 evidence="genuine protective-exit-handoff predecessor fixture",
