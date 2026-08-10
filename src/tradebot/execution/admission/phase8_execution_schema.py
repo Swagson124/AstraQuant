@@ -4164,3 +4164,401 @@ def migrate_phase8_execution_schema_v7(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+# ---------------------------------------------------------------------------
+# v8: counters-are-authoritative close-reservation release (Task 5C4). v4's
+# three state-specific release triggers (`trg_protective_exit_handoffs_
+# confirmed_release`/`_aborted_release`/`_filled_instead_release`) only ever
+# moved the released `close_reservations` row's own `state`/`release_reason`/
+# `released_at` -- `remaining_quantity` (the column every real exposure
+# computation actually sums) was left at the released row's own full granted
+# amount forever, silently overstating live exposure after every terminal
+# handoff outcome. v8 transfers ownership of exactly those three same-named
+# triggers from v4's namespace to its own (the same drop/replace convention
+# v1's `verify_phase7b_successor`, v3's `_verify_v2_authority_under_v3`, v4's
+# `_verify_v3_authority_under_v4`, and v7's `_verify_v6_authority_under_v7`
+# already use) so each terminal release now also atomically sets
+# `released_quantity` to the released row's own exact predecessor
+# `remaining_quantity` and zeroes `remaining_quantity` itself, guarded by the
+# released row's exact predecessor identity/state/counters and a
+# `changes() = 1` postcondition -- never a caller-issued second UPDATE, never
+# a partial/ambiguous release. No v1-v7 DDL, checksum, or fingerprint byte is
+# edited; `_OUTCOME_TRANSITION_TRIGGER_NAME` (v7's own owned object) is
+# untouched.
+MIGRATION_VERSION_V8 = "phase_8_execution_v8"
+
+_CONFIRMED_RELEASE_TRIGGER_NAME = "trg_protective_exit_handoffs_confirmed_release"
+_ABORTED_RELEASE_TRIGGER_NAME = "trg_protective_exit_handoffs_aborted_release"
+_FILLED_INSTEAD_RELEASE_TRIGGER_NAME = "trg_protective_exit_handoffs_filled_instead_release"
+_V8_RELEASE_TRIGGER_NAMES: tuple[str, str, str] = (
+    _CONFIRMED_RELEASE_TRIGGER_NAME,
+    _ABORTED_RELEASE_TRIGGER_NAME,
+    _FILLED_INSTEAD_RELEASE_TRIGGER_NAME,
+)
+
+DROP_RELEASE_TRIGGER_DDL_V8: list[str] = [
+    f"DROP TRIGGER {name}" for name in _V8_RELEASE_TRIGGER_NAMES
+]
+
+# Each successor keeps every v4 permission/relationship/time condition
+# byte-for-behavior (the exact same `WHEN NEW.state = '<terminal>'` guard,
+# the exact same released row selector, the exact same reason constant, the
+# exact same `COALESCE(NEW.ambiguity_reconciled_at, NEW.resolved_at)` time
+# expression) and adds only the counters-authoritative UPDATE columns plus a
+# guard clause requiring the released row's exact predecessor identity,
+# state, and untouched counters (`filled_quantity = 0`, `released_quantity =
+# 0`, `remaining_quantity = granted_quantity`) -- so a nonzero fill, a
+# pre-released/partial release, a wrong `remaining_quantity`/`granted_
+# quantity` shape, or the wrong reservation/owner can never match, and the
+# `changes() = 1` postcondition (the same idiom `trg_position_episode_
+# opening_links_entry_reservation`/`trg_close_reservation_link_safety_
+# authorization`/`trg_close_reservation_claim_consumes_safety_authorization`
+# already use in Phase 7B's own schema) makes the whole handoff transition
+# roll back atomically whenever the guard doesn't match exactly one row.
+RELEASE_TRIGGER_DDL_V8: list[str] = [
+    f"""
+    CREATE TRIGGER {_CONFIRMED_RELEASE_TRIGGER_NAME}
+    AFTER UPDATE OF state ON protective_exit_handoffs
+    WHEN NEW.state = 'CONFIRMED'
+    BEGIN
+        UPDATE close_reservations
+        SET state = 'RELEASED',
+            release_reason = '{_HANDOFF_CONFIRMED_RELEASE_REASON}',
+            released_at = COALESCE(NEW.ambiguity_reconciled_at, NEW.resolved_at),
+            released_quantity = remaining_quantity,
+            remaining_quantity = 0
+        WHERE close_reservation_id = NEW.superseded_close_reservation_id
+          AND state = 'SUBMITTED'
+          AND filled_quantity = 0
+          AND released_quantity = 0
+          AND remaining_quantity = granted_quantity
+          AND typeof(requested_quantity) = 'integer' AND typeof(granted_quantity) = 'integer'
+          AND typeof(filled_quantity) = 'integer' AND typeof(released_quantity) = 'integer'
+          AND typeof(remaining_quantity) = 'integer' AND typeof(quantity_scale) = 'integer'
+          AND quantity_scale = NEW.quantity_scale
+          AND requested_quantity = NEW.replacement_quantity_scaled
+          AND granted_quantity = NEW.replacement_quantity_scaled;
+
+        SELECT RAISE(ABORT, 'phase8 v8: confirmed release predecessor counters/identity mismatch')
+        WHERE (SELECT changes()) != 1;
+    END
+    """,  # noqa: E501
+    f"""
+    CREATE TRIGGER {_ABORTED_RELEASE_TRIGGER_NAME}
+    AFTER UPDATE OF state ON protective_exit_handoffs
+    WHEN NEW.state = 'ABORTED'
+    BEGIN
+        UPDATE close_reservations
+        SET state = 'RELEASED',
+            release_reason = '{_HANDOFF_ABORTED_RELEASE_REASON}',
+            released_at = COALESCE(NEW.ambiguity_reconciled_at, NEW.resolved_at),
+            released_quantity = remaining_quantity,
+            remaining_quantity = 0
+        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
+          AND state = 'CLAIMED'
+          AND filled_quantity = 0
+          AND released_quantity = 0
+          AND remaining_quantity = granted_quantity
+          AND typeof(requested_quantity) = 'integer' AND typeof(granted_quantity) = 'integer'
+          AND typeof(filled_quantity) = 'integer' AND typeof(released_quantity) = 'integer'
+          AND typeof(remaining_quantity) = 'integer' AND typeof(quantity_scale) = 'integer'
+          AND quantity_scale = NEW.quantity_scale
+          AND requested_quantity = NEW.replacement_quantity_scaled
+          AND granted_quantity = NEW.replacement_quantity_scaled;
+
+        SELECT RAISE(ABORT, 'phase8 v8: aborted release predecessor counters/identity mismatch')
+        WHERE (SELECT changes()) != 1;
+    END
+    """,  # noqa: E501
+    f"""
+    CREATE TRIGGER {_FILLED_INSTEAD_RELEASE_TRIGGER_NAME}
+    AFTER UPDATE OF state ON protective_exit_handoffs
+    WHEN NEW.state = 'FILLED_INSTEAD'
+    BEGIN
+        UPDATE close_reservations
+        SET state = 'RELEASED',
+            release_reason = '{_HANDOFF_FILLED_INSTEAD_RELEASE_REASON}',
+            released_at = COALESCE(NEW.ambiguity_reconciled_at, NEW.resolved_at),
+            released_quantity = remaining_quantity,
+            remaining_quantity = 0
+        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
+          AND state = 'CLAIMED'
+          AND filled_quantity = 0
+          AND released_quantity = 0
+          AND remaining_quantity = granted_quantity
+          AND typeof(requested_quantity) = 'integer' AND typeof(granted_quantity) = 'integer'
+          AND typeof(filled_quantity) = 'integer' AND typeof(released_quantity) = 'integer'
+          AND typeof(remaining_quantity) = 'integer' AND typeof(quantity_scale) = 'integer'
+          AND quantity_scale = NEW.quantity_scale
+          AND requested_quantity = NEW.replacement_quantity_scaled
+          AND granted_quantity = NEW.replacement_quantity_scaled;
+
+        SELECT RAISE(ABORT, 'phase8 v8: filled-instead release predecessor counters/identity mismatch')
+        WHERE (SELECT changes()) != 1;
+    END
+    """,  # noqa: E501
+]
+
+MIGRATION_CHECKSUM_V8: str = hashlib.sha256(
+    "\n".join(DROP_RELEASE_TRIGGER_DDL_V8 + RELEASE_TRIGGER_DDL_V8).encode("utf-8")
+).hexdigest()
+
+_V8_OWNED_TRIGGER_NAMES: frozenset[str] = frozenset(_V8_RELEASE_TRIGGER_NAMES)
+
+# Source-pinned predecessor fingerprints for finding [Task 5C4]'s ownership
+# transfer of the three release triggers from v4's namespace to v8's own --
+# each computed once from the live (v4-through-v7-migrated) schema and
+# pinned here individually, mirroring `_PREDECESSOR_CLOSE_STATE_TRIGGER_
+# FINGERPRINT_V4`/`_PREDECESSOR_OUTCOME_TRANSITION_TRIGGER_FINGERPRINT_V7`.
+_PREDECESSOR_CONFIRMED_RELEASE_TRIGGER_FINGERPRINT_V8 = (
+    "af0341ab37fbfcd7da7683a784fc95cba479e26b7400e7eb00b79b7d628940a6"
+)
+_PREDECESSOR_ABORTED_RELEASE_TRIGGER_FINGERPRINT_V8 = (
+    "4e40861b3ad30c26717003dd72b135c54d4526bb842e0fa93ac36436f7c2d217"
+)
+_PREDECESSOR_FILLED_INSTEAD_RELEASE_TRIGGER_FINGERPRINT_V8 = (
+    "e0e32a55dbbae6ebfe9b36d99791dae544a2f93bd6f8c23d66a0e532bc437563"
+)
+_PREDECESSOR_RELEASE_TRIGGER_FINGERPRINTS_V8: dict[str, str] = {
+    _CONFIRMED_RELEASE_TRIGGER_NAME: _PREDECESSOR_CONFIRMED_RELEASE_TRIGGER_FINGERPRINT_V8,
+    _ABORTED_RELEASE_TRIGGER_NAME: _PREDECESSOR_ABORTED_RELEASE_TRIGGER_FINGERPRINT_V8,
+    _FILLED_INSTEAD_RELEASE_TRIGGER_NAME: _PREDECESSOR_FILLED_INSTEAD_RELEASE_TRIGGER_FINGERPRINT_V8,  # noqa: E501
+}
+
+OWNED_SCHEMA_FINGERPRINT_V8 = "09e170f7e93c112c2477a1b0d46ecf0d892920ccb289b4f507e353121a70534e"
+_SUCCESSOR_V4_FINGERPRINT_UNDER_V8 = (
+    "d1822207ae28b367cb30c6dadc712adebf0ca6a4e042ac78148ef4d405a21663"
+)
+
+
+class Phase8ExecutionSchemaV8PrerequisiteError(Phase8ExecutionSchemaError):
+    """Raised when `migrate_phase8_execution_schema_v8` runs before v7's full authority chain
+    has already applied on this connection."""
+
+
+def compute_owned_schema_fingerprint_v8(conn: sqlite3.Connection) -> str:
+    """Hashes only v8's own owned objects -- the three release triggers, mirroring v4's own
+    multi-object `compute_owned_schema_fingerprint_v4` convention."""
+    owned = sorted(_V8_OWNED_TRIGGER_NAMES)
+    placeholders = ",".join("?" * len(owned))
+    rows = conn.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders}) ORDER BY name",
+        owned,
+    ).fetchall()
+    return hashlib.sha256(
+        "\n".join(f"{r['name']}:{r['sql']}" for r in rows).encode("utf-8")
+    ).hexdigest()
+
+
+def _verify_v7_authority_under_v8(conn: sqlite3.Connection) -> None:
+    """Verify v4 (and its full v1-v3/Phase 7B/7D/7E predecessor chain), v5, v6, and v7 after v8's
+    sanctioned ownership transfer of the three release triggers changed v4's own live aggregate
+    fingerprint a second time (v7 already changed it once, transferring `_OUTCOME_TRANSITION_
+    TRIGGER_NAME`) -- mirrors `_verify_v6_authority_under_v7`'s exact same pattern one layer
+    further down the chain. v4's historical ledger row is authenticated against its original,
+    unchanged `OWNED_SCHEMA_FINGERPRINT_V4` (the ledger row itself is never rewritten by v8); only
+    the *live* recomputation is re-verified against the new sanctioned successor aggregate. v5 and
+    v6 own no object v7 or v8 touches, so their own ledger/live fingerprints are authenticated the
+    ordinary three-way way. v7's own owned object (`_OUTCOME_TRANSITION_TRIGGER_NAME`) is untouched
+    by v8, so v7's ledger row and live fingerprint are both re-authenticated against v7's own
+    original, unchanged `OWNED_SCHEMA_FINGERPRINT_V7`."""
+    _verify_v3_authority_under_v4(conn)
+    v4_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V4,),
+    ).fetchone()
+    if (
+        v4_row is None
+        or v4_row["migration_checksum"] != MIGRATION_CHECKSUM_V4
+        or v4_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V4
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v4 ledger authority has drifted under v8")
+    live_v4 = compute_owned_schema_fingerprint_v4(conn)
+    if live_v4 != _SUCCESSOR_V4_FINGERPRINT_UNDER_V8:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v4's sanctioned owned-object aggregate has drifted under v8's release-"
+            "trigger successors"
+        )
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V5,),
+    ).fetchone()
+    live_v5 = compute_owned_schema_fingerprint_v5(conn)
+    if (
+        v5_row is None
+        or v5_row["migration_checksum"] != MIGRATION_CHECKSUM_V5
+        or not (v5_row["schema_fingerprint"] == live_v5 == OWNED_SCHEMA_FINGERPRINT_V5)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v5 authority has drifted under v8")
+    v6_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V6,),
+    ).fetchone()
+    live_v6 = compute_owned_schema_fingerprint_v6(conn)
+    if (
+        v6_row is None
+        or v6_row["migration_checksum"] != MIGRATION_CHECKSUM_V6
+        or not (v6_row["schema_fingerprint"] == live_v6 == OWNED_SCHEMA_FINGERPRINT_V6)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v6 authority has drifted under v8")
+    v7_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V7,),
+    ).fetchone()
+    if (
+        v7_row is None
+        or v7_row["migration_checksum"] != MIGRATION_CHECKSUM_V7
+        or v7_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V7
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v7 ledger authority has drifted under v8")
+    live_v7 = compute_owned_schema_fingerprint_v7(conn)
+    if live_v7 != OWNED_SCHEMA_FINGERPRINT_V7:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v7's owned outcome-transition trigger source has drifted under v8"
+        )
+
+
+def verify_v8_schema_authority(conn: sqlite3.Connection) -> None:
+    """The one public, SELECT-only verification of Phase 8 execution v8's full schema-authority
+    chain, mirroring `verify_v7_schema_authority`. Calls `_verify_v7_authority_under_v8` rather
+    than `verify_v7_schema_authority` directly: v8's own sanctioned ownership transfer of the three
+    release triggers changed v4's own live aggregate content a second time, which `verify_v7_
+    schema_authority` (via its own `verify_v6_schema_authority` -> `compute_owned_schema_
+    fingerprint_v4` chain) would otherwise (correctly) treat as drift."""
+    _verify_v7_authority_under_v8(conn)
+    v8_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V8,),
+    ).fetchone()
+    if v8_row is None:
+        raise Phase8ExecutionSchemaV8PrerequisiteError(
+            f"missing {MIGRATION_VERSION_V8!r} ledger evidence"
+        )
+    if v8_row["migration_checksum"] != MIGRATION_CHECKSUM_V8:
+        raise Phase8ExecutionSchemaDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V8!r} has checksum "
+            f"{v8_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V8!r}"
+        )
+    live_fingerprint = compute_owned_schema_fingerprint_v8(conn)
+    if not (live_fingerprint == v8_row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V8):
+        raise Phase8ExecutionSchemaDriftError(
+            f"live {MIGRATION_VERSION_V8!r} schema fingerprint {live_fingerprint!r}, ledger "
+            f"fingerprint {v8_row['schema_fingerprint']!r}, and the immutable source-pinned "
+            f"fingerprint {OWNED_SCHEMA_FINGERPRINT_V8!r} do not all three agree"
+        )
+
+
+def migrate_phase8_execution_schema_v8(
+    conn: sqlite3.Connection,
+    *,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    fail_at: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Idempotent Phase 8 execution schema v8 migration entry point.
+
+    Requires `migrate_phase8_execution_schema_v7` (and its full v1-v6/Phase 7B/Phase 7D/Phase 7E
+    authority chain) to have already applied on this connection -- raises
+    `Phase8ExecutionSchemaV8PrerequisiteError`/`Phase8ExecutionSchemaDriftError` fail-closed
+    otherwise. Returns `"APPLIED"` the first time it runs, `"NOOP_ALREADY_APPLIED"` on every
+    subsequent call (SELECT-only; no DDL/DML). `now`/`fail_at` mirror v1-v7's own injectable
+    clock/failure seams. `config_dir` is threaded into `register_phase8_execution_sql_functions`,
+    registered unconditionally on every call even though v8's own DDL needs no UDF itself --
+    mirroring v5/v6/v7's same unconditional registration.
+
+    Drops and recreates exactly the three v4-owned `protective_exit_handoffs` release triggers
+    (Task 5C4's counters-are-authoritative boundary) -- no new table, index, or other trigger, and
+    no v1-v7 DDL/checksum/fingerprint byte is edited. Predecessor identity is checked before v7's
+    full authority chain (rather than after), mirroring v4's and v7's own ordering, so a tampered
+    or already-transferred predecessor trigger is always reported as exactly that -- a narrow,
+    specific `Phase8ExecutionSchemaPrerequisiteError` -- rather than being masked by the broader,
+    less specific v7-chain failure `compute_owned_schema_fingerprint_v4` would otherwise (also
+    correctly, but less informatively) raise first.
+    """
+    applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+    register_phase8_execution_sql_functions(conn, config_dir=config_dir)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V8,),
+        ).fetchone()
+        if existing is not None:
+            verify_v8_schema_authority(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+
+        for name, expected_fingerprint in _PREDECESSOR_RELEASE_TRIGGER_FINGERPRINTS_V8.items():
+            predecessor = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (name,),
+            ).fetchone()
+            predecessor_material = (
+                "" if predecessor is None else f"{predecessor['name']}:{predecessor['sql']}"
+            )
+            predecessor_fingerprint = hashlib.sha256(
+                predecessor_material.encode("utf-8")
+            ).hexdigest()
+            if predecessor_fingerprint != expected_fingerprint:
+                raise Phase8ExecutionSchemaPrerequisiteError(
+                    f"unexpected {name!r} predecessor trigger fingerprint "
+                    f"{predecessor_fingerprint!r}"
+                )
+
+        try:
+            verify_v7_schema_authority(conn)
+        except Phase8ExecutionSchemaError as exc:
+            raise Phase8ExecutionSchemaV8PrerequisiteError(
+                f"migrate_phase8_execution_schema_v8 requires v7's full authority chain: {exc}"
+            ) from exc
+
+        for stmt in DROP_RELEASE_TRIGGER_DDL_V8:
+            conn.execute(stmt)
+        for stmt in RELEASE_TRIGGER_DDL_V8:
+            conn.execute(stmt)
+        if fail_at == "after_triggers":
+            raise InjectedPhase8ExecutionMigrationFailure("after_triggers")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"phase8 execution v8 migration produced FK violations: {violations}"
+            )
+
+        live_v4 = compute_owned_schema_fingerprint_v4(conn)
+        if live_v4 != _SUCCESSOR_V4_FINGERPRINT_UNDER_V8:
+            raise Phase8ExecutionSchemaDriftError(
+                "new v8 successor triggers do not produce the sanctioned v4-under-v8 aggregate"
+            )
+        fingerprint = compute_owned_schema_fingerprint_v8(conn)
+        if fingerprint != OWNED_SCHEMA_FINGERPRINT_V8:
+            raise Phase8ExecutionSchemaDriftError(
+                f"new {MIGRATION_VERSION_V8!r} fingerprint {fingerprint!r} does not match "
+                "the source-pinned owned-schema fingerprint"
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V8,
+                MIGRATION_CHECKSUM_V8,
+                fingerprint,
+                _exact_epoch_microseconds(applied_at),
+                "phase-8",
+            ),
+        )
+        if fail_at == "after_ledger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_ledger")
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
