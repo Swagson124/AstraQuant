@@ -1,5 +1,5 @@
-"""OtoSubmitter: orchestrates T2a -> broker RPC -> T2b for an equity OTO
-limit-DAY entry with a stop-loss child (Phase 7 architecture review v5
+"""OtoSubmitter: orchestrates T2a -> broker RPC -> T2b for an OTO
+entry with a STOP or STOP_LIMIT protective child (Phase 7 architecture review v5
 §2/§3, v5.1 items 1-4, this implementation round item 1).
 
 Deliberately built against `OtoOrderPort` — a narrow protocol this module
@@ -72,6 +72,8 @@ class OtoOrderPort(Protocol):
         limit_price: float,
         time_in_force: str,
         stop_price: float,
+        child_order_type: str,
+        child_limit_price: float | None,
     ) -> OtoParentSubmissionResult: ...
 
     def recover_oto(self, *, client_order_id: str) -> OtoParentSubmissionResult | None:
@@ -99,6 +101,8 @@ class OtoSubmitter:
         quantity: int,
         limit_price: int,
         stop_price: int,
+        protective_order_type: str,
+        protective_limit_price: int | None,
         time_in_force: str,
         quantity_scale: int,
         price_scale: int,
@@ -108,17 +112,26 @@ class OtoSubmitter:
         the outcome — it re-raises, leaving T2a's durable state as the
         recovery anchor for a later call to `recover`.
 
-        `quantity`/`limit_price`/`stop_price` are scaled integers
-        (core.scaled_decimal), matching every other admission-layer value
-        — never raw floats — so the expected/actual child-spec comparison
-        in T2b compares like units. They are converted to real values only
-        at the two boundaries that need them: the journaled `orders` row
-        (core.models.Order.quantity/limit_price are floats) and the
-        broker port call.
+        `quantity`/`limit_price`/`stop_price`/`protective_limit_price` are
+        scaled integers (core.scaled_decimal), matching every other
+        admission-layer value — never raw floats — so the expected/actual
+        child-spec comparison in T2b compares like units. They are
+        converted to real values only at the two boundaries that need them:
+        the journaled `orders` row (core.models.Order.quantity/limit_price
+        are floats) and the broker port call. `protective_order_type` is
+        the protective child's own order type ("stop" | "stop_limit");
+        `protective_limit_price` must be None for "stop" and a scaled
+        integer for "stop_limit" — this method does not itself enforce
+        that pairing, T2a's own binding validation does.
         """
         real_quantity = float(from_scaled_int(quantity, quantity_scale))
         real_limit_price = float(from_scaled_int(limit_price, price_scale))
         real_stop_price = float(from_scaled_int(stop_price, price_scale))
+        real_protective_limit_price = (
+            float(from_scaled_int(protective_limit_price, price_scale))
+            if protective_limit_price is not None
+            else None
+        )
 
         expected_child = ExpectedChildSpec(
             parent_client_order_id=parent_client_order_id,
@@ -127,8 +140,8 @@ class OtoSubmitter:
             quantity_scale=quantity_scale,
             stop_price=stop_price,
             price_scale=price_scale,
-            order_type="stop",
-            limit_price=None,
+            order_type=protective_order_type,
+            limit_price=protective_limit_price,
             time_in_force=time_in_force,
         )
         self._store.t2a_presubmit_admission(
@@ -153,6 +166,8 @@ class OtoSubmitter:
             limit_price=real_limit_price,
             time_in_force=time_in_force,
             stop_price=real_stop_price,
+            child_order_type=protective_order_type,
+            child_limit_price=real_protective_limit_price,
         )
 
         return self._store.t2b_response_ingestion(

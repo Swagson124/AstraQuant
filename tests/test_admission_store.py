@@ -74,6 +74,7 @@ from tradebot.execution.admission.store import (
     V6CompanionSchemaAuthorityMissingError,
     resolve_entry_execution_terms,
 )
+from tradebot.execution.oto_submitter import OtoParentSubmissionResult, OtoSubmitter
 
 
 def test_resolve_entry_execution_terms_all_five_symbols():
@@ -4592,5 +4593,96 @@ def test_local_phase8_migration_fixture_reaches_v6_exactly(tmp_path):
             ("phase_8_execution_v6",),
         ).fetchone()
         assert row is not None
+    finally:
+        conn.close()
+
+
+class _SecondConnectionWritingOtoPort:
+    """Port double that writes through a separate SQLite connection at RPC time."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self.observed_t2a_commit = False
+
+    def submit_oto(self, **kwargs) -> OtoParentSubmissionResult:
+        conn = open_connection(self._db_path)
+        try:
+            reservation = conn.execute(
+                "SELECT state FROM entry_reservations WHERE entry_reservation_id = 'er-trg-1'"
+            ).fetchone()
+            expected = conn.execute(
+                "SELECT 1 FROM oto_expected_children WHERE parent_client_order_id = ?",
+                (kwargs["client_order_id"],),
+            ).fetchone()
+            self.observed_t2a_commit = reservation["state"] == "CLAIMED" and expected is not None
+            # This independent write can only complete if OtoSubmitter did
+            # not leave T2a's unit of work open across the broker RPC.
+            conn.execute("CREATE TABLE rpc_transaction_boundary_probe (marker TEXT NOT NULL)")
+            conn.execute(
+                "INSERT INTO rpc_transaction_boundary_probe VALUES ('rpc-write-completed')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return OtoParentSubmissionResult(
+            broker_order_id=f"broker-{kwargs['client_order_id']}",
+            status="accepted",
+            filled_quantity=0.0,
+            child=ResolvedChildEvidence(
+                child_client_order_id=f"child-{kwargs['client_order_id']}",
+                broker_child_order_id=f"broker-child-{kwargs['client_order_id']}",
+                symbol=kwargs["symbol"],
+                side="sell",
+                quantity=round(kwargs["quantity"] * 1_000_000),
+                quantity_scale=6,
+                stop_price=round(kwargs["stop_price"] * 100),
+                price_scale=2,
+                order_type=kwargs["child_order_type"],
+                limit_price=(
+                    round(kwargs["child_limit_price"] * 100)
+                    if kwargs["child_limit_price"] is not None
+                    else None
+                ),
+                time_in_force=kwargs["time_in_force"],
+                status="held",
+                evidence="second connection transaction-boundary probe",
+            ),
+        )
+
+    def recover_oto(self, *, client_order_id: str) -> OtoParentSubmissionResult | None:
+        return None
+
+
+def test_oto_rpc_observes_committed_t2a_and_allows_second_connection_write(tmp_path):
+    """T2a commits before the RPC; no SQLite transaction spans the port call."""
+    case = phase7b_v5_admission_case(tmp_path)
+    identity = case.admit()
+    port = _SecondConnectionWritingOtoPort(case.db_path)
+
+    result = OtoSubmitter(port=port, store=case.store).submit(
+        entry_reservation_id=identity.entry_reservation_id,
+        contingent_authorization_id=identity.contingent_authorization_id,
+        parent_client_order_id=identity.parent_client_order_id,
+        canonical_identity=identity.canonical_identity,
+        strategy_id=identity.strategy_id,
+        symbol=identity.symbol,
+        quantity=100_000_000,
+        limit_price=1000,
+        stop_price=500,
+        protective_order_type="stop",
+        protective_limit_price=None,
+        time_in_force="day",
+        quantity_scale=6,
+        price_scale=2,
+    )
+
+    assert port.observed_t2a_commit
+    assert result.outcome == T2bIngestionOutcome.RESOLVED
+    conn = open_connection(case.db_path)
+    try:
+        assert conn.execute("SELECT marker FROM rpc_transaction_boundary_probe").fetchone()[0] == (
+            "rpc-write-completed"
+        )
     finally:
         conn.close()

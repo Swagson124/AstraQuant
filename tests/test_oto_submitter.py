@@ -13,8 +13,8 @@ import pytest
 from phase7b_admission_testkit import (
     Phase7BAdmissionIdentity,
     Phase7BV5AdmissionCase,
-    phase7b_v5_admission_case,
 )
+from test_admission_store import phase7b_v5_admission_case
 
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission.models import (
@@ -50,8 +50,12 @@ class _FakeOtoPort:
                 quantity_scale=6,
                 stop_price=round(kwargs["stop_price"] * 100),
                 price_scale=2,
-                order_type="stop",
-                limit_price=None,
+                order_type=kwargs["child_order_type"],
+                limit_price=(
+                    round(kwargs["child_limit_price"] * 100)
+                    if kwargs["child_limit_price"] is not None
+                    else None
+                ),
                 time_in_force=kwargs["time_in_force"],
                 status="held",
                 evidence="fake port submit_oto response",
@@ -71,6 +75,28 @@ class _FakeOtoPort:
         return self._broker_state.get(client_order_id)
 
 
+class _RecordingStore:
+    """Minimal admission seam for port-shape tests.
+
+    The production-backed tests below cover T2a/T2b persistence.  This narrow
+    double isolates OtoSubmitter's scaled boundary conversion so the crypto
+    STOP_LIMIT shape can be asserted without manufacturing unrelated Phase 7
+    BTC admission evidence.
+    """
+
+    def __init__(self) -> None:
+        self.expected_child = None
+        self.t2b_calls: list[dict] = []
+
+    def t2a_presubmit_admission(self, *, expected_child, **_kwargs) -> str:
+        self.expected_child = expected_child
+        return "expected-child-1"
+
+    def t2b_response_ingestion(self, **kwargs):
+        self.t2b_calls.append(kwargs)
+        return kwargs
+
+
 def _admit(store: Phase7BV5AdmissionCase, trigger_key: str = "trg-1") -> Phase7BAdmissionIdentity:
     return store.admit(trigger_key)
 
@@ -87,6 +113,8 @@ def _submit_kwargs(store: Phase7BV5AdmissionCase, **overrides) -> dict:
         "quantity": 100_000_000,
         "limit_price": 1000,
         "stop_price": 500,
+        "protective_order_type": "stop",
+        "protective_limit_price": None,
         "time_in_force": "day",
         "quantity_scale": 6,
         "price_scale": 2,
@@ -239,6 +267,8 @@ def migrated_submitter_case(tmp_path) -> MigratedSubmitterCase:
         quantity=100_000_000,
         limit_price=1000,
         stop_price=500,
+        protective_order_type="stop",
+        protective_limit_price=None,
         time_in_force="day",
         quantity_scale=6,
         price_scale=2,
@@ -295,12 +325,20 @@ def test_submit_happy_path_completes_t2a_and_t2b(tmp_path):
         quantity=100_000_000,
         limit_price=1000,
         stop_price=500,
+        protective_order_type="stop",
+        protective_limit_price=None,
         time_in_force="day",
         quantity_scale=6,
         price_scale=2,
     )
     assert result.outcome == T2bIngestionOutcome.RESOLVED
     assert len(port.submit_calls) == 1
+    # STOP submission explicitly threads child_order_type='stop' and
+    # child_limit_price=None through to the port — never a leftover
+    # hardcoded default the caller's own protective_order_type disagrees
+    # with.
+    assert port.submit_calls[0]["child_order_type"] == "stop"
+    assert port.submit_calls[0]["child_limit_price"] is None
 
     conn = open_connection(tmp_path / "journal.sqlite3")
     try:
@@ -311,6 +349,52 @@ def test_submit_happy_path_completes_t2a_and_t2b(tmp_path):
         assert reservation["state"] == "SUBMITTED"
     finally:
         conn.close()
+
+
+def test_submit_threads_stop_limit_shape_and_scaled_limit_through_port_and_recovery():
+    """The crypto STOP_LIMIT child remains exact across submit and recovery."""
+    store = _RecordingStore()
+    port = _FakeOtoPort()
+    submitter = OtoSubmitter(port=port, store=store)
+
+    result = submitter.submit(
+        entry_reservation_id="entry-1",
+        contingent_authorization_id="cpa-1",
+        parent_client_order_id="parent-1",
+        canonical_identity="identity-1",
+        strategy_id="crypto_strategy",
+        symbol="BTC/USD",
+        quantity=125_000_000,
+        limit_price=9_876_543,
+        stop_price=9_800_000,
+        protective_order_type="stop_limit",
+        protective_limit_price=9_751_000,
+        time_in_force="gtc",
+        quantity_scale=6,
+        price_scale=2,
+    )
+
+    assert store.expected_child.order_type == "stop_limit"
+    assert store.expected_child.limit_price == 9_751_000
+    assert port.submit_calls == [
+        {
+            "client_order_id": "parent-1",
+            "symbol": "BTC/USD",
+            "quantity": 125.0,
+            "limit_price": 98_765.43,
+            "time_in_force": "gtc",
+            "stop_price": 98_000.0,
+            "child_order_type": "stop_limit",
+            "child_limit_price": 97_510.0,
+        }
+    ]
+    assert result["children"][0].order_type == "stop_limit"
+    assert result["children"][0].limit_price == 9_751_000
+
+    recovered = submitter.recover(parent_client_order_id="parent-1")
+    assert recovered is not None
+    assert recovered["children"][0].order_type == "stop_limit"
+    assert recovered["children"][0].limit_price == 9_751_000
 
 
 def test_submit_holds_no_state_beyond_t2a_when_rpc_raises(tmp_path):
