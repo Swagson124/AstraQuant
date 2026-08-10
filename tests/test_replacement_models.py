@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from tradebot.core.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
 from tradebot.execution.replacement_models import (
+    AmbiguityReconciliationResult,
     ReplacementOutcome,
     ReplacementReconciliationEvidence,
     ReplacementResult,
@@ -473,5 +474,350 @@ def test_result_is_frozen_and_forbids_extra_fields():
             replacement_order=None,
             observed_at=T0,
             reconciliation_evidence=_evidence(target),
+            extra_field="nope",
+        )
+
+
+# ---------------------------------------------------------------------------
+# AmbiguityReconciliationResult (Task 5C4A)
+# ---------------------------------------------------------------------------
+
+
+def _market_replacement(client_order_id: str, status: OrderStatus, **overrides) -> Order:
+    shape = dict(order_type=OrderType.MARKET, stop_price=None)
+    shape.update(overrides)
+    return _order(client_order_id, status, **shape)
+
+
+def test_ambiguity_reconciliation_confirmed_requires_canceled_target_and_submitted_replacement():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    result = AmbiguityReconciliationResult(
+        outcome=ReplacementOutcome.CONFIRMED,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert result.replacement_order.status is OrderStatus.SUBMITTED
+
+
+@pytest.mark.parametrize(
+    "terminal_status", (OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED)
+)
+def test_ambiguity_reconciliation_rejected_no_change_allows_terminal_zero_fill_replacement(
+    terminal_status,
+):
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _market_replacement("repl-1", terminal_status)
+    result = AmbiguityReconciliationResult(
+        outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    assert result.replacement_order.status is terminal_status
+
+
+@pytest.mark.parametrize(
+    "terminal_status", (OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED)
+)
+def test_ambiguity_reconciliation_filled_instead_allows_terminal_zero_fill_replacement(
+    terminal_status,
+):
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
+    replacement = _market_replacement("repl-1", terminal_status)
+    result = AmbiguityReconciliationResult(
+        outcome=ReplacementOutcome.FILLED_INSTEAD,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    assert result.target_order.status is OrderStatus.FILLED
+    assert result.replacement_order.status is terminal_status
+
+
+def test_ambiguity_reconciliation_rejects_ambiguous_outcome():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.AMBIGUOUS,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_requires_a_replacement_order():
+    target = _order("target-1", OrderStatus.CANCELED)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=None,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target),
+        )
+
+
+def test_ambiguity_reconciliation_confirmed_rejects_still_live_target():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_rejected_no_change_rejects_filled_target():
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
+    replacement = _market_replacement("repl-1", OrderStatus.CANCELED)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+@pytest.mark.parametrize("nonterminal_status", (OrderStatus.PENDING_SUBMIT, OrderStatus.SUBMITTED))
+def test_ambiguity_reconciliation_rejected_no_change_rejects_nonterminal_replacement(
+    nonterminal_status,
+):
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _market_replacement("repl-1", nonterminal_status)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_rejected_no_change_rejects_nonzero_fill_terminal_replacement():
+    target = _order("target-1", OrderStatus.SUBMITTED)
+    replacement = _market_replacement(
+        "repl-1", OrderStatus.CANCELED, filled_quantity=1.0, filled_avg_price=100.0
+    )
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_filled_instead_rejects_zero_fill_target():
+    target = _order("target-1", OrderStatus.FILLED)
+    replacement = _market_replacement("repl-1", OrderStatus.CANCELED)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.FILLED_INSTEAD,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_filled_instead_rejects_pending_replacement():
+    target = _order("target-1", OrderStatus.FILLED, filled_quantity=10.0, filled_avg_price=100.0)
+    replacement = _market_replacement("repl-1", OrderStatus.PENDING_SUBMIT)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.FILLED_INSTEAD,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+@pytest.mark.parametrize(
+    "replacement_overrides",
+    (
+        {"side": OrderSide.BUY},
+        {"symbol": "QQQ"},
+        {"quantity": 9.0},
+        {"time_in_force": TimeInForce.GTC},
+        {"order_type": OrderType.LIMIT, "limit_price": 99.0},
+        {"limit_price": 99.0},
+    ),
+)
+def test_ambiguity_reconciliation_rejects_capital_invalid_replacement_shape(replacement_overrides):
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED, **replacement_overrides)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_rejects_replacement_sharing_target_broker_id():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement(
+        "repl-1", OrderStatus.SUBMITTED, broker_order_id="broker-target-1"
+    )
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+@pytest.mark.parametrize(
+    "target_overrides",
+    ({"side": OrderSide.BUY}, {"order_type": OrderType.LIMIT, "limit_price": 100.0}),
+)
+def test_ambiguity_reconciliation_rejects_non_protective_target_shape(target_overrides):
+    target = _order("target-1", OrderStatus.CANCELED, **target_overrides)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_evidence_must_name_the_replacement():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    evidence = ReplacementReconciliationEvidence(
+        reason="test",
+        target_client_order_id=target.client_order_id,
+        target_status=target.status,
+    )
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=evidence,
+        )
+
+
+def test_ambiguity_reconciliation_evidence_must_match_observed_orders():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    wrong_evidence = ReplacementReconciliationEvidence(
+        reason="test",
+        target_client_order_id=target.client_order_id,
+        target_status=OrderStatus.SUBMITTED,
+        replacement_client_order_id=replacement.client_order_id,
+        replacement_status=replacement.status,
+    )
+    with pytest.raises(ValidationError, match="target order"):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=wrong_evidence,
+        )
+
+
+def test_ambiguity_reconciliation_observed_at_must_be_utc():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=datetime(2026, 6, 15, 14, 30),
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_rejects_order_timestamped_after_observation():
+    future = T0 + timedelta(minutes=5)
+    target = _order("target-1", OrderStatus.CANCELED, submitted_at=future, updated_at=future)
+    replacement = _market_replacement(
+        "repl-1", OrderStatus.SUBMITTED, submitted_at=future, updated_at=future
+    )
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+@pytest.mark.parametrize("method", ("model_copy", "model_construct"))
+@pytest.mark.parametrize("order_name", ("target", "replacement"))
+def test_ambiguity_reconciliation_rejects_nested_order_with_coercible_string_timestamp(
+    method, order_name
+):
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    original = target if order_name == "target" else replacement
+    if method == "model_copy":
+        hostile = original.model_copy(update={"submitted_at": "2026-06-15T14:30:00Z"})
+    else:
+        values = original.model_dump(warnings=False)
+        values["submitted_at"] = "2026-06-15T14:30:00Z"
+        hostile = Order.model_construct(**values)
+    if order_name == "target":
+        target = hostile
+    else:
+        replacement = hostile
+
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
+        )
+
+
+def test_ambiguity_reconciliation_result_is_frozen_and_forbids_extra_fields():
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    result = AmbiguityReconciliationResult(
+        outcome=ReplacementOutcome.CONFIRMED,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+    with pytest.raises(ValidationError):
+        result.outcome = ReplacementOutcome.REJECTED_NO_CHANGE
+    with pytest.raises(ValidationError):
+        AmbiguityReconciliationResult(
+            outcome=ReplacementOutcome.CONFIRMED,
+            target_order=target,
+            replacement_order=replacement,
+            observed_at=T0,
+            reconciliation_evidence=_evidence(target, replacement),
             extra_field="nope",
         )
