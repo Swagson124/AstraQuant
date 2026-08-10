@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1, 5C2, 5C3, and the all-five shared-handler compatibility boundary are complete and approved; Task 5C4 ambiguity reconciliation is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-10 (Phase 8 Task 5C3 terminal handoff resolution independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, and the all-five shared-handler compatibility boundary are complete and approved; Task 5D shared admission/execution gateway is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-10 (Phase 8 Task 5C4 ambiguity reconciliation independently approved.)
 
-> **Current checkpoint:** Task 5C3 terminal protective-exit resolution is independently approved at `eccf3dd85e88be635223d49da259c6f768ae4480`: v7 preserves truthful pending replacement evidence, v8 atomically releases exact capital counters, and prepare/get/resolve authenticate the complete parent, episode, reservation, stop, order, CPA, OTO, companion, fill, chronology, and replay graph. Task 5C4 ambiguity reconciliation is next; Phase 9 has not started.
+> **Current checkpoint:** Task 5C4 ambiguity quarantine and reconciliation is independently approved and integrated at `6ea0b1b`: append-only v9 preserves sealed v1–v8 authority, exact durable caller evidence is authenticated bottom-up, and terminal ambiguity releases remain atomic, replay-safe, and zero-DML on conflict. Task 5D shared admission/execution gateway is next; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1955,3 +1955,35 @@ terminal fill authority. All five strategy market/TIF/protection shapes remain o
 Black, diff, typed corruption failure, trigger rollback, exact replay, and clean origin binding are
 green. Task 5C4 owns ambiguity reconciliation next. No credential, network, broker endpoint,
 paper/live operation, or Phase 9 work occurred.
+
+## 69. Phase 8 Task 5C4 — ambiguous protective-exit reconciliation (2026-08-10)
+
+**Ambiguous replacement evidence is now quarantined and recoverable.** A first exact
+`AMBIGUOUS` handler result records the durable target and replacement evidence without releasing
+either capital owner. `reconcile_ambiguity()` accepts only an authoritative fresh terminal result,
+preserves the original ambiguity evidence, and maps it to `CONFIRMED`, `ABORTED`, or
+`FILLED_INSTEAD` only after the corresponding order, fill, stop, episode, and reservation graph is
+already durable. The store never calls a handler, broker, or lifecycle writer and never fabricates
+execution evidence.
+
+**Append-only v9 authority preserves sealed history.** Phase 8 v9 succeeds only the v4 ambiguity
+reconciliation trigger while preserving the v7 outcome trigger and v8 atomic release triggers.
+Reconciled releases use the exact ambiguity-reconciliation time and project integer-backed capital
+counters atomically. Historical v1-v8 checksums, fingerprints, ledgers, and runtime authority remain
+source-pinned; fresh and legacy initializers converge through v9 without rewriting prior migrations.
+
+**Recovery and caller evidence are fail-closed.** Initial ambiguity, reconciliation, terminal reads,
+and exact replay reauthenticate the complete parent/episode/OTO/CPA/v6 companion/stop/reservation
+graph, all-five order shapes, exact fills, identities, economics, and chronology. Supplied orders
+must match durable `submitted_at` and `updated_at` exactly. Strict bottom-up reconstruction rejects
+coercible or hostile `model_copy`/`model_construct` DTOs before DML. Exact replay remains
+select-only; partial, double-fill, conflicting, or stale evidence remains quarantined.
+
+**Independent review is complete.** Exact pushed C4 candidate
+`61f41ce222c97e3381ca1134f6489b6a3b1ce636` and integration commit `6ea0b1b` received
+**APPROVE — 0 Critical, 0 Important, 0 Minor**. The final owning boundary passes **451 tests with
+1 skip** normally and **451 with 1 skip** under `python -O`. The focused remediation re-review
+passes 29 cases in each interpreter plus independent real-SQLite hostile boundary probes; Ruff,
+Black, diff, typed zero-DML failures, and clean origin binding are green. Task 5D shared
+admission/execution gateway is next. No credential, network, broker endpoint, paper/live operation,
+or Phase 9 work occurred.
