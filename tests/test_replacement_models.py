@@ -14,7 +14,15 @@ from tradebot.execution.replacement_models import (
     ReplacementOutcome,
     ReplacementReconciliationEvidence,
     ReplacementResult,
+    reconstruct_exact_ambiguity_reconciliation_result,
+    reconstruct_exact_replacement_result,
 )
+
+
+class _HostileDateTime(datetime):
+    """A `datetime` subclass -- `isinstance` and value-equality checks
+    against it succeed, but `type(x) is datetime` correctly rejects it."""
+
 
 T0 = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
 
@@ -821,3 +829,155 @@ def test_ambiguity_reconciliation_result_is_frozen_and_forbids_extra_fields():
             reconciliation_evidence=_evidence(target, replacement),
             extra_field="nope",
         )
+
+
+# ---------------------------------------------------------------------------
+# task-5c4-high-review.md Important 2: `model_copy`/`model_construct` bypass
+# hostile-DTO reconstruction (`reconstruct_exact_replacement_result` /
+# `reconstruct_exact_ambiguity_reconciliation_result`).
+# ---------------------------------------------------------------------------
+
+
+def _clean_ambiguity_reconciliation_result() -> AmbiguityReconciliationResult:
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    return AmbiguityReconciliationResult(
+        outcome=ReplacementOutcome.CONFIRMED,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+
+
+def _clean_replacement_result() -> ReplacementResult:
+    target = _order("target-1", OrderStatus.CANCELED)
+    replacement = _market_replacement("repl-1", OrderStatus.SUBMITTED)
+    return ReplacementResult(
+        outcome=ReplacementOutcome.CONFIRMED,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=T0,
+        reconciliation_evidence=_evidence(target, replacement),
+    )
+
+
+def test_reconstruct_exact_replacement_result_accepts_clean_instance():
+    clean = _clean_replacement_result()
+    reconstructed = reconstruct_exact_replacement_result(clean)
+    assert reconstructed == clean
+    assert type(reconstructed) is ReplacementResult
+
+
+def test_reconstruct_exact_ambiguity_reconciliation_result_accepts_clean_instance():
+    clean = _clean_ambiguity_reconciliation_result()
+    reconstructed = reconstruct_exact_ambiguity_reconciliation_result(clean)
+    assert reconstructed == clean
+    assert type(reconstructed) is AmbiguityReconciliationResult
+
+
+@pytest.mark.parametrize(
+    "build_hostile",
+    (
+        lambda clean: clean.model_copy(update={"outcome": "CONFIRMED"}),
+        lambda clean: clean.model_copy(
+            update={
+                "observed_at": _HostileDateTime(
+                    clean.observed_at.year,
+                    clean.observed_at.month,
+                    clean.observed_at.day,
+                    clean.observed_at.hour,
+                    clean.observed_at.minute,
+                    tzinfo=clean.observed_at.tzinfo,
+                )
+            }
+        ),
+        lambda clean: clean.model_copy(
+            update={
+                "reconciliation_evidence": clean.reconciliation_evidence.model_copy(
+                    update={"reason": clean.reconciliation_evidence.reason}
+                ).model_copy(update={"target_status": clean.target_order.status.value})
+            }
+        ),
+    ),
+    ids=("outcome-string", "observed-at-subclass", "nested-evidence-status-string"),
+)
+def test_reconstruct_exact_ambiguity_reconciliation_result_rejects_hostile_model_copy(
+    build_hostile,
+):
+    clean = _clean_ambiguity_reconciliation_result()
+    hostile = build_hostile(clean)
+    assert type(hostile) is AmbiguityReconciliationResult
+    with pytest.raises(ValueError):
+        reconstruct_exact_ambiguity_reconciliation_result(hostile)
+
+
+@pytest.mark.parametrize(
+    "build_hostile",
+    (
+        lambda clean: clean.model_copy(update={"outcome": "CONFIRMED"}),
+        lambda clean: clean.model_copy(
+            update={
+                "observed_at": _HostileDateTime(
+                    clean.observed_at.year,
+                    clean.observed_at.month,
+                    clean.observed_at.day,
+                    clean.observed_at.hour,
+                    clean.observed_at.minute,
+                    tzinfo=clean.observed_at.tzinfo,
+                )
+            }
+        ),
+    ),
+    ids=("outcome-string", "observed-at-subclass"),
+)
+def test_reconstruct_exact_replacement_result_rejects_hostile_model_copy(build_hostile):
+    clean = _clean_replacement_result()
+    hostile = build_hostile(clean)
+    assert type(hostile) is ReplacementResult
+    with pytest.raises(ValueError):
+        reconstruct_exact_replacement_result(hostile)
+
+
+def test_reconstruct_exact_ambiguity_reconciliation_result_rejects_model_construct():
+    clean = _clean_ambiguity_reconciliation_result()
+    values = clean.model_dump(warnings=False)
+    values["outcome"] = "CONFIRMED"
+    hostile = AmbiguityReconciliationResult.model_construct(**values)
+    assert type(hostile) is AmbiguityReconciliationResult
+    with pytest.raises(ValueError):
+        reconstruct_exact_ambiguity_reconciliation_result(hostile)
+
+
+def test_reconstruct_exact_replacement_result_rejects_model_construct():
+    clean = _clean_replacement_result()
+    values = clean.model_dump(warnings=False)
+    values["outcome"] = "CONFIRMED"
+    hostile = ReplacementResult.model_construct(**values)
+    assert type(hostile) is ReplacementResult
+    with pytest.raises(ValueError):
+        reconstruct_exact_replacement_result(hostile)
+
+
+def test_reconstruct_exact_ambiguity_reconciliation_result_rejects_nested_order_model_copy():
+    clean = _clean_ambiguity_reconciliation_result()
+    hostile = clean.model_copy(
+        update={
+            "target_order": clean.target_order.model_copy(
+                update={"submitted_at": "2026-06-15T14:30:00Z"}
+            )
+        }
+    )
+    assert type(hostile) is AmbiguityReconciliationResult
+    with pytest.raises(ValueError):
+        reconstruct_exact_ambiguity_reconciliation_result(hostile)
+
+
+def test_reconstruct_exact_replacement_result_rejects_wrong_outer_type():
+    with pytest.raises(ValueError):
+        reconstruct_exact_replacement_result(_clean_ambiguity_reconciliation_result())
+
+
+def test_reconstruct_exact_ambiguity_reconciliation_result_rejects_wrong_outer_type():
+    with pytest.raises(ValueError):
+        reconstruct_exact_ambiguity_reconciliation_result(_clean_replacement_result())

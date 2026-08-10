@@ -81,6 +81,8 @@ from tradebot.execution.replacement_models import (
     AmbiguityReconciliationResult,
     ReplacementOutcome,
     ReplacementResult,
+    reconstruct_exact_ambiguity_reconciliation_result,
+    reconstruct_exact_replacement_result,
 )
 
 _TARGET_COMPARISON_FIELDS = (
@@ -96,6 +98,8 @@ _TARGET_COMPARISON_FIELDS = (
     "broker_order_id",
     "filled_quantity",
     "filled_avg_price",
+    "submitted_at",
+    "updated_at",
 )
 
 
@@ -188,6 +192,17 @@ def _validate_prepare_arguments(
         )
 
 
+def _parse_optional_persisted_utc(value: object, field: str) -> datetime | None:
+    """Parses a nullable persisted `orders.submitted_at`/`updated_at` column:
+    `NULL` stays `None`, and any non-`NULL` value must be the exact
+    canonical UTC timestamp `_parse_persisted_utc` requires -- malformed or
+    noncanonical storage is a durable integrity failure, never silently
+    coerced or ignored (task-5c4-high-review.md Important 1)."""
+    if value is None:
+        return None
+    return _parse_persisted_utc(value, field, ProtectiveExitHandoffIntegrityError)
+
+
 def _order_row_projection(row: sqlite3.Row) -> dict[str, object]:
     return {
         "client_order_id": row["client_order_id"],
@@ -202,6 +217,8 @@ def _order_row_projection(row: sqlite3.Row) -> dict[str, object]:
         "broker_order_id": row["broker_order_id"],
         "filled_quantity": row["filled_quantity"],
         "filled_avg_price": row["filled_avg_price"],
+        "submitted_at": _parse_optional_persisted_utc(row["submitted_at"], "orders.submitted_at"),
+        "updated_at": _parse_optional_persisted_utc(row["updated_at"], "orders.updated_at"),
     }
 
 
@@ -219,6 +236,8 @@ def _order_object_projection(order: Order) -> dict[str, object]:
         "broker_order_id": order.broker_order_id,
         "filled_quantity": order.filled_quantity,
         "filled_avg_price": order.filled_avg_price,
+        "submitted_at": order.submitted_at,
+        "updated_at": order.updated_at,
     }
 
 
@@ -2044,6 +2063,12 @@ class ProtectiveExitHandoffStore:
         handoff_id = _require_nonempty_str("handoff_id", handoff_id)
         if type(result) is not ReplacementResult:
             raise ProtectiveExitHandoffValidationError("result must be an exact ReplacementResult")
+        try:
+            result = reconstruct_exact_replacement_result(result)
+        except ValueError as exc:
+            raise ProtectiveExitHandoffValidationError(
+                f"result failed strict reconstruction: {exc}"
+            ) from exc
         resolved_at = _require_utc_datetime("resolved_at", resolved_at)
         state_by_outcome = {
             ReplacementOutcome.CONFIRMED: "CONFIRMED",
@@ -2251,6 +2276,12 @@ class ProtectiveExitHandoffStore:
             raise ProtectiveExitHandoffValidationError(
                 "reconciliation must be an exact AmbiguityReconciliationResult"
             )
+        try:
+            reconciliation = reconstruct_exact_ambiguity_reconciliation_result(reconciliation)
+        except ValueError as exc:
+            raise ProtectiveExitHandoffValidationError(
+                f"reconciliation failed strict reconstruction: {exc}"
+            ) from exc
         reconciled_at = _require_utc_datetime("reconciled_at", reconciled_at)
         state = {
             ReplacementOutcome.CONFIRMED: "CONFIRMED",

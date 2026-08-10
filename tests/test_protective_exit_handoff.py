@@ -792,6 +792,16 @@ def _prepare_kwargs(evidence: dict, **overrides) -> dict:
 
 
 def _replacement_order(evidence: dict, *, status: OrderStatus = OrderStatus.SUBMITTED) -> Order:
+    # `_prepare_protective_exit_supersession_on_connection` (phase7b_close_reservation_store.py,
+    # out of scope for this fix) durably stamps the replacement row's
+    # updated_at to evaluated_at at creation and never touches submitted_at;
+    # every subsequent status transition in this fixture is staged via raw
+    # SQL that only ever updates status/broker_order_id (see
+    # _stage_confirmed_projection/_stage_ambiguous_projection/
+    # _stage_replacement_terminal), so submitted_at stays None and
+    # updated_at stays pinned at EVALUATED_AT through every status below
+    # (confirmed via a real-SQLite probe across pending_submit/submitted/
+    # canceled).
     return Order(
         client_order_id=evidence.get(
             "replacement_client_order_id", f"tb-exit-{evidence['exit_trigger_key']}"
@@ -807,6 +817,8 @@ def _replacement_order(evidence: dict, *, status: OrderStatus = OrderStatus.SUBM
         broker_order_id="broker-replacement" if status is OrderStatus.SUBMITTED else None,
         filled_quantity=0.0,
         filled_avg_price=None,
+        submitted_at=None,
+        updated_at=EVALUATED_AT,
     )
 
 
@@ -6155,12 +6167,15 @@ def _ambiguity_result(
         target = _target_order(evidence, status=OrderStatus.CANCELED)
         replacement = _replacement_order(evidence, status=OrderStatus.SUBMITTED)
     elif outcome is ReplacementOutcome.FILLED_INSTEAD:
+        # No timestamp overrides here: reconcile_ambiguity()'s FILLED_INSTEAD
+        # path is staged with raw SQL (_stage_ambiguous_projection), never
+        # ExecutionLifecycleStore, so the durable orders.submitted_at/
+        # updated_at columns stay NULL -- this evidence must match exactly
+        # (task-5c4-high-review.md Important 1).
         target = _target_order(evidence, status=OrderStatus.FILLED).model_copy(
             update={
                 "filled_quantity": evidence["quantity_units"],
                 "filled_avg_price": 20.0,
-                "submitted_at": EVALUATED_AT,
-                "updated_at": observed_at,
             }
         )
         replacement = _replacement_order(evidence, status=replacement_status).model_copy(
@@ -6613,6 +6628,221 @@ class TestReconcileAmbiguity:
                 (resolved.strategy_exit_close_reservation_id,),
             )
             assert released_row["state"] != "RELEASED"
+        finally:
+            conn.close()
+
+    # -- task-5c4-high-review.md Important 1: exact durable submitted_at/
+    # updated_at authentication for target and replacement, at the initial
+    # AMBIGUOUS resolve(), reconcile_ambiguity(), and reconcile_ambiguity()
+    # replay boundaries. ------------------------------------------------
+
+    def test_resolve_rejects_ambiguous_target_timestamp_mismatch(self, tmp_path):
+        """A handler cannot satisfy `resolve()`'s initial AMBIGUOUS
+        transition by supplying a target_order whose submitted_at/
+        updated_at disagree with the exact freshly journaled durable
+        order row."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-ambiguous-ts-mismatch")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            resolved_at = EVALUATED_AT + timedelta(seconds=1)
+            clean = _result(
+                evidence,
+                ReplacementOutcome.AMBIGUOUS,
+                observed_at=resolved_at - timedelta(milliseconds=1),
+            )
+            fake_time = EVALUATED_AT + timedelta(milliseconds=5)
+            hostile = ReplacementResult(
+                outcome=clean.outcome,
+                target_order=clean.target_order.model_copy(
+                    update={"submitted_at": fake_time, "updated_at": fake_time}
+                ),
+                replacement_order=clean.replacement_order,
+                observed_at=clean.observed_at,
+                reconciliation_evidence=clean.reconciliation_evidence,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffTargetEvidenceMismatchError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=hostile, resolved_at=resolved_at
+                )
+            assert conn.total_changes == before
+            row = _row_dict(
+                conn,
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                (prepared.record.handoff_id,),
+            )
+            assert row["state"] == "PREPARED"
+        finally:
+            conn.close()
+
+    def test_reconcile_ambiguity_rejects_target_timestamp_mismatch(self, tmp_path):
+        """The durable target order's own submitted_at/updated_at must
+        match the caller-supplied reconciliation evidence exactly -- a
+        handler cannot satisfy chronology with fabricated target
+        timestamps rather than the durably journaled ones
+        (task-5c4-high-review.md Important 1, real-SQLite repro)."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-target-ts-mismatch", ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            observed_at = reconciled_at - timedelta(milliseconds=1)
+            clean = _ambiguity_result(
+                evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at
+            )
+            fake_time = EVALUATED_AT + timedelta(milliseconds=123)
+            hostile = AmbiguityReconciliationResult(
+                outcome=clean.outcome,
+                target_order=clean.target_order.model_copy(
+                    update={"submitted_at": fake_time, "updated_at": fake_time}
+                ),
+                replacement_order=clean.replacement_order,
+                observed_at=clean.observed_at,
+                reconciliation_evidence=clean.reconciliation_evidence,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffTargetEvidenceMismatchError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=hostile,
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before
+            row = _row_dict(
+                conn,
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                (resolved.handoff_id,),
+            )
+            assert row["state"] == "AMBIGUOUS"
+        finally:
+            conn.close()
+
+    def test_reconcile_ambiguity_rejects_replacement_timestamp_mismatch(self, tmp_path):
+        """Same authentication, for the required replacement_order rather
+        than the target."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-replacement-ts-mismatch", ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            observed_at = reconciled_at - timedelta(milliseconds=1)
+            clean = _ambiguity_result(
+                evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at
+            )
+            fake_time = EVALUATED_AT + timedelta(milliseconds=77)
+            hostile = AmbiguityReconciliationResult(
+                outcome=clean.outcome,
+                target_order=clean.target_order,
+                replacement_order=clean.replacement_order.model_copy(
+                    update={"submitted_at": fake_time, "updated_at": fake_time}
+                ),
+                observed_at=clean.observed_at,
+                reconciliation_evidence=clean.reconciliation_evidence,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=hostile,
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before
+            row = _row_dict(
+                conn,
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                (resolved.handoff_id,),
+            )
+            assert row["state"] == "AMBIGUOUS"
+        finally:
+            conn.close()
+
+    def test_reconcile_ambiguity_replay_rejects_target_timestamp_mismatch(self, tmp_path):
+        """An exact replay call (same handoff_id/state/reconciled_at/
+        reconciliation JSON) must still authenticate the supplied target's
+        submitted_at/updated_at against the durable row on every call, not
+        only the first."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-replay-ts-mismatch", ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            observed_at = reconciled_at - timedelta(milliseconds=1)
+            clean = _ambiguity_result(
+                evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at
+            )
+            reconciled = store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id, reconciliation=clean, reconciled_at=reconciled_at
+            )
+            assert reconciled.state == "CONFIRMED"
+            fake_time = EVALUATED_AT + timedelta(milliseconds=9)
+            hostile = AmbiguityReconciliationResult(
+                outcome=clean.outcome,
+                target_order=clean.target_order.model_copy(
+                    update={"submitted_at": fake_time, "updated_at": fake_time}
+                ),
+                replacement_order=clean.replacement_order,
+                observed_at=clean.observed_at,
+                reconciliation_evidence=clean.reconciliation_evidence,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffTargetEvidenceMismatchError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=hostile,
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_reconcile_ambiguity_accepts_exact_matching_nonnull_timestamps(self, tmp_path):
+        """Positive control: when the durable target/replacement rows carry
+        real, non-null submitted_at/updated_at that exactly match the
+        supplied evidence, reconciliation still succeeds."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-ts-exact-match", ReplacementOutcome.CONFIRMED
+            )
+            stamped = EVALUATED_AT + timedelta(milliseconds=250)
+            conn.execute(
+                "UPDATE orders SET submitted_at=?, updated_at=? WHERE client_order_id IN (?, ?)",
+                (
+                    stamped.isoformat(),
+                    stamped.isoformat(),
+                    evidence["target_client_order_id"],
+                    evidence["replacement_client_order_id"],
+                ),
+            )
+            conn.commit()
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            observed_at = reconciled_at - timedelta(milliseconds=1)
+            clean = _ambiguity_result(
+                evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at
+            )
+            matching = AmbiguityReconciliationResult(
+                outcome=clean.outcome,
+                target_order=clean.target_order.model_copy(
+                    update={"submitted_at": stamped, "updated_at": stamped}
+                ),
+                replacement_order=clean.replacement_order.model_copy(
+                    update={"submitted_at": stamped, "updated_at": stamped}
+                ),
+                observed_at=clean.observed_at,
+                reconciliation_evidence=clean.reconciliation_evidence,
+            )
+            reconciled = store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id,
+                reconciliation=matching,
+                reconciled_at=reconciled_at,
+            )
+            assert reconciled.state == "CONFIRMED"
         finally:
             conn.close()
 
