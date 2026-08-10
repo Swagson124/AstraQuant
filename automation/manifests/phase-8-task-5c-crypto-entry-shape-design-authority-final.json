@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-8-task-5c-crypto-entry-shape-design-authority-final-uncapped",
+  "objective": "Finalize v6 full-graph and schema-fingerprint authority in the all-five design.",
+  "baseline_commit": "ee5f84bf42743a9586a520c43f9c31c0187a23e0",
+  "candidate_commit": null,
+  "requirement_sources": ["AGENTS.md", "PROJECT.md", "SPEC.md", ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-crypto-entry-shape-design-authority-final-brief.md"],
+  "allowed_paths": ["automation/manifests/phase-8-task-5c-crypto-entry-shape-design-authority-final.json", "docs/superpowers/specs/2026-08-09-phase-8-all-five-entry-protection-design.md"],
+  "forbidden_paths": [".env", "config/", "data/", "logs/", "PROJECT.md", "SPEC.md", "src/", "tests/", "docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md", "docs/superpowers/plans/"],
+  "artifact_paths": ["reports/agent-loop/phase-8-task-5c-crypto-entry-shape-design-authority-final-uncapped/cowork-audit.json", "reports/agent-loop/phase-8-task-5c-crypto-entry-shape-design-authority-final-uncapped/final-result.json"],
+  "gates": [{"name": "diff-check", "argv": ["git", "diff", "--check"], "timeout_seconds": 60, "expected_exit_code": 0}],
+  "invariants": ["design only", "full OEC-v5 predicate on every read", "exact v6 three-way authority", "typed no-ledger handling", "no stale prose"],
+  "reviewer_criteria": ["both remaining Important findings closed", "minor contradictions removed", "prior design decisions preserved"],
+  "cowork_required": false,
+  "human_only_actions": ["credentials or external permissions", "Gate A", "Gate B", "destructive out-of-scope action", "unresolved capital-safety dispute", "live-trading authorization"],
+  "model_routing": {"codex_coordinator": "gpt-5.6-sol", "codex_effort": "medium", "claude_implementer": "sonnet", "claude_effort": "high", "cowork_auditor": "opus", "cowork_effort": "max"},
+  "context_sources": [{"path": ".superpowers/sdd/2026-08-08-phase-8-backtesting/task-5c-crypto-entry-shape-design-authority-final-brief.md", "headings": ["# Phase 8 Task 5C — final v6 authority design correction"], "max_bytes": 16000}],
+  "implementation_budget": {"max_turns": null, "max_budget_usd": "15.00", "max_context_bytes": 40000},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": "10.00", "max_context_bytes": 40000},
+  "max_remediation_passes": 1,
+  "same_finding_limit": 2
+}
