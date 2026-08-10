@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import shutil
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,6 +17,7 @@ import pytest
 
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
+from tradebot.core.config import DEFAULT_CONFIG_DIR
 from tradebot.core.identity import (
     build_atr_evidence_identity,
     build_atr_evidence_stable_identity,
@@ -3417,14 +3419,14 @@ class TestExecutableEntrySpecPersistenceAndResolver:
         assert spec.protective_stop_price_scaled == 17_200
         assert spec.quantity_scale == verdict.quantity_scale
         assert spec.price_scale == verdict.price_scale
-        assert spec.time_in_force == "DAY"
+        assert spec.entry_time_in_force == "day"
         assert spec.protective_stop_price_scaled < spec.entry_limit_price_scaled
-        assert spec.spec_id == f"xes-{trigger_key}"
+        assert spec.spec_id == f"xep-{trigger_key}"
 
         conn = open_connection(db_path)
         try:
             count = conn.execute(
-                "SELECT COUNT(*) AS c FROM executable_entry_specs WHERE trigger_key=?",
+                "SELECT COUNT(*) AS c FROM executable_entry_protective_specs WHERE trigger_key=?",
                 (trigger_key,),
             ).fetchone()["c"]
         finally:
@@ -3454,7 +3456,7 @@ class TestExecutableEntrySpecPersistenceAndResolver:
         conn = open_connection(db_path)
         try:
             count = conn.execute(
-                "SELECT COUNT(*) AS c FROM executable_entry_specs WHERE trigger_key=?",
+                "SELECT COUNT(*) AS c FROM executable_entry_protective_specs WHERE trigger_key=?",
                 (trigger_key,),
             ).fetchone()["c"]
         finally:
@@ -3517,14 +3519,14 @@ class TestExecutableEntrySpecPersistenceAndResolver:
         )
         service.evaluate_and_admit_entry(**kwargs)
 
-        from tradebot.execution.admission.phase8_execution_schema import TRIGGER_DDL_V2
+        from tradebot.execution.admission.phase8_execution_schema import TRIGGER_DDL_V5
 
         conn = open_connection(db_path)
         try:
-            conn.execute("DROP TRIGGER trg_executable_entry_specs_immutable_delete")
+            conn.execute("DROP TRIGGER trg_executable_entry_protective_specs_immutable_delete")
             conn.execute("PRAGMA foreign_keys = OFF")
-            conn.execute("DELETE FROM executable_entry_specs")
-            for ddl in TRIGGER_DDL_V2:
+            conn.execute("DELETE FROM executable_entry_protective_specs")
+            for ddl in TRIGGER_DDL_V5:
                 if "immutable_delete" in ddl:
                     conn.execute(ddl)
             conn.commit()
@@ -3533,6 +3535,205 @@ class TestExecutableEntrySpecPersistenceAndResolver:
 
         with pytest.raises(rcs.MissingExecutableEntrySpecError):
             service.evaluate_and_admit_entry(**{**kwargs, "ownership_token": "owner-2"})
+
+    def _ready_service(self, db_path):
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        conn = open_connection(db_path)
+        try:
+            service._ensure_schema(conn)  # noqa: SLF001 -- fixture needs all snapshot tables
+        finally:
+            conn.close()
+        return service
+
+    def _admit(self, service, signal=None, source_bar=None, ownership_token="owner-1"):
+        signal = signal or _signal()
+        source_bar = source_bar or _bar()
+        verdict = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=source_bar,
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token=ownership_token,
+        )
+        return signal, verdict
+
+    def _snapshot_admission_unit(self, db_path):
+        conn = open_connection(db_path)
+        try:
+            tables = (
+                "risk_evaluation_attempts",
+                "admission_verdicts",
+                "entry_reservations",
+                "contingent_protective_authorizations",
+                "orders",
+                "executable_entry_specs",
+                "executable_entry_protective_specs",
+            )
+            snapshot = {}
+            for table in tables:
+                rows = conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                snapshot[table] = tuple(tuple(row) for row in rows)
+            return snapshot
+        finally:
+            conn.close()
+
+    def test_equity_admission_resolves_standalone_v5_protective_spec(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = self._ready_service(db_path)
+        signal, verdict = self._admit(service)
+        assert verdict.outcome == "ADMITTED"
+        trigger_key = self._trigger_key(signal)
+
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        assert spec.trigger_key == trigger_key
+        assert spec.entry_time_in_force == "day"
+        assert spec.protective_order_type == "stop"
+        assert spec.protective_limit_price_scaled is None
+        assert spec.policy_buffer_bps >= 1
+        assert spec.config_policy_schema_version == 1
+
+        conn = open_connection(db_path)
+        try:
+            v5_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM executable_entry_protective_specs WHERE trigger_key=?",
+                (trigger_key,),
+            ).fetchone()["c"]
+            v2_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM executable_entry_specs WHERE trigger_key=?",
+                (trigger_key,),
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        assert v5_count == 1
+        assert v2_count == 0
+
+    def test_btc_usd_admission_resolves_gtc_stop_limit_protective_spec(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = self._ready_service(db_path)
+        signal = _signal(strategy_id="btc_momentum_breakout", symbol="BTC/USD")
+        source_bar = _bar(symbol="BTC/USD", open=100.0, high=101.0, low=99.0, close=100.0)
+        _, verdict = self._admit(service, signal=signal, source_bar=source_bar)
+        assert verdict.outcome == "ADMITTED"
+        trigger_key = self._trigger_key(signal)
+
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+        assert spec.trigger_key == trigger_key
+        assert spec.entry_time_in_force == "gtc"
+        assert spec.protective_order_type == "stop_limit"
+        assert spec.protective_limit_price_scaled is not None
+        assert spec.protective_limit_price_scaled < spec.protective_stop_price_scaled
+
+        conn = open_connection(db_path)
+        try:
+            v2_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM executable_entry_specs WHERE trigger_key=?",
+                (trigger_key,),
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        assert v2_count == 0
+
+    def test_service_threads_non_default_config_dir_to_entry_reservation_admission(self, tmp_path):
+        """A service-level config override must shape both its v5 writer and
+        the real Phase 7B parent-order admission within the same transaction."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        settings_text = (DEFAULT_CONFIG_DIR / "settings.yaml").read_text()
+        (config_dir / "settings.yaml").write_text(
+            settings_text.replace(
+                "- symbol: GLD\n    market_type: equity",
+                "- symbol: GLD\n    market_type: crypto",
+            )
+        )
+        shutil.copy2(DEFAULT_CONFIG_DIR / "risk.yaml", config_dir / "risk.yaml")
+        shutil.copytree(DEFAULT_CONFIG_DIR / "strategies", config_dir / "strategies")
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_FakeBroker(),
+            atr_provider=_FakeAtrProvider(),
+            config_dir=config_dir,
+        )
+        signal = _signal()
+        verdict = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, self._trigger_key(signal))
+        assert spec.entry_time_in_force == "gtc"
+        assert spec.protective_order_type == "stop_limit"
+
+    def test_fresh_plus_replay_yields_zero_v2_rows_and_one_v5_row(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = self._ready_service(db_path)
+        signal = _signal()
+        kwargs = dict(
+            signal=signal,
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        first = service.evaluate_and_admit_entry(**kwargs)
+        replay = service.evaluate_and_admit_entry(**{**kwargs, "ownership_token": "owner-2"})
+        assert first.verdict_hash == replay.verdict_hash
+        trigger_key = self._trigger_key(signal)
+
+        conn = open_connection(db_path)
+        try:
+            v2_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM executable_entry_specs WHERE trigger_key=?",
+                (trigger_key,),
+            ).fetchone()["c"]
+            v5_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM executable_entry_protective_specs WHERE trigger_key=?",
+                (trigger_key,),
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        assert v2_count == 0
+        assert v5_count == 1
+
+    def test_forced_v5_write_failure_rolls_back_entire_admission_unit(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "j.sqlite3"
+        service = self._ready_service(db_path)
+        signal = _signal()
+        source_bar = _bar()
+
+        real_writer = rcs._persist_executable_entry_protective_spec_using_connection
+
+        def _failing_writer(*args, **kwargs):
+            return real_writer(*args, fail_at="after_v5_insert", **kwargs)
+
+        monkeypatch.setattr(
+            rcs,
+            "_persist_executable_entry_protective_spec_using_connection",
+            _failing_writer,
+        )
+
+        before = self._snapshot_admission_unit(db_path)
+        with pytest.raises(RuntimeError, match="forced v5 write failure"):
+            service.evaluate_and_admit_entry(
+                signal=signal,
+                source_bar=source_bar,
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+        after = self._snapshot_admission_unit(db_path)
+        assert after == before
 
     def test_resolver_rejects_hostile_spec_hash_tamper(self, tmp_path):
         db_path = tmp_path / "j.sqlite3"
@@ -3549,17 +3750,17 @@ class TestExecutableEntrySpecPersistenceAndResolver:
             evaluated_at=datetime.now(UTC),
             ownership_token="owner-1",
         )
-        from tradebot.execution.admission.phase8_execution_schema import TRIGGER_DDL_V2
+        from tradebot.execution.admission.phase8_execution_schema import TRIGGER_DDL_V5
 
         trigger_key = self._trigger_key(signal)
         conn = open_connection(db_path)
         try:
-            conn.execute("DROP TRIGGER trg_executable_entry_specs_immutable_update")
+            conn.execute("DROP TRIGGER trg_executable_entry_protective_specs_immutable_update")
             conn.execute(
-                "UPDATE executable_entry_specs SET spec_hash=? WHERE trigger_key=?",
+                "UPDATE executable_entry_protective_specs SET spec_hash=? WHERE trigger_key=?",
                 ("a" * 64, trigger_key),
             )
-            for ddl in TRIGGER_DDL_V2:
+            for ddl in TRIGGER_DDL_V5:
                 if "immutable_update" in ddl:
                     conn.execute(ddl)
             conn.commit()
@@ -3731,7 +3932,7 @@ class TestExecutableEntrySpecPersistenceAndResolver:
         conn = open_connection(db_path)
         try:
             before = conn.total_changes
-            rcs._resolve_executable_entry_spec_using_connection(  # noqa: SLF001
+            rcs._resolve_executable_entry_protective_spec_using_connection(  # noqa: SLF001
                 conn, self._trigger_key(signal)
             )
             assert conn.total_changes == before
@@ -3759,37 +3960,47 @@ class TestExecutableEntrySpecPersistenceAndResolver:
         try:
             rcs.phase8_execution_schema.register_phase8_execution_sql_functions(conn)
             row = conn.execute(
-                "SELECT * FROM executable_entry_specs WHERE trigger_key=?", (trigger_key,)
+                "SELECT * FROM executable_entry_protective_specs WHERE trigger_key=?",
+                (trigger_key,),
             ).fetchone()
             forged_at = (
                 datetime.fromisoformat(row["created_at"]) + timedelta(seconds=1)
             ).isoformat()
-            canonical_json, spec_hash = rcs.build_executable_entry_spec_canonical_content(
-                spec_id=row["spec_id"],
-                trigger_key=row["trigger_key"],
-                verdict_id=row["verdict_id"],
-                verdict_hash=row["verdict_hash"],
-                entry_reservation_id=row["entry_reservation_id"],
-                contingent_authorization_id=row["contingent_authorization_id"],
-                parent_client_order_id=row["parent_client_order_id"],
-                canonical_identity=row["canonical_identity"],
-                strategy_id=row["strategy_id"],
-                symbol=row["symbol"],
-                quantity_scale=row["quantity_scale"],
-                price_scale=row["price_scale"],
-                entry_quantity_scaled=row["entry_quantity_scaled"],
-                entry_limit_price_scaled=row["entry_limit_price_scaled"],
-                protective_stop_price_scaled=row["protective_stop_price_scaled"],
-                created_at=forged_at,
+            canonical_json, spec_hash = (
+                rcs.phase8_execution_schema.build_executable_entry_protective_spec_canonical_content(
+                    spec_id=row["spec_id"],
+                    trigger_key=row["trigger_key"],
+                    verdict_id=row["verdict_id"],
+                    verdict_hash=row["verdict_hash"],
+                    entry_reservation_id=row["entry_reservation_id"],
+                    contingent_authorization_id=row["contingent_authorization_id"],
+                    parent_client_order_id=row["parent_client_order_id"],
+                    canonical_identity=row["canonical_identity"],
+                    strategy_id=row["strategy_id"],
+                    symbol=row["symbol"],
+                    quantity_scale=row["quantity_scale"],
+                    price_scale=row["price_scale"],
+                    entry_quantity_scaled=row["entry_quantity_scaled"],
+                    entry_limit_price_scaled=row["entry_limit_price_scaled"],
+                    protective_stop_price_scaled=row["protective_stop_price_scaled"],
+                    entry_time_in_force=row["entry_time_in_force"],
+                    protective_order_type=row["protective_order_type"],
+                    protective_limit_price_scaled=row["protective_limit_price_scaled"],
+                    policy_buffer_bps=row["policy_buffer_bps"],
+                    config_policy_schema_version=row["config_policy_schema_version"],
+                    config_policy_hash=row["config_policy_hash"],
+                    created_at=forged_at,
+                )
             )
-            conn.execute("DROP TRIGGER trg_executable_entry_specs_immutable_update")
+            conn.execute("DROP TRIGGER trg_executable_entry_protective_specs_immutable_update")
             conn.execute(
-                "UPDATE executable_entry_specs SET created_at=?, canonical_json=?, spec_hash=? "
+                "UPDATE executable_entry_protective_specs SET "
+                "created_at=?, canonical_json=?, spec_hash=? "
                 "WHERE trigger_key=?",
                 (forged_at, canonical_json, spec_hash, trigger_key),
             )
-            for ddl in rcs.phase8_execution_schema.TRIGGER_DDL_V2:
-                if "trg_executable_entry_specs_immutable_update" in ddl:
+            for ddl in rcs.phase8_execution_schema.TRIGGER_DDL_V5:
+                if "trg_executable_entry_protective_specs_immutable_update" in ddl:
                     conn.execute(ddl)
             conn.commit()
         finally:
