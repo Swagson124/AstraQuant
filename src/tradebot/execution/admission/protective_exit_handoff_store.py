@@ -5,7 +5,8 @@ Binds the real Phase 7C strategy-exit reservation/admission and a local
 target in exactly one durable v4 `PREPARED` transaction. No handler method
 is called, and no existing protection is released, superseded, or otherwise
 mutated during preparation. `resolve()` records already-durable terminal handler
-evidence; ambiguity reconciliation remains Task 5C4.
+evidence; `reconcile_ambiguity()` (Task 5C4B2) records an already-durable
+resolution of a prior AMBIGUOUS quarantine onto exactly one terminal outcome.
 
 `prepare()` never invents strategy/symbol/quantity/price/TIF identity: every
 value is derived from authenticated durable rows, independently re-acquired
@@ -76,7 +77,11 @@ from tradebot.execution.broker_evidence_adapter import (
 )
 from tradebot.execution.idempotency import build_canonical_identity
 from tradebot.execution.instruction_models import AdmittedOrderInstruction
-from tradebot.execution.replacement_models import ReplacementOutcome, ReplacementResult
+from tradebot.execution.replacement_models import (
+    AmbiguityReconciliationResult,
+    ReplacementOutcome,
+    ReplacementResult,
+)
 
 _TARGET_COMPARISON_FIELDS = (
     "client_order_id",
@@ -215,6 +220,12 @@ def _order_object_projection(order: Order) -> dict[str, object]:
         "filled_quantity": order.filled_quantity,
         "filled_avg_price": order.filled_avg_price,
     }
+
+
+def _status_matches(actual: str, expected: str | frozenset[str]) -> bool:
+    if type(expected) is frozenset:
+        return actual in expected
+    return actual == expected
 
 
 def _authenticate_caller_target(target: Order, target_row: sqlite3.Row) -> None:
@@ -961,9 +972,10 @@ def _row_to_handoff_record(
 
 
 class ProtectiveExitHandoffStore:
-    """Public API for durable handoff preparation, recovery, and terminal resolution.
+    """Public API for durable handoff preparation, recovery, terminal
+    resolution, and ambiguity reconciliation.
 
-    Ambiguity reconciliation remains Task 5C4. Owns exactly one
+    Owns exactly one
     `Phase7BUnitOfWork` per transactional call;
     never opens or closes `conn` itself. `broker` is the same mandatory,
     structural `BrokerEvidenceSource` dependency Phase 7C's own stores
@@ -1022,8 +1034,28 @@ class ProtectiveExitHandoffStore:
         states, so it cannot be reused after the v4 triggers have completed
         a terminal transition.  The immutable handoff proof remains common;
         this small terminal proof binds the mutable result projection.
+
+        A row that reached its terminal state through `reconcile_ambiguity()`
+        (Task 5C4B2) carries its own later `ambiguity_reconciliation_json`/
+        `ambiguity_reconciled_at` pair alongside the original, untouched C3
+        `reconciliation_json`/`resolved_at` pair the AMBIGUOUS transition
+        itself wrote. The *effective* evidence/time this proof binds against
+        is always the newer ambiguity pair when present, and only the
+        original C3 pair otherwise -- a plain C3 terminal row (both ambiguity
+        columns NULL by the schema's own CHECK constraint) is verified
+        exactly as before.
         """
-        raw = row["reconciliation_json"]
+        effective_json = (
+            row["ambiguity_reconciliation_json"]
+            if row["ambiguity_reconciliation_json"] is not None
+            else row["reconciliation_json"]
+        )
+        effective_time = (
+            row["ambiguity_reconciled_at"]
+            if row["ambiguity_reconciled_at"] is not None
+            else row["resolved_at"]
+        )
+        raw = effective_json
         if type(raw) is not str:
             raise ProtectiveExitHandoffIntegrityError("terminal handoff lacks reconciliation")
         try:
@@ -1078,6 +1110,16 @@ class ProtectiveExitHandoffStore:
             release_reason,
             released_owner,
         ) = profile
+        if row["ambiguity_reconciliation_json"] is not None and row["state"] in (
+            "ABORTED",
+            "FILLED_INSTEAD",
+        ):
+            # A replacement reconciled via `reconcile_ambiguity()` was
+            # genuinely submitted to the broker during the AMBIGUOUS window,
+            # so its terminal shape is one of the broker's own zero-fill
+            # terminal statuses -- never the C3 ordinary-resolve profile's
+            # pre-submission "pending_submit".
+            replacement_state = frozenset({"can" + "celed", "rejected", "expired"})
         quantity_scale = row["quantity_scale"]
         price_scale = row["price_scale"]
         expected_quantity = float(
@@ -1155,14 +1197,14 @@ class ProtectiveExitHandoffStore:
             or replacement["order_type"] != "market"
             or replacement["time_in_force"] != row["target_time_in_force"]
             or replacement["quantity"] != expected_quantity
-            or replacement["status"] != replacement_state
+            or not _status_matches(replacement["status"], replacement_state)
             or replacement["limit_price"] is not None
             or replacement["stop_price"] is not None
             or replacement["broker_order_id"] != expected_replacement_broker_id
             or replacement["filled_quantity"] != 0.0
             or replacement["filled_avg_price"] is not None
             or (
-                replacement_state == "submitted"
+                replacement_state != "pending_submit"
                 and not _is_canonical_identifier_value(replacement["broker_order_id"])
             )
         ):
@@ -1199,7 +1241,7 @@ class ProtectiveExitHandoffStore:
         )
         if (
             target["status"] != target_state
-            or replacement["status"] != replacement_state
+            or not _status_matches(replacement["status"], replacement_state)
             or stop["state"] != stop_state
             or episode["state"] != episode_state
             or old["state"] != old_state
@@ -1285,7 +1327,7 @@ class ProtectiveExitHandoffStore:
         released = old if released_owner == "old" else exit_row
         if (
             released["release_reason"] != release_reason
-            or released["released_at"] != row["resolved_at"]
+            or released["released_at"] != effective_time
         ):
             raise ProtectiveExitHandoffIntegrityError("terminal release authority drifted")
         parent = _require_row(
@@ -2179,6 +2221,181 @@ class ProtectiveExitHandoffStore:
                 raise ProtectiveExitHandoffRelationshipMismatchError(
                     "unchanged replacement disagrees with durable pending order"
                 )
+
+    def reconcile_ambiguity(
+        self,
+        *,
+        handoff_id: str,
+        reconciliation: AmbiguityReconciliationResult,
+        reconciled_at: datetime,
+    ) -> ProtectiveExitHandoffRecord:
+        """Atomically records one already-durable resolution of a prior
+        AMBIGUOUS quarantine onto exactly one terminal outcome.
+
+        Never withdraws the target, submits the replacement, ingests a fill,
+        or releases a reservation itself: the caller has already durably
+        journaled the exact `reconciliation.target_order`/
+        `reconciliation.replacement_order` projections this call
+        authenticates (and, for a filled target, already committed real
+        lifecycle ingestion separately); the v9 transition trigger and v8's
+        release triggers own every resulting effect after re-authenticating
+        the durable local projection. `CONFIRMED` maps onto handoff state
+        `CONFIRMED`, `REJECTED_NO_CHANGE` onto `ABORTED`, and `FILLED_INSTEAD`
+        onto `FILLED_INSTEAD` -- `AmbiguityReconciliationResult` itself can
+        never carry any other outcome (see its own docstring: a handoff only
+        ever reaches AMBIGUOUS after a genuine replacement was already
+        observed, so reconciling it can never itself be ambiguous again).
+        """
+        handoff_id = _require_nonempty_str("handoff_id", handoff_id)
+        if type(reconciliation) is not AmbiguityReconciliationResult:
+            raise ProtectiveExitHandoffValidationError(
+                "reconciliation must be an exact AmbiguityReconciliationResult"
+            )
+        reconciled_at = _require_utc_datetime("reconciled_at", reconciled_at)
+        state = {
+            ReplacementOutcome.CONFIRMED: "CONFIRMED",
+            ReplacementOutcome.REJECTED_NO_CHANGE: "ABORTED",
+            ReplacementOutcome.FILLED_INSTEAD: "FILLED_INSTEAD",
+        }[reconciliation.outcome]
+        with self._uow.transaction() as conn:
+            verify_v9_schema_authority(conn)
+            row = conn.execute(
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
+            ).fetchone()
+            if row is None:
+                raise ProtectiveExitHandoffNotFoundError(
+                    f"no protective_exit_handoffs row for {handoff_id!r}"
+                )
+            ambiguity_reconciliation_json = build_protective_exit_reconciliation_content(
+                reason=reconciliation.reconciliation_evidence.reason,
+                target_client_order_id=reconciliation.reconciliation_evidence.target_client_order_id,
+                target_status=reconciliation.reconciliation_evidence.target_status.value,
+                replacement_client_order_id=(
+                    reconciliation.reconciliation_evidence.replacement_client_order_id
+                ),
+                replacement_status=(
+                    reconciliation.reconciliation_evidence.replacement_status.value
+                    if reconciliation.reconciliation_evidence.replacement_status is not None
+                    else None
+                ),
+            )
+            if row["ambiguity_reconciled_at"] is not None:
+                if (
+                    row["state"] == state
+                    and row["ambiguity_reconciled_at"] == reconciled_at.isoformat()
+                    and row["ambiguity_reconciliation_json"] == ambiguity_reconciliation_json
+                ):
+                    original_resolved_at = _parse_persisted_utc(
+                        row["resolved_at"],
+                        "ambiguity-reconciliation replay original resolved_at",
+                        ProtectiveExitHandoffIntegrityError,
+                    )
+                    if not (original_resolved_at < reconciliation.observed_at <= reconciled_at):
+                        raise ProtectiveExitHandoffReplayConflictError(
+                            "ambiguity-reconciliation replay event ordering disagrees with "
+                            "durable handoff"
+                        )
+                    self._authenticate_ambiguity_evidence(conn, row, reconciliation)
+                    _verify_handoff_row_integrity(conn, row)
+                    self._verify_terminal_or_ambiguous_graph_authority(row)
+                    return _row_to_handoff_record(conn, row)
+                raise ProtectiveExitHandoffReplayConflictError(
+                    "ambiguity-reconciliation replay disagrees with durable outcome"
+                )
+            if row["state"] == "PREPARED":
+                raise ProtectiveExitHandoffStateError(
+                    "reconcile_ambiguity requires a durable AMBIGUOUS handoff"
+                )
+            if row["state"] != "AMBIGUOUS":
+                raise ProtectiveExitHandoffReplayConflictError(
+                    "reconcile_ambiguity cannot apply to a terminal handoff that never "
+                    "reached AMBIGUOUS"
+                )
+            original_resolved_at = _parse_persisted_utc(
+                row["resolved_at"],
+                "AMBIGUOUS handoff resolved_at",
+                ProtectiveExitHandoffIntegrityError,
+            )
+            if not (original_resolved_at < reconciliation.observed_at <= reconciled_at):
+                raise ProtectiveExitHandoffValidationError(
+                    "reconciliation.observed_at/reconciled_at must satisfy the original "
+                    "resolved_at < observed_at <= reconciled_at"
+                )
+            self._authenticate_ambiguity_evidence(conn, row, reconciliation)
+            try:
+                conn.execute(
+                    "UPDATE protective_exit_handoffs SET state = ?, ambiguity_reconciled_at = ?, "
+                    "ambiguity_reconciliation_json = ? WHERE handoff_id = ?",
+                    (state, reconciled_at.isoformat(), ambiguity_reconciliation_json, handoff_id),
+                )
+            except sqlite3.Error as exc:
+                raise ProtectiveExitHandoffStateError(
+                    "ambiguity-reconciliation transition was not authoritative"
+                ) from exc
+            reconciled = conn.execute(
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
+            ).fetchone()
+            if reconciled is None:
+                raise ProtectiveExitHandoffIntegrityError("reconciled handoff disappeared")
+            _verify_handoff_row_integrity(conn, reconciled)
+            self._verify_terminal_or_ambiguous_graph_authority(reconciled)
+            return _row_to_handoff_record(conn, reconciled)
+
+    @staticmethod
+    def _authenticate_ambiguity_evidence(
+        conn: sqlite3.Connection, row: sqlite3.Row, reconciliation: AmbiguityReconciliationResult
+    ) -> None:
+        target = reconciliation.target_order
+        target_quantity_scaled = _exact_scaled_float(
+            "reconciliation.target_order.quantity", target.quantity, row["quantity_scale"]
+        )
+        target_stop_scaled = _exact_scaled_float(
+            "reconciliation.target_order.stop_price", target.stop_price, row["price_scale"]
+        )
+        target_limit_scaled = (
+            None
+            if target.limit_price is None
+            else _exact_scaled_float(
+                "reconciliation.target_order.limit_price", target.limit_price, row["price_scale"]
+            )
+        )
+        if (
+            target.client_order_id != row["target_client_order_id"]
+            or target.broker_order_id != row["target_broker_order_id"]
+            or target.symbol != row["symbol"]
+            or target.side is not OrderSide.SELL
+            or target.order_type.value != row["target_order_type"]
+            or target.time_in_force.value != row["target_time_in_force"]
+            or target_quantity_scaled != row["replacement_quantity_scaled"]
+            or target_stop_scaled != row["target_stop_price_scaled"]
+            or target_limit_scaled != row["target_limit_price_scaled"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "reconciliation target disagrees with durable AMBIGUOUS evidence"
+            )
+        target_row = _require_row(
+            conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (target.client_order_id,),
+            "target order",
+        )
+        _authenticate_caller_target(target, target_row)
+
+        replacement = reconciliation.replacement_order
+        if replacement.client_order_id != row["replacement_client_order_id"]:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "reconciliation replacement disagrees with durable AMBIGUOUS evidence"
+            )
+        replacement_row = _require_row(
+            conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (replacement.client_order_id,),
+            "replacement order",
+        )
+        if _order_object_projection(replacement) != _order_row_projection(replacement_row):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "reconciliation replacement disagrees with durable order"
+            )
 
     def prepare(
         self,

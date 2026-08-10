@@ -70,6 +70,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter
 from tradebot.execution.replacement_models import (
+    AmbiguityReconciliationResult,
     ReplacementOutcome,
     ReplacementReconciliationEvidence,
     ReplacementResult,
@@ -6123,3 +6124,617 @@ class TestAmbiguousQuarantineAuthority:
             assert conn.total_changes == before
         finally:
             conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Task 5C4B2: AMBIGUOUS -> exactly one terminal outcome reconciliation.
+# `reconcile_ambiguity()` never withdraws/submits/ingests anything itself --
+# every fixture below stages the exact already-durable target/replacement
+# projection a real handler-side reconciliation would have already
+# journaled, mirroring `_stage_confirmed_projection`/
+# `_stage_ambiguous_projection` above.
+# ---------------------------------------------------------------------------
+
+
+def _stage_replacement_terminal(conn, replacement_client_order_id: str, status: str) -> None:
+    conn.execute(
+        "UPDATE orders SET status=? WHERE client_order_id=?",
+        (status, replacement_client_order_id),
+    )
+    conn.commit()
+
+
+def _ambiguity_result(
+    evidence: dict,
+    outcome: ReplacementOutcome,
+    *,
+    observed_at: datetime,
+    replacement_status: OrderStatus = OrderStatus.CANCELED,
+) -> AmbiguityReconciliationResult:
+    if outcome is ReplacementOutcome.CONFIRMED:
+        target = _target_order(evidence, status=OrderStatus.CANCELED)
+        replacement = _replacement_order(evidence, status=OrderStatus.SUBMITTED)
+    elif outcome is ReplacementOutcome.FILLED_INSTEAD:
+        target = _target_order(evidence, status=OrderStatus.FILLED).model_copy(
+            update={
+                "filled_quantity": evidence["quantity_units"],
+                "filled_avg_price": 20.0,
+                "submitted_at": EVALUATED_AT,
+                "updated_at": observed_at,
+            }
+        )
+        replacement = _replacement_order(evidence, status=replacement_status).model_copy(
+            update={"broker_order_id": "broker-replacement"}
+        )
+    else:
+        target = _target_order(evidence, status=OrderStatus.SUBMITTED)
+        replacement = _replacement_order(evidence, status=replacement_status).model_copy(
+            update={"broker_order_id": "broker-replacement"}
+        )
+    return AmbiguityReconciliationResult(
+        outcome=outcome,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=observed_at,
+        reconciliation_evidence=ReplacementReconciliationEvidence(
+            reason=f"ambiguity-{outcome.value.lower()}",
+            target_client_order_id=target.client_order_id,
+            target_status=target.status,
+            replacement_client_order_id=replacement.client_order_id,
+            replacement_status=replacement.status,
+        ),
+    )
+
+
+def _seed_reconcile_fixture(conn, suffix, outcome, **seed_overrides):
+    """Seeds baseline evidence, prepares, stages the AMBIGUOUS profile whose
+    durable target/reservation/stop/episode shape the requested terminal
+    `outcome` requires, resolves to AMBIGUOUS, and (for ABORTED/
+    FILLED_INSTEAD) stages the replacement's own already-durable terminal
+    zero-fill outcome -- exactly the evidence a real handler-side
+    reconciliation would already have journaled before calling
+    `reconcile_ambiguity()`."""
+    profile = {
+        ReplacementOutcome.CONFIRMED: "canceled",
+        ReplacementOutcome.REJECTED_NO_CHANGE: "submitted",
+        ReplacementOutcome.FILLED_INSTEAD: "filled",
+    }[outcome]
+    ambiguous_target_status = {
+        ReplacementOutcome.CONFIRMED: OrderStatus.CANCELED,
+        ReplacementOutcome.REJECTED_NO_CHANGE: OrderStatus.SUBMITTED,
+        ReplacementOutcome.FILLED_INSTEAD: OrderStatus.FILLED,
+    }[outcome]
+    evidence, store, prepared = _seed_prepare_and_stage_ambiguous(
+        conn, suffix, profile, **seed_overrides
+    )
+    ambiguous_resolved_at = EVALUATED_AT + timedelta(seconds=1)
+    resolved = store.resolve(
+        handoff_id=prepared.record.handoff_id,
+        result=_result(
+            evidence,
+            ReplacementOutcome.AMBIGUOUS,
+            observed_at=ambiguous_resolved_at,
+            target_status=ambiguous_target_status,
+        ),
+        resolved_at=ambiguous_resolved_at,
+    )
+    assert resolved.state == "AMBIGUOUS"
+    if outcome is not ReplacementOutcome.CONFIRMED:
+        _stage_replacement_terminal(conn, evidence["replacement_client_order_id"], "canceled")
+    return evidence, store, resolved, ambiguous_resolved_at
+
+
+_RECONCILE_SYMBOL_CASES = _AMBIGUOUS_SYMBOL_CASES
+
+_RECONCILE_OUTCOME_CASES = [
+    pytest.param(ReplacementOutcome.CONFIRMED, "CONFIRMED", id="confirmed"),
+    pytest.param(ReplacementOutcome.REJECTED_NO_CHANGE, "ABORTED", id="aborted"),
+    pytest.param(ReplacementOutcome.FILLED_INSTEAD, "FILLED_INSTEAD", id="filled-instead"),
+]
+
+
+class TestReconcileAmbiguity:
+    @pytest.mark.parametrize(("outcome", "expected_state"), _RECONCILE_OUTCOME_CASES)
+    @pytest.mark.parametrize("symbol_kwargs", _RECONCILE_SYMBOL_CASES)
+    def test_reconciles_ambiguous_to_exactly_one_terminal_outcome(
+        self, tmp_path, symbol_kwargs, outcome, expected_state
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            suffix = f"reconcile-{outcome.value}-{symbol_kwargs['symbol'].replace('/', '')}"
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, suffix, outcome, **symbol_kwargs
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            reconciliation = _ambiguity_result(
+                evidence, outcome, observed_at=reconciled_at - timedelta(milliseconds=1)
+            )
+            reconciled = store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id,
+                reconciliation=reconciliation,
+                reconciled_at=reconciled_at,
+            )
+            assert reconciled.state == expected_state
+            assert reconciled.ambiguity_reconciled_at == reconciled_at
+            assert reconciled.canonical_ambiguity_reconciliation_json is not None
+            # the original C3 resolved_at/reconciliation_json (written by the
+            # AMBIGUOUS transition) must remain byte-for-byte untouched.
+            assert reconciled.resolved_at == ambiguous_resolved_at
+            assert reconciled.canonical_reconciliation_json is not None
+
+            if outcome is ReplacementOutcome.CONFIRMED:
+                released_id = evidence["protective_close_reservation_id"]
+                live_id = resolved.strategy_exit_close_reservation_id
+                expected_reason = "protective_exit_handoff_confirmed_supersession"
+                expected_live_state = "SUBMITTED"
+            elif outcome is ReplacementOutcome.REJECTED_NO_CHANGE:
+                released_id = resolved.strategy_exit_close_reservation_id
+                live_id = evidence["protective_close_reservation_id"]
+                expected_reason = "protective_exit_handoff_aborted_abandonment"
+                expected_live_state = "SUBMITTED"
+            else:
+                released_id = resolved.strategy_exit_close_reservation_id
+                live_id = evidence["protective_close_reservation_id"]
+                expected_reason = "protective_exit_handoff_filled_instead_abandonment"
+                expected_live_state = "FILLED"
+
+            released_row = _row_dict(
+                conn,
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (released_id,),
+            )
+            assert released_row["state"] == "RELEASED"
+            assert released_row["release_reason"] == expected_reason
+            assert released_row["released_at"] == reconciled_at.isoformat()
+            assert released_row["released_quantity"] == released_row["granted_quantity"]
+            assert released_row["remaining_quantity"] == 0
+
+            live_row = _row_dict(
+                conn,
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (live_id,),
+            )
+            assert live_row["state"] == expected_live_state
+            assert live_row["release_reason"] is None
+            assert live_row["released_at"] is None
+
+            fetched = store.get(reconciled.handoff_id)
+            assert fetched == reconciled
+            restarted_store = _store(conn, evidence=evidence)
+            assert restarted_store.get(reconciled.handoff_id) == reconciled
+        finally:
+            conn.close()
+
+    def test_rejects_missing_handoff(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            store = _store(conn)
+            with pytest.raises(ProtectiveExitHandoffNotFoundError):
+                store.reconcile_ambiguity(
+                    handoff_id="does-not-exist",
+                    reconciliation=_ambiguity_result(
+                        _seed_baseline(conn, suffix="reconcile-missing"),
+                        ReplacementOutcome.CONFIRMED,
+                        observed_at=EVALUATED_AT + timedelta(seconds=1),
+                    ),
+                    reconciled_at=EVALUATED_AT + timedelta(seconds=2),
+                )
+        finally:
+            conn.close()
+
+    def test_rejects_prepared_handoff(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="reconcile-prepared")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.reconcile_ambiguity(
+                    handoff_id=prepared.record.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence,
+                        ReplacementOutcome.CONFIRMED,
+                        observed_at=EVALUATED_AT + timedelta(seconds=1),
+                    ),
+                    reconciled_at=EVALUATED_AT + timedelta(seconds=2),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_c3_terminal_handoff_without_ambiguity_fields(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="reconcile-c3-terminal")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            _stage_confirmed_projection(conn, evidence, prepared)
+            resolved_at = EVALUATED_AT + timedelta(seconds=1)
+            confirmed = store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=_result(evidence, ReplacementOutcome.CONFIRMED, observed_at=resolved_at),
+                resolved_at=resolved_at,
+            )
+            assert confirmed.state == "CONFIRMED"
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffReplayConflictError):
+                store.reconcile_ambiguity(
+                    handoff_id=confirmed.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence,
+                        ReplacementOutcome.CONFIRMED,
+                        observed_at=resolved_at + timedelta(seconds=1),
+                    ),
+                    reconciled_at=resolved_at + timedelta(seconds=2),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_observed_at_at_or_before_original_resolved_at(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-chronology-observed", ReplacementOutcome.CONFIRMED
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence, ReplacementOutcome.CONFIRMED, observed_at=ambiguous_resolved_at
+                    ),
+                    reconciled_at=ambiguous_resolved_at + timedelta(seconds=1),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_reconciled_at_before_observed_at(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-chronology-reconciled", ReplacementOutcome.CONFIRMED
+            )
+            observed_at = ambiguous_resolved_at + timedelta(seconds=2)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at
+                    ),
+                    reconciled_at=observed_at - timedelta(seconds=1),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_non_utc_reconciled_at(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-naive-time", ReplacementOutcome.CONFIRMED
+            )
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence,
+                        ReplacementOutcome.CONFIRMED,
+                        observed_at=ambiguous_resolved_at + timedelta(seconds=1),
+                    ),
+                    reconciled_at=(ambiguous_resolved_at + timedelta(seconds=2)).replace(
+                        tzinfo=None
+                    ),
+                )
+        finally:
+            conn.close()
+
+    def test_rejects_non_exact_reconciliation_type(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-hostile-dto-type", ReplacementOutcome.CONFIRMED
+            )
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation="not-a-reconciliation",  # type: ignore[arg-type]
+                    reconciled_at=ambiguous_resolved_at + timedelta(seconds=1),
+                )
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("leg", "field", "value"),
+        [
+            ("target", "client_order_id", "tb-other-target"),
+            ("target", "broker_order_id", "broker-other-target"),
+            ("target", "symbol", "QQQ"),
+            ("target", "quantity", 99.0),
+            ("target", "stop_price", 19.99),
+            ("replacement", "client_order_id", "tb-other-replacement"),
+            ("replacement", "broker_order_id", "broker-other-replacement"),
+            ("replacement", "quantity", 99.0),
+        ],
+    )
+    def test_rejects_hostile_evidence_without_dml(self, tmp_path, leg, field, value):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, f"reconcile-hostile-{leg}-{field}", ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            clean = _ambiguity_result(
+                evidence, ReplacementOutcome.CONFIRMED, observed_at=reconciled_at
+            )
+            order = clean.target_order if leg == "target" else clean.replacement_order
+            hostile_order = order.model_copy(update={field: value})
+            hostile = clean.model_copy(
+                update={"target_order" if leg == "target" else "replacement_order": hostile_order}
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=hostile,
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (resolved.handoff_id,),
+                ).fetchone()["state"]
+                == "AMBIGUOUS"
+            )
+        finally:
+            conn.close()
+
+    def test_rejects_wrong_replacement_identity_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-wrong-replacement-identity", ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            clean = _ambiguity_result(
+                evidence, ReplacementOutcome.CONFIRMED, observed_at=reconciled_at
+            )
+            hostile = clean.model_copy(
+                update={
+                    "replacement_order": clean.replacement_order.model_copy(
+                        update={
+                            "client_order_id": "tb-not-the-real-replacement",
+                            "broker_order_id": "broker-not-the-real-replacement",
+                        }
+                    ),
+                    "reconciliation_evidence": clean.reconciliation_evidence.model_copy(
+                        update={"replacement_client_order_id": "tb-not-the-real-replacement"}
+                    ),
+                }
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=hostile,
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_graph_drift_leaves_handoff_ambiguous_with_zero_dml(self, tmp_path):
+        """A durable target/replacement that authenticates cleanly but whose
+        stop/episode/reservation graph no longer matches the requested
+        outcome's sanctioned shape must be refused by the v9 transition
+        trigger itself -- never partially applied."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-graph-drift", ReplacementOutcome.REJECTED_NO_CHANGE
+            )
+            # ABORTED requires the protective stop to still be ACTIVE; force
+            # it SUPERSEDED first so the trigger's own graph predicate fails.
+            conn.execute(
+                "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0 "
+                "WHERE protective_stop_id=?",
+                (evidence["protective_stop_id"],),
+            )
+            conn.commit()
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence,
+                        ReplacementOutcome.REJECTED_NO_CHANGE,
+                        observed_at=reconciled_at,
+                    ),
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (resolved.handoff_id,),
+                ).fetchone()["state"]
+                == "AMBIGUOUS"
+            )
+        finally:
+            conn.close()
+
+    def test_filled_instead_without_durable_lifecycle_fill_leaves_ambiguous(self, tmp_path):
+        """`reconcile_ambiguity()` never ingests a fill itself -- the caller's
+        real lifecycle ingestion must already be durable before FILLED_INSTEAD
+        is authoritative, exactly like `resolve()`'s own FILLED_INSTEAD path
+        (see `test_resolve_filled_instead_requires_lifecycle_then_replays`).
+        A target that reads FILLED on the `orders` row but has no matching
+        `fills` row fails the terminal graph's own fill-aggregate check, and
+        the whole transaction -- including any v8 release DML already issued
+        -- must roll back rather than leave a partially applied row."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-filled-no-lifecycle", ReplacementOutcome.FILLED_INSTEAD
+            )
+            conn.execute(
+                "DELETE FROM fills WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.commit()
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence,
+                        ReplacementOutcome.FILLED_INSTEAD,
+                        observed_at=reconciled_at,
+                    ),
+                    reconciled_at=reconciled_at,
+                )
+            row = _row_dict(
+                conn,
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id=?",
+                (resolved.handoff_id,),
+            )
+            assert row["state"] == "AMBIGUOUS"
+            assert row["ambiguity_reconciled_at"] is None
+            assert row["ambiguity_reconciliation_json"] is None
+            released_row = _row_dict(
+                conn,
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (resolved.strategy_exit_close_reservation_id,),
+            )
+            assert released_row["state"] != "RELEASED"
+        finally:
+            conn.close()
+
+    def test_trigger_failure_rolls_back(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-trigger-rollback", ReplacementOutcome.CONFIRMED
+            )
+            conn.execute(
+                "CREATE TRIGGER force_reconcile_ambiguity_failure BEFORE UPDATE ON "
+                "protective_exit_handoffs "
+                "BEGIN SELECT RAISE(ABORT, 'forced reconcile failure'); END"
+            )
+            conn.commit()
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=_ambiguity_result(
+                        evidence, ReplacementOutcome.CONFIRMED, observed_at=reconciled_at
+                    ),
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (resolved.handoff_id,),
+                ).fetchone()["state"]
+                == "AMBIGUOUS"
+            )
+        finally:
+            conn.close()
+
+    def test_exact_replay_is_zero_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-exact-replay", ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            reconciliation = _ambiguity_result(
+                evidence,
+                ReplacementOutcome.CONFIRMED,
+                observed_at=reconciled_at - timedelta(milliseconds=1),
+            )
+            first = store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id,
+                reconciliation=reconciliation,
+                reconciled_at=reconciled_at,
+            )
+            before = conn.total_changes
+            replayed = store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id,
+                reconciliation=reconciliation,
+                reconciled_at=reconciled_at,
+            )
+            assert replayed == first
+            assert conn.total_changes == before, "an exact replay must make zero DML"
+        finally:
+            conn.close()
+
+    def test_replay_rejects_changed_outcome_time_or_evidence(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, "reconcile-replay-conflict", ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            reconciliation = _ambiguity_result(
+                evidence,
+                ReplacementOutcome.CONFIRMED,
+                observed_at=reconciled_at - timedelta(milliseconds=1),
+            )
+            store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id,
+                reconciliation=reconciliation,
+                reconciled_at=reconciled_at,
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffReplayConflictError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=reconciliation,
+                    reconciled_at=reconciled_at + timedelta(seconds=1),
+                )
+            assert conn.total_changes == before, "changed reconciled_at must make zero DML"
+
+            hostile_evidence = reconciliation.model_copy(
+                update={
+                    "reconciliation_evidence": reconciliation.reconciliation_evidence.model_copy(
+                        update={"reason": "different-reason"}
+                    )
+                }
+            )
+            with pytest.raises(ProtectiveExitHandoffReplayConflictError):
+                store.reconcile_ambiguity(
+                    handoff_id=resolved.handoff_id,
+                    reconciliation=hostile_evidence,
+                    reconciled_at=reconciled_at,
+                )
+            assert conn.total_changes == before, "changed evidence must make zero DML"
+        finally:
+            conn.close()
+
+    def test_no_handler_lifecycle_or_broker_execution_surface_referenced(self):
+        import tradebot.execution.admission.protective_exit_handoff_store as mod
+
+        source = inspect.getsource(mod)
+        assert "submit_order" not in source
+        assert "cancel_order" not in source
+        assert "ExecutionHandler" not in source
+        modules = set()
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                modules.add(node.module)
+        assert "tradebot.execution.handler" not in modules
+        assert "tradebot.execution.admission.execution_lifecycle_store" not in modules
+        assert "tradebot.backtest" not in modules
