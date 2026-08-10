@@ -4562,3 +4562,556 @@ def migrate_phase8_execution_schema_v8(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+# ---------------------------------------------------------------------------
+# v9: sanctioned drop/replace successor of v4's own `trg_protective_exit_
+# handoffs_ambiguous_reconciliation_transition` (Task 5C4A2). The shared
+# `_typed_reconciliation_authority_clause` that trigger reused from v4/v7's
+# own ordinary PREPARED-origin outcome trigger requires the ABORTED/
+# FILLED_INSTEAD branches' replacement fields to be NULL/NULL -- correct for
+# an ordinary PREPARED-origin transition (no replacement has been submitted
+# yet when the target is simply canceled/rejected with nothing to reconcile),
+# but wrong for reconciling *out of* AMBIGUOUS: reaching AMBIGUOUS in the
+# first place already required a genuine, broker-acknowledged replacement
+# order (see `_typed_reconciliation_authority_clause`'s own AMBIGUOUS
+# branch), so a truthful ABORTED/FILLED_INSTEAD reconciliation of that
+# ambiguity must name that same replacement's own terminal, zero-fill
+# outcome -- never claim it never existed. v9 transfers ownership of exactly
+# this one trigger from v4's namespace to its own (the same drop/replace
+# convention v1/v3/v4/v7/v8 already use) so its WHEN clause instead calls the
+# new `_typed_ambiguity_reconciliation_authority_clause`, whose CONFIRMED
+# branch is byte-identical to the sealed clause's own (already exercised by
+# `TestProtectiveExitHandoffsAmbiguousReconciliation.
+# test_ambiguous_reconciles_to_confirmed_terminal_outcome`) and whose
+# ABORTED/FILLED_INSTEAD branches require the same-ID replacement to be a
+# genuine terminal (canceled/rejected/expired), zero-fill, standalone SELL
+# MARKET order with a canonical broker identity distinct from the target's
+# own. No v1-v8 DDL, checksum, or fingerprint byte is edited; v5/v6/v7/v8's
+# own owned objects are untouched.
+_AMBIGUITY_REPLACEMENT_TERMINAL_STATUSES_SQL = "('canceled', 'rejected', 'expired')"
+
+
+def _ambiguity_replacement_terminal_shape_sql(json_column: str) -> str:
+    """Shared same-ID terminal-replacement shape for `_typed_ambiguity_
+    reconciliation_authority_clause`'s ABORTED/FILLED_INSTEAD branches: a
+    genuine, broker-acknowledged, zero-fill, standalone SELL MARKET order
+    sharing the target's own strategy/symbol/quantity/time-in-force with a
+    canonical broker identity distinct from the target's own -- never the
+    target's own order replayed back, and never a still-`pending_submit`
+    local mint (which observed ambiguity already proved false)."""
+    j = json_column
+    return f"""EXISTS (
+        SELECT 1 FROM orders
+        WHERE client_order_id = NEW.replacement_client_order_id
+          AND status = json_extract({j}, '$.replacement_status')
+          AND status IN {_AMBIGUITY_REPLACEMENT_TERMINAL_STATUSES_SQL}
+          AND broker_order_id IS NOT NULL
+          AND is_canonical_identifier(broker_order_id) = 1
+          AND broker_order_id != NEW.target_broker_order_id
+          AND strategy_id = NEW.strategy_id
+          AND symbol = NEW.symbol
+          AND side = 'sell'
+          AND order_type = 'market'
+          AND time_in_force = NEW.target_time_in_force
+          AND limit_price IS NULL
+          AND stop_price IS NULL
+          AND filled_quantity = 0
+          AND filled_avg_price IS NULL
+          AND quantity = CAST(NEW.replacement_quantity_scaled AS REAL) / POW(10, NEW.quantity_scale)
+    )"""  # noqa: E501
+
+
+def _typed_ambiguity_reconciliation_authority_clause(json_column: str) -> str:
+    """Typed, state-specific, evidence-bound legality clause for the
+    `ambiguity_reconciliation_json` column, used only by v9's own
+    `trg_protective_exit_handoffs_ambiguous_reconciliation_transition`
+    successor. Shares `_typed_reconciliation_authority_clause`'s shape
+    validation (five canonical keys, typed reason/target fields, closed
+    `OrderStatus` vocabulary, live-row re-verification) but -- unlike that
+    clause -- always requires the replacement fields to be present: an
+    AMBIGUOUS handoff always has a genuine broker-acknowledged replacement,
+    so a reconciliation JSON silently omitting it could never be truthful
+    evidence. CONFIRMED's branch is byte-identical to the sealed clause's own
+    (the exact canceled-target/submitted-same-ID-replacement graph).
+    ABORTED/FILLED_INSTEAD instead require `_ambiguity_replacement_terminal_
+    shape_sql`'s same-ID terminal replacement, plus (respectively) the
+    still-ACTIVE protective stop/OPEN episode/CLAIMED exit-reservation
+    predecessor v8's ABORTED release trigger requires, or the already-
+    SUPERSEDED stop/CLOSED episode/CLAIMED exit-reservation predecessor v8's
+    FILLED_INSTEAD release trigger requires."""
+    j = json_column
+    return f"""(
+            {j} IS NOT NULL
+            AND typeof(json_extract({j}, '$.reason')) = 'text'
+            AND length(json_extract({j}, '$.reason')) > 0
+            AND typeof(json_extract({j}, '$.target_client_order_id')) = 'text'
+            AND json_extract({j}, '$.target_client_order_id') = NEW.target_client_order_id
+            AND typeof(json_extract({j}, '$.target_status')) = 'text'
+            AND json_extract({j}, '$.target_status') IN {_ORDER_STATUS_VALUES_SQL}
+            AND typeof(json_extract({j}, '$.replacement_client_order_id')) = 'text'
+            AND is_canonical_identifier(json_extract({j}, '$.replacement_client_order_id')) = 1
+            AND json_extract({j}, '$.replacement_client_order_id') = NEW.replacement_client_order_id
+            AND typeof(json_extract({j}, '$.replacement_status')) = 'text'
+            AND json_extract({j}, '$.replacement_status') IN {_ORDER_STATUS_VALUES_SQL}
+            AND {j} IS json_object(
+                'reason', json_extract({j}, '$.reason'),
+                'replacement_client_order_id',
+                    json_extract({j}, '$.replacement_client_order_id'),
+                'replacement_status', json_extract({j}, '$.replacement_status'),
+                'target_client_order_id', json_extract({j}, '$.target_client_order_id'),
+                'target_status', json_extract({j}, '$.target_status')
+            )
+            AND EXISTS (
+                SELECT 1 FROM orders
+                WHERE client_order_id = NEW.target_client_order_id
+                  AND status = json_extract({j}, '$.target_status')
+            )
+            AND EXISTS (
+                SELECT 1 FROM orders
+                WHERE client_order_id = NEW.replacement_client_order_id
+                  AND status = json_extract({j}, '$.replacement_status')
+            )
+            AND (
+                NEW.state != 'CONFIRMED'
+                OR (
+                    json_extract({j}, '$.target_status') = 'canceled'
+                    AND json_extract({j}, '$.replacement_status') = 'submitted'
+                    AND {_target_order_matches_prepared_economics_sql(
+                        "o.status = 'canceled'", zero_fill=True
+                    )}
+                    AND EXISTS (
+                        SELECT 1 FROM orders
+                        WHERE client_order_id = NEW.replacement_client_order_id
+                          AND status = 'submitted'
+                          AND broker_order_id IS NOT NULL
+                          AND is_canonical_identifier(broker_order_id) = 1
+                          AND broker_order_id != NEW.target_broker_order_id
+                          AND strategy_id = NEW.strategy_id
+                          AND symbol = NEW.symbol
+                          AND side = 'sell'
+                          AND order_type = 'market'
+                          AND time_in_force = NEW.target_time_in_force
+                          AND limit_price IS NULL
+                          AND stop_price IS NULL
+                          AND filled_quantity = 0
+                          AND filled_avg_price IS NULL
+                          AND quantity
+                              = CAST(NEW.replacement_quantity_scaled AS REAL)
+                                / POW(10, NEW.quantity_scale)
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM protective_stops
+                        WHERE protective_stop_id = NEW.protective_stop_id
+                          AND state = 'SUPERSEDED' AND covered_quantity = 0
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
+                          AND state = 'SUBMITTED'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.superseded_close_reservation_id
+                          AND state = 'SUBMITTED'
+                    )
+                )
+            )
+            AND (
+                NEW.state != 'ABORTED'
+                OR (
+                    json_extract({j}, '$.target_status') = '{_ABORTED_TARGET_ORDER_STATUS}'
+                    AND {_target_order_matches_prepared_economics_sql(
+                        f"o.status = '{_ABORTED_TARGET_ORDER_STATUS}'", zero_fill=True
+                    )}
+                    AND json_extract({j}, '$.replacement_status')
+                        IN {_AMBIGUITY_REPLACEMENT_TERMINAL_STATUSES_SQL}
+                    AND {_ambiguity_replacement_terminal_shape_sql(j)}
+                    AND EXISTS (
+                        SELECT 1 FROM protective_stops
+                        WHERE protective_stop_id = NEW.protective_stop_id
+                          AND state = 'ACTIVE' AND covered_quantity = NEW.replacement_quantity_scaled
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM position_episodes
+                        WHERE position_episode_id = NEW.position_episode_id AND state = 'OPEN'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.superseded_close_reservation_id
+                          AND state = 'SUBMITTED'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
+                          AND state = 'CLAIMED'
+                    )
+                )
+            )
+            AND (
+                NEW.state != 'FILLED_INSTEAD'
+                OR (
+                    json_extract({j}, '$.target_status') = 'filled'
+                    AND {_target_order_matches_prepared_economics_sql(
+                        "o.status = 'filled'",
+                        zero_fill=False,
+                        extra_predicate=(
+                            "o.filled_avg_price IS NOT NULL AND o.filled_quantity = "
+                            "CAST(NEW.replacement_quantity_scaled AS REAL) "
+                            "/ POW(10, NEW.quantity_scale)"
+                        ),
+                    )}
+                    AND (
+                        SELECT {_EXACT_FILL_AUTHORITY_FUNCTION}(
+                            f.symbol, f.side, f.quantity, f.price,
+                            NEW.symbol, 'sell', NEW.quantity_scale, NEW.price_scale,
+                            NEW.replacement_quantity_scaled,
+                            o2.filled_quantity, o2.filled_avg_price
+                        )
+                        FROM fills f
+                        JOIN orders o2 ON o2.client_order_id = NEW.target_client_order_id
+                        WHERE f.client_order_id = NEW.target_client_order_id
+                    ) = 1
+                    AND json_extract({j}, '$.replacement_status')
+                        IN {_AMBIGUITY_REPLACEMENT_TERMINAL_STATUSES_SQL}
+                    AND {_ambiguity_replacement_terminal_shape_sql(j)}
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.superseded_close_reservation_id
+                          AND state = 'FILLED'
+                          AND filled_quantity = NEW.replacement_quantity_scaled
+                          AND remaining_quantity = 0
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM protective_stops
+                        WHERE protective_stop_id = NEW.protective_stop_id
+                          AND state = 'SUPERSEDED' AND covered_quantity = 0
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM position_episodes
+                        WHERE position_episode_id = NEW.position_episode_id AND state = 'CLOSED'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM close_reservations
+                        WHERE close_reservation_id = NEW.strategy_exit_close_reservation_id
+                          AND state = 'CLAIMED'
+                    )
+                )
+            )
+        )"""  # noqa: E501
+
+
+MIGRATION_VERSION_V9 = "phase_8_execution_v9"
+_AMBIGUOUS_RECONCILIATION_TRIGGER_NAME = (
+    "trg_protective_exit_handoffs_ambiguous_reconciliation_transition"
+)
+
+DROP_AMBIGUOUS_RECONCILIATION_TRIGGER_DDL_V9 = (
+    f"DROP TRIGGER {_AMBIGUOUS_RECONCILIATION_TRIGGER_NAME}"
+)
+
+AMBIGUOUS_RECONCILIATION_TRIGGER_DDL_V9 = f"""
+CREATE TRIGGER {_AMBIGUOUS_RECONCILIATION_TRIGGER_NAME}
+BEFORE UPDATE ON protective_exit_handoffs
+WHEN OLD.state = 'AMBIGUOUS' AND NOT (
+    NEW.state IN ('CONFIRMED', 'ABORTED', 'FILLED_INSTEAD')
+    AND NEW.handoff_id = OLD.handoff_id
+    AND NEW.strategy_exit_close_reservation_id = OLD.strategy_exit_close_reservation_id
+    AND NEW.superseded_close_reservation_id = OLD.superseded_close_reservation_id
+    AND NEW.protective_stop_id = OLD.protective_stop_id
+    AND NEW.position_episode_id = OLD.position_episode_id
+    AND NEW.parent_entry_client_order_id = OLD.parent_entry_client_order_id
+    AND NEW.strategy_id = OLD.strategy_id
+    AND NEW.symbol = OLD.symbol
+    AND NEW.quantity_scale = OLD.quantity_scale
+    AND NEW.price_scale = OLD.price_scale
+    AND NEW.replacement_quantity_scaled = OLD.replacement_quantity_scaled
+    AND NEW.target_client_order_id = OLD.target_client_order_id
+    AND NEW.target_broker_order_id = OLD.target_broker_order_id
+    AND NEW.target_order_type = OLD.target_order_type
+    AND NEW.target_time_in_force = OLD.target_time_in_force
+    AND NEW.target_stop_price_scaled = OLD.target_stop_price_scaled
+    AND NEW.target_limit_price_scaled IS OLD.target_limit_price_scaled
+    AND NEW.replacement_client_order_id = OLD.replacement_client_order_id
+    AND NEW.prepared_at = OLD.prepared_at
+    AND NEW.canonical_json = OLD.canonical_json
+    AND NEW.content_hash = OLD.content_hash
+    AND NEW.resolved_at = OLD.resolved_at
+    AND NEW.reconciliation_json = OLD.reconciliation_json
+    AND OLD.ambiguity_reconciled_at IS NULL
+    AND OLD.ambiguity_reconciliation_json IS NULL
+    AND NEW.ambiguity_reconciled_at IS NOT NULL
+    AND NEW.ambiguity_reconciled_at > OLD.resolved_at
+    AND {_typed_ambiguity_reconciliation_authority_clause("NEW.ambiguity_reconciliation_json")}
+)
+BEGIN
+    SELECT RAISE(ABORT,
+        'illegal protective_exit_handoffs ambiguous-reconciliation transition');
+END
+"""  # noqa: E501
+
+MIGRATION_CHECKSUM_V9: str = hashlib.sha256(
+    (
+        DROP_AMBIGUOUS_RECONCILIATION_TRIGGER_DDL_V9
+        + "\n"
+        + AMBIGUOUS_RECONCILIATION_TRIGGER_DDL_V9
+    ).encode("utf-8")
+).hexdigest()
+
+# Source-pinned predecessor/successor fingerprints, computed once from the
+# live (v4-through-v8-migrated) schema and pinned here, mirroring every
+# other such constant in this module (`_PREDECESSOR_OUTCOME_TRANSITION_
+# TRIGGER_FINGERPRINT_V7`/`_SUCCESSOR_V4_FINGERPRINT_UNDER_V7`/
+# `_PREDECESSOR_RELEASE_TRIGGER_FINGERPRINTS_V8`/`_SUCCESSOR_V4_FINGERPRINT_
+# UNDER_V8` above).
+_PREDECESSOR_AMBIGUOUS_RECONCILIATION_TRIGGER_FINGERPRINT_V9 = (
+    "c5f4cec291d6fbe02211a06deda0d318891e7d5e6b0af47fddbef307964a71fd"
+)
+OWNED_SCHEMA_FINGERPRINT_V9 = "cd7d0c46e590c466d44a10aeae4f6e9f7390b5b94d5a69ded82cd2fdf7a78822"
+_SUCCESSOR_V4_FINGERPRINT_UNDER_V9 = (
+    "e3c6ca13da61c7c45b6938ba4370fbf408c19cfddd69098f8f2cf6097406f345"
+)
+
+
+class Phase8ExecutionSchemaV9PrerequisiteError(Phase8ExecutionSchemaError):
+    """Raised when `migrate_phase8_execution_schema_v9` runs before v8's full authority chain
+    has already applied on this connection."""
+
+
+def compute_owned_schema_fingerprint_v9(conn: sqlite3.Connection) -> str:
+    """Hashes only v9's own owned object -- the single ambiguity-reconciliation successor
+    trigger, mirroring v7's own single-object `compute_owned_schema_fingerprint_v7`."""
+    row = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+        (_AMBIGUOUS_RECONCILIATION_TRIGGER_NAME,),
+    ).fetchone()
+    material = "" if row is None else f"{row['name']}:{row['sql']}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _verify_v8_authority_under_v9(conn: sqlite3.Connection) -> None:
+    """Verify v4 (and its full v1-v3/Phase 7B/7D/7E predecessor chain), v5, v6, v7, and v8 after
+    v9's sanctioned ownership transfer of `_AMBIGUOUS_RECONCILIATION_TRIGGER_NAME` changed v4's own
+    live aggregate fingerprint a third time (v7 and v8 each already changed it once) -- mirrors
+    `_verify_v7_authority_under_v8`'s exact same pattern one layer further down the chain. v4's
+    historical ledger row is authenticated against its original, unchanged `OWNED_SCHEMA_
+    FINGERPRINT_V4` (the ledger row itself is never rewritten by v9); only the *live* recomputation
+    is re-verified against the new sanctioned successor aggregate. v5, v6, and v7 own no object v9
+    touches, so their own ledger/live fingerprints are authenticated the ordinary three-way way.
+    v8's own owned objects (the three release triggers) are untouched by v9, so v8's ledger row and
+    live fingerprint are both re-authenticated against v8's own original, unchanged `OWNED_SCHEMA_
+    FINGERPRINT_V8`. This never calls the public `verify_v8_schema_authority` directly: that
+    function's own chain (via `_verify_v7_authority_under_v8` -> `compute_owned_schema_fingerprint_
+    v4`) checks v4's live aggregate against `_SUCCESSOR_V4_FINGERPRINT_UNDER_V8`, which v9's own
+    transfer has already (legitimately) moved past."""
+    _verify_v3_authority_under_v4(conn)
+    v4_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V4,),
+    ).fetchone()
+    if (
+        v4_row is None
+        or v4_row["migration_checksum"] != MIGRATION_CHECKSUM_V4
+        or v4_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V4
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v4 ledger authority has drifted under v9")
+    live_v4 = compute_owned_schema_fingerprint_v4(conn)
+    if live_v4 != _SUCCESSOR_V4_FINGERPRINT_UNDER_V9:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v4's sanctioned owned-object aggregate has drifted under v9's ambiguous-"
+            "reconciliation trigger successor"
+        )
+    v5_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V5,),
+    ).fetchone()
+    live_v5 = compute_owned_schema_fingerprint_v5(conn)
+    if (
+        v5_row is None
+        or v5_row["migration_checksum"] != MIGRATION_CHECKSUM_V5
+        or not (v5_row["schema_fingerprint"] == live_v5 == OWNED_SCHEMA_FINGERPRINT_V5)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v5 authority has drifted under v9")
+    v6_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V6,),
+    ).fetchone()
+    live_v6 = compute_owned_schema_fingerprint_v6(conn)
+    if (
+        v6_row is None
+        or v6_row["migration_checksum"] != MIGRATION_CHECKSUM_V6
+        or not (v6_row["schema_fingerprint"] == live_v6 == OWNED_SCHEMA_FINGERPRINT_V6)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v6 authority has drifted under v9")
+    v7_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V7,),
+    ).fetchone()
+    if (
+        v7_row is None
+        or v7_row["migration_checksum"] != MIGRATION_CHECKSUM_V7
+        or v7_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V7
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v7 ledger authority has drifted under v9")
+    live_v7 = compute_owned_schema_fingerprint_v7(conn)
+    if live_v7 != OWNED_SCHEMA_FINGERPRINT_V7:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v7's owned outcome-transition trigger source has drifted under v9"
+        )
+    v8_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V8,),
+    ).fetchone()
+    if (
+        v8_row is None
+        or v8_row["migration_checksum"] != MIGRATION_CHECKSUM_V8
+        or v8_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V8
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v8 ledger authority has drifted under v9")
+    live_v8 = compute_owned_schema_fingerprint_v8(conn)
+    if live_v8 != OWNED_SCHEMA_FINGERPRINT_V8:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 v8's owned release-trigger source has drifted under v9"
+        )
+
+
+def verify_v9_schema_authority(conn: sqlite3.Connection) -> None:
+    """The one public, SELECT-only verification of Phase 8 execution v9's full schema-authority
+    chain, mirroring `verify_v8_schema_authority`. Calls `_verify_v8_authority_under_v9` rather
+    than `verify_v8_schema_authority` directly: v9's own sanctioned ownership transfer of
+    `_AMBIGUOUS_RECONCILIATION_TRIGGER_NAME` changed v4's own live aggregate content a third time,
+    which `verify_v8_schema_authority` (via its own `_verify_v7_authority_under_v8` ->
+    `compute_owned_schema_fingerprint_v4` chain) would otherwise (correctly) treat as drift."""
+    _verify_v8_authority_under_v9(conn)
+    v9_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V9,),
+    ).fetchone()
+    if v9_row is None:
+        raise Phase8ExecutionSchemaV9PrerequisiteError(
+            f"missing {MIGRATION_VERSION_V9!r} ledger evidence"
+        )
+    if v9_row["migration_checksum"] != MIGRATION_CHECKSUM_V9:
+        raise Phase8ExecutionSchemaDriftError(
+            f"schema_migrations row for {MIGRATION_VERSION_V9!r} has checksum "
+            f"{v9_row['migration_checksum']!r}, expected {MIGRATION_CHECKSUM_V9!r}"
+        )
+    live_fingerprint = compute_owned_schema_fingerprint_v9(conn)
+    if not (live_fingerprint == v9_row["schema_fingerprint"] == OWNED_SCHEMA_FINGERPRINT_V9):
+        raise Phase8ExecutionSchemaDriftError(
+            f"live {MIGRATION_VERSION_V9!r} schema fingerprint {live_fingerprint!r}, ledger "
+            f"fingerprint {v9_row['schema_fingerprint']!r}, and the immutable source-pinned "
+            f"fingerprint {OWNED_SCHEMA_FINGERPRINT_V9!r} do not all three agree"
+        )
+
+
+def migrate_phase8_execution_schema_v9(
+    conn: sqlite3.Connection,
+    *,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    fail_at: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Idempotent Phase 8 execution schema v9 migration entry point.
+
+    Requires `migrate_phase8_execution_schema_v8` (and its full v1-v7/Phase 7B/Phase 7D/Phase 7E
+    authority chain) to have already applied on this connection -- raises
+    `Phase8ExecutionSchemaV9PrerequisiteError`/`Phase8ExecutionSchemaDriftError` fail-closed
+    otherwise. Returns `"APPLIED"` the first time it runs, `"NOOP_ALREADY_APPLIED"` on every
+    subsequent call (SELECT-only; no DDL/DML). `now`/`fail_at` mirror v1-v8's own injectable
+    clock/failure seams. `config_dir` is threaded into `register_phase8_execution_sql_functions`,
+    registered unconditionally on every call even though v9's own DDL needs no new UDF itself --
+    mirroring v5/v6/v7/v8's same unconditional registration.
+
+    Drops and recreates exactly the one v4-owned `trg_protective_exit_handoffs_ambiguous_
+    reconciliation_transition` trigger (finding [Task 5C4A2]'s AMBIGUOUS-reconciliation replacement-
+    evidence fix) -- no new table, index, or other trigger, and no v1-v8 DDL/checksum/fingerprint
+    byte is edited. Predecessor identity is checked before v8's full authority chain (rather than
+    after), mirroring v4's/v7's/v8's own ordering, so a tampered or already-transferred predecessor
+    trigger is always reported as exactly that -- a narrow, specific
+    `Phase8ExecutionSchemaPrerequisiteError` -- rather than being masked by the broader, less
+    specific v8-chain failure `compute_owned_schema_fingerprint_v4` would otherwise (also
+    correctly, but less informatively) raise first.
+    """
+    applied_at = _require_utc(now if now is not None else datetime.now(UTC))
+    register_phase8_execution_sql_functions(conn, config_dir=config_dir)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (MIGRATION_VERSION_V9,),
+        ).fetchone()
+        if existing is not None:
+            verify_v9_schema_authority(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+
+        predecessor = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            (_AMBIGUOUS_RECONCILIATION_TRIGGER_NAME,),
+        ).fetchone()
+        predecessor_material = (
+            "" if predecessor is None else f"{predecessor['name']}:{predecessor['sql']}"
+        )
+        predecessor_fingerprint = hashlib.sha256(predecessor_material.encode("utf-8")).hexdigest()
+        if predecessor_fingerprint != _PREDECESSOR_AMBIGUOUS_RECONCILIATION_TRIGGER_FINGERPRINT_V9:
+            raise Phase8ExecutionSchemaPrerequisiteError(
+                "unexpected protective_exit_handoffs ambiguous-reconciliation predecessor trigger "
+                f"fingerprint {predecessor_fingerprint!r}"
+            )
+
+        try:
+            verify_v8_schema_authority(conn)
+        except Phase8ExecutionSchemaError as exc:
+            raise Phase8ExecutionSchemaV9PrerequisiteError(
+                f"migrate_phase8_execution_schema_v9 requires v8's full authority chain: {exc}"
+            ) from exc
+
+        conn.execute(DROP_AMBIGUOUS_RECONCILIATION_TRIGGER_DDL_V9)
+        conn.execute(AMBIGUOUS_RECONCILIATION_TRIGGER_DDL_V9)
+        if fail_at == "after_trigger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_trigger")
+
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"phase8 execution v9 migration produced FK violations: {violations}"
+            )
+
+        live_v4 = compute_owned_schema_fingerprint_v4(conn)
+        if live_v4 != _SUCCESSOR_V4_FINGERPRINT_UNDER_V9:
+            raise Phase8ExecutionSchemaDriftError(
+                "new v9 successor trigger does not produce the sanctioned v4-under-v9 aggregate"
+            )
+        fingerprint = compute_owned_schema_fingerprint_v9(conn)
+        if fingerprint != OWNED_SCHEMA_FINGERPRINT_V9:
+            raise Phase8ExecutionSchemaDriftError(
+                f"new {MIGRATION_VERSION_V9!r} fingerprint {fingerprint!r} does not match "
+                "the source-pinned owned-schema fingerprint"
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_VERSION_V9,
+                MIGRATION_CHECKSUM_V9,
+                fingerprint,
+                _exact_epoch_microseconds(applied_at),
+                "phase-8",
+            ),
+        )
+        if fail_at == "after_ledger":
+            raise InjectedPhase8ExecutionMigrationFailure("after_ledger")
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
