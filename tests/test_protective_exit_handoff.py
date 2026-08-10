@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import math
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -31,6 +32,7 @@ from pydantic import ValidationError
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.models import (
     AccountInfo,
+    Fill,
     Order,
     OrderSide,
     OrderStatus,
@@ -40,6 +42,7 @@ from tradebot.core.models import (
 )
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission import phase7d_schema, phase7e_admission_verdict_schema
+from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.phase7b_close_reservation_models import (
     CloseReservationExpiredError,
     CloseReservationSignalActionMismatchError,
@@ -58,9 +61,18 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema_v2,
     migrate_phase8_execution_schema_v3,
     migrate_phase8_execution_schema_v4,
+    migrate_phase8_execution_schema_v5,
+    migrate_phase8_execution_schema_v6,
+    migrate_phase8_execution_schema_v7,
+    migrate_phase8_execution_schema_v8,
 )
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter
+from tradebot.execution.replacement_models import (
+    ReplacementOutcome,
+    ReplacementReconciliationEvidence,
+    ReplacementResult,
+)
 
 # --- Not-yet-implemented production surface (Task 5C2 rebuild RED stage) --
 #
@@ -77,6 +89,7 @@ try:
         PreparedProtectiveExitHandoff,
         ProtectiveExitHandoffError,
         ProtectiveExitHandoffIncoherentBrokerEvidenceError,
+        ProtectiveExitHandoffIntegrityError,
         ProtectiveExitHandoffNotFoundError,
         ProtectiveExitHandoffRecord,
         ProtectiveExitHandoffRelationshipMismatchError,
@@ -89,6 +102,7 @@ except ImportError:
     PreparedProtectiveExitHandoff = None
     ProtectiveExitHandoffError = None
     ProtectiveExitHandoffIncoherentBrokerEvidenceError = None
+    ProtectiveExitHandoffIntegrityError = None
     ProtectiveExitHandoffNotFoundError = None
     ProtectiveExitHandoffRecord = None
     ProtectiveExitHandoffRelationshipMismatchError = None
@@ -147,6 +161,10 @@ def _fully_migrated_connection(tmp_path: Path, name: str = "handoff.sqlite3") ->
     migrate_phase8_execution_schema_v2(conn)
     migrate_phase8_execution_schema_v3(conn)
     migrate_phase8_execution_schema_v4(conn)
+    migrate_phase8_execution_schema_v5(conn)
+    migrate_phase8_execution_schema_v6(conn)
+    migrate_phase8_execution_schema_v7(conn)
+    migrate_phase8_execution_schema_v8(conn)
     return conn
 
 
@@ -305,7 +323,14 @@ def _seed_baseline(
     parent_entry_filled_avg_price: float | None = None,
     parent_entry_decision_time_iso: str | None = None,
 ) -> dict[str, object]:
-    tables = ("position_episodes", "entry_reservations", "close_reservations", "protective_stops")
+    tables = (
+        "position_episodes",
+        "entry_reservations",
+        "close_reservations",
+        "protective_stops",
+        "executable_entry_protective_specs",
+        "oto_expected_child_protective_limits",
+    )
     placeholders = ",".join("?" * len(tables))
     trigger_rows = conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN "
@@ -340,6 +365,16 @@ def _seed_baseline(
     parent_entry_filled_avg = (
         25.0 if parent_entry_filled_avg_price is None else parent_entry_filled_avg_price
     )
+    episode_entry_average_scaled = (
+        round(parent_entry_filled_avg * (10**price_scale))
+        if type(parent_entry_filled_avg) is float and math.isfinite(parent_entry_filled_avg)
+        else 2500
+    )
+    opening_fill_price = (
+        parent_entry_filled_avg
+        if type(parent_entry_filled_avg) is float and math.isfinite(parent_entry_filled_avg)
+        else 25.0
+    )
     resolved_parent_entry_broker_order_id = (
         f"broker-parent-{suffix}"
         if parent_entry_broker_order_id is _UNSET_PARENT_ENTRY_BROKER_ORDER_ID
@@ -347,6 +382,11 @@ def _seed_baseline(
     )
 
     try:
+        # This legacy handoff fixture deliberately fabricates the sealed
+        # Phase-7 predecessor graph.  Its v5/v6 successors are added with
+        # the same local trigger suspension so terminal verification sees
+        # the complete current graph rather than a pre-v5 approximation.
+        conn.execute("PRAGMA foreign_keys = OFF")
         conn.execute("PRAGMA ignore_check_constraints = ON")
 
         for trigger_key in (entry_trigger_key, stop_trigger_key, exit_trigger_key):
@@ -400,9 +440,20 @@ def _seed_baseline(
         )
 
         conn.execute(
-            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
-            "opened_at, state, quantity_scale) VALUES (?, ?, ?, ?, ?, ?)",
-            (episode_id, symbol, strategy_id, now_iso, position_episode_state, quantity_scale),
+            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+            "state, max_attributed_quantity_reached, quantity_scale, actual_avg_entry_price, "
+            "price_scale) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                episode_id,
+                symbol,
+                strategy_id,
+                now_iso,
+                position_episode_state,
+                quantity,
+                quantity_scale,
+                episode_entry_average_scaled,
+                price_scale,
+            ),
         )
         conn.execute(
             "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
@@ -429,7 +480,7 @@ def _seed_baseline(
             "VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
             (
                 target_client_order_id,
-                f"{strategy_id}|{symbol}|sell|{now_iso}",
+                f"{entry_client_order_id}|stop_child",
                 strategy_id,
                 symbol,
                 quantity_units,
@@ -448,8 +499,11 @@ def _seed_baseline(
             "position_episode_id, strategy_id, symbol, quantity_scale, price_scale, "
             "money_scale, original_quantity, filled_quantity, remaining_quantity, "
             "released_quantity, max_limit_price, original_notional, original_risk_amount, "
-            "state, claimed_client_order_id, created_at, expires_at) "
+            "state, claimed_client_order_id, expected_client_order_id, client_order_id_scheme, "
+            "client_order_id_scheme_version, identity_source_type, identity_source_id, claimed_at, "
+            "created_at, expires_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, 4, ?, ?, 0, 0, 2500, 250000, 20000, 'FILLED', ?, ?, "
+            "'strategy_signal_v1', 1, 'trigger_signal_envelope', ?, ?, ?, "
             "'2026-08-11T00:00:00+00:00')",
             (
                 entry_reservation_id,
@@ -462,8 +516,30 @@ def _seed_baseline(
                 quantity,
                 quantity,
                 entry_client_order_id,
+                entry_client_order_id,
+                entry_trigger_key,
+                _epoch_us(datetime.fromisoformat(now_iso)),
                 now_iso,
             ),
+        )
+        opening_fill_id = f"fill-opening-{suffix}"
+        conn.execute(
+            "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, "
+            "price, filled_at) "
+            "VALUES (?, ?, ?, 'buy', ?, ?, ?)",
+            (
+                opening_fill_id,
+                entry_client_order_id,
+                symbol,
+                quantity_units,
+                opening_fill_price,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            "UPDATE position_episodes SET opening_entry_reservation_id=?, opening_fill_id=? "
+            "WHERE position_episode_id=?",
+            (entry_reservation_id, opening_fill_id, episode_id),
         )
         conn.execute(
             "INSERT INTO contingent_protective_authorizations (contingent_authorization_id, "
@@ -512,6 +588,45 @@ def _seed_baseline(
             (expected_child_spec_id, target_client_order_id, now_iso),
         )
         conn.execute(
+            "INSERT INTO executable_entry_protective_specs ("
+            "spec_id, trigger_key, verdict_id, verdict_hash, entry_reservation_id, "
+            "contingent_authorization_id, parent_client_order_id, canonical_identity, "
+            "strategy_id, symbol, quantity_scale, price_scale, entry_quantity_scaled, "
+            "entry_limit_price_scaled, protective_stop_price_scaled, entry_time_in_force, "
+            "protective_order_type, protective_limit_price_scaled, policy_buffer_bps, "
+            "config_policy_schema_version, config_policy_hash, canonical_json, "
+            "spec_hash, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, '{}', ?, ?)",
+            (
+                f"xep-{suffix}",
+                entry_trigger_key,
+                f"verdict-{suffix}",
+                "0" * 64,
+                entry_reservation_id,
+                contingent_authorization_id,
+                entry_client_order_id,
+                f"{strategy_id}|{symbol}|buy|{parent_entry_identity_time}",
+                strategy_id,
+                symbol,
+                quantity_scale,
+                price_scale,
+                quantity,
+                2500,
+                stop_price_scaled,
+                target_time_in_force,
+                target_order_type,
+                limit_price_scaled,
+                "0" * 64,
+                "1" * 64,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO oto_expected_child_protective_limits (expected_child_spec_id, "
+            "parent_client_order_id, protective_order_type, limit_price) VALUES (?, ?, ?, ?)",
+            (expected_child_spec_id, entry_client_order_id, target_order_type, limit_price_scaled),
+        )
+        conn.execute(
             "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
             "position_episode_id, parent_entry_reservation_id, "
             "originating_contingent_authorization_id, reservation_kind, strategy_id, symbol, "
@@ -523,7 +638,7 @@ def _seed_baseline(
             "'oto_child_v1', 1, 'oto_expected_child', ?, ?, '2026-08-11T00:00:00+00:00')",
             (
                 protective_close_id,
-                stop_trigger_key,
+                entry_trigger_key,
                 episode_id,
                 entry_reservation_id,
                 contingent_authorization_id,
@@ -572,6 +687,7 @@ def _seed_baseline(
         for name, sql in to_restore:
             conn.execute(sql)
     conn.commit()
+    conn.execute("PRAGMA foreign_keys = ON")
 
     return {
         "position_episode_id": episode_id,
@@ -672,6 +788,85 @@ def _prepare_kwargs(evidence: dict, **overrides) -> dict:
     return defaults
 
 
+def _replacement_order(evidence: dict, *, status: OrderStatus = OrderStatus.SUBMITTED) -> Order:
+    return Order(
+        client_order_id=evidence.get(
+            "replacement_client_order_id", f"tb-exit-{evidence['exit_trigger_key']}"
+        ),
+        symbol=evidence["symbol"],
+        side=OrderSide.SELL,
+        quantity=evidence["quantity_units"],
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce(evidence["target_time_in_force"]),
+        status=status,
+        limit_price=None,
+        stop_price=None,
+        broker_order_id="broker-replacement" if status is OrderStatus.SUBMITTED else None,
+        filled_quantity=0.0,
+        filled_avg_price=None,
+    )
+
+
+def _result(
+    evidence: dict, outcome: ReplacementOutcome, *, observed_at: datetime
+) -> ReplacementResult:
+    if outcome is ReplacementOutcome.CONFIRMED:
+        target = _target_order(evidence, status=OrderStatus.CANCELED)
+        replacement = _replacement_order(evidence)
+    elif outcome is ReplacementOutcome.FILLED_INSTEAD:
+        target = _target_order(evidence, status=OrderStatus.FILLED).model_copy(
+            update={
+                "filled_quantity": evidence["quantity_units"],
+                "filled_avg_price": 20.0,
+                "submitted_at": EVALUATED_AT,
+                "updated_at": observed_at,
+            }
+        )
+        replacement = None
+    else:
+        target = _target_order(evidence)
+        replacement = None
+    return ReplacementResult(
+        outcome=outcome,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=observed_at,
+        reconciliation_evidence=ReplacementReconciliationEvidence(
+            reason=f"{outcome.value.lower()}-observed",
+            target_client_order_id=target.client_order_id,
+            target_status=target.status,
+            replacement_client_order_id=(replacement.client_order_id if replacement else None),
+            replacement_status=(replacement.status if replacement else None),
+        ),
+    )
+
+
+def _stage_confirmed_projection(conn, evidence: dict, prepared) -> None:
+    """Fixture-only representation of a handler's already-durable local
+    confirmed projection.  The resolver itself may only transition the
+    handoff row; v4 owns all resulting reservation release work."""
+    evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+    conn.execute(
+        "UPDATE orders SET status='canceled' WHERE client_order_id=?",
+        (evidence["target_client_order_id"],),
+    )
+    conn.execute(
+        "UPDATE orders SET status='submitted', broker_order_id='broker-replacement' "
+        "WHERE client_order_id=?",
+        (prepared.record.replacement_client_order_id,),
+    )
+    conn.execute(
+        "UPDATE close_reservations SET state='SUBMITTED' WHERE close_reservation_id=?",
+        (prepared.record.strategy_exit_close_reservation_id,),
+    )
+    conn.execute(
+        "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0 "
+        "WHERE protective_stop_id=?",
+        (evidence["protective_stop_id"],),
+    )
+    conn.commit()
+
+
 def _row_dict(conn, sql: str, params: tuple) -> dict:
     row = conn.execute(sql, params).fetchone()
     return dict(row) if row is not None else {}
@@ -746,6 +941,482 @@ def _suffix_for(symbol: str, tag: str) -> str:
 
 
 class TestModels:
+    def test_resolve_rejects_missing_handoff_before_any_mutation(self, tmp_path):
+        """The terminal resolver is a durable-row transition, never an
+        implicit creator of a handoff or a replacement-order writer."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            store = _store(conn)
+            target = Order(
+                client_order_id="target-missing",
+                symbol="SPY",
+                side=OrderSide.SELL,
+                quantity=1.0,
+                order_type=OrderType.STOP,
+                time_in_force=TimeInForce.DAY,
+                status=OrderStatus.SUBMITTED,
+                limit_price=None,
+                stop_price=1.0,
+                broker_order_id="broker-target-missing",
+                filled_quantity=0.0,
+                filled_avg_price=None,
+            )
+            result = ReplacementResult(
+                outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+                target_order=target,
+                replacement_order=None,
+                observed_at=EVALUATED_AT,
+                reconciliation_evidence=ReplacementReconciliationEvidence(
+                    reason="no-change",
+                    target_client_order_id=target.client_order_id,
+                    target_status=target.status,
+                ),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffNotFoundError):
+                store.resolve(
+                    handoff_id="peh-missing",
+                    result=result,
+                    resolved_at=EVALUATED_AT + timedelta(seconds=1),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_resolve_rejected_no_change_transitions_to_aborted_and_replays(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-aborted")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            target = _target_order(evidence)
+            resolved_at = EVALUATED_AT + timedelta(seconds=2)
+            result = ReplacementResult(
+                outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+                target_order=target,
+                replacement_order=None,
+                observed_at=resolved_at,
+                reconciliation_evidence=ReplacementReconciliationEvidence(
+                    reason="target-remained-live",
+                    target_client_order_id=target.client_order_id,
+                    target_status=target.status,
+                ),
+            )
+
+            resolved = store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+            )
+
+            assert resolved.state == "ABORTED"
+            assert resolved.resolved_at == resolved_at
+            before = conn.total_changes
+            assert (
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+                )
+                == resolved
+            )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_resolve_rejected_no_change_accepts_exact_pending_replacement_evidence(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-pending-replacement")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=2)
+            target = _target_order(evidence)
+            replacement = _replacement_order(evidence, status=OrderStatus.PENDING_SUBMIT)
+            result = ReplacementResult(
+                outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+                target_order=target,
+                replacement_order=replacement,
+                observed_at=observed_at,
+                reconciliation_evidence=ReplacementReconciliationEvidence(
+                    reason="pending-local-replacement",
+                    target_client_order_id=target.client_order_id,
+                    target_status=target.status,
+                    replacement_client_order_id=replacement.client_order_id,
+                    replacement_status=replacement.status,
+                ),
+            )
+            resolved = store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=observed_at
+            )
+            assert resolved.state == "ABORTED"
+            assert (
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=result, resolved_at=observed_at
+                )
+                == resolved
+            )
+        finally:
+            conn.close()
+
+    def test_resolve_rejects_time_before_handler_observation_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-observed-ordering")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _result(
+                evidence, ReplacementOutcome.REJECTED_NO_CHANGE, observed_at=observed_at
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id,
+                    result=result,
+                    resolved_at=EVALUATED_AT + timedelta(seconds=2),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_resolve_rejects_fresh_observation_before_prepared_at_with_zero_dml(self, tmp_path):
+        """A first terminal outcome cannot predate its durable PREPARED intent."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-observed-before-prepared")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            result = _result(
+                evidence,
+                ReplacementOutcome.REJECTED_NO_CHANGE,
+                observed_at=prepared.record.prepared_at - timedelta(microseconds=1),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id,
+                    result=result,
+                    resolved_at=prepared.record.prepared_at + timedelta(seconds=1),
+                )
+            assert conn.total_changes == before
+            assert store.get(prepared.record.handoff_id).state == "PREPARED"
+        finally:
+            conn.close()
+
+    def test_terminal_replay_reauthenticates_handler_evidence_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-replay-reauth")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            observed_at = EVALUATED_AT + timedelta(seconds=2)
+            result = _result(
+                evidence, ReplacementOutcome.REJECTED_NO_CHANGE, observed_at=observed_at
+            )
+            store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=observed_at
+            )
+            hostile = result.model_copy(
+                update={
+                    "target_order": result.target_order.model_copy(
+                        update={"broker_order_id": "forged"}
+                    )
+                }
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=hostile, resolved_at=observed_at
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("strategy_id", "symbol", "order_type", "tif", "limit_price"),
+        [
+            ("spy_mean_reversion", "SPY", "stop", "day", None),
+            ("btc_mean_reversion", "BTC/USD", "stop_limit", "gtc", 1950),
+        ],
+    )
+    def test_resolve_confirmed_preserves_exact_day_or_gtc_target_terms(
+        self, tmp_path, strategy_id, symbol, order_type, tif, limit_price
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix=f"resolve-confirmed-{symbol.replace('/', '')}",
+                strategy_id=strategy_id,
+                symbol=symbol,
+                target_order_type=order_type,
+                target_time_in_force=tif,
+                limit_price_scaled=limit_price,
+                parent_entry_time_in_force=tif,
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            resolved_at = EVALUATED_AT + timedelta(seconds=3)
+            # The handler/lifecycle boundary has already made this complete local projection
+            # durable.  C3 only authenticates it and transitions the handoff.
+            _stage_confirmed_projection(conn, evidence, prepared)
+
+            resolved = store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=_result(evidence, ReplacementOutcome.CONFIRMED, observed_at=resolved_at),
+                resolved_at=resolved_at,
+            )
+
+            assert resolved.state == "CONFIRMED"
+            old = conn.execute(
+                "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert old["state"] == "RELEASED"
+        finally:
+            conn.close()
+
+    def test_resolve_filled_instead_requires_lifecycle_then_replays(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-filled-instead")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            resolved_at = EVALUATED_AT + timedelta(seconds=4)
+            result = _result(evidence, ReplacementOutcome.FILLED_INSTEAD, observed_at=resolved_at)
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+                )
+            assert conn.total_changes == before
+
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(result.target_order,),
+                fills=(
+                    Fill(
+                        client_order_id=result.target_order.client_order_id,
+                        fill_id="fill-resolve-filled-instead",
+                        symbol=evidence["symbol"],
+                        side=OrderSide.SELL,
+                        quantity=evidence["quantity_units"],
+                        price=20.0,
+                        filled_at=resolved_at,
+                    ),
+                ),
+                event_at=resolved_at,
+                protection_expires_at=EXPIRES_AT,
+            )
+            resolved = store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+            )
+            assert resolved.state == "FILLED_INSTEAD"
+            assert store.get(resolved.handoff_id) == resolved
+            before = conn.total_changes
+            assert (
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+                )
+                == resolved
+            )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_resolve_reserves_ambiguous_for_reconciliation_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-ambiguous")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            result = _result(evidence, ReplacementOutcome.AMBIGUOUS, observed_at=EVALUATED_AT)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id,
+                    result=result,
+                    resolved_at=EVALUATED_AT + timedelta(seconds=1),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_resolve_rejects_prepared_time_equality_and_terminal_get_drift(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-time-and-drift")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            aborted = _result(
+                evidence, ReplacementOutcome.REJECTED_NO_CHANGE, observed_at=EVALUATED_AT
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=aborted, resolved_at=EVALUATED_AT
+                )
+            assert conn.total_changes == before
+            store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=aborted,
+                resolved_at=EVALUATED_AT + timedelta(seconds=1),
+            )
+            conn.execute(
+                "UPDATE orders SET status='canceled' WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.commit()
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("leg", "field", "value"),
+        [
+            ("target", "client_order_id", "tb-other-target"),
+            ("target", "broker_order_id", "broker-other-target"),
+            ("target", "symbol", "QQQ"),
+            ("target", "order_type", OrderType.STOP),
+            ("target", "time_in_force", TimeInForce.DAY),
+            ("target", "quantity", 99.0),
+            ("target", "stop_price", 19.99),
+            ("target", "limit_price", 19.49),
+            ("replacement", "client_order_id", "tb-other-replacement"),
+            ("replacement", "broker_order_id", "broker-other-replacement"),
+            ("replacement", "order_type", OrderType.STOP),
+            ("replacement", "time_in_force", TimeInForce.DAY),
+            ("replacement", "quantity", 99.0),
+        ],
+    )
+    def test_resolve_rejects_hostile_confirmed_handler_evidence_without_dml(
+        self, tmp_path, leg, field, value
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn,
+                suffix=f"resolve-hostile-{leg}-{field}",
+                strategy_id="btc_mean_reversion",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                limit_price_scaled=1950,
+                parent_entry_time_in_force="gtc",
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            _stage_confirmed_projection(conn, evidence, prepared)
+            observed_at = EVALUATED_AT + timedelta(seconds=5)
+            clean = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at)
+            order = clean.target_order if leg == "target" else clean.replacement_order
+            assert order is not None
+            hostile_order = order.model_copy(update={field: value})
+            hostile = clean.model_copy(
+                update={"target_order" if leg == "target" else "replacement_order": hostile_order}
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=hostile, resolved_at=observed_at
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (prepared.record.handoff_id,),
+                ).fetchone()["state"]
+                == "PREPARED"
+            )
+        finally:
+            conn.close()
+
+    def test_resolve_trigger_failure_rolls_back_terminal_transition_and_release(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-trigger-rollback")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            _stage_confirmed_projection(conn, evidence, prepared)
+            conn.execute(
+                "CREATE TRIGGER force_terminal_handoff_failure BEFORE UPDATE ON "
+                "protective_exit_handoffs BEGIN SELECT RAISE(ABORT, 'forced terminal failure'); END"
+            )
+            conn.commit()
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id,
+                    result=_result(
+                        evidence,
+                        ReplacementOutcome.CONFIRMED,
+                        observed_at=EVALUATED_AT + timedelta(seconds=6),
+                    ),
+                    resolved_at=EVALUATED_AT + timedelta(seconds=6),
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (prepared.record.handoff_id,),
+                ).fetchone()["state"]
+                == "PREPARED"
+            )
+            old = conn.execute(
+                "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert old["state"] == "SUBMITTED"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("field", "value"), [("filled_quantity", 50.0), ("filled_avg_price", 20.01)]
+    )
+    def test_resolve_filled_instead_rejects_conflicting_terminal_fill_evidence(
+        self, tmp_path, field, value
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix=f"resolve-fill-conflict-{field}")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            observed_at = EVALUATED_AT + timedelta(seconds=7)
+            clean = _result(evidence, ReplacementOutcome.FILLED_INSTEAD, observed_at=observed_at)
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(clean.target_order,),
+                fills=(
+                    Fill(
+                        client_order_id=clean.target_order.client_order_id,
+                        fill_id=f"fill-conflict-{field}",
+                        symbol=evidence["symbol"],
+                        side=OrderSide.SELL,
+                        quantity=evidence["quantity_units"],
+                        price=20.0,
+                        filled_at=observed_at,
+                    ),
+                ),
+                event_at=observed_at,
+                protection_expires_at=EXPIRES_AT,
+            )
+            hostile = clean.model_copy(
+                update={"target_order": clean.target_order.model_copy(update={field: value})}
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=prepared.record.handoff_id, result=hostile, resolved_at=observed_at
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (prepared.record.handoff_id,),
+                ).fetchone()["state"]
+                == "PREPARED"
+            )
+        finally:
+            conn.close()
+
     def test_record_is_frozen_and_extra_forbid(self):
         kwargs = dict(
             handoff_id="peh-cr-1",
@@ -3180,6 +3851,192 @@ class TestGetReferencedGraphAuthority:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize(
+        "reservation_key",
+        ["protective_close_reservation_id", "strategy_exit_close_reservation_id"],
+    )
+    def test_get_rejects_prepared_close_reservation_requested_quantity_drift(
+        self, tmp_path, reservation_key
+    ):
+        """PREPARED replay authenticates both reservations' exact counters."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, f"prepared-requested-drift-{reservation_key}"
+            )
+            reservation_id = (
+                evidence[reservation_key]
+                if reservation_key in evidence
+                else getattr(prepared.record, reservation_key)
+            )
+            _mutate_immutable_field(
+                conn,
+                table="close_reservations",
+                set_clause="requested_quantity = 99",
+                where_clause="close_reservation_id = ?",
+                params=(reservation_id,),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("case_id", "seed_overrides", "set_clause"),
+        [
+            pytest.param("stop-type", {}, "protective_order_type = 'stop_limit'"),
+            pytest.param(
+                "stop-limit-price",
+                {
+                    "strategy_id": "btc_mean_reversion",
+                    "symbol": "BTC/USD",
+                    "target_order_type": "stop_limit",
+                    "target_time_in_force": "gtc",
+                    "limit_price_scaled": 1950,
+                    "parent_entry_time_in_force": "gtc",
+                },
+                "limit_price = 1951",
+            ),
+            pytest.param("parent-link", {}, "parent_client_order_id = 'tb-target-forged'"),
+        ],
+    )
+    def test_get_rejects_prepared_oto_companion_authority_drift(
+        self, tmp_path, case_id, seed_overrides, set_clause
+    ):
+        """The v6 companion is immutable PREPARED graph authority."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(
+                conn, suffix=f"prepared-companion-{case_id}", **seed_overrides
+            )
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_child_protective_limits",
+                set_clause=set_clause,
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("reservation_key", "set_clause"),
+        [
+            pytest.param(
+                "protective_close_reservation_id",
+                "expected_client_order_id = 'tb-target-forged'",
+                id="old-expected-client-order",
+            ),
+            pytest.param(
+                "protective_close_reservation_id",
+                "client_order_id_scheme = 'legacy'",
+                id="old-scheme",
+            ),
+            pytest.param(
+                "strategy_exit_close_reservation_id",
+                "client_order_id_scheme_version = 2",
+                id="exit-scheme-version",
+            ),
+            pytest.param(
+                "protective_close_reservation_id",
+                "originating_contingent_authorization_id = 'cpa-forged'",
+                id="old-originating-cpa",
+            ),
+            pytest.param(
+                "protective_close_reservation_id",
+                "trigger_key = 'trg-forged'",
+                id="old-parent-trigger",
+            ),
+        ],
+    )
+    def test_get_rejects_prepared_close_reservation_identity_provenance_drift(
+        self, tmp_path, reservation_key, set_clause
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, f"prepared-provenance-{reservation_key}-{set_clause.split()[0]}"
+            )
+            reservation_id = (
+                evidence[reservation_key]
+                if reservation_key in evidence
+                else getattr(prepared.record, reservation_key)
+            )
+            _mutate_immutable_field(
+                conn,
+                table="close_reservations",
+                set_clause=set_clause,
+                where_clause="close_reservation_id = ?",
+                params=(reservation_id,),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_prepared_protective_stop_mode_drift(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(conn, "prepared-stop-mode")
+            _mutate_immutable_field(
+                conn,
+                table="protective_stops",
+                set_clause="protection_mode = 'manual'",
+                where_clause="protective_stop_id = ?",
+                params=(evidence["protective_stop_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "set_clause",
+        [
+            "max_attributed_quantity_reached = 99",
+            "actual_avg_entry_price = 2501",
+            "price_scale = 3",
+            "opened_at = '2026-08-09T15:01:00+00:00'",
+        ],
+    )
+    def test_get_rejects_prepared_episode_economics_drift(self, tmp_path, set_clause):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = self._seed_and_prepare(
+                conn, f"prepared-episode-{set_clause.split()[0]}"
+            )
+            _mutate_immutable_field(
+                conn,
+                table="position_episodes",
+                set_clause=set_clause,
+                where_clause="position_episode_id = ?",
+                params=(evidence["position_episode_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+            assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
     # -- converted OTO child (oto_expected_children / oto_children) -------
 
     def test_get_rejects_when_oto_child_identity_link_has_drifted(self, tmp_path):
@@ -3464,6 +4321,807 @@ class TestGetReferencedGraphAuthority:
             with pytest.raises(ProtectiveExitHandoffError):
                 store.get(prepared.record.handoff_id)
             assert conn.total_changes == before, "a rejected get() must make zero DML"
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Task 5C3 remediation: get() and a replayed resolve() against an
+# already-terminal (CONFIRMED/ABORTED/FILLED_INSTEAD) handoff must
+# authenticate the complete referenced relationship graph at its own
+# terminal projection, not just the handful of state/status fields the
+# pre-remediation shallow terminal verifier checked. Every scenario below
+# is a real-SQLite mutation applied strictly *after* a real resolve()
+# already made the handoff terminal.
+# ---------------------------------------------------------------------------
+
+
+_TERMINAL_GRAPH_DRIFT_SCENARIOS = [
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "canonical_identity = 'forged-target-identity'",
+        {},
+        False,
+        id="terminal-target-canonical-identity",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "canonical_identity = 'forged-replacement-identity'",
+        {},
+        False,
+        id="terminal-replacement-canonical-identity",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "stop_price = 1.0",
+        {},
+        False,
+        id="terminal-parent-stop-price",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "filled_avg_price = 26.0",
+        {},
+        False,
+        id="terminal-parent-fill-price",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "parent_entry_client_order_id",
+        "canonical_identity = 'forged-parent-identity'",
+        {},
+        False,
+        id="terminal-parent-canonical-identity",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "broker_order_id = 'broker-forged'",
+        {},
+        False,
+        id="terminal-target-broker-order-id",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "quantity = quantity + 1",
+        {},
+        False,
+        id="terminal-target-quantity",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "stop_price = stop_price + 1",
+        {},
+        False,
+        id="terminal-target-stop-price",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "target_client_order_id",
+        "limit_price = limit_price + 100",
+        dict(
+            strategy_id="btc_mean_reversion",
+            symbol="BTC/USD",
+            target_order_type="stop_limit",
+            target_time_in_force="gtc",
+            limit_price_scaled=1950,
+            parent_entry_time_in_force="gtc",
+        ),
+        False,
+        id="terminal-target-limit-price",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "broker_order_id = ''",
+        {},
+        False,
+        id="terminal-replacement-broker-order-id",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "orders",
+        "client_order_id",
+        "replacement_client_order_id",
+        "filled_quantity = 1.0",
+        {},
+        False,
+        id="terminal-replacement-filled-quantity",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "release_reason = 'operator_abandonment'",
+        {},
+        False,
+        id="terminal-superseded-release-reason",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "released_at = '2026-08-09T15:01:03+00:00'",
+        {},
+        False,
+        id="terminal-superseded-released-at",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "parent_entry_reservation_id = 'er-forged'",
+        {},
+        False,
+        id="terminal-superseded-parent-link",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "quantity_scale = 4",
+        {},
+        False,
+        id="terminal-exit-quantity-scale",
+    ),
+    pytest.param(
+        ReplacementOutcome.REJECTED_NO_CHANGE,
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "release_reason = 'operator_abandonment'",
+        {},
+        False,
+        id="terminal-aborted-exit-release-reason",
+    ),
+    pytest.param(
+        ReplacementOutcome.FILLED_INSTEAD,
+        "close_reservations",
+        "close_reservation_id",
+        "strategy_exit_close_reservation_id",
+        "released_at = '2026-08-09T15:01:03+00:00'",
+        {},
+        False,
+        id="terminal-filled-instead-exit-released-at",
+    ),
+    pytest.param(
+        ReplacementOutcome.FILLED_INSTEAD,
+        "close_reservations",
+        "close_reservation_id",
+        "protective_close_reservation_id",
+        "strategy_id = 'someone_else'",
+        {},
+        False,
+        id="terminal-filled-instead-superseded-strategy",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "state = 'TERMINAL'",
+        {},
+        False,
+        id="terminal-cpa-state",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "authorized_quantity = authorized_quantity + 1",
+        {},
+        False,
+        id="terminal-cpa-authorized-quantity",
+    ),
+    pytest.param(
+        ReplacementOutcome.CONFIRMED,
+        "contingent_protective_authorizations",
+        "contingent_authorization_id",
+        "contingent_authorization_id",
+        "activated_quantity = 0",
+        {},
+        True,
+        id="terminal-cpa-activated-quantity",
+    ),
+]
+
+
+class TestGetTerminalGraphAuthority:
+    """`get()` (and a replayed `resolve()`) against an already-terminal
+    (CONFIRMED/ABORTED/FILLED_INSTEAD) handoff must authenticate the
+    complete referenced relationship graph at its own terminal projection
+    -- parent entry order/reservation/envelope, position episode,
+    superseded/strategy-exit close reservations (including linkage and
+    exact release_reason/released_at), protective stop, target/replacement
+    order full identity/economics/lifecycle, the CONVERTED contingent
+    protective authorization, and the resolved OTO expected child -- not
+    just the handful of state/status fields the pre-remediation shallow
+    terminal verifier checked. Every scenario is a real-SQLite mutation
+    applied strictly *after* a real `resolve()` already made the handoff
+    terminal, proving `get()`/a disagreeing replay currently still returns/
+    re-confirms the now-untrustworthy record instead of raising."""
+
+    _ids = staticmethod(TestGetReferencedGraphAuthority._ids)
+
+    @pytest.mark.parametrize(
+        "set_clause", ["action = 'exit_long'", "strategy_id = 'forged_strategy'", "symbol = 'QQQ'"]
+    )
+    def test_get_rejects_terminal_parent_entry_envelope_drift(self, tmp_path, set_clause):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-parent-envelope", ReplacementOutcome.REJECTED_NO_CHANGE
+            )
+            _mutate_immutable_field(
+                conn,
+                table="trigger_signal_envelopes",
+                set_clause=set_clause,
+                where_clause="trigger_key = ?",
+                params=("trg-entry-terminal-parent-envelope",),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _seed_and_resolve(conn, suffix, outcome, **seed_overrides):
+        evidence = _seed_baseline(conn, suffix=suffix, **seed_overrides)
+        store = _store(conn, evidence=evidence)
+        prepared = store.prepare(**_prepare_kwargs(evidence))
+        resolved_at = EVALUATED_AT + timedelta(seconds=2)
+        if outcome is ReplacementOutcome.CONFIRMED:
+            _stage_confirmed_projection(conn, evidence, prepared)
+        result = _result(evidence, outcome, observed_at=resolved_at)
+        if outcome is ReplacementOutcome.FILLED_INSTEAD:
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(result.target_order,),
+                fills=(
+                    Fill(
+                        client_order_id=result.target_order.client_order_id,
+                        fill_id=f"fill-{suffix}",
+                        symbol=evidence["symbol"],
+                        side=OrderSide.SELL,
+                        quantity=evidence["quantity_units"],
+                        price=20.0,
+                        filled_at=resolved_at,
+                    ),
+                ),
+                event_at=resolved_at,
+                protection_expires_at=EXPIRES_AT,
+            )
+        resolved = store.resolve(
+            handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+        )
+        return evidence, store, prepared, resolved
+
+    @pytest.mark.parametrize(
+        (
+            "outcome",
+            "table",
+            "pk_column",
+            "id_key",
+            "set_clause",
+            "seed_overrides",
+            "bypass_check_constraints",
+        ),
+        _TERMINAL_GRAPH_DRIFT_SCENARIOS,
+    )
+    def test_get_rejects_terminal_referenced_row_drift(
+        self,
+        tmp_path,
+        outcome,
+        table,
+        pk_column,
+        id_key,
+        set_clause,
+        seed_overrides,
+        bypass_check_constraints,
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, f"terminal-get-{id_key}-{outcome.value}", outcome, **seed_overrides
+            )
+            ids = self._ids(evidence, prepared)
+            _mutate_immutable_field(
+                conn,
+                table=table,
+                set_clause=set_clause,
+                where_clause=f"{pk_column} = ?",
+                params=(ids[id_key],),
+                bypass_check_constraints=bypass_check_constraints,
+            )
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    # -- OTO expected child / resolved child companion ---------------------
+
+    def test_get_rejects_terminal_oto_child_identity_drift(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-get-oto-child-identity", ReplacementOutcome.CONFIRMED
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_children",
+                set_clause="child_client_order_id = 'tb-target-forged'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_terminal_oto_expected_child_order_type_drift(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-get-oto-expected-order-type", ReplacementOutcome.CONFIRMED
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="order_type = 'stop_limit'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    # -- FILLED_INSTEAD's durable fill authority, recomputed every call ----
+
+    def test_get_rejects_appended_fill_after_filled_instead(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-get-fill-appended", ReplacementOutcome.FILLED_INSTEAD
+            )
+            conn.execute(
+                "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+                "filled_at) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
+                (
+                    "fill-terminal-get-fill-appended-extra",
+                    evidence["target_client_order_id"],
+                    evidence["symbol"],
+                    1.0,
+                    20.0,
+                    EVALUATED_AT.isoformat(),
+                ),
+            )
+            conn.commit()
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_tampered_fill_price_after_filled_instead(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-get-fill-tampered-price", ReplacementOutcome.FILLED_INSTEAD
+            )
+            conn.execute(
+                "UPDATE fills SET price = 21.0 WHERE client_order_id = ?",
+                (evidence["target_client_order_id"],),
+            )
+            conn.commit()
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_wrong_order_fill_aggregate_after_filled_instead(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-get-fill-wrong-order-aggregate", ReplacementOutcome.FILLED_INSTEAD
+            )
+            _mutate_immutable_field(
+                conn,
+                table="orders",
+                set_clause="filled_avg_price = 20.5",
+                where_clause="client_order_id = ?",
+                params=(evidence["target_client_order_id"],),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    # -- replayed resolve() must reach the identical complete verifier -----
+
+    def test_resolve_replay_rejects_terminal_parent_entry_drift(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-replay-parent-drift", ReplacementOutcome.CONFIRMED
+            )
+            _mutate_immutable_field(
+                conn,
+                table="orders",
+                set_clause="strategy_id = 'someone_else'",
+                where_clause="client_order_id = ?",
+                params=(evidence["parent_entry_client_order_id"],),
+            )
+            resolved_at = EVALUATED_AT + timedelta(seconds=2)
+            result = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=resolved_at)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=resolved.handoff_id, result=result, resolved_at=resolved_at
+                )
+            assert conn.total_changes == before, "a rejected replay must make zero DML"
+        finally:
+            conn.close()
+
+    def test_resolve_replay_rejects_appended_fill_after_filled_instead(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-replay-fill-appended", ReplacementOutcome.FILLED_INSTEAD
+            )
+            conn.execute(
+                "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+                "filled_at) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
+                (
+                    "fill-terminal-replay-fill-appended-extra",
+                    evidence["target_client_order_id"],
+                    evidence["symbol"],
+                    1.0,
+                    20.0,
+                    EVALUATED_AT.isoformat(),
+                ),
+            )
+            conn.commit()
+            resolved_at = EVALUATED_AT + timedelta(seconds=2)
+            result = _result(evidence, ReplacementOutcome.FILLED_INSTEAD, observed_at=resolved_at)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=resolved.handoff_id, result=result, resolved_at=resolved_at
+                )
+            assert conn.total_changes == before, "a rejected replay must make zero DML"
+        finally:
+            conn.close()
+
+    def test_get_rejects_terminal_oto_companion_parent_link_drift(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, "terminal-companion-parent", ReplacementOutcome.CONFIRMED
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_child_protective_limits",
+                set_clause="parent_client_order_id = 'tb-target-forged'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "set_clause",
+        [
+            "originating_contingent_authorization_id = 'cpa-forged'",
+            "trigger_key = 'trg-forged'",
+        ],
+    )
+    def test_get_rejects_terminal_old_provenance_link_drift(self, tmp_path, set_clause):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn,
+                f"terminal-old-provenance-{set_clause.split()[0]}",
+                ReplacementOutcome.CONFIRMED,
+            )
+            _mutate_immutable_field(
+                conn,
+                table="close_reservations",
+                set_clause=set_clause,
+                where_clause="close_reservation_id = ?",
+                params=(evidence["protective_close_reservation_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "set_clause",
+        ["protection_mode = 'manual'", "parent_entry_reservation_id = 'er-forged'"],
+    )
+    def test_get_rejects_terminal_protective_stop_authority_drift(self, tmp_path, set_clause):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, f"terminal-stop-{set_clause.split()[0]}", ReplacementOutcome.CONFIRMED
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_stops",
+                set_clause=set_clause,
+                where_clause="protective_stop_id = ?",
+                params=(evidence["protective_stop_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "set_clause",
+        [
+            "expected_client_order_id = 'tb-entry-forged'",
+            "client_order_id_scheme = 'legacy'",
+            "client_order_id_scheme_version = 2",
+            "identity_source_id = 'trg-forged'",
+            "claimed_at = 0",
+        ],
+    )
+    def test_terminal_parent_entry_provenance_drift_rejected_by_get_and_replay(
+        self, tmp_path, set_clause
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn,
+                f"terminal-parent-provenance-{set_clause.split()[0]}",
+                ReplacementOutcome.CONFIRMED,
+            )
+            _mutate_immutable_field(
+                conn,
+                table="entry_reservations",
+                set_clause=set_clause,
+                where_clause="entry_reservation_id = ?",
+                params=(evidence["entry_reservation_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before
+            result = _result(
+                evidence,
+                ReplacementOutcome.CONFIRMED,
+                observed_at=EVALUATED_AT + timedelta(seconds=2),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=resolved.handoff_id,
+                    result=result,
+                    resolved_at=EVALUATED_AT + timedelta(seconds=2),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "set_clause",
+        [
+            "max_attributed_quantity_reached = 99",
+            "actual_avg_entry_price = 2501",
+            "price_scale = 3",
+            "opened_at = '2026-08-09T15:01:00+00:00'",
+            "opening_entry_reservation_id = 'er-forged'",
+            "opening_fill_id = 'fill-forged'",
+        ],
+    )
+    def test_terminal_episode_drift_rejected_by_get_and_replay(self, tmp_path, set_clause):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, f"terminal-episode-{set_clause.split()[0]}", ReplacementOutcome.CONFIRMED
+            )
+            _mutate_immutable_field(
+                conn,
+                table="position_episodes",
+                set_clause=set_clause,
+                where_clause="position_episode_id = ?",
+                params=(evidence["position_episode_id"],),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before
+            result = _result(
+                evidence,
+                ReplacementOutcome.CONFIRMED,
+                observed_at=EVALUATED_AT + timedelta(seconds=2),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=resolved.handoff_id,
+                    result=result,
+                    resolved_at=EVALUATED_AT + timedelta(seconds=2),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("drift", ["append", "quantity", "price", "symbol", "side"])
+    def test_terminal_parent_fill_drift_rejected_by_get_and_replay(self, tmp_path, drift):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, f"terminal-parent-fill-{drift}", ReplacementOutcome.CONFIRMED
+            )
+            if drift == "append":
+                conn.execute(
+                    "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+                    "filled_at) VALUES (?, ?, ?, 'buy', ?, 25.0, ?)",
+                    (
+                        f"fill-parent-extra-{drift}",
+                        evidence["parent_entry_client_order_id"],
+                        evidence["symbol"],
+                        1.0,
+                        EVALUATED_AT.isoformat(),
+                    ),
+                )
+                conn.commit()
+            else:
+                value = {
+                    "quantity": "quantity = 99.0",
+                    "price": "price = 26.0",
+                    "symbol": "symbol = 'QQQ'",
+                    "side": "side = 'sell'",
+                }[drift]
+                _mutate_immutable_field(
+                    conn,
+                    table="fills",
+                    set_clause=value,
+                    where_clause="client_order_id = ?",
+                    params=(evidence["parent_entry_client_order_id"],),
+                    bypass_check_constraints=True,
+                )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before
+            result = _result(
+                evidence,
+                ReplacementOutcome.CONFIRMED,
+                observed_at=EVALUATED_AT + timedelta(seconds=2),
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=resolved.handoff_id,
+                    result=result,
+                    resolved_at=EVALUATED_AT + timedelta(seconds=2),
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("outcome", "reservation_key", "set_clause"),
+        [
+            pytest.param(
+                ReplacementOutcome.CONFIRMED,
+                "protective_close_reservation_id",
+                "released_quantity = 99",
+                id="confirmed-old-released-counter",
+            ),
+            pytest.param(
+                ReplacementOutcome.REJECTED_NO_CHANGE,
+                "strategy_exit_close_reservation_id",
+                "granted_quantity = 99.5",
+                id="aborted-exit-real-granted-counter",
+            ),
+            pytest.param(
+                ReplacementOutcome.FILLED_INSTEAD,
+                "protective_close_reservation_id",
+                "filled_quantity = 99",
+                id="filled-instead-old-filled-counter",
+            ),
+        ],
+    )
+    def test_terminal_counter_drift_rejected_by_get_and_replay(
+        self, tmp_path, outcome, reservation_key, set_clause
+    ):
+        """v8 terminal projections remain authoritative on every read/replay."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = self._seed_and_resolve(
+                conn, f"terminal-counter-{outcome.value}", outcome
+            )
+            reservation_id = (
+                evidence[reservation_key]
+                if reservation_key in evidence
+                else getattr(prepared.record, reservation_key)
+            )
+            _mutate_immutable_field(
+                conn,
+                table="close_reservations",
+                set_clause=set_clause,
+                where_clause="close_reservation_id = ?",
+                params=(reservation_id,),
+                bypass_check_constraints=True,
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(resolved.handoff_id)
+            assert conn.total_changes == before, "a rejected terminal get() must make zero DML"
+
+            resolved_at = EVALUATED_AT + timedelta(seconds=2)
+            result = _result(evidence, outcome, observed_at=resolved_at)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.resolve(
+                    handoff_id=resolved.handoff_id, result=result, resolved_at=resolved_at
+                )
+            assert conn.total_changes == before, "a rejected replay must make zero DML"
         finally:
             conn.close()
 
