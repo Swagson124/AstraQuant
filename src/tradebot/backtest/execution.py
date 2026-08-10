@@ -77,7 +77,7 @@ that precedes their own internally tracked clock, which starts at `None`
 (unconditionally accepting) -- so this sentinel only has to be a valid,
 safely-early UTC timestamp, never a value anything compares data against."""
 
-_SUPPORTED_ORDER_TYPES = (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP)
+_SUPPORTED_ORDER_TYPES = (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP, OrderType.STOP_LIMIT)
 
 
 def _require_canonical_string(name: str, value: object) -> str:
@@ -179,26 +179,39 @@ def _fill_id(client_order_id: str, cumulative_quantity: Decimal) -> str:
     return f"sim-fill-{digest[:32]}"
 
 
-def _reference_price(order: Order, bar: Bar) -> Decimal | None:
+def _reference_price(
+    order: Order, bar: Bar, *, activated: bool = False
+) -> tuple[Decimal | None, bool]:
     """The pessimistic-cost-adjustment-free reference price for `order`
     against `bar`, or `None` if `order` does not trigger on this bar at
     all (docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md,
     "Simulated execution and costs")."""
     open_ = Decimal(str(bar.open))
     if order.order_type is OrderType.MARKET:
-        return open_
+        return open_, False
     high = Decimal(str(bar.high))
     low = Decimal(str(bar.low))
     if order.order_type is OrderType.LIMIT:
         limit = Decimal(str(order.limit_price))
         if order.side is OrderSide.BUY:
-            return min(limit, open_) if low <= limit else None
-        return max(limit, open_) if high >= limit else None
+            return (min(limit, open_) if low <= limit else None), False
+        return (max(limit, open_) if high >= limit else None), False
     if order.order_type is OrderType.STOP:
         stop = Decimal(str(order.stop_price))
         if order.side is OrderSide.SELL:
-            return min(stop, open_) if low <= stop else None
-        return max(stop, open_) if high >= stop else None
+            return (min(stop, open_) if low <= stop else None), False
+        return (max(stop, open_) if high >= stop else None), False
+    if order.order_type is OrderType.STOP_LIMIT:
+        stop = Decimal(str(order.stop_price))
+        limit = Decimal(str(order.limit_price))
+        if activated:
+            return (max(limit, open_) if high >= limit else None), True
+        if open_ <= stop:
+            return (max(limit, open_) if high >= limit else None), True
+        if low <= stop:
+            close_ = Decimal(str(bar.close))
+            return (max(limit, close_) if close_ >= limit else None), True
+        return None, False
     raise ValueError(f"_reference_price: unsupported order_type {order.order_type!r}")
 
 
@@ -333,6 +346,7 @@ class SimulatedExecutionHandler:
         self._submission_order: list[str] = []
         self._orders_by_symbol: dict[str, list[str]] = {}
         self._oto_by_parent: dict[str, _OtoRecord] = {}
+        self._stop_limit_activated: dict[str, bool] = {}
         self._replacement_target_by_client_id: dict[str, str] = {}
         self._last_bar_by_symbol: dict[str, Bar] = {}
         self._execution_results: list[ExecutionResult] = []
@@ -422,6 +436,13 @@ class SimulatedExecutionHandler:
                 raise ValueError(
                     "submit: a STOP order requires exactly stop_price and no limit_price"
                 )
+        elif instruction.order_type is OrderType.STOP_LIMIT:
+            if instruction.stop_price is None or instruction.limit_price is None:
+                raise ValueError(
+                    "submit: a STOP_LIMIT order requires exactly stop_price and limit_price"
+                )
+            if instruction.side is not OrderSide.SELL:
+                raise ValueError("submit: STOP_LIMIT is only implemented for SELL")
 
         quantity_decimal = _positive_float_to_exact_decimal(
             "AdmittedOrderInstruction.quantity", instruction.quantity
@@ -472,9 +493,9 @@ class SimulatedExecutionHandler:
                 raise ValueError(
                     f"submit: a parent-linked child must be a SELL order, got {instruction.side!r}"
                 )
-            if instruction.order_type is not OrderType.STOP:
+            if instruction.order_type not in (OrderType.STOP, OrderType.STOP_LIMIT):
                 raise ValueError(
-                    "submit: a parent-linked child must be a STOP order, got "
+                    "submit: a parent-linked child must be a STOP or STOP_LIMIT order, got "
                     f"{instruction.order_type!r}"
                 )
             if instruction.symbol != parent_order.symbol:
@@ -532,6 +553,8 @@ class SimulatedExecutionHandler:
             self._children_by_parent.setdefault(instruction.parent_instruction_id, []).append(
                 client_order_id
             )
+        if instruction.order_type is OrderType.STOP_LIMIT:
+            self._stop_limit_activated[client_order_id] = False
 
         return order
 
@@ -743,10 +766,11 @@ class SimulatedExecutionHandler:
             or child_evidence.broker_child_order_id != target.broker_order_id
             or child_evidence.symbol != target.symbol
             or child_evidence.side != "sell"
-            or child_evidence.order_type != "stop"
+            or child_evidence.order_type not in {"stop", "stop_limit"}
             or child_evidence.time_in_force != target.time_in_force.value
             or target.side is not OrderSide.SELL
-            or target.order_type is not OrderType.STOP
+            or target.order_type
+            is not (OrderType.STOP if child_evidence.order_type == "stop" else OrderType.STOP_LIMIT)
             or child_evidence.status != "held"
             or quantity_scale != child_evidence.quantity_scale
             or price_scale != child_evidence.price_scale
@@ -763,6 +787,19 @@ class SimulatedExecutionHandler:
                 RoundingDirection.CEIL,
             )
             != child_evidence.stop_price
+            or (
+                child_evidence.order_type == "stop_limit"
+                and (
+                    child_evidence.limit_price is None
+                    or target.limit_price is None
+                    or to_scaled_int(
+                        Decimal(str(target.limit_price)),
+                        child_evidence.price_scale,
+                        RoundingDirection.FLOOR,
+                    )
+                    != child_evidence.limit_price
+                )
+            )
             or self._strategy_id_by_client_id.get(target_client_order_id) != oto_record.strategy_id
             or self._strategy_id_by_client_id.get(parent_id) != oto_record.strategy_id
             or self._source_end_by_client_id.get(target_client_order_id) != target.submitted_at
@@ -1046,17 +1083,17 @@ class SimulatedExecutionHandler:
         limit_price: float,
         time_in_force: str,
         stop_price: float,
+        child_order_type: str,
+        child_limit_price: float | None,
     ) -> OtoParentSubmissionResult:
         client_order_id = _require_canonical_string("submit_oto.client_order_id", client_order_id)
         symbol = _require_canonical_string("submit_oto.symbol", symbol)
         tif = TimeInForce(time_in_force)
-        # OTO boundary (Finding 6): only the built-in canonical DAY
-        # time-in-force is a legitimate OTO entry -- reject anything else
-        # before any evidence lookup or mutation.
-        if tif is not TimeInForce.DAY:
-            raise ValueError(
-                f"submit_oto: time_in_force must be exactly 'day', got {time_in_force!r}"
-            )
+        child_order_type = _require_canonical_string(
+            "submit_oto.child_order_type", child_order_type
+        )
+        if child_order_type not in {"stop", "stop_limit"}:
+            raise ValueError("submit_oto: child_order_type must be 'stop' or 'stop_limit'")
 
         quantity_decimal = _positive_float_to_exact_decimal("submit_oto.quantity", quantity)
         limit_decimal = _positive_float_to_exact_decimal("submit_oto.limit_price", limit_price)
@@ -1066,6 +1103,20 @@ class SimulatedExecutionHandler:
                 f"submit_oto: stop_price ({stop_decimal!r}) must be strictly less than "
                 f"limit_price ({limit_decimal!r})"
             )
+        child_limit_decimal: Decimal | None = None
+        if child_order_type == "stop":
+            if child_limit_price is not None:
+                raise ValueError("submit_oto: STOP child must not carry child_limit_price")
+        else:
+            if child_limit_price is None:
+                raise ValueError("submit_oto: STOP_LIMIT child requires child_limit_price")
+            child_limit_decimal = _positive_float_to_exact_decimal(
+                "submit_oto.child_limit_price", child_limit_price
+            )
+            if child_limit_decimal >= stop_decimal:
+                raise ValueError(
+                    "submit_oto: STOP_LIMIT child_limit_price must be strictly below stop_price"
+                )
 
         strategy_id = _require_canonical_string(
             "submit_oto strategy_resolver result", self._strategy_resolver(client_order_id)
@@ -1077,10 +1128,23 @@ class SimulatedExecutionHandler:
                 existing.strategy_id == strategy_id
                 and existing.child.symbol == symbol
                 and existing.child.time_in_force == time_in_force
+                and existing.child.order_type == child_order_type
                 and self._order_quantity_decimal[client_order_id] == quantity_decimal
                 and Decimal(str(self._orders[client_order_id].limit_price)) == limit_decimal
                 and Decimal(str(self._orders[existing.child_client_order_id].stop_price))
                 == stop_decimal
+                and (
+                    (child_limit_decimal is None and existing.child.limit_price is None)
+                    or (
+                        child_limit_decimal is not None
+                        and existing.child.limit_price
+                        == to_scaled_int(
+                            child_limit_decimal,
+                            existing.child.price_scale,
+                            RoundingDirection.FLOOR,
+                        )
+                    )
+                )
             )
             if not replay_matches:
                 raise ValueError(
@@ -1104,9 +1168,16 @@ class SimulatedExecutionHandler:
         _require_exact_scale("submit_oto.quantity", quantity_decimal, quantity_scale)
         _require_exact_scale("submit_oto.limit_price", limit_decimal, price_scale)
         _require_exact_scale("submit_oto.stop_price", stop_decimal, price_scale)
+        if child_limit_decimal is not None:
+            _require_exact_scale("submit_oto.child_limit_price", child_limit_decimal, price_scale)
 
         quantity_units = to_scaled_int(quantity_decimal, quantity_scale, RoundingDirection.FLOOR)
         stop_units = to_scaled_int(stop_decimal, price_scale, RoundingDirection.CEIL)
+        child_limit_units = (
+            None
+            if child_limit_decimal is None
+            else to_scaled_int(child_limit_decimal, price_scale, RoundingDirection.FLOOR)
+        )
 
         child_client_order_id = _oto_child_client_order_id(client_order_id)
         if child_client_order_id in self._orders:
@@ -1136,10 +1207,11 @@ class SimulatedExecutionHandler:
             symbol=symbol,
             side=OrderSide.SELL,
             quantity=quantity,
-            order_type=OrderType.STOP,
+            order_type=(OrderType.STOP if child_order_type == "stop" else OrderType.STOP_LIMIT),
             time_in_force=tif,
             status=OrderStatus.HELD,
             stop_price=stop_price,
+            limit_price=child_limit_price,
             broker_order_id=_broker_order_id(child_client_order_id),
             filled_quantity=0.0,
             submitted_at=now,
@@ -1155,8 +1227,8 @@ class SimulatedExecutionHandler:
             quantity_scale=quantity_scale,
             stop_price=stop_units,
             price_scale=price_scale,
-            order_type="stop",
-            limit_price=None,
+            order_type=child_order_type,
+            limit_price=child_limit_units,
             time_in_force=time_in_force,
             status="held",
             evidence=(
@@ -1179,6 +1251,8 @@ class SimulatedExecutionHandler:
             self._orders_by_symbol.setdefault(symbol, []).append(pending_client_order_id)
 
         self._children_by_parent.setdefault(client_order_id, []).append(child_client_order_id)
+        if child_order_type == "stop_limit":
+            self._stop_limit_activated[child_client_order_id] = False
         record = _OtoRecord(
             strategy_id=strategy_id,
             parent_client_order_id=client_order_id,
@@ -1275,6 +1349,7 @@ class SimulatedExecutionHandler:
         pending_filled_quantity = dict(self._filled_quantity_decimal)
         pending_weighted_numerator_units = dict(self._weighted_price_numerator_units)
         pending_cumulative_commission = dict(self._cumulative_commission_decimal)
+        pending_stop_limit_activated = dict(self._stop_limit_activated)
         fill_plans: list[_FillPlan] = []
 
         for client_order_id in self._orders_by_symbol.get(bar.symbol, []):
@@ -1283,7 +1358,7 @@ class SimulatedExecutionHandler:
             current_status = pending_orders[client_order_id].status
             if current_status not in (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED):
                 continue
-            plan, filled = self._plan_fill_one(
+            plan, filled, activated = self._plan_fill_one(
                 client_order_id,
                 bar,
                 remaining_volume,
@@ -1291,7 +1366,9 @@ class SimulatedExecutionHandler:
                 pending_filled_quantity=pending_filled_quantity,
                 pending_weighted_numerator_units=pending_weighted_numerator_units,
                 pending_cumulative_commission=pending_cumulative_commission,
+                activated=pending_stop_limit_activated.get(client_order_id, False),
             )
+            pending_stop_limit_activated[client_order_id] = activated
             if plan is not None:
                 fill_plans.append(plan)
                 pending_orders[client_order_id] = plan.new_order
@@ -1313,6 +1390,7 @@ class SimulatedExecutionHandler:
         self._ledger.preflight_bar(
             [(plan.fill, plan.commission, plan.strategy_id) for plan in fill_plans], bar
         )
+        self._stop_limit_activated.update(pending_stop_limit_activated)
 
         for plan in fill_plans:
             self._ledger.apply_fill(plan.fill, plan.commission, strategy_id=plan.strategy_id)
@@ -1346,7 +1424,8 @@ class SimulatedExecutionHandler:
         pending_filled_quantity: dict[str, Decimal],
         pending_weighted_numerator_units: dict[str, int],
         pending_cumulative_commission: dict[str, Decimal],
-    ) -> tuple[_FillPlan | None, Decimal]:
+        activated: bool,
+    ) -> tuple[_FillPlan | None, Decimal, bool]:
         """Evaluate one pending order against `bar`; if it triggers and
         `remaining_volume` allows it, compute the entire prospective plan
         -- Fill/ExecutionResult, cumulative quantity/commission/weighted-
@@ -1360,23 +1439,27 @@ class SimulatedExecutionHandler:
         order = pending_orders[client_order_id]
         source_end = self._source_end_by_client_id[client_order_id]
         if not (bar.start >= source_end and bar.end > source_end):
-            return None, Decimal(0)
+            return None, Decimal(0), activated
 
-        reference_price = _reference_price(order, bar)
+        reference_price, activated = _reference_price(order, bar, activated=activated)
         if reference_price is None:
-            return None, Decimal(0)
+            return None, Decimal(0), activated
 
         remaining_order_qty = _exact_difference(
             self._order_quantity_decimal[client_order_id],
             pending_filled_quantity[client_order_id],
         )
         if remaining_order_qty <= 0:
-            return None, Decimal(0)
+            return None, Decimal(0), activated
         fillable_qty = min(remaining_order_qty, remaining_volume)
         if fillable_qty <= 0:
-            return None, Decimal(0)
+            return None, Decimal(0), activated
 
         execution_price = self._cost_model.execution_price(order.side, reference_price)
+        if order.order_type is OrderType.STOP_LIMIT and execution_price < Decimal(
+            str(order.limit_price)
+        ):
+            return None, Decimal(0), activated
 
         # Finding 1: commission is charged per *order*, not per partial
         # fill -- each fill charges only the exact difference between the
@@ -1460,4 +1543,4 @@ class SimulatedExecutionHandler:
             new_cumulative_commission=new_cumulative_commission,
             activated_children=activated_children,
         )
-        return plan, fillable_qty
+        return plan, fillable_qty, activated

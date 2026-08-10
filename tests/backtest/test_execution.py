@@ -27,7 +27,7 @@ from tradebot.backtest.costs import (
     CommissionSchedule,
     CompositeCostModel,
 )
-from tradebot.backtest.execution import SimulatedExecutionHandler
+from tradebot.backtest.execution import SimulatedExecutionHandler, _reference_price
 from tradebot.backtest.models import AdmittedOrderInstruction
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.core.models import Bar, OrderSide, OrderStatus, OrderType, TimeInForce
@@ -397,6 +397,133 @@ def test_submit_rejects_unsupported_trailing_stop_order_type():
     assert handler.list_open_orders() == []
 
 
+# --- STOP_LIMIT: pre-mutation shape/side guard (Task 4) ---
+
+
+def test_submit_rejects_buy_stop_limit_pre_mutation():
+    handler = _handler()
+    instruction = _instruction(
+        order_type=OrderType.STOP_LIMIT, side=OrderSide.BUY, stop_price=100.0, limit_price=99.0
+    )
+    with pytest.raises(ValueError, match="STOP_LIMIT is only implemented for SELL"):
+        handler.submit(instruction)
+    assert handler.get_order("instr-1") is None
+    assert handler.list_open_orders() == []
+
+
+def test_submit_rejects_stop_limit_missing_stop_or_limit_price():
+    handler = _handler()
+    with pytest.raises(Exception, match="limit_price is required"):
+        _instruction(
+            order_type=OrderType.STOP_LIMIT,
+            side=OrderSide.SELL,
+            stop_price=100.0,
+            limit_price=None,
+        )
+    assert handler.get_order("instr-1") is None
+    assert handler.list_open_orders() == []
+
+
+def test_reference_price_returns_uniform_price_activated_tuple_for_every_supported_order_type():
+    bar = _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100, volume=1000)
+    for order_type, side, kwargs in (
+        (OrderType.MARKET, OrderSide.BUY, {}),
+        (OrderType.LIMIT, OrderSide.BUY, {"limit_price": 100.0}),
+        (OrderType.STOP, OrderSide.SELL, {"stop_price": 100.0}),
+        (OrderType.STOP_LIMIT, OrderSide.SELL, {"stop_price": 100.0, "limit_price": 99.0}),
+    ):
+        instruction = _instruction(order_type=order_type, side=side, **kwargs)
+        order = _handler().submit(instruction)
+        result = _reference_price(order, bar)
+        assert isinstance(result, tuple)
+        assert len(result) == 2
+        assert isinstance(result[1], bool)
+
+
+def test_stop_limit_activates_same_bar_when_open_below_stop_fills_above_limit():
+    handler = _handler()
+    instruction = _instruction(
+        order_type=OrderType.STOP_LIMIT,
+        side=OrderSide.SELL,
+        stop_price=100.0,
+        limit_price=98.0,
+        parent_instruction_id="parent-1",
+        source_bar_end=T0,
+    )
+    handler.submit(_instruction(instruction_id="parent-1", source_bar_end=T0))
+    handler.submit(instruction)
+    results = handler.on_bar(
+        _bar(start=T0, end=T1, open_=99, high=99.5, low=97, close=99, volume=1000)
+    )
+    child_results = tuple(result for result in results if result.instruction_id == "instr-1")
+    assert len(child_results) == 1
+    assert child_results[0].fill.price >= 98.0
+
+
+def test_stop_limit_activates_intrabar_without_fill_then_remains_activated():
+    handler = _handler()
+    handler.submit(_instruction(instruction_id="parent-1", source_bar_end=T0))
+    handler.submit(
+        _instruction(
+            order_type=OrderType.STOP_LIMIT,
+            side=OrderSide.SELL,
+            stop_price=100.0,
+            limit_price=98.0,
+            parent_instruction_id="parent-1",
+            source_bar_end=T0,
+        )
+    )
+    results = handler.on_bar(
+        _bar(start=T0, end=T1, open_=101, high=101, low=97, close=97, volume=1000)
+    )
+    assert all(result.instruction_id != "instr-1" for result in results)
+    assert handler._stop_limit_activated["instr-1"] is True
+    assert (
+        handler.on_bar(_bar(start=T1, end=T2, open_=97, high=97.5, low=96, close=96, volume=1000))
+        == ()
+    )
+
+
+def test_stop_limit_sell_fill_never_realizes_below_limit_price_after_cost_model():
+    handler = _handler(cost_model=_real_cost_model())
+    handler.submit(_instruction(instruction_id="parent-1", source_bar_end=T0))
+    handler.submit(
+        _instruction(
+            instruction_id="stop-limit-1",
+            parent_instruction_id="parent-1",
+            order_type=OrderType.STOP_LIMIT,
+            side=OrderSide.SELL,
+            stop_price=100.0,
+            limit_price=99.9,
+            source_bar_end=T0,
+        )
+    )
+    results = handler.on_bar(
+        _bar(start=T0, end=T1, open_=99.9, high=99.9, low=99.9, close=99.9, volume=1000)
+    )
+    assert all(result.instruction_id != "stop-limit-1" for result in results)
+
+
+def test_stop_limit_activation_state_commits_atomically_with_bar():
+    handler = _handler(ledger=_ledger(starting_cash="100"))
+    handler.submit(_instruction(instruction_id="parent-1", source_bar_end=T0))
+    handler.submit(
+        _instruction(
+            instruction_id="stop-limit-1",
+            parent_instruction_id="parent-1",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_LIMIT,
+            stop_price=95.0,
+            limit_price=90.0,
+            source_bar_end=T0,
+        )
+    )
+    before = dict(handler._stop_limit_activated)
+    with pytest.raises(ValueError):
+        handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=94, close=94, volume=1000))
+    assert handler._stop_limit_activated == before
+
+
 def test_submit_rejects_impossible_parent_link():
     handler = _handler()
     instruction = _instruction(instruction_id="child-1", parent_instruction_id="nonexistent-parent")
@@ -536,6 +663,8 @@ def _open_protective_stop(
         limit_price=100.0,
         time_in_force="day",
         stop_price=stop_price,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000))
     child_id = result.child.child_client_order_id
@@ -576,6 +705,33 @@ def test_replace_protection_confirms_atomic_replacement_of_live_protective_stop(
     assert handler.get_order("exit-1").status == OrderStatus.SUBMITTED
     assert result.reconciliation_evidence.target_status == OrderStatus.CANCELED
     assert result.reconciliation_evidence.replacement_status == OrderStatus.SUBMITTED
+
+
+def test_replace_protection_accepts_activated_stop_limit_child_and_preserves_gtc_exit():
+    handler = _handler()
+    submitted = handler.submit_oto(
+        client_order_id="entry-stop-limit",
+        symbol=SYMBOL,
+        quantity=10.0,
+        limit_price=100.0,
+        time_in_force="gtc",
+        stop_price=90.0,
+        child_order_type="stop_limit",
+        child_limit_price=89.0,
+    )
+    child_id = submitted.child.child_client_order_id
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100, volume=1000))
+    result = handler.replace_protection(
+        target_client_order_id=child_id,
+        replacement=_replacement_instruction(
+            instruction_id="exit-stop-limit",
+            time_in_force=TimeInForce.GTC,
+        ),
+    )
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert result.replacement_order.time_in_force is TimeInForce.GTC
+    assert handler.get_order(child_id).status == OrderStatus.CANCELED
+    assert handler.get_order("exit-stop-limit").status == OrderStatus.SUBMITTED
 
 
 def test_replace_protection_exact_replay_returns_already_confirmed_state_without_further_mutation():
@@ -641,6 +797,8 @@ def test_replace_protection_rejected_no_change_when_target_not_yet_live():
         limit_price=100.0,
         time_in_force="day",
         stop_price=90.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     target_id = result.child.child_client_order_id
     assert handler.get_order(target_id).status == OrderStatus.HELD
@@ -1256,6 +1414,8 @@ def test_submit_oto_creates_deterministic_limit_parent_and_held_stop_child():
         limit_price=100.0,
         time_in_force="day",
         stop_price=95.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     parent = handler.get_order("parent-1")
     assert parent.status == OrderStatus.SUBMITTED
@@ -1276,6 +1436,8 @@ def test_submit_oto_reconstructs_child_evidence_at_injected_scales():
         limit_price=100.0,
         time_in_force="day",
         stop_price=95.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     assert result.child.quantity == 10_000_000
     assert result.child.quantity_scale == 6
@@ -1283,6 +1445,56 @@ def test_submit_oto_reconstructs_child_evidence_at_injected_scales():
     assert result.child.price_scale == 2
     assert result.child.status == "held"
     assert result.child.order_type == "stop"
+
+
+def test_submit_oto_stop_limit_preserves_child_shape_and_exact_replay():
+    handler = _handler()
+    kwargs = dict(
+        client_order_id="parent-stop-limit",
+        symbol=SYMBOL,
+        quantity=10.0,
+        limit_price=100.0,
+        time_in_force="gtc",
+        stop_price=95.0,
+        child_order_type="stop_limit",
+        child_limit_price=94.0,
+    )
+    first = handler.submit_oto(**kwargs)
+    second = handler.submit_oto(**kwargs)
+    child = handler.get_order(first.child.child_client_order_id)
+    assert second.broker_order_id == first.broker_order_id
+    assert second.child == first.child
+    assert child is not None
+    assert child.order_type is OrderType.STOP_LIMIT
+    assert child.time_in_force is TimeInForce.GTC
+    assert child.limit_price == 94.0
+    assert first.child.order_type == "stop_limit"
+    assert first.child.limit_price == 9400
+
+
+def test_submit_oto_stop_and_stop_limit_shapes_are_authenticated_exactly():
+    handler = _handler()
+    handler.submit_oto(
+        client_order_id="parent-1",
+        symbol=SYMBOL,
+        quantity=10.0,
+        limit_price=100.0,
+        time_in_force="day",
+        stop_price=95.0,
+        child_order_type="stop",
+        child_limit_price=None,
+    )
+    with pytest.raises(ValueError, match="conflicting retry"):
+        handler.submit_oto(
+            client_order_id="parent-1",
+            symbol=SYMBOL,
+            quantity=10.0,
+            limit_price=100.0,
+            time_in_force="day",
+            stop_price=95.0,
+            child_order_type="stop_limit",
+            child_limit_price=94.0,
+        )
 
 
 def test_submit_oto_missing_scale_evidence_fails_closed():
@@ -1295,6 +1507,8 @@ def test_submit_oto_missing_scale_evidence_fails_closed():
             limit_price=100.0,
             time_in_force="day",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order("parent-1") is None
 
@@ -1312,6 +1526,8 @@ def test_submit_oto_missing_resolver_evidence_fails_closed():
             limit_price=100.0,
             time_in_force="day",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order("parent-1") is None
 
@@ -1325,6 +1541,8 @@ def test_submit_oto_identical_retry_returns_the_same_recorded_result():
         limit_price=100.0,
         time_in_force="day",
         stop_price=95.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     first = handler.submit_oto(**kwargs)
     second = handler.submit_oto(**kwargs)
@@ -1342,6 +1560,8 @@ def test_submit_oto_conflicting_retry_raises():
         limit_price=100.0,
         time_in_force="day",
         stop_price=95.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     with pytest.raises(ValueError):
         handler.submit_oto(
@@ -1351,6 +1571,8 @@ def test_submit_oto_conflicting_retry_raises():
             limit_price=100.0,
             time_in_force="day",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
 
 
@@ -1363,6 +1585,8 @@ def test_submit_oto_child_activates_only_after_parent_fully_fills():
         limit_price=100.0,
         time_in_force="day",
         stop_price=90.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     child_id = result.child.child_client_order_id
 
@@ -1390,6 +1614,8 @@ def test_recover_oto_returns_the_exact_recorded_pair_and_creates_no_state():
         limit_price=100.0,
         time_in_force="day",
         stop_price=95.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
     open_orders_before = handler.list_open_orders()
     recovered = handler.recover_oto(client_order_id="parent-1")
@@ -1751,7 +1977,7 @@ def test_submit_rejects_child_with_mismatched_quantity():
 # --- Finding 6: OTO boundary -- canonical DAY, stop < limit, exact scales ---
 
 
-def test_submit_oto_rejects_non_day_time_in_force():
+def test_submit_oto_rejects_unknown_time_in_force():
     handler = _handler()
     with pytest.raises(ValueError):
         handler.submit_oto(
@@ -1759,8 +1985,10 @@ def test_submit_oto_rejects_non_day_time_in_force():
             symbol=SYMBOL,
             quantity=10.0,
             limit_price=100.0,
-            time_in_force="gtc",
+            time_in_force="bogus",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order("parent-1") is None
 
@@ -1775,6 +2003,8 @@ def test_submit_oto_rejects_stop_price_not_strictly_below_limit_price():
             limit_price=100.0,
             time_in_force="day",
             stop_price=100.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order("parent-1") is None
 
@@ -1789,6 +2019,8 @@ def test_submit_oto_rejects_limit_price_not_exact_at_the_injected_price_scale():
             limit_price=100.001,
             time_in_force="day",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order("parent-1") is None
 
@@ -1803,6 +2035,8 @@ def test_submit_oto_rejects_quantity_not_exact_at_the_injected_quantity_scale():
             limit_price=100.0,
             time_in_force="day",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order("parent-1") is None
 
@@ -1836,6 +2070,8 @@ def test_submit_oto_rejects_a_huge_finite_quantity_before_creating_any_order():
             limit_price=100.0,
             time_in_force="day",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order("parent-1") is None
 
@@ -2100,6 +2336,8 @@ def test_submit_oto_rejects_a_noncanonical_client_order_id_with_surrounding_whit
             limit_price=100.0,
             time_in_force="day",
             stop_price=95.0,
+            child_order_type="stop",
+            child_limit_price=None,
         )
     assert handler.get_order(" parent-1 ") is None
     assert handler.list_open_orders() == []
@@ -2188,6 +2426,8 @@ def _submit_test_oto(handler: SimulatedExecutionHandler, client_order_id: str = 
         limit_price=100.0,
         time_in_force="day",
         stop_price=90.0,
+        child_order_type="stop",
+        child_limit_price=None,
     )
 
 
