@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1, 5C2, and the all-five shared-handler compatibility boundary are complete and approved; Task 5C3 terminal outcome resolution is in progress.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-10 (Phase 8 all-five entry/protection compatibility boundary independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1, 5C2, 5C3, and the all-five shared-handler compatibility boundary are complete and approved; Task 5C4 ambiguity reconciliation is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-10 (Phase 8 Task 5C3 terminal handoff resolution independently approved.)
 
-> **Current checkpoint:** The all-five shared-handler compatibility boundary is independently approved at `e90c9a43f1e56eed41fb18ddcada1dc813ad6701`: SPY, QQQ, GLD, USO, and BTC/USD traverse the real Phase 7 risk/admission, v5/v6 executable-spec, T2a/T2b, simulated execution, recovery, and durable protection path without a backtest-only bypass. BTC/USD preserves exact GTC STOP_LIMIT economics while equities preserve DAY STOP economics. Task 5C3 terminal outcome resolution is in progress; Phase 9 has not started.
+> **Current checkpoint:** Task 5C3 terminal protective-exit resolution is independently approved at `eccf3dd85e88be635223d49da259c6f768ae4480`: v7 preserves truthful pending replacement evidence, v8 atomically releases exact capital counters, and prepare/get/resolve authenticate the complete parent, episode, reservation, stop, order, CPA, OTO, companion, fill, chronology, and replay graph. Task 5C4 ambiguity reconciliation is next; Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -1927,3 +1927,31 @@ interpreters. Ruff, Black, diff, clean-origin binding, v6 companion authority, e
 replay, and legacy plain-STOP compatibility are green. Task 5C3 terminal outcome resolution is the
 active boundary. No credential, network, broker endpoint, paper/live operation, or Phase 9 work
 occurred.
+
+## 68. Phase 8 Task 5C3 — terminal protective-exit handoff resolution (2026-08-10)
+
+**Terminal resolution is complete.** `ProtectiveExitHandoffStore.resolve()` records already-durable
+`CONFIRMED`, `REJECTED_NO_CHANGE`, and `FILLED_INSTEAD` handler evidence without calling a handler,
+submitting an order, ingesting a fill, or bypassing risk. Exact replay is select-only; conflicting
+outcomes, identities, economics, timestamps, or durable projections reject with typed zero-DML
+errors. Pending-submit replacement evidence remains truthful and canonical for an unchanged target.
+
+**Append-only v7/v8 authority closes the sealed-schema gaps.** v7 succeeds the v4 outcome trigger
+without editing sealed history and accepts exact pending replacement evidence for ABORTED. v8
+succeeds only the three terminal release triggers and atomically projects integer-backed released
+and remaining quantities, so RELEASED rows no longer retain false capital exposure. Historical
+v1-v7 ledger/checksum/fingerprint authority remains source-pinned and independently verified.
+
+**Recovery authenticates the complete graph.** PREPARED and terminal reads revalidate canonical
+parent, target, and replacement identities; entry and close reservation provenance/counters;
+episode opening links, quantities, average entry price, and exact BUY fill aggregate; stop, CPA,
+OTO expected child, v6 companion, target/replacement economics, chronology, release metadata, and
+terminal fill authority. All five strategy market/TIF/protection shapes remain on the shared path.
+
+**Independent review is complete.** Exact pushed integration commit
+`eccf3dd85e88be635223d49da259c6f768ae4480` received **APPROVE — 0 Critical, 0 Important,
+0 Minor**. Final owning gates pass **312 tests with 1 skip** normally and **312 with 1 skip** under
+`python -O`; independent production-real price/episode probes pass in both interpreters. Ruff,
+Black, diff, typed corruption failure, trigger rollback, exact replay, and clean origin binding are
+green. Task 5C4 owns ambiguity reconciliation next. No credential, network, broker endpoint,
+paper/live operation, or Phase 9 work occurred.
