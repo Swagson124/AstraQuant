@@ -46,8 +46,68 @@ from tradebot.execution.admission.store import (
     ReservationConflictError,
     StrategySignalEnvelopePrerequisiteError,
     T2aBindingViolationError,
+    UnsupportedMarketTypeForEntryExecutionError,
+    resolve_entry_execution_terms,
 )
 from tradebot.execution.journal import OrderJournal
+
+
+def test_resolve_entry_execution_terms_all_five_symbols():
+    for symbol, expected in (
+        ("SPY", ("limit", "day", "stop")),
+        ("QQQ", ("limit", "day", "stop")),
+        ("GLD", ("limit", "day", "stop")),
+        ("USO", ("limit", "day", "stop")),
+        ("BTC/USD", ("limit", "gtc", "stop_limit")),
+    ):
+        assert resolve_entry_execution_terms(symbol) == expected
+
+
+def test_resolve_entry_execution_terms_rejects_unknown_market_type(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "settings.yaml").write_text(
+        "environment: paper\ntimezone: UTC\n"
+        "symbols:\n  - symbol: FAKE\n    market_type: futures\n"
+        "data:\n  provider: alpaca\n  feed_tier: iex\n"
+        "logging:\n  level: INFO\n  format: json\n  directory: logs\n  filename: tradebot.log\n"
+        "execution:\n  crypto_protective_stop_limit_buffer_bps: 50\n"
+    )
+    with pytest.raises(UnsupportedMarketTypeForEntryExecutionError):
+        resolve_entry_execution_terms("FAKE", config_dir=config_dir)
+
+
+def test_resolve_entry_execution_terms_rejects_duplicated_symbol(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "settings.yaml").write_text(
+        "environment: paper\ntimezone: UTC\n"
+        "symbols:\n  - symbol: SPY\n    market_type: equity\n"
+        "  - symbol: SPY\n    market_type: equity\n"
+        "data:\n  provider: alpaca\n  feed_tier: iex\n"
+        "logging:\n  level: INFO\n  format: json\n  directory: logs\n  filename: tradebot.log\n"
+        "execution:\n  crypto_protective_stop_limit_buffer_bps: 50\n"
+    )
+    with pytest.raises(UnsupportedMarketTypeForEntryExecutionError):
+        resolve_entry_execution_terms("SPY", config_dir=config_dir)
+
+
+def test_resolve_entry_execution_terms_rejects_missing_or_malformed_config(tmp_path):
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(UnsupportedMarketTypeForEntryExecutionError):
+        resolve_entry_execution_terms("SPY", config_dir=empty_dir)
+
+    malformed_dir = tmp_path / "malformed"
+    malformed_dir.mkdir()
+    (malformed_dir / "settings.yaml").write_text("not: [valid: yaml: at: all")
+    with pytest.raises(UnsupportedMarketTypeForEntryExecutionError):
+        resolve_entry_execution_terms("SPY", config_dir=malformed_dir)
+
+
+def test_resolve_entry_execution_terms_symbol_absent_from_config():
+    with pytest.raises(UnsupportedMarketTypeForEntryExecutionError):
+        resolve_entry_execution_terms("NOTASYMBOL")
 
 
 class LegacyCompatibilityReason(StrEnum):

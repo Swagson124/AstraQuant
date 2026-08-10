@@ -31,6 +31,7 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
 from tradebot.core.identity import build_expected_child_spec_id
 from tradebot.core.models import OrderStatus, SignalAction
 from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
@@ -192,6 +193,64 @@ class T2aBindingViolationError(Exception):
     it belonged to er1 at all. Raised before any mutation in the same
     transaction, so the whole T2a call rolls back with no partial
     order/reservation/CPA write."""
+
+
+MARKET_TYPE_TO_ENTRY_EXECUTION_TERMS: dict[str, tuple[str, str, str]] = {
+    "equity": ("limit", "day", "stop"),
+    "crypto": ("limit", "gtc", "stop_limit"),
+}
+"""(entry_order_type, entry_time_in_force, protective_order_type) -- the one committed,
+config/settings.yaml-market_type-keyed entry-execution-shape authority. Owned here, the lowest of
+the three layers that need it, so Phase 7B (phase7b_entry_reservation_store.py) and Phase 8
+(phase8_execution_schema.py) both import it without inverting either existing dependency edge. Never
+reused for the unrelated exit-side target_time_in_force authority
+(phase8_execution_schema._MARKET_TYPE_TO_TARGET_TIME_IN_FORCE), which governs a different order (the
+protective-exit *replacement*, not the entry or its original protective child)."""
+
+
+class UnsupportedMarketTypeForEntryExecutionError(T2aBindingViolationError):
+    """Raised by resolve_entry_execution_terms for a market_type outside {"equity", "crypto"}, a
+    config/settings.yaml load failure, a duplicated symbol entry, or a symbol absent from
+    config/settings.yaml entirely -- fail-closed, never a silent default."""
+
+
+def resolve_entry_execution_terms(
+    symbol: str, config_dir: Path = DEFAULT_CONFIG_DIR
+) -> tuple[str, str, str]:
+    """Resolves (entry_order_type, entry_time_in_force, protective_order_type) for `symbol` from
+    the committed config/settings.yaml via core.config.load_settings -- never a caller-supplied
+    override. Raises UnsupportedMarketTypeForEntryExecutionError fail-closed for a config-load
+    failure, a duplicated symbol entry, a symbol missing from config/settings.yaml, or a
+    market_type outside MARKET_TYPE_TO_ENTRY_EXECUTION_TERMS."""
+    try:
+        settings = load_settings(config_dir)
+    except (
+        Exception
+    ) as exc:  # noqa: BLE001 -- deliberately catches any config-load failure, fail-closed
+        raise UnsupportedMarketTypeForEntryExecutionError(
+            f"failed to load config/settings.yaml from {config_dir!r}: {exc!r}"
+        ) from exc
+    seen_symbols: set[str] = set()
+    market_type_by_symbol: dict[str, str] = {}
+    for entry in settings.symbols:
+        if entry.symbol in seen_symbols:
+            raise UnsupportedMarketTypeForEntryExecutionError(
+                f"config/settings.yaml declares symbol {entry.symbol!r} more than once"
+            )
+        seen_symbols.add(entry.symbol)
+        market_type_by_symbol[entry.symbol] = entry.market_type
+    market_type = market_type_by_symbol.get(symbol)
+    if market_type is None:
+        raise UnsupportedMarketTypeForEntryExecutionError(
+            f"symbol {symbol!r} is not present in config/settings.yaml"
+        )
+    terms = MARKET_TYPE_TO_ENTRY_EXECUTION_TERMS.get(market_type)
+    if terms is None:
+        raise UnsupportedMarketTypeForEntryExecutionError(
+            f"market_type {market_type!r} for symbol {symbol!r} has no entry-execution-terms "
+            f"support (supported market types: {sorted(MARKET_TYPE_TO_ENTRY_EXECUTION_TERMS)})"
+        )
+    return terms
 
 
 class MigratedT2aOrderingError(T2aBindingViolationError):

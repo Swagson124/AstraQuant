@@ -268,6 +268,7 @@ def _write_config_dir(tmp_path):
                 "symbols": [{"symbol": "BTC/USD", "market_type": "crypto"}],
                 "data": {"provider": "alpaca", "feed_tier": "iex"},
                 "logging": {"level": "INFO", "format": "json"},
+                "execution": {"crypto_protective_stop_limit_buffer_bps": 50},
             }
         ),
         encoding="utf-8",

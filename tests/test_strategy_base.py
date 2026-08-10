@@ -179,6 +179,7 @@ def _write_config_dir(tmp_path, strategy_entries: list[dict]):
                 "symbols": [{"symbol": "SPY", "market_type": "equity"}],
                 "data": {"provider": "alpaca", "feed_tier": "iex"},
                 "logging": {"level": "INFO", "format": "json"},
+                "execution": {"crypto_protective_stop_limit_buffer_bps": 50},
             }
         ),
         encoding="utf-8",

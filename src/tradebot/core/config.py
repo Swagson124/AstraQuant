@@ -57,6 +57,19 @@ class LoggingConfig(BaseModel):
     filename: str = "tradebot.log"
 
 
+class ExecutionConfig(BaseModel):
+    """Execution-shape policy parameters (config/settings.yaml `execution:`)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    crypto_protective_stop_limit_buffer_bps: int = Field(gt=0, lt=10_000, strict=True)
+    """Basis-point buffer subtracted from the protective stop price to derive the STOP_LIMIT
+    child's limit price for crypto entries. A STOP_LIMIT order only bounds the price at which the
+    child, once triggered, is allowed to fill -- it never caps the maximum realized loss, because a
+    fast decline through both stop and limit can leave the order entirely unfilled while the
+    position keeps losing value."""
+
+
 class Settings(BaseModel):
     """Global, non-strategy, non-risk settings (config/settings.yaml)."""
 
@@ -65,6 +78,7 @@ class Settings(BaseModel):
     symbols: list[SymbolConfig]
     data: DataConfig
     logging: LoggingConfig
+    execution: ExecutionConfig
 
 
 _MANDATORY_RISK_ON_BASELINE_SYMBOLS: frozenset[str] = frozenset({"BTC/USD"})

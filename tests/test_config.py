@@ -11,6 +11,7 @@ import yaml
 from pydantic import ValidationError
 
 from tradebot.core.config import (
+    ExecutionConfig,
     MeanReversionParameters,
     MomentumBreakoutParameters,
     RiskConfig,
@@ -21,6 +22,34 @@ from tradebot.core.config import (
     load_settings,
     load_strategy_configs,
 )
+
+
+def test_load_settings_includes_execution_config():
+    settings = load_settings()
+    assert settings.execution.crypto_protective_stop_limit_buffer_bps > 0
+
+
+def test_execution_config_rejects_non_positive_buffer_bps():
+    with pytest.raises(ValidationError):
+        ExecutionConfig(crypto_protective_stop_limit_buffer_bps=0)
+
+
+def test_execution_config_rejects_buffer_bps_at_or_above_ten_thousand():
+    with pytest.raises(ValidationError):
+        ExecutionConfig(crypto_protective_stop_limit_buffer_bps=10_000)
+
+
+def test_execution_config_rejects_non_strict_int_buffer_bps():
+    with pytest.raises(ValidationError):
+        ExecutionConfig(crypto_protective_stop_limit_buffer_bps=50.0)
+    with pytest.raises(ValidationError):
+        ExecutionConfig(crypto_protective_stop_limit_buffer_bps=True)
+
+
+def test_execution_config_frozen_rejects_mutation():
+    config = ExecutionConfig(crypto_protective_stop_limit_buffer_bps=50)
+    with pytest.raises(ValidationError):
+        config.crypto_protective_stop_limit_buffer_bps = 100
 
 
 def test_load_settings():

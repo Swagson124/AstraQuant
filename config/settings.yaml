@@ -31,3 +31,6 @@ logging:
   format: json
   directory: logs
   filename: tradebot.log
+
+execution:
+  crypto_protective_stop_limit_buffer_bps: 50 # 0.50% -- see PROJECT.md open questions before changing
