@@ -77,6 +77,9 @@ DECISION_TIME = datetime(2026, 7, 20, 14, 30, 0, tzinfo=UTC)
 CRYPTO_STRATEGY_ID = "btc_momentum_breakout"
 CRYPTO_SYMBOL = "BTC/USD"
 
+UNKNOWN_STRATEGY_ID = "unknown_market_type_breakout"
+UNKNOWN_SYMBOL = "ETH/USD"
+
 
 def _real_market_type(symbol: str) -> str | None:
     """Resolves market_type from the actual committed config/settings.yaml —
@@ -630,24 +633,31 @@ def test_reserved_with_identity_already_assigned_raises_persistence_invariant(tm
 # --------------------------------------------------------------------------
 
 
-def test_btc_usd_reservation_fails_closed_with_no_mutation(tmp_path):
+def test_unknown_symbol_reservation_fails_closed_with_no_mutation(tmp_path):
     """The market boundary is resolved and enforced before branching between
-    first admission and CLAIMED replay, and before any mutation — a crypto
-    reservation is rejected outright, never partially admitted. Grounded in
-    the real, committed config — not merely assumed — via _real_market_type,
-    which reads config/settings.yaml through the existing typed loader."""
+    first admission and CLAIMED replay, and before any mutation — a
+    reservation for a symbol entirely absent from config/settings.yaml (so
+    resolve_entry_execution_terms cannot resolve any market_type for it, let
+    alone an unsupported one) is rejected outright, never partially admitted.
+    Grounded in the real, committed config — not merely assumed — via
+    _real_market_type, which reads config/settings.yaml through the existing
+    typed loader. BTC/USD is deliberately not used here: once
+    _resolve_execution_terms is a genuine pass-through to
+    store.resolve_entry_execution_terms (Step 2.2), crypto is a supported
+    market_type and BTC/USD reservations admit successfully — see
+    test_admit_reserved_accepts_btc_usd_limit_gtc_entry below."""
     assert _real_market_type(SYMBOL) == "equity"
-    assert _real_market_type(CRYPTO_SYMBOL) == "crypto"
+    assert _real_market_type(UNKNOWN_SYMBOL) is None
 
     db_path = _migrated_db(tmp_path)
-    entry_reservation_id = "er-btc"
-    trigger_key = "trg-btc"
+    entry_reservation_id = "er-unknown"
+    trigger_key = "trg-unknown"
     _create_reserved(
         db_path,
         entry_reservation_id=entry_reservation_id,
         trigger_key=trigger_key,
-        strategy_id=CRYPTO_STRATEGY_ID,
-        symbol=CRYPTO_SYMBOL,
+        strategy_id=UNKNOWN_STRATEGY_ID,
+        symbol=UNKNOWN_SYMBOL,
         quantity_scale=8,
     )
 
@@ -672,6 +682,64 @@ def test_btc_usd_reservation_fails_closed_with_no_mutation(tmp_path):
     ).fetchone()
     assert auth_row["state"] == "PENDING_ENTRY"
     assert auth_row["parent_client_order_id"] is None
+    conn.close()
+
+
+def test_admit_reserved_accepts_btc_usd_limit_gtc_entry(tmp_path):
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-btc-limit-gtc"
+    trigger_key = "trg-btc-limit-gtc"
+    _create_reserved(
+        db_path,
+        entry_reservation_id=entry_reservation_id,
+        trigger_key=trigger_key,
+        strategy_id=CRYPTO_STRATEGY_ID,
+        symbol=CRYPTO_SYMBOL,
+        quantity_scale=8,
+    )
+
+    conn = open_connection(db_path)
+    record = Phase7BEntryReservationStore(conn).admit_entry_reservation(entry_reservation_id)
+    order_row = conn.execute(
+        "SELECT order_type, time_in_force FROM orders WHERE client_order_id = ?",
+        (record.claimed_client_order_id,),
+    ).fetchone()
+    assert order_row["order_type"] == "limit"
+    assert order_row["time_in_force"] == "gtc"
+    conn.close()
+
+
+def test_admit_reserved_resolves_execution_terms_from_non_default_config_dir(tmp_path):
+    """The equity SPY reservation resolves to crypto limit-GTC terms once
+    `config_dir` names a settings.yaml that reclassifies SPY as market_type
+    crypto — proving `Phase7BEntryReservationStore.__init__`'s new
+    `config_dir` keyword is actually threaded into `_resolve_execution_terms`,
+    not read from `DEFAULT_CONFIG_DIR` regardless of the argument."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-non-default-config"
+    trigger_key = "trg-non-default-config"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "settings.yaml").write_text(
+        "environment: paper\ntimezone: UTC\n"
+        f"symbols:\n  - symbol: {SYMBOL}\n    market_type: crypto\n"
+        "data:\n  provider: alpaca\n  feed_tier: iex\n"
+        "logging:\n  level: INFO\n  format: json\n  directory: logs\n  filename: tradebot.log\n"
+        "execution:\n  crypto_protective_stop_limit_buffer_bps: 50\n"
+    )
+
+    conn = open_connection(db_path)
+    record = Phase7BEntryReservationStore(conn, config_dir=config_dir).admit_entry_reservation(
+        entry_reservation_id
+    )
+    order_row = conn.execute(
+        "SELECT order_type, time_in_force FROM orders WHERE client_order_id = ?",
+        (record.claimed_client_order_id,),
+    ).fetchone()
+    assert order_row["order_type"] == "limit"
+    assert order_row["time_in_force"] == "gtc"  # the tmp_path config reclassifies SPY as crypto
     conn.close()
 
 

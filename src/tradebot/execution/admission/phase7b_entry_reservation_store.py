@@ -22,17 +22,17 @@ safety authorizations, or the broker.
 `order_type`/`time_in_force` have no column on `entry_reservations` at all —
 mirroring `AdmissionStore.t2a_presubmit_admission`'s own precedent of taking
 `time_in_force` from the caller rather than the reservation, they are resolved
-from `_MARKET_TYPE_EXECUTION_TERMS`, the single committed market-type-to-
-execution-terms mapping, keyed by the symbol's `market_type` as resolved from
-the authoritative `config/settings.yaml` (via `core.config.load_settings`).
-Only `"equity"` is mapped. A symbol resolving to anything else — including
-`"crypto"`, or a symbol absent from `config/settings.yaml` entirely — raises
-`UnsupportedMarketTypeForAdmissionError` before any mutation and before
-branching between first admission and a CLAIMED replay, so a crypto reservation
-(which Alpaca crypto rejects `day` for, per PROJECT.md §11) can neither enter
-nor replay through this equity-only operation. Extending support to another
-market type requires adding its entry to that one mapping, never a
-caller-supplied override.
+from `store.resolve_entry_execution_terms`, the single committed
+market-type-to-execution-terms authority (`store.
+MARKET_TYPE_TO_ENTRY_EXECUTION_TERMS`), keyed by the symbol's `market_type` as
+resolved from the authoritative `config/settings.yaml` (via
+`core.config.load_settings`, through that resolver). `"equity"` and `"crypto"`
+are both mapped. A symbol resolving to anything else — or a symbol absent from
+`config/settings.yaml` entirely — raises `UnsupportedMarketTypeForAdmissionError`
+before any mutation and before branching between first admission and a
+CLAIMED replay. Extending support to another market type requires adding its
+entry to that one shared mapping in `store.py`, never a caller-supplied
+override or a second, duplicated mapping here.
 
 The linked `contingent_protective_authorizations` row's full protective basis
 (`strategy_id`, `symbol`, `quantity_scale`, `authorized_quantity` against the
@@ -47,8 +47,9 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
+from tradebot.core.config import DEFAULT_CONFIG_DIR
 from tradebot.core.models import OrderSide, SignalAction
 from tradebot.core.scaled_decimal import from_scaled_int
 from tradebot.execution.admission.phase7b_entry_reservation_models import (
@@ -71,7 +72,11 @@ from tradebot.execution.admission.phase7b_entry_reservation_models import (
 )
 from tradebot.execution.admission.phase7b_schema import now_epoch_us
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
-from tradebot.execution.admission.store import CONTINGENT_AUTHORIZATION_TRANSITIONS
+from tradebot.execution.admission.store import (
+    CONTINGENT_AUTHORIZATION_TRANSITIONS,
+    UnsupportedMarketTypeForEntryExecutionError,
+    resolve_entry_execution_terms,
+)
 from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 
 # trg_entry_reservation_claim_blocked_by_hold's exact RAISE(ABORT, ...) message
@@ -79,17 +84,6 @@ from tradebot.execution.idempotency import build_canonical_identity, generate_cl
 # earlier precheck exists (carry-forward item, PROJECT.md §16: "the trigger
 # remains authoritative; do not replace it with a pre-check").
 _HOLD_BLOCK_MESSAGE_FRAGMENT = "entry reservation dispatch blocked"
-
-# Single committed market-type-to-execution-terms mapping (order_type,
-# time_in_force) — the sole source either order insertion (_admit_reserved)
-# or replay comparison (_verify_replay) ever reads these from, so the two
-# can never drift apart. Only "equity" is mapped: this operation is
-# equity-only by design (PROJECT.md §16 remediation), and a market_type this
-# mapping does not cover — including "crypto" — is exactly what
-# UnsupportedMarketTypeForAdmissionError rejects, before any mutation.
-_MARKET_TYPE_EXECUTION_TERMS: dict[str, tuple[str, str]] = {
-    "equity": ("limit", "day"),
-}
 
 _ADMITTABLE_STATES = frozenset({"RESERVED", "CLAIMED"})
 _ORDER_IDENTITY_FIELDS = (
@@ -145,26 +139,21 @@ def _parse_decision_time(raw_decision_time: str | None) -> datetime:
     return parsed
 
 
-def _resolve_execution_terms(symbol: str) -> tuple[str, str]:
-    """Resolves (order_type, time_in_force) for `symbol` from the
-    authoritative, committed config/settings.yaml, via the existing typed
-    `load_settings` loader — never a caller-supplied value. A symbol whose
-    market_type is not "equity" (including "crypto", or a symbol absent
-    from config/settings.yaml entirely) raises
-    UnsupportedMarketTypeForAdmissionError; this operation is equity-only.
+def _resolve_execution_terms(symbol: str, config_dir: Path = DEFAULT_CONFIG_DIR) -> tuple[str, str]:
+    """Resolves (order_type, time_in_force) for `symbol` via the single
+    committed `store.resolve_entry_execution_terms` authority — never a
+    caller-supplied value, never a second, duplicated mapping. A market_type
+    that resolver does not support (or a symbol absent from
+    `config/settings.yaml` entirely) raises
+    UnsupportedMarketTypeForAdmissionError before any mutation.
     """
-    settings = load_settings(DEFAULT_CONFIG_DIR)
-    market_type = next(
-        (entry.market_type for entry in settings.symbols if entry.symbol == symbol), None
-    )
-    terms = _MARKET_TYPE_EXECUTION_TERMS.get(market_type) if market_type is not None else None
-    if terms is None:
-        raise UnsupportedMarketTypeForAdmissionError(
-            f"symbol {symbol!r} resolves to market_type {market_type!r} in "
-            "config/settings.yaml, which this equity-only admission operation does not "
-            f"support (supported market types: {sorted(_MARKET_TYPE_EXECUTION_TERMS)})"
+    try:
+        order_type, time_in_force, _protective_order_type = resolve_entry_execution_terms(
+            symbol, config_dir=config_dir
         )
-    return terms
+    except UnsupportedMarketTypeForEntryExecutionError as exc:
+        raise UnsupportedMarketTypeForAdmissionError(str(exc)) from exc
+    return order_type, time_in_force
 
 
 def _validate_authorization_basis(reservation_row: sqlite3.Row, auth_row: sqlite3.Row) -> None:
@@ -229,9 +218,10 @@ class Phase7BEntryReservationStore:
     """Public API. Owns exactly one Phase7BUnitOfWork per caller-supplied
     connection; never opens or closes the connection itself."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, config_dir: Path = DEFAULT_CONFIG_DIR) -> None:
         self._uow = Phase7BUnitOfWork(conn)
         self._reservations = EntryReservationRepository()
+        self._config_dir = config_dir
 
     def get_entry_reservation(self, entry_reservation_id: str) -> EntryReservationRecord | None:
         return self._reservations.get(self._uow.conn, entry_reservation_id)
@@ -277,11 +267,14 @@ class Phase7BEntryReservationStore:
             )
 
         # Fail-closed market boundary (PROJECT.md §16 remediation):
-        # resolved from the committed config/settings.yaml and enforced
-        # before any mutation and before branching between first
-        # admission and a CLAIMED replay, so a crypto reservation can
-        # neither enter nor replay through this equity-only operation.
-        order_type, time_in_force = _resolve_execution_terms(reservation_row["symbol"])
+        # resolved from the committed config/settings.yaml, through the
+        # shared store.resolve_entry_execution_terms authority, and enforced
+        # before any mutation and before branching between first admission
+        # and a CLAIMED replay, so a symbol with no supported market_type
+        # can neither enter nor replay through this operation.
+        order_type, time_in_force = _resolve_execution_terms(
+            reservation_row["symbol"], config_dir=self._config_dir
+        )
 
         auth_row = conn.execute(
             "SELECT * FROM contingent_protective_authorizations " "WHERE entry_reservation_id = ?",
