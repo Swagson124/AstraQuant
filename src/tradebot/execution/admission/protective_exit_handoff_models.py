@@ -47,6 +47,7 @@ class ProtectiveExitHandoffRecord(BaseModel):
     resolved_at: datetime | None
     ambiguity_reconciled_at: datetime | None
     canonical_reconciliation_json: str | None
+    canonical_ambiguity_reconciliation_json: str | None
     canonical_json: str
     content_hash: str
 
