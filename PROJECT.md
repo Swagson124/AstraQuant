@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, and the all-five shared-handler compatibility boundary are complete and approved; Task 5D's `AdmissionExecutionGateway` is implemented and green (commits `61008b2`, `81722f4`) but not yet independently reviewed.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-11 (Phase 8 Task 5D shared admission/execution gateway implementation landed; mandatory Codex High review not yet obtained.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, and Task 5D (shared admission/execution gateway) are complete — Task 5D's exact candidate `08e594c` was Codex-High-rejected once (2 Critical, 2 Important, 2 Minor), all six findings remediated with strict TDD, re-verified green. Task 6 (shared event-driven engine) is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-11 (Phase 8 Task 5D closed after Codex High rejection remediation, §72; Task 6 is next.)
 
-> **Current checkpoint:** `AdmissionExecutionGateway` (§71) is the one router/advancer: ENTER_LONG routing, `advance()` with crash-retry-safe batch ingestion, and a full EXIT_LONG CONFIRMED `signal -> admission -> execution -> durable fill` trace are implemented and tested. Per the approved plan, mandatory independent Codex High review of the combined Task 5C/5D candidate is required before Task 6 begins — not yet obtained. Phase 9 has not started.
+> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer: ENTER_LONG routing, `advance()` with crash-retry-safe batch ingestion, a full EXIT_LONG CONFIRMED `signal -> admission -> execution -> durable fill` trace, PREPARED-handoff crash recovery, AMBIGUOUS quarantine across all three sanctioned profiles, and honest episode-bound protection semantics are all implemented and tested. Task 5D's own combined integration gate passes 1323 tests (1 skip) normally and under `python -O`. Task 6 (shared event-driven engine) is next per the approved plan. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2060,3 +2060,87 @@ under `python -O` except the one pre-existing failure above. Ruff, Black, and `g
 clean. Per the approved implementation plan, **mandatory independent Codex High review of the
 combined Task 5C/5D candidate is required before Task 6** — not yet obtained. No credential,
 network, broker endpoint, paper/live operation, or Phase 9 work occurred.
+
+## 72. Phase 8 Task 5D — Codex High rejection remediated, gateway closed (2026-08-11)
+
+**Exact candidate `08e594c` was REJECTED.** Mandatory independent Codex High review returned
+**2 Critical, 2 Important, 2 Minor** (binding packet: `automation/claude/runtime/task5d-review-
+rejection.md`). Status was reset from `audit_ready` to `in_progress` immediately, and every finding
+was remediated with strict TDD across six focused commits on `codex/phase-8-5d-gateway`.
+
+**Critical 1 — historical event clock (`4fa2ab1`).** A fixed historical ENTER→fill→protected→EXIT
+replay was impossible because T1 and several Phase7B entry-claim/order/CPA/signal-intake
+timestamps were unconditionally wall-clock. The trusted event `evaluated_at` is now threaded,
+additively (every new parameter defaults to `None`/unset, preserving every existing public caller's
+real-wall-clock behavior exactly — the same precedent `61008b2`'s `AdmissionStore` clock injection
+set), through `AdmissionStore.t1_decision_and_initial_reservation`, `Phase7BAttemptStore`'s T0/T1/T3
+primitives, `Phase7BEntryReservationStore.admit_entry_reservation`, and
+`Phase7BSignalIntakeStore.record_strategy_signal`. A fixed-historical-date (2021-03-04) real-SQLite
+end-to-end regression proves every durable row across the full trace carries the trusted historical
+timestamp, never wall-clock time — verified to genuinely fail with today's date when the fix is
+reverted, confirming it is not a tautology.
+
+**Critical 2 — CONFIRMED crash recovery (`590658d`).** A crash between `prepare()`, the handler's
+`replace_protection()` return, staging, and `resolve()` left an unrecoverable PREPARED handoff.
+`route()` is now unconditionally crash-safe: when `resolve_live_target_for_exit` returns an
+already-PREPARED `existing_handoff`, a new `ProtectiveExitHandoffStore.
+reconstruct_prepared_replacement(handoff_id)` reconstructs the exact prepared terms purely from
+durable rows — never re-derived, never a second `prepare()` call — and the sequence resumes from
+wherever it actually left off, converging identically on repeated calls. A real second bug was found
+and fixed along the way: `_verify_referenced_graph_authority` hard-required the pre-staging live
+profile, so a staged-but-unresolved handoff (crash point C) could not even be inspected before this
+fix — a `staged` profile was added. Tested at all three crash points plus explicit repeated-call
+convergence.
+
+**Important 1 — AMBIGUOUS quarantine (`9ab985c`).** `stage_confirmed_replacement()` only ever
+accepted CONFIRMED. A new `stage_ambiguous_replacement()` stages all three sanctioned profiles
+dispatched on the durable target order's own reported status (never a caller label): **submitted**
+(replacement reaches SUBMITTED, target's fate stays open), the CONFIRMED-shape profile (target/
+replacement/reservation/stop reach the same projection `stage_confirmed_replacement` produces —
+only the eventual `resolve()` outcome differs), and **filled** (the target was genuinely filled; the
+fill is routed through `ExecutionLifecycleStore.ingest_execution_batch` — lifecycle authority, never
+a hand-written row — before staging only authenticates the resulting durable projection). All three
+profiles are proven, via real-SQLite replay tests, to return `BLOCKED_FOR_RECONCILIATION` on replay
+without releasing either capital owner.
+
+**Important 2 — episode-bound protection (`3a43c25`).** The hardcoded `timedelta(days=3650)`
+protection horizon is gone; `advance()` now derives `protection_expires_at` honestly from
+`bar.timeframe.nominal_duration` — the "one bar" initial-materialization/retry metadata it actually
+is. Re-auditing the whole `execution/admission/` tree (not just the one file a prior pass checked)
+found the *real* live invalidation path the placeholder had been masking: `protective_exit_handoff_
+store.py`'s `_prepare_on_connection` re-checked the same value as a hard "has this elapsed"
+rejection gate, which would have broken Mark's episode-bound-until-flat decision the moment the
+horizon shrank to an honest one-bar value. That check is removed; only genuine liveness (reservation
+`SUBMITTED`, stop `ACTIVE`) still gates `prepare()`. A real end-to-end test proves a CONFIRMED
+EXIT_LONG succeeds after 8 further bars spanning more than 3650 days past the original materialization
+deadline, on a still-open episode.
+
+**Minor 1 — transaction boundary (`00e1d4c`).** `record_strategy_exit_signal` no longer calls the
+public, transaction-owning `Phase7BSignalIntakeStore.record_strategy_signal`; it now opens its own
+explicit transaction and calls the existing connection-owned `_record_strategy_signal_using_
+connection` primitive, mirroring `evaluate_and_admit_entry`'s own pattern exactly. The pre-existing
+`test_architecture_boundaries.py::test_risk_context_service_never_opens_a_nested_store_owned_
+transaction` failure (present since `7e5e946`) is this finding, and now passes.
+
+**Minor 2 — exact pending-bar retry (`00e1d4c`).** `advance()`'s pending-batch match now
+authenticates the full canonical `Bar` identity (`build_bar_identity`), not just `(symbol, end)` — a
+retry bar with the same key but mutated OHLC is rejected with `GatewayAdvanceProtocolError`.
+
+**Independently re-verified this session.** Every packet's own claims were spot-checked directly
+(reran its new tests, read the diffs, reproduced pre-existing-vs-introduced failures via `git
+stash`/checkout) before being trusted. A final combined Task 5D integration gate (12 test files —
+gateway, protective exit handoff, admission store, risk context service, Phase7B attempt lifecycle/
+signal intake/entry reservation, OTO protection, execution lifecycle, close reservation admission,
+architecture boundaries, all-five entry/protection e2e) passes **1323 tests with 1 skip**, both
+normal and under `python -O`. Full-repository Ruff, Black, and `git diff --check` are clean. One
+full-repository suite run passes **5525 with 7 skips**, with exactly **1** pre-existing failure
+(`test_portfolio_adapter.py`, independently confirmed unrelated by two separate remediation packets
+via `git stash` reproduction against unmodified HEAD) and **13** pre-existing `tzdata`/`zoneinfo`
+collection errors (a Windows Python 3.14 environment gap, unrelated to Phase 8 — no `tzdata` package
+installed, and installing one is a network action forbidden in this worktree).
+
+**Task 5D is closed; Task 6 is next.** Per the review's own "Gates and continuation" section and
+Mark's explicit instruction, `phase8-state.json` status goes directly to `ready` with `next_task`
+Task 6 — `audit_ready` is reserved exclusively for the exact final Phase 8 candidate ready for
+consolidated Cowork audit (Task 10), never an intermediate Codex checkpoint. No credential, network,
+broker endpoint, paper/live operation, or Phase 9 work occurred.

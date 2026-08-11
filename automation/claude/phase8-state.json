@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "status": "in_progress",
+  "status": "ready",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "81722f4fe5b8f93a48b4fba5a4ffa1a52936e177",
-  "last_completed_head_subject": "feat(execution): stage confirmed protective replacement before resolve",
+  "last_completed_head": "9ab985c1dc72439331fb6afc61608be3a0ffdcf7",
+  "last_completed_head_subject": "fix(execution): stage and quarantine ambiguous protective replacements",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
@@ -18,22 +18,19 @@
     "phase8-all-five-shared-handler-compatibility",
     "phase8-task-5d-exit-routing-seams",
     "phase8-task-5d-enter-long-routing-and-advance",
-    "phase8-task-5d-exit-confirmed-staging-primitive"
+    "phase8-task-5d-exit-confirmed-staging-primitive",
+    "phase8-task-5d-remediate-codex-rejection"
   ],
-  "next_task": "phase8-task-5d-remediate-codex-rejection",
+  "next_task": "phase8-task-6-shared-event-driven-engine",
   "remaining_roadmap": [
-    "phase8-task-5d-remediate-codex-rejection",
     "phase8-task-6-shared-event-driven-engine",
     "phase8-task-7-complete-metrics-and-comparison",
     "phase8-task-8-canonical-artifacts-and-cli",
     "phase8-task-9-all-five-e2e-and-determinism",
     "phase8-task-10-exact-candidate-verification-and-closure"
   ],
-  "open_findings": [
-    "Codex High REJECTED exact candidate 08e594c (base 7e5e946): 2 Critical, 2 Important, 2 Minor -- automation/claude/runtime/task5d-review-rejection.md is the binding remediation packet. C1 historical event clock (wall clock in T1/Phase7B entry claim primitives). C2 CONFIRMED crash recovery (no PREPARED-handoff recovery across 3 crash points). I1 AMBIGUOUS quarantine (only CONFIRMED staged; need all 3 sanctioned profiles + replay-blocks-reconciliation proof). I2 episode-bound protection (hardcoded 3650-day horizon violates Mark's binding decision; must test an arbitrarily late handoff on an open episode). M1 transaction boundary (RiskContextService.record_strategy_exit_signal calls the public transaction-owning Phase7BSignalIntakeStore.record_strategy_signal, nesting a transaction -- the pre-existing architecture-boundary failure noted below IS this finding). M2 exact pending-bar retry (advance()'s pending-batch match keys on (symbol, end) only, not full canonical Bar identity -- a same-key OHLC mutation would be silently accepted). Remediate all six with strict TDD before returning to audit_ready.",
-    "AMBIGUOUS protective-replacement staging is unbuilt -- now tracked as Codex Important 1 above, no longer a separate item."
-  ],
+  "open_findings": [],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "Mark, 2026-08-11: exact candidate 08e594c REJECTED by mandatory independent Codex High review (automation/claude/runtime/task5d-review-rejection.md). status reset from audit_ready to in_progress immediately per Mark's explicit instruction. Remediate every finding with strict TDD, focused normal/-O gates, green commits/pushes; after Task 5D is green again set status ready with next_task Task 6 and continue the full remaining roadmap without stopping for routine approvals. audit_ready is reserved exclusively for the exact final Phase 8 candidate ready for consolidated Cowork audit -- never for an intermediate Codex checkpoint. Never begin Phase 9. remaining_roadmap verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md, Tasks 5D-10. See automation/claude/phase8-handoff.md and the rejection packet."
+  "notes": "Mark, 2026-08-11: all six Codex High rejection findings against exact candidate 08e594c remediated with strict TDD across six commits on codex/phase-8-5d-gateway: 00e1d4c (Minor 1 transaction boundary + Minor 2 exact pending-bar identity), 4fa2ab1 (Critical 1 historical clock threaded through T0/T1/T3/entry-reservation/CPA/OTO/signal-intake, additive/default-preserving, fixed-historical-date E2E regression), 590658d (Critical 2 PREPARED-handoff crash recovery at all 3 crash points, automatic inside route(), plus a real graph-authority bug found and fixed for the staged-but-unresolved profile), 3a43c25 (Important 2 removed the hardcoded 3650-day placeholder, derived protection_expires_at from bar.timeframe, and found+fixed a REAL live invalidation path in protective_exit_handoff_store.py's _prepare_on_connection that would have broken Mark's episode-bound decision), 9ab985c (Important 1 stage_ambiguous_replacement for all three AMBIGUOUS profiles -- submitted/canceled-shape/filled-via-lifecycle-authority -- with replay-returns-BLOCKED_FOR_RECONCILIATION-without-releasing-either-owner proof for all three). Independently re-verified this session after all six landed: combined Task 5D integration gate (test_admission_execution_gateway, test_protective_exit_handoff, test_admission_store, test_risk_context_service, test_phase7b_attempt_lifecycle, test_phase7b_signal_intake, test_phase7b_entry_reservation_admission, test_oto_protection_store, test_execution_lifecycle_store, test_phase7b_close_reservation_admission, test_architecture_boundaries, backtest/test_all_five_entry_protection_e2e) passes 1323 tests with 1 skip normally and under python -O; full-repo Ruff/Black/git-diff-check clean; one full-repository suite run passes 5525 with 7 skips, 1 pre-existing unrelated failure (test_portfolio_adapter.py, confirmed pre-existing by two separate remediation packets via git-stash reproduction against unmodified HEAD) and 13 pre-existing tzdata/zoneinfo collection errors (Windows Python 3.14 environment gap, unrelated to Phase 8). Per the review's own 'Gates and continuation' section and the user's explicit instruction, status goes directly to ready with next_task Task 6 -- audit_ready is reserved exclusively for the exact final Phase 8 candidate ready for consolidated Cowork audit, never an intermediate Codex checkpoint. Never begin Phase 9. remaining_roadmap verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md, Tasks 6-10. See automation/claude/phase8-handoff.md."
 }

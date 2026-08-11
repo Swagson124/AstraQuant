@@ -29,50 +29,38 @@ they point here instead.
   `run-phase8-supervisor.ps1`/the Claude CLI invocation, not in this
   worktree's code.
 
-## Completed (per PROJECT.md's own status line, §0 and §67-70)
+## Completed (per PROJECT.md's own status line, §0 and §67-71)
 
 Tasks 1-4, 5A, 5B, 5C1-5C4, and the all-five shared-handler compatibility
-boundary are complete and approved. Task 5D's authoritative exit-target
-resolver and service-owned EXIT signal-intake seams (`f1838a0`) are
-independently approved and integrated. Phase 9 has not started.
-
-**Task 5D progress (`61008b2`, not yet independently reviewed):**
-`src/tradebot/execution/admission_gateway.py`'s `AdmissionExecutionGateway`
-is now the one router/advancer. Done and tested: ENTER_LONG routing through
-real `RiskContextService` + `OtoSubmitter` (rejection submits nothing,
-admission creates one OTO submission, replay cannot duplicate a position);
-`advance(bar)` with pending-batch crash-retry safety (a retry re-ingests the
-already-captured batch instead of calling `on_bar` again); EXIT_LONG routing
-through `record_strategy_exit_signal` → `resolve_live_target_for_exit` →
-`prepare()` for the "no live target" outcomes. A genuine `AdmissionStore`
-clock-injection gap was found and fixed along the way (T2a/T2b order
-timestamps were hardcoded to the real wall clock, breaking historical-clock
-replay for any handler-backed caller). 14 new gateway tests + 2 new
-`AdmissionStore` tests; the full affected set (admission store, risk context
-service, protective exit handoff, execution lifecycle, close reservation
-admission, all-five entry/protection e2e, architecture boundaries) is green
-normally and under `python -O`; Ruff/Black/`git diff --check` clean.
-
-**Not done — the actual next task:** `ProtectiveExitHandoffStore.resolve()`'s
-CONFIRMED/AMBIGUOUS path requires the target/replacement orders' durable
-`orders` rows to already reflect the handler's post-`replace_protection()`
-projection (target CANCELED, replacement SUBMITTED) *before* `resolve()`
-authenticates it. No production code under `execution/admission/` currently
-performs that durable staging write — `admission_gateway.py`'s module
-docstring has the full trace, including why `ExecutionLifecycleStore.
-ingest_execution_batch` isn't the right mechanism (it explicitly rejects a
-submitted→canceled transition) and a plausible home for the new primitive
-(`Phase7BCloseReservationStore`, alongside its existing private
-`_prepare_protective_exit_supersession_on_connection` seam). This blocks the
-plan's second Task 5D bullet — a real EXIT_LONG CONFIRMED end-to-end sell
-test — which is still outstanding.
-
-A pre-existing `test_architecture_boundaries.py` failure
-(`test_risk_context_service_never_opens_a_nested_store_owned_transaction`,
-from the earlier `7e5e946` `record_strategy_exit_signal` addition) was
-confirmed present before `61008b2` too (checked out `c9fd990`, reran) — not
-introduced by this work, not yet fixed, and not part of the completed_gates
-above.
+boundary are complete and approved. **Task 5D (shared admission/execution
+gateway) is now implementation-complete and independently reviewed once
+already** — the exact candidate `08e594c` was reviewed by mandatory
+independent Codex High review and **REJECTED** (2 Critical, 2 Important, 2
+Minor; the binding packet was `automation/claude/runtime/task5d-review-
+rejection.md`), and all six findings were remediated with strict TDD across
+six commits: `00e1d4c` (Minor 1 transaction boundary, Minor 2 exact
+pending-bar identity), `4fa2ab1` (Critical 1 historical clock threaded
+through T0/T1/T3/entry-reservation/CPA/OTO/signal-intake), `590658d`
+(Critical 2 PREPARED-handoff crash recovery at all 3 crash points, automatic
+inside `route()`), `3a43c25` (Important 2 — removed the hardcoded 3650-day
+placeholder and found+fixed a real live invalidation path that would have
+broken Mark's episode-bound decision), `9ab985c` (Important 1 —
+`stage_ambiguous_replacement` for all three AMBIGUOUS profiles with a
+replay-blocks-reconciliation proof). Every remediation packet's claims were
+independently spot-verified this session (rerun tests directly, read diffs,
+confirmed pre-existing failures predate the relevant commits via `git
+stash`/checkout reproduction). A final combined Task 5D integration gate
+(12 test files) passes **1323 tests with 1 skip, both normal and `python
+-O`**; full-repo Ruff/Black/`git diff --check` are clean; one full-repository
+suite run passes **5525 with 7 skips**, with exactly 1 pre-existing,
+independently-confirmed-unrelated failure (`test_portfolio_adapter.py`) and
+13 pre-existing tzdata/zoneinfo collection errors (a Windows Python 3.14
+environment gap, unrelated to Phase 8). See PROJECT.md §71-72 for the full
+record. Per the review's own "Gates and continuation" section and Mark's
+explicit instruction, status went directly to `ready`/Task 6 — `audit_ready`
+is reserved exclusively for the exact final Phase 8 candidate ready for
+consolidated Cowork audit, never an intermediate Codex checkpoint. Phase 9
+has not started.
 
 ## Human decision (Mark, 2026-08-10)
 
@@ -97,22 +85,24 @@ plan, `docs/superpowers/plans/2026-08-08-phase-8-backtesting.md` (Tasks
 1-10), cross-checked against PROJECT.md's own status line (§0, §67-70).
 
 **Actual remaining Phase 8 sequence, verified against the plan document and
-repository state:**
+repository state (Task 5D now done, struck through, kept for history):**
 
-1. Finish **Task 5D** — shared admission/execution gateway (active boundary;
-   composes the approved routing seams from `f1838a0` and the not-yet-
-   independently-reviewed `7e5e946` execution-store exposure).
-2. **Task 6** — shared event-driven engine.
+1. ~~Finish **Task 5D**~~ — shared admission/execution gateway. **Done**:
+   implemented, Codex-reviewed once (rejected), all six findings remediated,
+   re-verified green this session. See the "Completed" section above.
+2. **Task 6** — shared event-driven engine. **Next task**, see below.
 3. **Task 7** — complete metrics and strategy comparison
    (`src/tradebot/backtest/metrics.py`, `tests/backtest/test_metrics.py`) —
-   not yet started; verified absent from the repo in this pass.
+   not yet started as of the last verification pass; re-verify current state
+   before assuming so.
 4. **Task 8** — canonical artifacts and deterministic local CLI/runner.
 5. **Task 9** — all-five-strategy end-to-end and determinism proof. The
    fixture corpus itself already exists and is committed
    (`tests/backtest/fixtures.py`, "Deterministic all-five-strategy fixture
    corpus"), but its E2E (`test_all_strategies_e2e.py`) and determinism
-   (`test_determinism_e2e.py`) tests are still unchecked in the plan —
-   verify current state before assuming either is done.
+   (`test_determinism_e2e.py`) tests were still unchecked in the plan as of
+   the last verification pass — verify current state before assuming either
+   is done.
 6. **Task 10** — exact-candidate verification and closure: one fresh full
    normal + optimized capital-sensitive/full gate run, independent Codex
    High review of the exact candidate, PROJECT.md update with the exact
@@ -120,33 +110,32 @@ repository state:**
    that exact candidate. **Never Phase 9** — stop after documentation-only
    closure and the `phase-8-complete` tag.
 
-## Next task — `phase8-task-5d-codex-review` (status: `audit_ready`)
+## Next task — `phase8-task-6-shared-event-driven-engine` (status: `ready`)
 
-Task 5D's `AdmissionExecutionGateway` (commits `61008b2`, `81722f4`) is
-implemented, tested, and independently spot-verified this session — see
-PROJECT.md §71 and the "Task 5D progress" section above. The staging
-primitive that was the actual blocker (`ProtectiveExitHandoffStore.
-stage_confirmed_replacement`) is now built and wired in, with a full real
-EXIT_LONG CONFIRMED `signal -> admission -> execution -> durable fill` test.
+Task 5D is closed. Task 6 (`docs/superpowers/plans/2026-08-08-phase-8-
+backtesting.md`, "Task 6: Shared event-driven engine") is next:
+`EventDrivenEngine(feed, strategies, gateway).run() -> EngineRunSummary` in
+a new `src/tradebot/core/engine.py`, with no backtest/paper/live branch —
+backtest composition constructs `BacktestResult` from simulator/ledger
+outputs after the neutral engine run. Its own plan bullets: failing tests
+with two gateway/handler compositions proving identical ordering,
+`gateway.advance` plus durable fill acknowledgement before strategy dispatch,
+next-bar fill timing, symbol/timeframe routing, and idempotent exhaustion;
+the smallest synchronous engine and deterministic trace; reject duplicate
+strategy IDs, non-monotonic bars, signal/source mismatch, and incomplete
+transactions; fail-closed crash tests proving no later event runs after an
+admission/accounting error; focused normal/optimized gates and formatting;
+commit `feat(core): add shared event-driven engine`; push. Read the plan
+document's Task 6 section yourself in full before starting — this is a
+summary, not a substitute.
 
-Per the approved implementation plan's own final Task 5D bullet, **mandatory
-independent Codex High review of the combined Task 5C/5D candidate is
-required before Task 6 begins.** That review is a separate actor's job, not
-obtainable from this Claude seat — `phase8-state.json`'s `status` is set to
-`audit_ready` precisely so the supervisor stops here rather than starting
-Task 6 without it. Do not start Task 6 (or any further coding) until either
-(a) that review comes back and its Critical/Important/correctness-Minor
-findings are remediated with focused TDD, or (b) Mark explicitly directs
-otherwise in-session.
-
-Two items to hand to that review, already documented in `open_findings` in
-`phase8-state.json`: AMBIGUOUS protective-replacement staging is still
-unbuilt (CONFIRMED-only), and one pre-existing `test_architecture_
-boundaries.py` failure predates this work and is unrelated to it.
-
-If/when coding resumes after review, read PROJECT.md §67-71 in full (not
-summarized) and re-verify the actual current HEAD and PROJECT.md log tail,
-since both are expected to move between sessions.
+Before starting: read PROJECT.md §67-72 in full (not summarized) and
+re-verify the actual current HEAD and PROJECT.md log tail, since both are
+expected to move between sessions. Continue through Tasks 7-10 afterward per
+the roadmap in `remaining_roadmap` without stopping for routine approvals;
+`audit_ready` is reserved exclusively for the exact final Phase 8 candidate
+ready for consolidated Cowork audit (Task 10) — never an intermediate
+checkpoint. Never begin Phase 9.
 
 ## Standing boundaries (unchanged, restated for a cold start)
 
