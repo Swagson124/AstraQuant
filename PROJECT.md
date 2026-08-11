@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, Task 5D (shared admission/execution gateway, Codex-rejected once and remediated), and Task 6 (shared event-driven engine) are complete.** Task 7 (complete metrics and comparison) is next. Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-11 (Phase 8 Task 6 shared event-driven engine landed, §73; Task 7 is next.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, Task 5D (Codex-rejected once and remediated), Task 6 (shared event-driven engine), and Task 7 (metrics/comparison) are complete.** Task 8 (canonical artifacts and local CLI) is next. Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-11 (Phase 8 Task 7 verified complete, §74; Task 8 is next.)
 
-> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer; `EventDrivenEngine` (§73) is the one shared synchronous event loop for backtest/paper/live alike, driving `gateway.advance()` before strategy dispatch and `gateway.route()` per Signal, fail-closed on any admission/accounting error. Task 7 (complete metrics and comparison) is next per the approved plan. Phase 9 has not started.
+> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer; `EventDrivenEngine` (§73) is the one shared synchronous event loop for backtest/paper/live alike; `compute_metrics`/`compare_strategies` (§74) produce deterministic per-run metrics and stable strategy comparison. Task 8 (canonical artifacts and local CLI) is next per the approved plan. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2182,3 +2182,28 @@ focused gate (`test_engine.py`, `test_architecture_boundaries.py`, `test_admissi
 gateway.py`, `tests/strategies`) passes 304 tests, both normal and under `python -O`. Repo-wide Ruff,
 Black, and `git diff --check` clean. No credential, network, broker endpoint, paper/live operation,
 or Phase 9 work occurred. Task 7 (complete metrics and comparison) is next.
+
+## 74. Phase 8 Task 7 — complete metrics and comparison, verified (2026-08-11)
+
+**`src/tradebot/backtest/metrics.py` was already substantively implemented before this continuity
+session began** (`f487750`, `adc1198`, dated 2026-08-09) — a stale prior claim that Task 7 was "not
+yet started" was never actually checked against the filesystem. This session verified the existing
+`compute_metrics(result: BacktestResult) -> MetricsResult` and `compare_strategies` against every
+plan bullet rather than discarding working, tested code. `compute_metrics`'s signature deviates from
+the plan's literal `compute_metrics(result, annualization_factor)`: Sharpe/Sortino instead derive an
+effective periods-per-year figure from the equity curve's own median point spacing, since a single
+static factor can't honestly describe a curve mixing strategies on different timeframes — a
+documented, tested design choice. Every ratio that can be mathematically undefined
+(`RatioResult(value, undefined_reason)`) carries its own specific reason string, never a bare `None`.
+`compare_strategies` proves the exact `(net_profit desc, max_drawdown_pct asc, strategy_id)` tiebreak
+chain with fixtures that sort differently under each key.
+
+**Coverage gaps closed at `1bfd97c`.** Eight new hand-calculated tests (independently derived
+expected values, never copied from the implementation's own output) for `total_return`,
+`annualized_return`, `exposure_time`, `turnover`, and an explicit all-trades-are-losses case — all
+passed against the unmodified implementation, confirming correctness rather than finding a defect.
+`tests/backtest/test_metrics.py`: **77 passed**, both normal and under `python -O`. Broader
+`tests/backtest` sweep (excluding two files pre-existing-blocked by a Windows/Python-3.14 `tzdata`
+gap): **668 passed**. Ruff, Black, `git diff --check` clean. No credential, network, broker endpoint,
+paper/live operation, or Phase 9 work occurred. Task 8 (canonical artifacts and local CLI) is next —
+confirmed genuinely unstarted this session (`artifacts.py`/`runner.py`/their test files all absent).

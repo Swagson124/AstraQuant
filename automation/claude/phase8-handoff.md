@@ -110,25 +110,37 @@ repository state (Task 5D now done, struck through, kept for history):**
    that exact candidate. **Never Phase 9** — stop after documentation-only
    closure and the `phase-8-complete` tag.
 
-## Next task — `phase8-task-7-complete-metrics-and-comparison` (status: `ready`)
+## Next task — `phase8-task-8-canonical-artifacts-and-cli` (status: `ready`)
 
-Task 5D is closed (§72) and Task 6 (shared event-driven engine,
-`src/tradebot/core/engine.py`'s `EventDrivenEngine`) landed at `624b1d8` —
-see PROJECT.md §73. Task 7 (`docs/superpowers/plans/2026-08-08-phase-8-
-backtesting.md`, "Task 7: Complete metrics and comparison") is next: create
-`src/tradebot/backtest/metrics.py`/`tests/backtest/test_metrics.py`,
-producing `compute_metrics(result, annualization_factor) -> BacktestMetrics`
-and `compare_strategies(metrics) -> StrategyComparison`. Hand-calculated
-tests for total/annualized return, drawdown (amount/percent/peak/trough/
-recovery), Sharpe, Sortino, profit factor, rates, average/median outcomes,
-expectancy, payoff, extremes, streaks, count, exposure, turnover, and
-breakdowns; edge tests for no trades/losses/downside/variance, all losses,
-open inventory, irregular times, and `None` plus exact reason for undefined
-ratios; pure functions, stable comparison ordering `(net_profit desc,
-max_drawdown_pct asc, strategy_id)`; commit `feat(backtest): compute
-complete deterministic metrics`; push. Read the plan document's Task 7
-section yourself in full before starting — this is a summary, not a
-substitute.
+Task 5D is closed (§72), Task 6 (shared event-driven engine) landed at
+`624b1d8` (§73), and Task 7 (metrics/comparison) is closed — its substantive
+implementation (`src/tradebot/backtest/metrics.py`) turned out to already be
+committed *before* this continuity session even started (`f487750`,
+`adc1198`, dated 2026-08-09, deep in this branch's history); this session
+independently verified it against every plan bullet and added 8 missing
+hand-calculated-value tests at `1bfd97c`. **Lesson recorded here so it isn't
+repeated:** before assuming any task is "not started," check the actual
+filesystem (`ls`/`git log -- <path>`), not just this handoff's own prior
+narrative — it had been carrying a stale claim about Task 7 since before
+this session began.
+
+Task 8 (`docs/superpowers/plans/2026-08-08-phase-8-backtesting.md`, "Task 8:
+Canonical artifacts and local CLI") is next — **confirmed genuinely
+unstarted this session** (`src/tradebot/backtest/artifacts.py`, `runner.py`,
+`tests/backtest/test_artifacts.py`, `test_runner.py` all confirmed absent).
+Create those files plus modify `scripts/run_backtest.py`, producing
+`BacktestArtifactWriter.write`, `build_run_id`, and `run_backtest(config_path,
+data_paths, output_dir)`. Failing tests for exact artifact set, sorted
+keys/records, UTC/Decimal encoding, no NaN/Infinity, atomic completion, byte
+identity across directories, and content-sensitive/path-insensitive run IDs;
+canonical JSON/JSONL with sibling-temp atomic rename; schema/version and
+SHA-256 per file in the manifest; failing CLI tests for explicit local
+inputs, environment refusal, missing inputs, URL refusal, successful
+output-path printing; replace the Phase 8 stub without importing Alpaca or
+reading `.env`; normal/optimized focused gates, formatting, whitespace;
+commit `feat(backtest): emit canonical artifacts and local runner`; push.
+Read the plan document's Task 8 section yourself in full before starting —
+this is a summary, not a substitute.
 
 **Note for Tasks 9 and 10 downstream:** both have their own mandatory
 external Codex High review gates in the plan (Task 9: "Obtain Codex High

@@ -4,8 +4,8 @@
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "624b1d874e6b1a9ff90fd6fde36c973ac09cec9b",
-  "last_completed_head_subject": "feat(core): add shared event-driven engine",
+  "last_completed_head": "1bfd97c105f5d30c5971ee748ec23767c5a03252",
+  "last_completed_head_subject": "test(backtest): add hand-calculated exposure/turnover/return and all-losses metrics coverage",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
@@ -20,11 +20,11 @@
     "phase8-task-5d-enter-long-routing-and-advance",
     "phase8-task-5d-exit-confirmed-staging-primitive",
     "phase8-task-5d-remediate-codex-rejection",
-    "phase8-task-6-shared-event-driven-engine"
+    "phase8-task-6-shared-event-driven-engine",
+    "phase8-task-7-complete-metrics-and-comparison"
   ],
-  "next_task": "phase8-task-7-complete-metrics-and-comparison",
+  "next_task": "phase8-task-8-canonical-artifacts-and-cli",
   "remaining_roadmap": [
-    "phase8-task-7-complete-metrics-and-comparison",
     "phase8-task-8-canonical-artifacts-and-cli",
     "phase8-task-9-all-five-e2e-and-determinism",
     "phase8-task-10-exact-candidate-verification-and-closure"
@@ -32,5 +32,5 @@
   "open_findings": [],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "Mark, 2026-08-11: Task 5D fully closed after Codex High rejection remediation (six commits: 00e1d4c, 4fa2ab1, 590658d, 3a43c25, 9ab985c fixed Minor1/2, Critical1/2, Important1/2; see PROJECT.md SS72 for full detail) -- combined Task 5D integration gate passed 1323 tests/1 skip both interpreters, full-repo Ruff/Black/diff clean, full suite 5525 passed/7 skipped with only pre-existing unrelated gaps. Task 6 (shared event-driven engine) landed at 624b1d8: new src/tradebot/core/engine.py, EventDrivenEngine(feed, strategies, gateway).run() -> EngineRunSummary, no mode flag, feed duck-typed on next_bar() (never imports tradebot.data.feed, sidestepping a pre-existing Windows/Python-3.14 tzdata import gap in that module). advance() always runs before that bar's strategy dispatch; symbol/timeframe routing, non-monotonic-bar and signal-source-mismatch rejection, duplicate-strategy-id construction guard, idempotent re-run-after-exhaustion, and fail-closed crash-stops-all-later-events are each covered by dedicated tests (14 new, tests/test_engine.py) plus 2 new architecture-boundary tests. Independently spot-verified this session (reran test_engine.py directly -- 14/14 -- plus test_architecture_boundaries.py -- 67/67 -- and Ruff/Black on the new module). BacktestResult composition was deliberately NOT built in this task -- confirmed against the plan doc, that composition step belongs to a later task (Task 8), not Task 6's own scope. remaining_roadmap verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md, Tasks 7-10. Never Phase 9. See automation/claude/phase8-handoff.md."
+  "notes": "Mark, 2026-08-11: Task 5D closed after Codex rejection remediation (six commits; PROJECT.md SS72). Task 6 shared event-driven engine landed at 624b1d8 (PROJECT.md SS73). Task 7 (metrics/comparison): src/tradebot/backtest/metrics.py + most of tests/backtest/test_metrics.py were ALREADY committed before this session (f487750, adc1198, dated 2026-08-09, ~35 commits back in history that this state file's prior 'not yet started' claim never actually verified against -- a stale-tracking lesson, not new work by this session's packets). This session independently verified the pre-existing implementation against every plan bullet, found real hand-calculated-value test gaps (total_return, annualized_return, exposure_time, turnover, an explicit all-losses case), hand-derived expected values independently, added 8 tests (all passed against the unmodified implementation -- no bug found, confirms correctness) at 1bfd97c. compute_metrics's signature deviates from the plan's literal text (BacktestResult only, no annualization_factor param -- Sharpe/Sortino instead derive effective periods-per-year from the equity curve's own median point spacing, since a single static factor can't honestly describe a multi-timeframe curve; documented+tested design choice, not an oversight). test_metrics.py: 77 passed normal and -O; tests/backtest full sweep (excluding the 2 pre-existing tzdata-blocked files): 668 passed. Ruff/Black/diff clean. Verified src/tradebot/backtest/artifacts.py, runner.py, tests/backtest/test_artifacts.py, test_runner.py, test_all_strategies_e2e.py, test_determinism_e2e.py genuinely do NOT exist yet (only fixtures.py does) -- Task 8/9 are genuinely not started, unlike Task 7 was. remaining_roadmap verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md, Tasks 8-10. Never Phase 9. See automation/claude/phase8-handoff.md."
 }
