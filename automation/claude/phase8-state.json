@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "status": "ready",
+  "status": "audit_ready",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "61008b2052aa7f8acbfe430dd3df8f1b2ff576c8",
-  "last_completed_head_subject": "feat(execution): route signals through phase 7 admission",
+  "last_completed_head": "81722f4fe5b8f93a48b4fba5a4ffa1a52936e177",
+  "last_completed_head_subject": "feat(execution): stage confirmed protective replacement before resolve",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
@@ -17,11 +17,11 @@
     "phase8-task-5c4",
     "phase8-all-five-shared-handler-compatibility",
     "phase8-task-5d-exit-routing-seams",
-    "phase8-task-5d-enter-long-routing-and-advance"
+    "phase8-task-5d-enter-long-routing-and-advance",
+    "phase8-task-5d-exit-confirmed-staging-primitive"
   ],
-  "next_task": "phase8-task-5d-exit-confirmed-staging-primitive",
+  "next_task": "phase8-task-5d-codex-review",
   "remaining_roadmap": [
-    "phase8-task-5d-exit-confirmed-staging-primitive",
     "phase8-task-5d-codex-review",
     "phase8-task-6-shared-event-driven-engine",
     "phase8-task-7-complete-metrics-and-comparison",
@@ -29,8 +29,11 @@
     "phase8-task-9-all-five-e2e-and-determinism",
     "phase8-task-10-exact-candidate-verification-and-closure"
   ],
-  "open_findings": [],
+  "open_findings": [
+    "AMBIGUOUS protective-replacement staging is unbuilt (stage_confirmed_replacement only accepts CONFIRMED) -- three divergent sanctioned resolution profiles, materially larger than the packet that landed CONFIRMED staging; not blocking, but should be in scope for Codex review's findings triage.",
+    "Pre-existing test_architecture_boundaries.py::test_risk_context_service_never_opens_a_nested_store_owned_transaction failure (from 7e5e946's record_strategy_exit_signal addition, calling Phase7BSignalIntakeStore.record_strategy_signal -- a transaction-opening public method) -- confirmed present before both 61008b2 and 81722f4 via git stash/checkout reproduction; not introduced by Task 5D work; not yet fixed."
+  ],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "61008b2 lands AdmissionExecutionGateway (src/tradebot/execution/admission_gateway.py): ENTER_LONG routing through real RiskContextService+OtoSubmitter (rejection/admission/replay-no-duplicate all tested), advance(bar) with pending-batch crash-retry safety, EXIT_LONG routing through record_strategy_exit_signal/resolve_live_target_for_exit/prepare() for the 'no live target' outcomes, plus a genuine AdmissionStore clock-injection fix (T2a/T2b order timestamps were hardcoded to wall-clock). 14 new gateway tests + 2 AdmissionStore tests, full affected set green normal and -O, Ruff/Black/diff clean. NOT done: ProtectiveExitHandoffStore.resolve()'s CONFIRMED/AMBIGUOUS path needs a durable 'stage confirmed replacement projection' primitive (target CANCELED, replacement SUBMITTED rows) that no production code currently writes -- see admission_gateway.py's module docstring for the full trace; plausibly belongs on Phase7BCloseReservationStore per its own _prepare_protective_exit_supersession_on_connection seam. This blocks the plan's second Task 5D bullet (real EXIT_LONG CONFIRMED end-to-end sell test). One pre-existing test_architecture_boundaries.py failure (test_risk_context_service_never_opens_a_nested_store_owned_transaction, from the earlier 7e5e946 record_strategy_exit_signal addition) confirmed present before this commit too (checked out c9fd990, reran); not introduced by this work, not yet fixed. Full suite has pre-existing tzdata/datetime-identity gaps unrelated to Phase 8 (Windows Python 3.14). remaining_roadmap verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md Tasks 5D-10; never Phase 9. See automation/claude/phase8-handoff.md."
+  "notes": "Task 5D's AdmissionExecutionGateway is implemented and green across two commits: 61008b2 (ENTER_LONG routing, advance() crash-retry safety, EXIT_LONG 'no live target' outcomes, an AdmissionStore clock-injection fix) and 81722f4 (the missing durable stage_confirmed_replacement() primitive on ProtectiveExitHandoffStore plus a new _confirm_protective_exit_supersession_on_connection seam on Phase7BCloseReservationStore, wired into the gateway, with a full real EXIT_LONG CONFIRMED end-to-end sell test -- signal -> admission -> execution -> durable fill). Both independently spot-verified this session (reran the new test files directly, confirmed the pre-existing architecture-boundary failure predates both commits via git checkout of the prior HEAD, confirmed Ruff/Black clean). Per the approved plan (docs/superpowers/plans/2026-08-08-phase-8-backtesting.md, Task 5D's final bullet), mandatory independent Codex High review of the combined Task 5C/5D candidate is required before Task 6 -- that is a different actor's job, not obtainable from this seat. Status set to audit_ready so the supervisor stops here rather than proceeding to Task 6 without that review. PROJECT.md §71 records this milestone. remaining_roadmap verified against the same plan doc, Tasks 5D-10; never Phase 9. See automation/claude/phase8-handoff.md."
 }

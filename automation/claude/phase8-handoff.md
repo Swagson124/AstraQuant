@@ -120,22 +120,33 @@ repository state:**
    that exact candidate. **Never Phase 9** — stop after documentation-only
    closure and the `phase-8-complete` tag.
 
-## Next task
+## Next task — `phase8-task-5d-codex-review` (status: `audit_ready`)
 
-`phase8-task-5d-exit-confirmed-staging-primitive` — build the missing durable
-"stage confirmed replacement projection" primitive (see the Task 5D progress
-section above and `admission_gateway.py`'s module docstring for the exact
-trace) so `ProtectiveExitHandoffStore.resolve()`'s CONFIRMED/AMBIGUOUS path
-works for a real handler-backed caller, then write the plan's still-missing
-Task 5D bullet 2 test: a real EXIT_LONG CONFIRMED end-to-end sell trace
-(`signal -> admission -> execution -> durable fill`) through
-`AdmissionExecutionGateway`. After that lands green, tested, committed, and
-pushed, Task 5D's own final bullet — mandatory independent Codex High review
-of the combined Task 5C/5D candidate — is a separate step for a different
-actor, not something to attempt from this seat; land the code, then stop.
-Before starting: read PROJECT.md §67-70 in full (not summarized) and
-re-verify the actual current HEAD and PROJECT.md log tail, since both are
-expected to move between sessions.
+Task 5D's `AdmissionExecutionGateway` (commits `61008b2`, `81722f4`) is
+implemented, tested, and independently spot-verified this session — see
+PROJECT.md §71 and the "Task 5D progress" section above. The staging
+primitive that was the actual blocker (`ProtectiveExitHandoffStore.
+stage_confirmed_replacement`) is now built and wired in, with a full real
+EXIT_LONG CONFIRMED `signal -> admission -> execution -> durable fill` test.
+
+Per the approved implementation plan's own final Task 5D bullet, **mandatory
+independent Codex High review of the combined Task 5C/5D candidate is
+required before Task 6 begins.** That review is a separate actor's job, not
+obtainable from this Claude seat — `phase8-state.json`'s `status` is set to
+`audit_ready` precisely so the supervisor stops here rather than starting
+Task 6 without it. Do not start Task 6 (or any further coding) until either
+(a) that review comes back and its Critical/Important/correctness-Minor
+findings are remediated with focused TDD, or (b) Mark explicitly directs
+otherwise in-session.
+
+Two items to hand to that review, already documented in `open_findings` in
+`phase8-state.json`: AMBIGUOUS protective-replacement staging is still
+unbuilt (CONFIRMED-only), and one pre-existing `test_architecture_
+boundaries.py` failure predates this work and is unrelated to it.
+
+If/when coding resumes after review, read PROJECT.md §67-71 in full (not
+summarized) and re-verify the actual current HEAD and PROJECT.md log tail,
+since both are expected to move between sessions.
 
 ## Standing boundaries (unchanged, restated for a cold start)
 

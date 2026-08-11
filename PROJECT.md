@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, and the all-five shared-handler compatibility boundary are complete and approved; Task 5D shared admission/execution gateway is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-10 (Phase 8 Task 5C4 ambiguity reconciliation independently approved.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, and the all-five shared-handler compatibility boundary are complete and approved; Task 5D's `AdmissionExecutionGateway` is implemented and green (commits `61008b2`, `81722f4`) but not yet independently reviewed.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-11 (Phase 8 Task 5D shared admission/execution gateway implementation landed; mandatory Codex High review not yet obtained.)
 
-> **Current checkpoint:** Task 5D's authoritative exit-target resolver and service-owned EXIT signal-intake seams are independently approved and integrated at `f1838a0`. The shared admission/execution gateway is the active boundary; Phase 9 has not started.
+> **Current checkpoint:** `AdmissionExecutionGateway` (§71) is the one router/advancer: ENTER_LONG routing, `advance()` with crash-retry-safe batch ingestion, and a full EXIT_LONG CONFIRMED `signal -> admission -> execution -> durable fill` trace are implemented and tested. Per the approved plan, mandatory independent Codex High review of the combined Task 5C/5D candidate is required before Task 6 begins — not yet obtained. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2012,3 +2012,51 @@ and under `python -O`; the exit-intake owning class passes **15** in both interp
 real-SQLite capital drift, instrument-shape, pre-I/O model, replay, Ruff, Black, diff, and clean
 origin-binding gates are green. The shared Task 5D gateway remains the active boundary. No
 credential, network, broker endpoint, paper/live operation, or Phase 9 work occurred.
+
+## 71. Phase 8 Task 5D — shared admission/execution gateway (2026-08-11)
+
+**`AdmissionExecutionGateway` is now the one router/advancer.** ENTER_LONG routes through the
+real `RiskContextService` + `OtoSubmitter`: rejection submits nothing, admission creates exactly
+one Phase 7 OTO submission, and a replay of an already-ADMITTED trigger cannot duplicate a
+position. `advance(bar)` is the only place the handler's clock moves; a pending-batch retry
+re-ingests its already-captured batch through `ExecutionLifecycleStore` instead of calling
+`on_bar` again, which would otherwise silently drop it. EXIT_LONG routes through
+`record_strategy_exit_signal` → `resolve_live_target_for_exit` → `prepare()` →
+`replace_protection()` → the new `stage_confirmed_replacement()` → `resolve()`, giving a complete,
+tested, real `signal -> admission -> execution -> durable fill` trace for a CONFIRMED protective
+replacement. A genuine `AdmissionStore` gap was found and fixed along the way: T2a/T2b order
+timestamps were hardcoded to the real wall clock, breaking historical-clock replay for any
+handler-backed caller; `RiskContextService.new_admission_store()` now threads its own
+bootstrap-owned clock through.
+
+**The missing durable "confirm" write no longer blocks a real replacement.**
+`ProtectiveExitHandoffStore.resolve()`'s fresh authentication requires the target/replacement
+orders' durable rows to already reflect the handler's post-`replace_protection()` projection
+before it will accept a CONFIRMED outcome; previously nothing in production code produced that
+projection (only a test helper staged it). `stage_confirmed_replacement()` independently
+re-derives and verifies every identity/quantity/economic claim against the durable PREPARED
+handoff row — never the caller — before writing the target-canceled/replacement-submitted `orders`
+projection and delegating the close-reservation/protective-stop half to a new underscore-private
+`_confirm_protective_exit_supersession_on_connection` seam beside the existing "prepare" seam on
+`Phase7BCloseReservationStore`. Fails closed with zero DML on any mismatch or hostile input;
+replay-safe before and after `resolve()`. No schema migration was needed — the existing v9 schema
+already permits the required writes.
+
+**Known, explicitly deferred gap:** `stage_confirmed_replacement()` only accepts CONFIRMED.
+AMBIGUOUS staging remains unbuilt — it has three divergent sanctioned resolution profiles
+(submitted/canceled/filled, one requiring fill-row inserts too), materially larger than this
+packet's scope. `REJECTED_NO_CHANGE`/`FILLED_INSTEAD`/"no live target" are unaffected, already-
+working paths. A pre-existing `test_architecture_boundaries.py` failure
+(`test_risk_context_service_never_opens_a_nested_store_owned_transaction`, from the earlier
+`7e5e946` `record_strategy_exit_signal` addition) was independently confirmed present before this
+work too and is not caused by it.
+
+**Not yet independently reviewed.** Exact candidate commits `61008b2` (routing/advance) and
+`81722f4` (confirmed-replacement staging), both pushed to `codex/phase-8-5d-gateway`. Combined
+focused gates: 15 gateway tests, 15 staging-primitive tests, plus the full affected set (admission
+store, risk context service, protective exit handoff — **414 passed, 1 skipped** — close
+reservation admission, all-five entry/protection e2e, architecture boundaries) green normally and
+under `python -O` except the one pre-existing failure above. Ruff, Black, and `git diff --check`
+clean. Per the approved implementation plan, **mandatory independent Codex High review of the
+combined Task 5C/5D candidate is required before Task 6** — not yet obtained. No credential,
+network, broker endpoint, paper/live operation, or Phase 9 work occurred.
