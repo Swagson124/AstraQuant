@@ -4,8 +4,8 @@
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "7e5e9465176d92e95a3e70efe36698237f04cae3",
-  "last_completed_head_subject": "feat(risk): expose service-owned execution stores",
+  "last_completed_head": "f9602a7b592baad23d58734e13f9f8861fa9212d",
+  "last_completed_head_subject": "fix(automation): enable productive Claude supervision",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
@@ -30,5 +30,5 @@
   "open_findings": [],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "last_completed_head (7e5e946) is one commit ahead of integration_branch_head (bedebd1) and of PROJECT.md's own log (last entry: Sec. 70, f1838a0); 7e5e946 is in-flight/unreviewed, not yet described in PROJECT.md and not yet independently reviewed. remaining_roadmap is verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md Tasks 5D-10; never Phase 9. See automation/claude/phase8-handoff.md."
+  "notes": "last_completed_head (f9602a7, 78b737a) are local automation-infra commits (persistent supervisor + permission fix), not Phase 8 roadmap work; the last roadmap commit remains 7e5e946 (in-flight/unreviewed execution-store exposure), one commit ahead of integration_branch_head (bedebd1) and of PROJECT.md's own log (last entry: Sec. 70, f1838a0). remaining_roadmap is verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md Tasks 5D-10; never Phase 9. Write/Edit tool permission was blocked for an extended prior span of this session (\"don't ask mode\"); f9602a7 fixed it. See automation/claude/phase8-handoff.md."
 }
