@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "status": "audit_ready",
+  "status": "in_progress",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
@@ -20,9 +20,9 @@
     "phase8-task-5d-enter-long-routing-and-advance",
     "phase8-task-5d-exit-confirmed-staging-primitive"
   ],
-  "next_task": "phase8-task-5d-codex-review",
+  "next_task": "phase8-task-5d-remediate-codex-rejection",
   "remaining_roadmap": [
-    "phase8-task-5d-codex-review",
+    "phase8-task-5d-remediate-codex-rejection",
     "phase8-task-6-shared-event-driven-engine",
     "phase8-task-7-complete-metrics-and-comparison",
     "phase8-task-8-canonical-artifacts-and-cli",
@@ -30,10 +30,10 @@
     "phase8-task-10-exact-candidate-verification-and-closure"
   ],
   "open_findings": [
-    "AMBIGUOUS protective-replacement staging is unbuilt (stage_confirmed_replacement only accepts CONFIRMED) -- three divergent sanctioned resolution profiles, materially larger than the packet that landed CONFIRMED staging; not blocking, but should be in scope for Codex review's findings triage.",
-    "Pre-existing test_architecture_boundaries.py::test_risk_context_service_never_opens_a_nested_store_owned_transaction failure (from 7e5e946's record_strategy_exit_signal addition, calling Phase7BSignalIntakeStore.record_strategy_signal -- a transaction-opening public method) -- confirmed present before both 61008b2 and 81722f4 via git stash/checkout reproduction; not introduced by Task 5D work; not yet fixed."
+    "Codex High REJECTED exact candidate 08e594c (base 7e5e946): 2 Critical, 2 Important, 2 Minor -- automation/claude/runtime/task5d-review-rejection.md is the binding remediation packet. C1 historical event clock (wall clock in T1/Phase7B entry claim primitives). C2 CONFIRMED crash recovery (no PREPARED-handoff recovery across 3 crash points). I1 AMBIGUOUS quarantine (only CONFIRMED staged; need all 3 sanctioned profiles + replay-blocks-reconciliation proof). I2 episode-bound protection (hardcoded 3650-day horizon violates Mark's binding decision; must test an arbitrarily late handoff on an open episode). M1 transaction boundary (RiskContextService.record_strategy_exit_signal calls the public transaction-owning Phase7BSignalIntakeStore.record_strategy_signal, nesting a transaction -- the pre-existing architecture-boundary failure noted below IS this finding). M2 exact pending-bar retry (advance()'s pending-batch match keys on (symbol, end) only, not full canonical Bar identity -- a same-key OHLC mutation would be silently accepted). Remediate all six with strict TDD before returning to audit_ready.",
+    "AMBIGUOUS protective-replacement staging is unbuilt -- now tracked as Codex Important 1 above, no longer a separate item."
   ],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "Task 5D's AdmissionExecutionGateway is implemented and green across two commits: 61008b2 (ENTER_LONG routing, advance() crash-retry safety, EXIT_LONG 'no live target' outcomes, an AdmissionStore clock-injection fix) and 81722f4 (the missing durable stage_confirmed_replacement() primitive on ProtectiveExitHandoffStore plus a new _confirm_protective_exit_supersession_on_connection seam on Phase7BCloseReservationStore, wired into the gateway, with a full real EXIT_LONG CONFIRMED end-to-end sell test -- signal -> admission -> execution -> durable fill). Both independently spot-verified this session (reran the new test files directly, confirmed the pre-existing architecture-boundary failure predates both commits via git checkout of the prior HEAD, confirmed Ruff/Black clean). Per the approved plan (docs/superpowers/plans/2026-08-08-phase-8-backtesting.md, Task 5D's final bullet), mandatory independent Codex High review of the combined Task 5C/5D candidate is required before Task 6 -- that is a different actor's job, not obtainable from this seat. Status set to audit_ready so the supervisor stops here rather than proceeding to Task 6 without that review. PROJECT.md §71 records this milestone. remaining_roadmap verified against the same plan doc, Tasks 5D-10; never Phase 9. See automation/claude/phase8-handoff.md."
+  "notes": "Mark, 2026-08-11: exact candidate 08e594c REJECTED by mandatory independent Codex High review (automation/claude/runtime/task5d-review-rejection.md). status reset from audit_ready to in_progress immediately per Mark's explicit instruction. Remediate every finding with strict TDD, focused normal/-O gates, green commits/pushes; after Task 5D is green again set status ready with next_task Task 6 and continue the full remaining roadmap without stopping for routine approvals. audit_ready is reserved exclusively for the exact final Phase 8 candidate ready for consolidated Cowork audit -- never for an intermediate Codex checkpoint. Never begin Phase 9. remaining_roadmap verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md, Tasks 5D-10. See automation/claude/phase8-handoff.md and the rejection packet."
 }
