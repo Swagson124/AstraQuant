@@ -43,10 +43,13 @@ param(
     [string]$StateFile = (Join-Path $PSScriptRoot 'phase8-state.json'),
     [string]$RetryLogFile = (Join-Path $PSScriptRoot 'runtime\retry.log'),
     [int]$RetryDelaySeconds = 1200,
+    [string]$NoProgressLogFile = (Join-Path $PSScriptRoot 'runtime\no-progress.log'),
+    [int]$NoProgressDelaySeconds = 1200,
     [int]$MaxCycles = -1,
     [string]$LogDir = (Join-Path $PSScriptRoot 'logs'),
     [string]$Model = 'sonnet',
     [string]$Effort = 'high',
+    [string]$PermissionMode = 'auto',
     [string]$Prompt = '',
     [switch]$DryRun
 )
@@ -84,6 +87,13 @@ function Get-CurrentStatus {
     }
 }
 
+function Get-ProgressFingerprint {
+    $head = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+    $status = (& git status --porcelain=v1 --untracked-files=all 2>$null | Out-String).Trim()
+    $state = if (Test-Path $StateFile) { Get-Content -Path $StateFile -Raw } else { '' }
+    return "$head`n$status`n$state"
+}
+
 function Invoke-ClaudeCall([string]$SessionId, [bool]$IsFirstCall) {
     $baseArgs = @()
     if ($ClaudeExecutableArgsPrefix) {
@@ -99,7 +109,11 @@ function Invoke-ClaudeCall([string]$SessionId, [bool]$IsFirstCall) {
     } else {
         $baseArgs += @('--resume', $SessionId)
     }
-    $baseArgs += @('--model', $Model, '--effort', $Effort)
+    $baseArgs += @(
+        '--model', $Model,
+        '--effort', $Effort,
+        '--permission-mode', $PermissionMode
+    )
     if ($Prompt) { $baseArgs += $Prompt }
 
     if ($DryRun) {
@@ -136,6 +150,12 @@ function Record-Retry {
     Add-Content -Path $RetryLogFile -Value $line
 }
 
+function Record-NoProgress {
+    Ensure-ParentDir $NoProgressLogFile
+    $line = "$((Get-Date).ToUniversalTime().ToString('o')) NO_PROGRESS backoff"
+    Add-Content -Path $NoProgressLogFile -Value $line
+}
+
 if ($DryRun) {
     $sessionId, $isFirst = Get-SessionId
     Invoke-ClaudeCall -SessionId $sessionId -IsFirstCall $isFirst
@@ -153,6 +173,7 @@ while ($true) {
         exit 0
     }
 
+    $beforeProgress = Get-ProgressFingerprint
     $result = Invoke-ClaudeCall -SessionId $sessionId -IsFirstCall $isFirstCall
     $isFirstCall = $false
 
@@ -160,6 +181,13 @@ while ($true) {
         $status = Get-CurrentStatus
         if ($status -and $TerminalStatuses -contains $status) {
             exit 0
+        }
+        $afterProgress = Get-ProgressFingerprint
+        if ($afterProgress -eq $beforeProgress) {
+            Record-NoProgress
+            if ($NoProgressDelaySeconds -gt 0) {
+                Start-Sleep -Seconds $NoProgressDelaySeconds
+            }
         }
         continue
     }

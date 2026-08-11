@@ -87,6 +87,10 @@ def _run_supervisor(
         str(retry_log),
         "-RetryDelaySeconds",
         "0",
+        "-NoProgressDelaySeconds",
+        "0",
+        "-NoProgressLogFile",
+        str(tmp_path / "no-progress.log"),
         "-MaxCycles",
         str(max_cycles),
         "-LogDir",
@@ -123,6 +127,12 @@ class TestFirstCallUsesSessionId:
         assert session_id in lines[0]
         assert "--resume" not in lines[0]
 
+    def test_noninteractive_calls_use_auto_permission_mode(self, tmp_path):
+        proc, argv_log, _, _, _ = _run_supervisor(tmp_path, [SUCCESS_STEP], max_cycles=1)
+        assert proc.returncode == 0, proc.stderr
+        argv = argv_log.read_text(encoding="utf-8")
+        assert "--permission-mode auto" in argv
+
 
 class TestContinuationUsesExactResume:
     def test_second_invocation_resumes_exact_session(self, tmp_path):
@@ -158,6 +168,20 @@ class TestQuotaRetry:
             line for line in retry_log.read_text(encoding="utf-8").splitlines() if line.strip()
         ]
         assert len(retry_lines) == 2
+
+
+class TestNoProgressBackoff:
+    def test_success_without_repository_or_state_change_records_no_progress(self, tmp_path):
+        proc, argv_log, _, _, _ = _run_supervisor(
+            tmp_path, [SUCCESS_STEP, SUCCESS_STEP], max_cycles=2
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert len(argv_log.read_text(encoding="utf-8").strip().splitlines()) == 2
+        no_progress_log = tmp_path / "no-progress.log"
+        assert no_progress_log.exists()
+        lines = [line for line in no_progress_log.read_text(encoding="utf-8").splitlines() if line]
+        assert len(lines) == 2
+        assert all("NO_PROGRESS" in line for line in lines)
 
 
 class TestUnrelatedFailureDoesNotRetry:
