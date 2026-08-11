@@ -302,7 +302,10 @@ class AdmissionExecutionGateway:
         self, *, signal: Signal, source_bar: Bar, evaluated_at: datetime, expiry: datetime
     ) -> AdmissionRouteReceipt:
         intake = self._risk_context_service.record_strategy_exit_signal(
-            signal=signal, source_bar=source_bar, economic_expiry_at=expiry
+            signal=signal,
+            source_bar=source_bar,
+            economic_expiry_at=expiry,
+            evaluated_at=evaluated_at,
         )
         trigger_key = intake.trigger_key
 

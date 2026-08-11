@@ -510,6 +510,74 @@ def test_t1_is_idempotent_on_trigger_key(tmp_path):
         conn.close()
 
 
+def test_t1_stamps_decision_and_reservation_rows_from_an_injected_now(tmp_path):
+    """Task 5D Critical 1 remediation: T1 is invoked directly by
+    `RiskContextService` (`AdmissionStore._t1_decision_and_initial_
+    reservation_using_connection`), outside any `AdmissionStore` instance's
+    own clock -- the trusted event `evaluated_at` must be threaded through
+    explicitly so `risk_decision_evaluation_log.evaluated_at`,
+    `entry_reservations.created_at`, `contingent_protective_
+    authorizations.created_at`/`updated_at`, and `risk_decisions.
+    updated_at` all agree with the same historical instant, never the
+    real wall clock T1 genuinely ran at. Omitting `now` preserves the
+    exact pre-existing real-wall-clock behavior (see the companion
+    default-preserved test below)."""
+    store = phase7b_v5_admission_case(tmp_path)
+    injected_now = datetime(2021, 3, 4, 5, 6, 7, tzinfo=UTC)
+    identity = store.admit("trg-clock", now=injected_now, claim=False)
+
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        evaluation = conn.execute(
+            "SELECT evaluated_at FROM risk_decision_evaluation_log WHERE trigger_key = ?",
+            (identity.trigger_key,),
+        ).fetchone()
+        assert evaluation["evaluated_at"] == injected_now.isoformat()
+
+        reservation = conn.execute(
+            "SELECT created_at FROM entry_reservations WHERE entry_reservation_id = ?",
+            (identity.entry_reservation_id,),
+        ).fetchone()
+        assert reservation["created_at"] == injected_now.isoformat()
+
+        cpa = conn.execute(
+            "SELECT created_at, updated_at FROM contingent_protective_authorizations "
+            "WHERE entry_reservation_id = ?",
+            (identity.entry_reservation_id,),
+        ).fetchone()
+        assert cpa["created_at"] == injected_now.isoformat()
+        assert cpa["updated_at"] == injected_now.isoformat()
+
+        decision = conn.execute(
+            "SELECT updated_at FROM risk_decisions WHERE trigger_key = ?",
+            (identity.trigger_key,),
+        ).fetchone()
+        assert decision["updated_at"] == injected_now.isoformat()
+    finally:
+        conn.close()
+
+
+def test_t1_defaults_to_the_real_wall_clock_when_now_is_omitted(tmp_path):
+    """No `now` argument at all must reproduce the exact pre-existing
+    real-wall-clock behavior -- never silently default to some fixed
+    epoch/placeholder value."""
+    store = phase7b_v5_admission_case(tmp_path)
+    before = datetime.now(UTC)
+    identity = store.admit("trg-default-clock", claim=False)
+    after = datetime.now(UTC)
+
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        reservation = conn.execute(
+            "SELECT created_at FROM entry_reservations WHERE entry_reservation_id = ?",
+            (identity.entry_reservation_id,),
+        ).fetchone()
+        stamped = datetime.fromisoformat(reservation["created_at"])
+        assert before <= stamped <= after
+    finally:
+        conn.close()
+
+
 # --- T2a / T2b happy path ---
 
 
@@ -659,12 +727,27 @@ def test_t2a_and_t2b_stamp_order_timestamps_from_an_injected_clock(tmp_path):
             "SELECT submitted_at, updated_at, created_at FROM orders WHERE client_order_id = ?",
             ("alpaca-child-clock",),
         ).fetchone()
+        # Task 5D Critical 1 remediation: T2a's own oto_expected_children
+        # evidence and T2b's own oto_children resolution evidence must
+        # agree with the same injected clock, never the real wall clock.
+        expected_child = conn.execute(
+            "SELECT created_at FROM oto_expected_children WHERE parent_client_order_id = ?",
+            (store.parent_client_order_id,),
+        ).fetchone()
+        resolved_child = conn.execute(
+            "SELECT resolved_at, last_nested_check_at FROM oto_children "
+            "WHERE child_client_order_id = ?",
+            ("alpaca-child-clock",),
+        ).fetchone()
     finally:
         conn.close()
 
     assert child["submitted_at"] == injected_now.isoformat()
     assert child["updated_at"] == injected_now.isoformat()
     assert child["created_at"] == injected_now.isoformat()
+    assert expected_child["created_at"] == injected_now.isoformat()
+    assert resolved_child["resolved_at"] == injected_now.isoformat()
+    assert resolved_child["last_nested_check_at"] == injected_now.isoformat()
 
 
 def test_admission_store_defaults_to_the_real_wall_clock_when_none_is_injected(tmp_path):
@@ -1524,7 +1607,7 @@ def test_unit_of_work_rolls_back_entirely_on_failure(tmp_path, monkeypatch):
     real_insert = AdmissionStore._insert_oto_expected_children_row
 
     def _boom(self, conn, **kwargs):
-        real_insert(conn, **kwargs)
+        real_insert(self, conn, **kwargs)
         raise RuntimeError("simulated crash mid-transaction")
 
     monkeypatch.setattr(

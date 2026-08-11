@@ -24,6 +24,7 @@ ABANDONED case, cannot) pre-validate.
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 
 from tradebot.execution.admission.phase7b_models import (
     AcquisitionEvidenceInput,
@@ -49,6 +50,18 @@ _TERMINAL_STATES = frozenset({AttemptState.COMMITTED, AttemptState.FAILED, Attem
 # (phase7b_schema.TRIGGER_DDL) — matched here to distinguish "blocked by an
 # active hold" from any other sqlite3.IntegrityError at the same INSERT.
 _HOLD_BLOCK_MESSAGE_FRAGMENT = "ACTIVE integrity hold"
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _datetime_to_epoch_us(value: datetime) -> int:
+    """Same conversion `now_epoch_us()` applies to the real wall clock
+    (phase7b_schema.now_epoch_us), applied instead to an explicit
+    caller-supplied `evaluated_at` (Task 5D Critical 1 remediation) --
+    lets T0/T1/T3's own microsecond-epoch columns agree with a trusted
+    historical instant during replay."""
+    delta = value - _EPOCH
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
 
 
 def _row_to_attempt(row: sqlite3.Row) -> AttemptRecord:
@@ -126,13 +139,20 @@ class AttemptRepository:
         trigger_key: str,
         ownership_token: str,
         lease_duration_us: int,
+        claimed_at: int | None = None,
     ) -> AttemptRecord:
         """T0. Idempotent on (trigger_key, ownership_token): a retry by the
         same claimer while its attempt is still active returns the existing
         row rather than claiming a second one. A different ownership_token
         attempting to claim while one is already active is a real conflict,
         never silently allowed (trg_attempt_insert_blocked_by_hold and
-        idx_one_active_attempt_per_trigger remain defense-in-depth below)."""
+        idx_one_active_attempt_per_trigger remain defense-in-depth below).
+
+        `claimed_at`, when supplied (Task 5D Critical 1 remediation),
+        replaces the wall-clock read (`now_epoch_us()`) for this fresh
+        claim's own `claimed_at`/`lease_expires_at` -- every caller that
+        never supplies it keeps the exact pre-existing real-wall-clock
+        behavior."""
         active = self.get_active_for_trigger(conn, trigger_key)
         if active is not None:
             if active.ownership_token == ownership_token:
@@ -144,7 +164,7 @@ class AttemptRepository:
             )
 
         attempt_id = new_id("att")
-        claimed_at = now_epoch_us()
+        claimed_at = claimed_at if claimed_at is not None else now_epoch_us()
         try:
             conn.execute(
                 "INSERT INTO risk_evaluation_attempts "
@@ -184,8 +204,21 @@ class EvidenceRepository:
         return _row_to_evidence(row) if row is not None else None
 
     def insert(
-        self, conn: sqlite3.Connection, attempt_id: str, evidence: AcquisitionEvidenceInput
+        self,
+        conn: sqlite3.Connection,
+        attempt_id: str,
+        evidence: AcquisitionEvidenceInput,
+        *,
+        evidence_completed_at: int | None = None,
     ) -> EvidenceRecord:
+        """`evidence_completed_at`, when supplied (Task 5D Critical 1
+        remediation), replaces the wall-clock read (`now_epoch_us()`) for
+        this evidence row's own completion timestamp -- every caller that
+        never supplies it keeps the exact pre-existing real-wall-clock
+        behavior."""
+        evidence_completed_at = (
+            evidence_completed_at if evidence_completed_at is not None else now_epoch_us()
+        )
         conn.execute(
             "INSERT INTO risk_evaluation_evidence ("
             "attempt_id, evidence_schema_version, acquisition_result, broker_evidence_json, "
@@ -207,7 +240,7 @@ class EvidenceRepository:
                 evidence.retrieval_completed_at,
                 evidence.external_evidence_hash,
                 evidence.policy_hash,
-                now_epoch_us(),
+                evidence_completed_at,
             ),
         )
         inserted = self.get(conn, attempt_id)
@@ -235,7 +268,12 @@ class Phase7BAttemptStore:
         return attempt
 
     def claim_attempt(
-        self, *, trigger_key: str, ownership_token: str, lease_duration_us: int
+        self,
+        *,
+        trigger_key: str,
+        ownership_token: str,
+        lease_duration_us: int,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         with self._uow.transaction() as conn:
             return self._claim_attempt_using_connection(
@@ -243,6 +281,7 @@ class Phase7BAttemptStore:
                 trigger_key=trigger_key,
                 ownership_token=ownership_token,
                 lease_duration_us=lease_duration_us,
+                evaluated_at=evaluated_at,
             )
 
     def _claim_attempt_using_connection(
@@ -252,21 +291,35 @@ class Phase7BAttemptStore:
         trigger_key: str,
         ownership_token: str,
         lease_duration_us: int,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """Narrow internal primitive: identical to `claim_attempt`, but
         assumes `conn` already has an active, caller-owned transaction
         rather than opening its own via `Phase7BUnitOfWork.transaction()`.
         Exists so a trusted orchestrator can compose the T0 claim with
-        other admission-table writes inside one retained transaction."""
+        other admission-table writes inside one retained transaction.
+
+        `evaluated_at`, when supplied (Task 5D Critical 1 remediation), is
+        the trusted event time a caller composing this primitive against
+        historical-clock evidence must thread through so `claimed_at`/
+        `lease_expires_at` agree with the same historical instant every
+        other admission-layer evidence uses -- never the real wall clock
+        the claim genuinely ran at. Omitting it preserves the exact
+        pre-existing real-wall-clock behavior."""
         return self._attempts.claim(
             conn,
             trigger_key=trigger_key,
             ownership_token=ownership_token,
             lease_duration_us=lease_duration_us,
+            claimed_at=_datetime_to_epoch_us(evaluated_at) if evaluated_at is not None else None,
         )
 
     def record_acquisition_evidence(
-        self, *, attempt_id: str, evidence: AcquisitionEvidenceInput
+        self,
+        *,
+        attempt_id: str,
+        evidence: AcquisitionEvidenceInput,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """T1. Inserts the evidence row and transitions the attempt to
         EXTERNAL_EVIDENCE_COMPLETE atomically (trg_completion_requires_evidence
@@ -276,15 +329,20 @@ class Phase7BAttemptStore:
         never silently overwritten."""
         with self._uow.transaction() as conn:
             return self._record_acquisition_evidence_using_connection(
-                conn, attempt_id=attempt_id, evidence=evidence
+                conn, attempt_id=attempt_id, evidence=evidence, evaluated_at=evaluated_at
             )
 
     def _record_acquisition_evidence_using_connection(
-        self, conn: sqlite3.Connection, *, attempt_id: str, evidence: AcquisitionEvidenceInput
+        self,
+        conn: sqlite3.Connection,
+        *,
+        attempt_id: str,
+        evidence: AcquisitionEvidenceInput,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """Narrow internal primitive mirroring `record_acquisition_evidence`
         — see `_claim_attempt_using_connection`'s docstring for why this
-        exists."""
+        exists and for `evaluated_at`'s meaning."""
         attempt = self._require_attempt(conn, attempt_id)
 
         if attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE:
@@ -311,7 +369,14 @@ class Phase7BAttemptStore:
                 f"{attempt.state.value!r} — evidence may only be recorded from CLAIMED"
             )
 
-        self._evidence.insert(conn, attempt_id, evidence)
+        self._evidence.insert(
+            conn,
+            attempt_id,
+            evidence,
+            evidence_completed_at=(
+                _datetime_to_epoch_us(evaluated_at) if evaluated_at is not None else None
+            ),
+        )
         conn.execute(
             "UPDATE risk_evaluation_attempts SET state = 'EXTERNAL_EVIDENCE_COMPLETE', "
             "acquisition_result = ?, counts_toward_evidence_limit = 1 WHERE attempt_id = ?",
@@ -329,6 +394,7 @@ class Phase7BAttemptStore:
         outcome: AttemptOutcome | None,
         failure_reason: str | None,
         finalization_detail_json: str | None,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         if attempt.state == target_state:
             if (
@@ -363,7 +429,7 @@ class Phase7BAttemptStore:
                 target_state.value,
                 outcome.value if outcome is not None else None,
                 failure_reason,
-                now_epoch_us(),
+                _datetime_to_epoch_us(evaluated_at) if evaluated_at is not None else now_epoch_us(),
                 finalization_detail_json,
                 attempt.attempt_id,
             ),
@@ -376,6 +442,7 @@ class Phase7BAttemptStore:
         attempt_id: str,
         outcome: AttemptOutcome,
         finalization_detail_json: str | None = None,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """Requires EXTERNAL_EVIDENCE_COMPLETE with acquisition_result=SUCCESS
         (the table's own CHECK constraint requires the same for COMMITTED)."""
@@ -385,6 +452,7 @@ class Phase7BAttemptStore:
                 attempt_id=attempt_id,
                 outcome=outcome,
                 finalization_detail_json=finalization_detail_json,
+                evaluated_at=evaluated_at,
             )
 
     def _commit_attempt_using_connection(
@@ -394,10 +462,12 @@ class Phase7BAttemptStore:
         attempt_id: str,
         outcome: AttemptOutcome,
         finalization_detail_json: str | None = None,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """Narrow internal primitive mirroring `commit_attempt` — see
         `_claim_attempt_using_connection`'s docstring for why this exists
-        (T3 finalization for a trusted orchestrator's retained transaction)."""
+        (T3 finalization for a trusted orchestrator's retained transaction)
+        and for `evaluated_at`'s meaning."""
         attempt = self._require_attempt(conn, attempt_id)
         precondition_ok = (
             attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE
@@ -411,6 +481,7 @@ class Phase7BAttemptStore:
             outcome=outcome,
             failure_reason=None,
             finalization_detail_json=finalization_detail_json,
+            evaluated_at=evaluated_at,
         )
 
     def fail_attempt(
@@ -420,6 +491,7 @@ class Phase7BAttemptStore:
         failure_reason: str,
         outcome: AttemptOutcome | None = None,
         finalization_detail_json: str | None = None,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """Requires EXTERNAL_EVIDENCE_COMPLETE, any acquisition_result — an
         unsuccessful acquisition still reaches EXTERNAL_EVIDENCE_COMPLETE
@@ -431,6 +503,7 @@ class Phase7BAttemptStore:
                 failure_reason=failure_reason,
                 outcome=outcome,
                 finalization_detail_json=finalization_detail_json,
+                evaluated_at=evaluated_at,
             )
 
     def _fail_attempt_using_connection(
@@ -441,10 +514,12 @@ class Phase7BAttemptStore:
         failure_reason: str,
         outcome: AttemptOutcome | None = None,
         finalization_detail_json: str | None = None,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """Narrow internal primitive mirroring `fail_attempt` — see
         `_claim_attempt_using_connection`'s docstring for why this exists
-        (T3 finalization for a trusted orchestrator's retained transaction)."""
+        (T3 finalization for a trusted orchestrator's retained transaction)
+        and for `evaluated_at`'s meaning."""
         attempt = self._require_attempt(conn, attempt_id)
         precondition_ok = attempt.state == AttemptState.EXTERNAL_EVIDENCE_COMPLETE
         return self._finalize(
@@ -455,6 +530,7 @@ class Phase7BAttemptStore:
             outcome=outcome,
             failure_reason=failure_reason,
             finalization_detail_json=finalization_detail_json,
+            evaluated_at=evaluated_at,
         )
 
     def abandon_attempt(
@@ -463,6 +539,7 @@ class Phase7BAttemptStore:
         attempt_id: str,
         failure_reason: str | None = None,
         finalization_detail_json: str | None = None,
+        evaluated_at: datetime | None = None,
     ) -> AttemptRecord:
         """Requires CLAIMED. EXTERNAL_EVIDENCE_COMPLETE -> ABANDONED is
         described as valid by the architecture doc's prose and permitted by
@@ -490,6 +567,7 @@ class Phase7BAttemptStore:
                 outcome=None,
                 failure_reason=failure_reason,
                 finalization_detail_json=finalization_detail_json,
+                evaluated_at=evaluated_at,
             )
 
     def get_attempt(self, attempt_id: str) -> AttemptRecord | None:

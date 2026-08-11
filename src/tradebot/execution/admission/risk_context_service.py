@@ -1938,6 +1938,7 @@ class RiskContextService:
         signal: Signal,
         source_bar: Bar,
         economic_expiry_at: datetime,
+        evaluated_at: datetime | None = None,
     ) -> SignalIntakeRecord:
         """Records exit-signal intake evidence ahead of Phase 7C close
         admission (task5d-architecture-map.md, Slice A2). Accepts only
@@ -1958,6 +1959,14 @@ class RiskContextService:
         future caller might already hold open; independent-review
         remediation, Task5D Minor 1). No broker/ATR read, entry attempt,
         verdict, reservation, or handler call happens here.
+
+        `evaluated_at`, when supplied (Task 5D Critical 1 remediation), is
+        the trusted event time (the gateway's own EXIT_LONG `evaluated_at`)
+        threaded through to the intake primitive's own `now` -- so the
+        freshly recorded trigger/envelope agree with the same historical
+        instant every other admission-layer evidence uses, never the real
+        wall clock intake genuinely ran at. Omitting it preserves the
+        exact pre-existing real-wall-clock behavior.
 
         Independent-review remediation (Task5D Slice A2, High): a
         `StrEnum` raw-string action compares equal to
@@ -1994,6 +2003,12 @@ class RiskContextService:
                 f"economic_expiry_at must be an exact datetime, got {economic_expiry_at!r}"
             )
         _require_utc("economic_expiry_at", economic_expiry_at)
+        if evaluated_at is not None:
+            if type(evaluated_at) is not datetime:
+                raise RiskContextServiceInputError(
+                    f"evaluated_at must be an exact datetime or None, got {evaluated_at!r}"
+                )
+            _require_utc("evaluated_at", evaluated_at)
 
         risk_config = load_risk_config(self._config_dir)
         policy_snapshot_input = RiskPolicySnapshotInput(
@@ -2012,6 +2027,7 @@ class RiskContextService:
                     source_bar=canonical_bar,
                     policy_snapshot=policy_snapshot_input,
                     economic_expiry_at=economic_expiry_at,
+                    now=evaluated_at,
                 )
             except Exception:
                 conn.rollback()
@@ -2154,6 +2170,7 @@ class RiskContextService:
             source_bar=source_bar,
             policy_snapshot=policy_snapshot_input,
             economic_expiry_at=economic_expiry_at,
+            now=evaluated_at,
         )
 
         # Terminal-attempt replay short-circuit: `Phase7BAttemptStore.claim`
@@ -2198,6 +2215,7 @@ class RiskContextService:
             trigger_key=trigger_key,
             ownership_token=ownership_token,
             lease_duration_us=DEFAULT_LEASE_DURATION_US,
+            evaluated_at=evaluated_at,
         )
 
         # Independent-review remediation, Finding 6: one composer
@@ -2510,11 +2528,12 @@ class RiskContextService:
                 "original_risk_amount": risk_amount_scaled,
                 "expires_at": entry_reservation_expires_at.isoformat(),
             },
+            now=evaluated_at,
         )
 
         entry_store = Phase7BEntryReservationStore(conn, config_dir=self._config_dir)
         entry_record = entry_store._admit_entry_reservation_using_connection(  # noqa: SLF001
-            conn, entry_reservation_id
+            conn, entry_reservation_id, evaluated_at=evaluated_at
         )
 
         cpa_row = conn.execute(
@@ -3263,10 +3282,12 @@ class RiskContextService:
                 external_evidence_hash=verdict_hash,
                 policy_hash=policy_hash,
             ),
+            evaluated_at=evaluated_at,
         )
         attempt_store._commit_attempt_using_connection(  # noqa: SLF001
             conn,
             attempt_id=attempt_id,
             outcome=outcome,
             finalization_detail_json=_canonical_json({"evaluated_at": evaluated_at.isoformat()}),
+            evaluated_at=evaluated_at,
         )

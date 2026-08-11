@@ -246,6 +246,64 @@ def test_happy_path_creates_all_three_rows(tmp_path):
     conn.close()
 
 
+def test_record_strategy_signal_stamps_trigger_and_envelope_from_an_injected_now(tmp_path):
+    """Task 5D Critical 1 remediation: `triggers.created_at`/
+    `trigger_signal_envelopes.recorded_at` must agree with an explicit
+    caller-supplied historical `now` (RiskContextService's own trusted
+    `evaluated_at`) rather than the real wall clock intake genuinely ran
+    at. Omitting `now` preserves the exact pre-existing real-wall-clock
+    behavior for every other caller (see the companion default-preserved
+    test below)."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    injected_now = datetime(2019, 3, 4, 5, 6, 7, tzinfo=UTC)
+
+    record = store.record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+        now=injected_now,
+    )
+
+    trigger_row = conn.execute(
+        "SELECT created_at FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()
+    envelope_row = conn.execute(
+        "SELECT recorded_at FROM trigger_signal_envelopes WHERE trigger_key = ?",
+        (record.trigger_key,),
+    ).fetchone()
+    assert trigger_row["created_at"] == injected_now.isoformat()
+    assert envelope_row["recorded_at"] == injected_now.isoformat()
+    conn.close()
+
+
+def test_record_strategy_signal_defaults_to_the_real_wall_clock_when_now_is_omitted(tmp_path):
+    """No `now` argument at all must reproduce the exact pre-existing
+    real-wall-clock behavior -- never silently default to some fixed
+    epoch/placeholder value."""
+    db_path = _migrated_db(tmp_path)
+    conn = open_connection(db_path)
+    store = Phase7BSignalIntakeStore(conn)
+    before = datetime.now(UTC)
+
+    record = store.record_strategy_signal(
+        signal=_signal(),
+        source_bar=_bar(),
+        policy_snapshot=_policy_snapshot(),
+        economic_expiry_at=_economic_expiry(),
+    )
+    after = datetime.now(UTC)
+
+    trigger_row = conn.execute(
+        "SELECT created_at FROM triggers WHERE trigger_key = ?", (record.trigger_key,)
+    ).fetchone()
+    stamped = datetime.fromisoformat(trigger_row["created_at"])
+    assert before <= stamped <= after
+    conn.close()
+
+
 def test_signal_intake_uses_shared_canonical_policy_authority(tmp_path, monkeypatch):
     calls = []
     real_builder = signal_intake_module.build_canonical_policy

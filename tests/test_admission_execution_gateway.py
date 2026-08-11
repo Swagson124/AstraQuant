@@ -19,7 +19,11 @@ from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings, load_strategy_configs
-from tradebot.core.identity import build_atr_evidence_identity, build_atr_evidence_stable_identity
+from tradebot.core.identity import (
+    build_atr_evidence_identity,
+    build_atr_evidence_stable_identity,
+    build_trigger_key_for_signal,
+)
 from tradebot.core.models import AccountInfo, Bar, Order, Position, Signal, SignalAction
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import Timeframe
@@ -702,3 +706,330 @@ def test_exit_long_confirmed_end_to_end_sell(tmp_path):
     assert filled_replacement.status.value == "filled"
     assert filled_replacement.filled_quantity == protective_stop.quantity
     assert handler.list_open_orders() == []
+
+
+# ---------------------------------------------------------------------------
+# Task 5D Critical 1 remediation: a fixed historical-date real-SQLite
+# ENTER -> fill -> protected -> EXIT regression, proving every durable row
+# this produces carries the trusted historical event time, never the real
+# wall clock the test actually ran at.
+# ---------------------------------------------------------------------------
+
+_HISTORICAL_ENTRY_AT = datetime(2021, 3, 4, 14, 30, tzinfo=UTC)
+
+
+def _historical_datetime_to_epoch_us(value: datetime) -> int:
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    delta = value - epoch
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
+class _HistoricalAtrProvider:
+    """Unlike the module-level `_AtrProvider` (which bakes in the module's
+    own wall-clock-relative `EVALUATED_AT`), this acquires ATR evidence at
+    exactly the caller's own `decision_time` -- correct for a fixed
+    historical entry evaluated years before this test actually runs."""
+
+    def get_atr_evidence(self, *, symbol, timeframe, decision_time, bar_identity, atr_period):
+        atr_value = Decimal("3.00")
+        identity = build_atr_evidence_identity(
+            symbol=symbol,
+            timeframe=timeframe,
+            decision_time=decision_time,
+            bar_identity=bar_identity,
+            atr_period=atr_period,
+            atr_value=atr_value,
+            atr_scale=2,
+            source_identity="historical-clock-atr",
+            source_version="v1",
+            acquired_at=decision_time,
+        )
+        return AtrEvidence(
+            schema_version=ATR_EVIDENCE_SCHEMA_VERSION,
+            symbol=symbol,
+            timeframe=timeframe,
+            decision_time=decision_time,
+            bar_identity=bar_identity,
+            atr_period=atr_period,
+            atr_value=atr_value,
+            atr_scale=2,
+            source_identity="historical-clock-atr",
+            source_version="v1",
+            acquired_at=decision_time,
+            evidence_identity=identity,
+            stable_identity=build_atr_evidence_stable_identity(
+                symbol=symbol,
+                timeframe=timeframe,
+                decision_time=decision_time,
+                bar_identity=bar_identity,
+                atr_period=atr_period,
+                atr_value=atr_value,
+                atr_scale=2,
+                source_identity="historical-clock-atr",
+                source_version="v1",
+            ),
+        )
+
+
+def _build_historical_gateway(tmp_path, strategy_name: str):
+    """Identical composition to `_build_gateway`, but bootstrapped with a
+    fixed clock years in the past instead of the module's wall-clock-
+    relative `EVALUATED_AT` -- proves the fix genuinely threads the
+    trusted historical event time through, not a `datetime.now()`
+    workaround."""
+    db_path = tmp_path / "historical-gateway.sqlite3"
+    RiskContextService._reset_for_testing()
+    service = RiskContextService.bootstrap(
+        db_path=db_path,
+        broker=_Broker(),
+        atr_provider=_HistoricalAtrProvider(),
+        clock=lambda: _HISTORICAL_ENTRY_AT,
+    )
+    conn = open_connection(db_path)
+    try:
+        service._ensure_schema(conn)  # noqa: SLF001 - service owns migration-chain authority
+        store = Phase7DCapitalControlStore(conn, clock=lambda: _HISTORICAL_ENTRY_AT)
+        store.initialize_or_roll_daily_baseline(
+            snapshot_acquired_at=_HISTORICAL_ENTRY_AT,
+            account_equity=Decimal("100000"),
+            money_scale=2,
+            account_snapshot_identity="historical-gateway-anchor",
+        )
+        store.advance_high_water_mark(
+            snapshot_acquired_at=_HISTORICAL_ENTRY_AT,
+            account_equity=Decimal("100000"),
+            money_scale=2,
+            account_snapshot_identity="historical-gateway-anchor",
+        )
+    finally:
+        conn.close()
+
+    ledger = PortfolioLedger(BacktestConfig(starting_cash=Decimal("100000")))
+    cost_model = CompositeCostModel(
+        cost_models=(),
+        commission_schedule=CommissionSchedule(
+            per_order=Decimal("0"), per_unit=Decimal("0"), minimum=Decimal("0")
+        ),
+    )
+    handler = SimulatedExecutionHandler(
+        ledger, cost_model, lambda client_order_id: strategy_name, {"SPY": 8}, {"SPY": 2}
+    )
+    gateway = AdmissionExecutionGateway(risk_context_service=service, handler=handler)
+    return service, handler, gateway, db_path
+
+
+def test_fixed_historical_date_enter_fill_protect_exit_carries_no_wall_clock_leakage(tmp_path):
+    """Task 5D Critical 1 remediation: drives a full ENTER_LONG admission
+    through a real fill (materializing OTO protection) through a real
+    EXIT_LONG (replacing protection with a market sell that itself fills)
+    -- entirely at a fixed historical date years before this test actually
+    runs -- and proves every durable row this produces (attempt/evidence,
+    admission verdict, entry reservation, CPA, OTO parent/child orders,
+    protective stop, exit handoff/close reservation) carries that trusted
+    historical timestamp, never the real wall-clock time the test actually
+    ran at. No `datetime.now()` workaround anywhere in the fixture: the
+    gateway/service/handler compose real, unmocked SQLite writes end to
+    end, exactly like `test_exit_long_confirmed_end_to_end_sell` above,
+    with a fully fixed historical clock in place of that test's own
+    wall-clock-relative `EVALUATED_AT`."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    service, handler, gateway, db_path = _build_historical_gateway(tmp_path, strategy.name)
+
+    entry_at = _HISTORICAL_ENTRY_AT
+    entry_bar = _spy_bar(
+        timeframe=timeframe, start=entry_at - timeframe.nominal_duration, end=entry_at, price=100.0
+    )
+    gateway.advance(entry_bar)
+    entry_signal = _spy_signal(strategy.name, timeframe, entry_at, SignalAction.ENTER_LONG)
+    enter_receipt = gateway.route(
+        signal=entry_signal,
+        source_bar=entry_bar,
+        evaluated_at=entry_at,
+        ownership_token="owner-historical",
+    )
+    assert enter_receipt.outcome == "ADMITTED"
+    entry_trigger_key = build_trigger_key_for_signal(
+        strategy.name, "SPY", SignalAction.ENTER_LONG.value, entry_at
+    )
+
+    parent = handler.get_order(enter_receipt.parent_client_order_id)
+    protective_client_order_id = f"{enter_receipt.parent_client_order_id}-oto-stop"
+
+    fill_start = entry_at
+    fill_end = fill_start + timeframe.nominal_duration
+    fill_bar = _spy_bar(
+        timeframe=timeframe, start=fill_start, end=fill_end, price=parent.limit_price
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+    filled_parent = handler.get_order(enter_receipt.parent_client_order_id)
+    assert filled_parent.status.value == "filled"
+
+    exit_bar_end = fill_end + timeframe.nominal_duration
+    exit_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=exit_bar_end, price=parent.limit_price
+    )
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+    )
+    assert route_receipt.outcome == "HANDOFF_CONFIRMED"
+    exit_trigger_key = build_trigger_key_for_signal(
+        strategy.name, "SPY", SignalAction.EXIT_LONG.value, exit_bar_end
+    )
+
+    replacement_candidates = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(replacement_candidates) == 1
+    replacement = replacement_candidates[0]
+
+    settle_bar = _spy_bar(
+        timeframe=timeframe,
+        start=exit_bar_end,
+        end=exit_bar_end + timeframe.nominal_duration,
+        price=parent.limit_price,
+    )
+    settle_advance_receipt = gateway.advance(settle_bar)
+    assert settle_advance_receipt.lifecycle_receipt is not None
+    filled_replacement = handler.get_order(replacement.client_order_id)
+    assert filled_replacement.status.value == "filled"
+
+    entry_at_iso = entry_at.isoformat()
+    entry_at_us = _historical_datetime_to_epoch_us(entry_at)
+    exit_at_iso = exit_bar_end.isoformat()
+
+    conn = open_connection(db_path)
+    try:
+        # --- attempt / evidence (T0/T1 of the attempt lifecycle) ---
+        attempt = conn.execute(
+            "SELECT attempt_id, claimed_at, lease_expires_at, finalized_at "
+            "FROM risk_evaluation_attempts WHERE trigger_key = ?",
+            (entry_trigger_key,),
+        ).fetchone()
+        assert attempt["claimed_at"] == entry_at_us
+        assert attempt["finalized_at"] == entry_at_us
+
+        evidence = conn.execute(
+            "SELECT evidence_completed_at FROM risk_evaluation_evidence WHERE attempt_id = ?",
+            (attempt["attempt_id"],),
+        ).fetchone()
+        assert evidence["evidence_completed_at"] == entry_at_us
+
+        # --- admission verdict ---
+        verdict = conn.execute(
+            "SELECT evaluated_at, entry_reservation_id, contingent_authorization_id "
+            "FROM admission_verdicts WHERE trigger_key = ?",
+            (entry_trigger_key,),
+        ).fetchone()
+        assert verdict["evaluated_at"] == entry_at_iso
+
+        # --- entry reservation / CPA ---
+        reservation = conn.execute(
+            "SELECT created_at, claimed_at FROM entry_reservations "
+            "WHERE entry_reservation_id = ?",
+            (verdict["entry_reservation_id"],),
+        ).fetchone()
+        assert reservation["created_at"] == entry_at_iso
+        assert reservation["claimed_at"] == entry_at_us
+
+        cpa = conn.execute(
+            "SELECT created_at, updated_at FROM contingent_protective_authorizations "
+            "WHERE contingent_authorization_id = ?",
+            (verdict["contingent_authorization_id"],),
+        ).fetchone()
+        assert cpa["created_at"] == entry_at_iso
+        assert cpa["updated_at"] == entry_at_iso
+
+        # --- OTO parent/child orders ---
+        parent_row = conn.execute(
+            "SELECT submitted_at, updated_at, created_at FROM orders WHERE client_order_id = ?",
+            (enter_receipt.parent_client_order_id,),
+        ).fetchone()
+        assert parent_row["submitted_at"] == entry_at_iso
+        assert parent_row["created_at"] == entry_at_iso
+
+        child_row = conn.execute(
+            "SELECT submitted_at, updated_at, created_at FROM orders WHERE client_order_id = ?",
+            (protective_client_order_id,),
+        ).fetchone()
+        assert child_row["submitted_at"] == entry_at_iso
+        assert child_row["created_at"] == entry_at_iso
+        # updated_at legitimately advances once the child order activates
+        # on a later historical bar (ExecutionLifecycleStore's own
+        # explicit event_at, never a wall-clock read -- that module has no
+        # wall-clock call at all, confirmed by inspection) -- bounded to
+        # the historical fill/no-change window, nowhere near real "now".
+        child_updated_at = datetime.fromisoformat(child_row["updated_at"])
+        assert entry_at <= child_updated_at <= exit_bar_end
+
+        expected_child = conn.execute(
+            "SELECT created_at FROM oto_expected_children WHERE parent_client_order_id = ?",
+            (enter_receipt.parent_client_order_id,),
+        ).fetchone()
+        assert expected_child["created_at"] == entry_at_iso
+
+        resolved_child = conn.execute(
+            "SELECT resolved_at, last_nested_check_at FROM oto_children "
+            "WHERE child_client_order_id = ?",
+            (protective_client_order_id,),
+        ).fetchone()
+        assert resolved_child["resolved_at"] == entry_at_iso
+        assert resolved_child["last_nested_check_at"] == entry_at_iso
+
+        # --- protective stop (materialized on the historical fill) ---
+        protective_stop = conn.execute(
+            "SELECT updated_at FROM protective_stops WHERE close_reservation_id IN "
+            "(SELECT close_reservation_id FROM close_reservations "
+            "WHERE claimed_client_order_id = ?)",
+            (protective_client_order_id,),
+        ).fetchone()
+        assert protective_stop is not None
+        assert protective_stop["updated_at"] == fill_end.isoformat()
+
+        # --- exit handoff / close reservation ---
+        handoff = conn.execute(
+            "SELECT prepared_at, resolved_at, strategy_exit_close_reservation_id, "
+            "superseded_close_reservation_id FROM protective_exit_handoffs "
+            "WHERE target_client_order_id = ?",
+            (protective_client_order_id,),
+        ).fetchone()
+        assert handoff["prepared_at"] == exit_at_iso
+        assert handoff["resolved_at"] is not None
+        assert datetime.fromisoformat(handoff["resolved_at"]) >= exit_bar_end
+
+        strategy_exit_reservation = conn.execute(
+            "SELECT claimed_at FROM close_reservations WHERE close_reservation_id = ?",
+            (handoff["strategy_exit_close_reservation_id"],),
+        ).fetchone()
+        assert strategy_exit_reservation["claimed_at"] == _historical_datetime_to_epoch_us(
+            exit_bar_end
+        )
+
+        exit_trigger_row = conn.execute(
+            "SELECT created_at FROM triggers WHERE trigger_key = ?", (exit_trigger_key,)
+        ).fetchone()
+        assert exit_trigger_row["created_at"] == exit_at_iso
+        exit_envelope_row = conn.execute(
+            "SELECT recorded_at FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (exit_trigger_key,),
+        ).fetchone()
+        assert exit_envelope_row["recorded_at"] == exit_at_iso
+
+        # --- entry signal intake (triggers/trigger_signal_envelopes) ---
+        entry_trigger_row = conn.execute(
+            "SELECT created_at FROM triggers WHERE trigger_key = ?", (entry_trigger_key,)
+        ).fetchone()
+        assert entry_trigger_row["created_at"] == entry_at_iso
+        entry_envelope_row = conn.execute(
+            "SELECT recorded_at FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (entry_trigger_key,),
+        ).fetchone()
+        assert entry_envelope_row["recorded_at"] == entry_at_iso
+    finally:
+        conn.close()

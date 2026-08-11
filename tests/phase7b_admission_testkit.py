@@ -112,8 +112,18 @@ class Phase7BV5AdmissionCase:
         original_quantity: int = 100_000_000,
         max_limit_price: int = 1000,
         expected_stop_price: int = 500,
+        now: datetime | None = None,
     ) -> Phase7BAdmissionIdentity:
-        """Persist signal intake, T1, and optionally the Phase 7B claim."""
+        """Persist signal intake, T1, and optionally the Phase 7B claim.
+
+        `now`, when supplied (Task 5D Critical 1 remediation), is threaded
+        through every one of those durable primitives' own optional
+        historical-clock parameter (signal intake's `now`, T1's `now`, the
+        Phase 7B claim's `evaluated_at`) -- proving the whole entry-
+        admission composition agrees with one trusted historical instant,
+        never the real wall clock this fixture genuinely runs at. Omitting
+        it preserves the exact pre-existing real-wall-clock behavior for
+        every other caller of this fixture."""
         decision_time = _decision_time_for_alias(alias)
         signal = Signal(
             strategy_id=_STRATEGY_ID,
@@ -145,6 +155,7 @@ class Phase7BV5AdmissionCase:
                     policy=load_risk_config(DEFAULT_CONFIG_DIR),
                 ),
                 economic_expiry_at=decision_time + timedelta(days=365),
+                now=now,
             )
         finally:
             conn.close()
@@ -169,6 +180,7 @@ class Phase7BV5AdmissionCase:
                 "original_risk_amount": 20_000_0000,
                 "expires_at": (decision_time + timedelta(days=365)).isoformat(),
             },
+            now=now,
         )
 
         planned = _planned_identity(alias)
@@ -176,7 +188,7 @@ class Phase7BV5AdmissionCase:
             claim_conn = open_connection(self.db_path)
             try:
                 admitted = Phase7BEntryReservationStore(claim_conn).admit_entry_reservation(
-                    entry_reservation_id
+                    entry_reservation_id, evaluated_at=now
                 )
             finally:
                 claim_conn.close()

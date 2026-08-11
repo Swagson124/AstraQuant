@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from datetime import UTC, datetime
 
 import pytest
 
@@ -194,6 +195,45 @@ def test_claim_attempt_increments_attempt_number_after_prior_attempt_terminal(co
     assert second.attempt_id != first.attempt_id
 
 
+def _datetime_to_epoch_us(value: datetime) -> int:
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    delta = value - epoch
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
+def test_claim_attempt_stamps_claimed_at_from_an_injected_evaluated_at(conn, store):
+    """Task 5D Critical 1 remediation: T0's `claimed_at`/`lease_expires_at`
+    must agree with an explicit caller-supplied historical `evaluated_at`
+    (RiskContextService's own trusted event time) rather than the real
+    wall clock the claim genuinely ran at. Omitting `evaluated_at`
+    preserves the exact pre-existing real-wall-clock behavior (see the
+    companion default-preserved test below)."""
+    seed_trigger(conn, "trg-1")
+    injected = datetime(2021, 3, 4, 5, 6, 7, tzinfo=UTC)
+
+    attempt = store.claim_attempt(
+        trigger_key="trg-1",
+        ownership_token="owner-a",
+        lease_duration_us=DEFAULT_LEASE_DURATION_US,
+        evaluated_at=injected,
+    )
+
+    assert attempt.claimed_at == _datetime_to_epoch_us(injected)
+    assert attempt.lease_expires_at == _datetime_to_epoch_us(injected) + DEFAULT_LEASE_DURATION_US
+
+
+def test_claim_attempt_defaults_to_the_real_wall_clock_when_evaluated_at_is_omitted(conn, store):
+    seed_trigger(conn, "trg-1")
+    before = now_epoch_us()
+
+    attempt = store.claim_attempt(
+        trigger_key="trg-1", ownership_token="owner-a", lease_duration_us=DEFAULT_LEASE_DURATION_US
+    )
+    after = now_epoch_us()
+
+    assert before <= attempt.claimed_at <= after
+
+
 # ---------------------------------------------------------------------------
 # T1: record_acquisition_evidence
 # ---------------------------------------------------------------------------
@@ -280,6 +320,32 @@ def test_record_acquisition_evidence_on_non_claimed_attempt_raises_invalid_trans
         )
 
 
+def test_record_acquisition_evidence_stamps_evidence_completed_at_from_an_injected_evaluated_at(
+    conn, store
+):
+    """Task 5D Critical 1 remediation: T1's `evidence_completed_at` must
+    agree with an explicit caller-supplied historical `evaluated_at`
+    rather than the real wall clock evidence recording genuinely ran at."""
+    seed_trigger(conn, "trg-1")
+    policy_hash = seed_policy_snapshot(conn)
+    attempt = store.claim_attempt(
+        trigger_key="trg-1", ownership_token="owner-a", lease_duration_us=DEFAULT_LEASE_DURATION_US
+    )
+    injected = datetime(2021, 3, 4, 5, 6, 7, tzinfo=UTC)
+    injected_us = _datetime_to_epoch_us(injected)
+
+    store.record_acquisition_evidence(
+        attempt_id=attempt.attempt_id,
+        evidence=make_evidence_input(
+            policy_hash, retrieval_started_at=injected_us, retrieval_completed_at=injected_us
+        ),
+        evaluated_at=injected,
+    )
+
+    evidence = store.get_evidence(attempt.attempt_id)
+    assert evidence.evidence_completed_at == _datetime_to_epoch_us(injected)
+
+
 def test_evidence_insert_and_state_transition_are_atomic_on_failure(conn, store):
     """If the state-transition write fails after the evidence row has
     already been inserted in the same transaction, both must roll back —
@@ -339,6 +405,20 @@ def test_commit_attempt_happy_path(conn, store):
     assert committed.state == AttemptState.COMMITTED
     assert committed.outcome == AttemptOutcome.ADMITTED
     assert committed.finalized_at is not None
+
+
+def test_commit_attempt_stamps_finalized_at_from_an_injected_evaluated_at(conn, store):
+    """Task 5D Critical 1 remediation: T3's `finalized_at` must agree with
+    an explicit caller-supplied historical `evaluated_at` rather than the
+    real wall clock finalization genuinely ran at."""
+    attempt = _claim_and_complete_evidence(conn, store)
+    injected = datetime(2021, 3, 4, 5, 6, 7, tzinfo=UTC)
+
+    committed = store.commit_attempt(
+        attempt_id=attempt.attempt_id, outcome=AttemptOutcome.ADMITTED, evaluated_at=injected
+    )
+
+    assert committed.finalized_at == _datetime_to_epoch_us(injected)
 
 
 def test_commit_attempt_from_claimed_raises_invalid_transition(conn, store):

@@ -103,6 +103,18 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _datetime_to_epoch_us(value: datetime) -> int:
+    """Same conversion `now_epoch_us()` applies to the real wall clock,
+    applied instead to an explicit caller-supplied `evaluated_at` (Task 5D
+    Critical 1 remediation) -- lets `entry_reservations.claimed_at` agree
+    with a trusted historical instant during replay."""
+    delta = value - _EPOCH
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
 def _row_to_record(row: sqlite3.Row) -> EntryReservationRecord:
     return EntryReservationRecord(
         entry_reservation_id=row["entry_reservation_id"],
@@ -226,12 +238,20 @@ class Phase7BEntryReservationStore:
     def get_entry_reservation(self, entry_reservation_id: str) -> EntryReservationRecord | None:
         return self._reservations.get(self._uow.conn, entry_reservation_id)
 
-    def admit_entry_reservation(self, entry_reservation_id: str) -> EntryReservationRecord:
+    def admit_entry_reservation(
+        self, entry_reservation_id: str, *, evaluated_at: datetime | None = None
+    ) -> EntryReservationRecord:
         with self._uow.transaction() as conn:
-            return self._admit_entry_reservation_using_connection(conn, entry_reservation_id)
+            return self._admit_entry_reservation_using_connection(
+                conn, entry_reservation_id, evaluated_at=evaluated_at
+            )
 
     def _admit_entry_reservation_using_connection(
-        self, conn: sqlite3.Connection, entry_reservation_id: str
+        self,
+        conn: sqlite3.Connection,
+        entry_reservation_id: str,
+        *,
+        evaluated_at: datetime | None = None,
     ) -> EntryReservationRecord:
         """Narrow internal primitive: identical body to
         `admit_entry_reservation`, but assumes `conn` already has an
@@ -239,7 +259,15 @@ class Phase7BEntryReservationStore:
         `Phase7BUnitOfWork.transaction()`. Exists so a trusted orchestrator
         can compose entry-reservation admission with other admission-table
         writes inside one retained transaction. The public method above is
-        the only caller-facing API and delegates here unchanged."""
+        the only caller-facing API and delegates here unchanged.
+
+        `evaluated_at`, when supplied (Task 5D Critical 1 remediation), is
+        the trusted event time a caller composing this primitive against
+        historical-clock evidence must thread through so the freshly
+        journaled parent order and claim agree with the same historical
+        instant every other admission-layer evidence uses -- never the
+        real wall clock the claim genuinely ran at. Omitting it preserves
+        the exact pre-existing real-wall-clock behavior."""
         reservation_row = conn.execute(
             "SELECT * FROM entry_reservations WHERE entry_reservation_id = ?",
             (entry_reservation_id,),
@@ -341,6 +369,7 @@ class Phase7BEntryReservationStore:
             decision_time,
             order_type,
             time_in_force,
+            evaluated_at=evaluated_at,
         )
 
     def _verify_replay(
@@ -435,7 +464,16 @@ class Phase7BEntryReservationStore:
         decision_time: datetime,
         order_type: str,
         time_in_force: str,
+        *,
+        evaluated_at: datetime | None = None,
     ) -> EntryReservationRecord:
+        """`evaluated_at`, when supplied (Task 5D Critical 1 remediation),
+        replaces the wall-clock read (`_now_iso()`/`now_epoch_us()`) for
+        this fresh claim's own parent-order timestamps and
+        `entry_reservations.claimed_at`/`contingent_protective_
+        authorizations.updated_at` -- see `_admit_entry_reservation_using_
+        connection`'s docstring for its full meaning. Omitting it preserves
+        the exact pre-existing real-wall-clock behavior."""
         entry_reservation_id = reservation_row["entry_reservation_id"]
         strategy_id = reservation_row["strategy_id"]
         symbol = reservation_row["symbol"]
@@ -491,7 +529,7 @@ class Phase7BEntryReservationStore:
         canonical_identity = build_canonical_identity(
             strategy_id, symbol, OrderSide.BUY, decision_time
         )
-        now = _now_iso()
+        now = evaluated_at.isoformat() if evaluated_at is not None else _now_iso()
         conn.execute(
             """
             INSERT INTO orders (
@@ -521,7 +559,14 @@ class Phase7BEntryReservationStore:
                 "UPDATE entry_reservations SET "
                 "claimed_client_order_id = expected_client_order_id, claimed_at = ?, "
                 "state = 'CLAIMED' WHERE entry_reservation_id = ?",
-                (now_epoch_us(), entry_reservation_id),
+                (
+                    (
+                        _datetime_to_epoch_us(evaluated_at)
+                        if evaluated_at is not None
+                        else now_epoch_us()
+                    ),
+                    entry_reservation_id,
+                ),
             )
         except sqlite3.IntegrityError as exc:
             if _HOLD_BLOCK_MESSAGE_FRAGMENT in str(exc):

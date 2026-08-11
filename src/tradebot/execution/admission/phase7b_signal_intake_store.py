@@ -300,8 +300,17 @@ def _create(
     policy_snapshot: RiskPolicySnapshotInput,
     economic_expiry_at: datetime,
     content: _CanonicalContent,
+    now: datetime | None = None,
 ) -> SignalIntakeRecord:
-    now = _now_iso()
+    """`now`, when supplied (Task 5D Critical 1 remediation), replaces the
+    wall-clock read (`_now_iso()`) for the freshly-created `triggers.
+    created_at`/`trigger_signal_envelopes.recorded_at`/`risk_policy_
+    snapshots.first_recorded_at` -- so this durable evidence agrees with
+    the same trusted historical instant (RiskContextService's own
+    `evaluated_at`) every other admission-layer write already uses during
+    historical replay. Every existing caller that never supplies it keeps
+    the exact pre-existing real-wall-clock behavior."""
+    now = now.isoformat() if now is not None else _now_iso()
     existing_snapshot = conn.execute(
         "SELECT * FROM risk_policy_snapshots WHERE policy_hash = ?", (content.policy_hash,)
     ).fetchone()
@@ -479,6 +488,7 @@ class Phase7BSignalIntakeStore:
         source_bar: Bar,
         policy_snapshot: RiskPolicySnapshotInput,
         economic_expiry_at: datetime,
+        now: datetime | None = None,
     ) -> SignalIntakeRecord:
         with self._uow.transaction() as conn:
             return self._record_strategy_signal_using_connection(
@@ -487,6 +497,7 @@ class Phase7BSignalIntakeStore:
                 source_bar=source_bar,
                 policy_snapshot=policy_snapshot,
                 economic_expiry_at=economic_expiry_at,
+                now=now,
             )
 
     @staticmethod
@@ -497,6 +508,7 @@ class Phase7BSignalIntakeStore:
         source_bar: Bar,
         policy_snapshot: RiskPolicySnapshotInput,
         economic_expiry_at: datetime,
+        now: datetime | None = None,
     ) -> SignalIntakeRecord:
         """Narrow internal primitive: identical body to
         `record_strategy_signal`, but assumes `conn` already has an active,
@@ -504,7 +516,15 @@ class Phase7BSignalIntakeStore:
         `Phase7BUnitOfWork.transaction()`. Exists so a trusted orchestrator
         can compose signal intake with other admission-table writes inside
         one retained transaction. The public method above is the only
-        caller-facing API and delegates here unchanged."""
+        caller-facing API and delegates here unchanged.
+
+        `now`, when supplied (Task 5D Critical 1 remediation), is the
+        trusted event `evaluated_at` a caller composing this primitive
+        against historical-clock evidence must thread through so a freshly
+        created trigger/envelope agrees with the same historical instant
+        every other admission-layer evidence uses -- never the real wall
+        clock intake genuinely ran at. Omitting it preserves the exact
+        pre-existing real-wall-clock behavior."""
         identity = _validate_and_derive_identity(
             signal, source_bar, policy_snapshot, economic_expiry_at
         )
@@ -531,6 +551,7 @@ class Phase7BSignalIntakeStore:
                 policy_snapshot=policy_snapshot,
                 economic_expiry_at=economic_expiry_at,
                 content=content,
+                now=now,
             )
         if trigger_row is not None and envelope_row is not None:
             snapshot_row = conn.execute(

@@ -548,6 +548,7 @@ class AdmissionStore:
         decision_state: str,
         decision_json: str | None = None,
         entry_reservation: dict | None = None,
+        now: datetime | None = None,
     ) -> str:
         """Durably records a decision, atomically with the entry
         reservation it authorizes (if any). Idempotent on trigger_key: an
@@ -558,6 +559,14 @@ class AdmissionStore:
         contents of `entry_reservation` is Phase 7B's ExposureLedger — not
         implemented here. This method's only job is the atomic, durable
         write of whatever decision it is given.
+
+        `now`, when supplied (Task 5D Critical 1 remediation), is the
+        trusted event `evaluated_at` a caller composing this primitive
+        against historical-clock evidence must thread through so the
+        freshly created trigger/decision/reservation/CPA rows agree with
+        the same historical instant every other admission-layer evidence
+        uses — never the real wall clock T1 genuinely ran at. Omitting it
+        preserves the exact pre-existing real-wall-clock behavior.
         """
         with self._unit_of_work() as conn:
             return self._t1_decision_and_initial_reservation_using_connection(
@@ -567,6 +576,7 @@ class AdmissionStore:
                 decision_state=decision_state,
                 decision_json=decision_json,
                 entry_reservation=entry_reservation,
+                now=now,
             )
 
     @staticmethod
@@ -578,6 +588,7 @@ class AdmissionStore:
         decision_state: str,
         decision_json: str | None = None,
         entry_reservation: dict | None = None,
+        now: datetime | None = None,
     ) -> str:
         """Narrow internal primitive: identical body to
         `t1_decision_and_initial_reservation`, but assumes `conn` already
@@ -587,7 +598,8 @@ class AdmissionStore:
         admission-table writes inside one retained transaction, without
         `AdmissionStore` ever nesting a second `BEGIN`. The public method
         above is the only caller-facing API and delegates here unchanged;
-        behavior is identical either way."""
+        behavior is identical either way. `now`'s meaning is identical to
+        the public method's own docstring."""
         AdmissionStore._guard_strategy_signal_envelope_prerequisite(
             conn, trigger_key, trigger_type, entry_reservation
         )
@@ -598,7 +610,7 @@ class AdmissionStore:
         if existing is not None:
             return existing["state"]
 
-        now = _now_iso()
+        now = now.isoformat() if now is not None else _now_iso()
         conn.execute(
             "INSERT OR IGNORE INTO triggers "
             "(trigger_id, trigger_key, trigger_type, created_at) VALUES (?, ?, ?, ?)",
@@ -1082,8 +1094,8 @@ class AdmissionStore:
             protective_limit_price_scaled=expected_child.limit_price,
         )
 
-    @staticmethod
     def _insert_oto_expected_children_row(
+        self,
         conn: sqlite3.Connection,
         *,
         expected_child_spec_id: str,
@@ -1093,7 +1105,11 @@ class AdmissionStore:
     ) -> None:
         """Shared by both the legacy fresh-admission path and the
         migrated-schema adoption path (Phase 7 audit remediation, Task 1)
-        — one INSERT shape, never two independently-drifting copies."""
+        — one INSERT shape, never two independently-drifting copies. Uses
+        `self._now_iso()` (Task 5D Critical 1 remediation) rather than the
+        module-level wall clock, so this fresh T2a evidence agrees with
+        this instance's own injected clock, exactly like every other
+        order-row primitive on this store."""
         conn.execute(
             """
             INSERT INTO oto_expected_children (
@@ -1114,7 +1130,7 @@ class AdmissionStore:
                 expected_child.price_scale,
                 expected_child.order_type,
                 expected_child.time_in_force,
-                _now_iso(),
+                self._now_iso(),
             ),
         )
 
@@ -2519,8 +2535,8 @@ class AdmissionStore:
                 (
                     expected_row["expected_child_spec_id"],
                     child.child_client_order_id,
-                    _now_iso(),
-                    _now_iso(),
+                    self._now_iso(),
+                    self._now_iso(),
                     child.evidence,
                 ),
             )
@@ -2881,7 +2897,7 @@ class AdmissionStore:
         no successful T2bResult is ever returned in that case."""
         cursor = conn.execute(
             "UPDATE risk_decisions SET state = ?, updated_at = ? WHERE trigger_key = ?",
-            (state, _now_iso(), trigger_key),
+            (state, self._now_iso(), trigger_key),
         )
         if cursor.rowcount != 1:
             raise AdmissionRowMissingError(
@@ -3040,7 +3056,7 @@ class AdmissionStore:
             "WHERE contingent_authorization_id = ?",
             (
                 new_state,
-                _now_iso(),
+                self._now_iso(),
                 final_activated,
                 final_released,
                 final_converted,

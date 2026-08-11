@@ -248,6 +248,12 @@ def _canonical_id(strategy_id: str, symbol: str, decision_time: datetime) -> str
     return generate_client_order_id(strategy_id, symbol, OrderSide.BUY, decision_time)
 
 
+def _datetime_to_epoch_us(value: datetime) -> int:
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    delta = value - epoch
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
 @pytest.fixture
 def admitted(tmp_path):
     """A fully admitted entry reservation: T1-created, migrated schema,
@@ -316,6 +322,77 @@ def test_admit_entry_reservation_success(tmp_path):
         (entry_reservation_id,),
     ).fetchone()["validation_revision"]
     assert revision == 2
+    conn.close()
+
+
+def test_admit_entry_reservation_stamps_order_and_claim_from_an_injected_evaluated_at(tmp_path):
+    """Task 5D Critical 1 remediation: the freshly-journaled `orders.
+    updated_at`/`created_at`, `entry_reservations.claimed_at`, and
+    `contingent_protective_authorizations.updated_at` must all agree with
+    an explicit caller-supplied historical `evaluated_at` (RiskContext-
+    Service's own trusted event time) rather than the real wall clock the
+    claim genuinely ran at (`orders.submitted_at` is left NULL here
+    regardless of clock injection -- this legacy claim INSERT never
+    populates it; T2a/T2b's own real broker-submission step does, already
+    covered by AdmissionStore's own clock-injection tests). Omitting
+    `evaluated_at` preserves the exact pre-existing real-wall-clock
+    behavior (see the companion default-preserved test below)."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-clock"
+    trigger_key = "trg-clock"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    injected = datetime(2021, 3, 4, 5, 6, 7, tzinfo=UTC)
+    injected_us = _datetime_to_epoch_us(injected)
+
+    conn = open_connection(db_path)
+    store = Phase7BEntryReservationStore(conn)
+    record = store.admit_entry_reservation(entry_reservation_id, evaluated_at=injected)
+
+    order_row = conn.execute(
+        "SELECT updated_at, created_at FROM orders WHERE client_order_id = ?",
+        (record.claimed_client_order_id,),
+    ).fetchone()
+    assert order_row["updated_at"] == injected.isoformat()
+    assert order_row["created_at"] == injected.isoformat()
+
+    reservation_row = conn.execute(
+        "SELECT claimed_at FROM entry_reservations WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    assert reservation_row["claimed_at"] == injected_us
+
+    auth_row = conn.execute(
+        "SELECT updated_at FROM contingent_protective_authorizations "
+        "WHERE entry_reservation_id = ?",
+        (entry_reservation_id,),
+    ).fetchone()
+    assert auth_row["updated_at"] == injected.isoformat()
+    conn.close()
+
+
+def test_admit_entry_reservation_defaults_to_the_real_wall_clock_when_evaluated_at_is_omitted(
+    tmp_path,
+):
+    """No `evaluated_at` argument at all must reproduce the exact
+    pre-existing real-wall-clock behavior -- never silently default to
+    some fixed epoch/placeholder value."""
+    db_path = _migrated_db(tmp_path)
+    entry_reservation_id = "er-default-clock"
+    trigger_key = "trg-default-clock"
+    _create_reserved(db_path, entry_reservation_id=entry_reservation_id, trigger_key=trigger_key)
+    before = datetime.now(UTC)
+
+    conn = open_connection(db_path)
+    store = Phase7BEntryReservationStore(conn)
+    record = store.admit_entry_reservation(entry_reservation_id)
+    after = datetime.now(UTC)
+
+    order_row = conn.execute(
+        "SELECT created_at FROM orders WHERE client_order_id = ?",
+        (record.claimed_client_order_id,),
+    ).fetchone()
+    stamped = datetime.fromisoformat(order_row["created_at"])
+    assert before <= stamped <= after
     conn.close()
 
 
