@@ -110,32 +110,46 @@ repository state (Task 5D now done, struck through, kept for history):**
    that exact candidate. **Never Phase 9** — stop after documentation-only
    closure and the `phase-8-complete` tag.
 
-## Next task — `phase8-task-6-shared-event-driven-engine` (status: `ready`)
+## Next task — `phase8-task-7-complete-metrics-and-comparison` (status: `ready`)
 
-Task 5D is closed. Task 6 (`docs/superpowers/plans/2026-08-08-phase-8-
-backtesting.md`, "Task 6: Shared event-driven engine") is next:
-`EventDrivenEngine(feed, strategies, gateway).run() -> EngineRunSummary` in
-a new `src/tradebot/core/engine.py`, with no backtest/paper/live branch —
-backtest composition constructs `BacktestResult` from simulator/ledger
-outputs after the neutral engine run. Its own plan bullets: failing tests
-with two gateway/handler compositions proving identical ordering,
-`gateway.advance` plus durable fill acknowledgement before strategy dispatch,
-next-bar fill timing, symbol/timeframe routing, and idempotent exhaustion;
-the smallest synchronous engine and deterministic trace; reject duplicate
-strategy IDs, non-monotonic bars, signal/source mismatch, and incomplete
-transactions; fail-closed crash tests proving no later event runs after an
-admission/accounting error; focused normal/optimized gates and formatting;
-commit `feat(core): add shared event-driven engine`; push. Read the plan
-document's Task 6 section yourself in full before starting — this is a
-summary, not a substitute.
+Task 5D is closed (§72) and Task 6 (shared event-driven engine,
+`src/tradebot/core/engine.py`'s `EventDrivenEngine`) landed at `624b1d8` —
+see PROJECT.md §73. Task 7 (`docs/superpowers/plans/2026-08-08-phase-8-
+backtesting.md`, "Task 7: Complete metrics and comparison") is next: create
+`src/tradebot/backtest/metrics.py`/`tests/backtest/test_metrics.py`,
+producing `compute_metrics(result, annualization_factor) -> BacktestMetrics`
+and `compare_strategies(metrics) -> StrategyComparison`. Hand-calculated
+tests for total/annualized return, drawdown (amount/percent/peak/trough/
+recovery), Sharpe, Sortino, profit factor, rates, average/median outcomes,
+expectancy, payoff, extremes, streaks, count, exposure, turnover, and
+breakdowns; edge tests for no trades/losses/downside/variance, all losses,
+open inventory, irregular times, and `None` plus exact reason for undefined
+ratios; pure functions, stable comparison ordering `(net_profit desc,
+max_drawdown_pct asc, strategy_id)`; commit `feat(backtest): compute
+complete deterministic metrics`; push. Read the plan document's Task 7
+section yourself in full before starting — this is a summary, not a
+substitute.
 
-Before starting: read PROJECT.md §67-72 in full (not summarized) and
+**Note for Tasks 9 and 10 downstream:** both have their own mandatory
+external Codex High review gates in the plan (Task 9: "Obtain Codex High
+exact-candidate review... before" its own commit; Task 10: independent Codex
+High approval of the exact final candidate, then a consolidated Cowork/Opus
+audit). Per Mark's explicit correction after Task 5D's own Codex rejection
+cycle: **do not set `status: audit_ready` for an intermediate Codex
+checkpoint** — that review happens externally to this session (as Task 5D's
+did: Mark supplied `automation/claude/runtime/task5d-review-rejection.md`
+after an external Codex run). Land the code/tests, push, note clearly in
+`open_findings`/notes that a plan-required Codex review of that exact
+candidate is outstanding, and continue to the next task rather than
+stopping. `audit_ready` is reserved exclusively for Task 10's own exact
+final candidate, ready for the consolidated Cowork audit — that is the one
+genuine stop point in the remaining roadmap.
+
+Before starting: read PROJECT.md §67-73 in full (not summarized) and
 re-verify the actual current HEAD and PROJECT.md log tail, since both are
-expected to move between sessions. Continue through Tasks 7-10 afterward per
-the roadmap in `remaining_roadmap` without stopping for routine approvals;
-`audit_ready` is reserved exclusively for the exact final Phase 8 candidate
-ready for consolidated Cowork audit (Task 10) — never an intermediate
-checkpoint. Never begin Phase 9.
+expected to move between sessions. Continue through Tasks 8-10 afterward per
+the roadmap in `remaining_roadmap` without stopping for routine approvals.
+Never begin Phase 9.
 
 ## Standing boundaries (unchanged, restated for a cold start)
 

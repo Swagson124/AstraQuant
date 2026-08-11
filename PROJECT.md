@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, and Task 5D (shared admission/execution gateway) are complete — Task 5D's exact candidate `08e594c` was Codex-High-rejected once (2 Critical, 2 Important, 2 Minor), all six findings remediated with strict TDD, re-verified green. Task 6 (shared event-driven engine) is next.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-11 (Phase 8 Task 5D closed after Codex High rejection remediation, §72; Task 6 is next.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, Task 5D (shared admission/execution gateway, Codex-rejected once and remediated), and Task 6 (shared event-driven engine) are complete.** Task 7 (complete metrics and comparison) is next. Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-11 (Phase 8 Task 6 shared event-driven engine landed, §73; Task 7 is next.)
 
-> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer: ENTER_LONG routing, `advance()` with crash-retry-safe batch ingestion, a full EXIT_LONG CONFIRMED `signal -> admission -> execution -> durable fill` trace, PREPARED-handoff crash recovery, AMBIGUOUS quarantine across all three sanctioned profiles, and honest episode-bound protection semantics are all implemented and tested. Task 5D's own combined integration gate passes 1323 tests (1 skip) normally and under `python -O`. Task 6 (shared event-driven engine) is next per the approved plan. Phase 9 has not started.
+> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer; `EventDrivenEngine` (§73) is the one shared synchronous event loop for backtest/paper/live alike, driving `gateway.advance()` before strategy dispatch and `gateway.route()` per Signal, fail-closed on any admission/accounting error. Task 7 (complete metrics and comparison) is next per the approved plan. Phase 9 has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2144,3 +2144,41 @@ Mark's explicit instruction, `phase8-state.json` status goes directly to `ready`
 Task 6 — `audit_ready` is reserved exclusively for the exact final Phase 8 candidate ready for
 consolidated Cowork audit (Task 10), never an intermediate Codex checkpoint. No credential, network,
 broker endpoint, paper/live operation, or Phase 9 work occurred.
+
+## 73. Phase 8 Task 6 — shared event-driven engine (2026-08-11)
+
+**`EventDrivenEngine` is the one shared synchronous event loop for backtest, paper, and live
+composition alike.** `src/tradebot/core/engine.py`'s `EventDrivenEngine(feed, strategies,
+gateway).run() -> EngineRunSummary` carries no mode flag: `feed` is duck-typed on `next_bar()`
+(never a `tradebot.data.feed.DataFeed` isinstance check, so this module never imports that package
+at all — deliberately sidesteps a pre-existing Windows/Python-3.14 `tzdata` import gap in
+`core.calendar` that already made `tests/backtest/test_feed.py` uncollectable, unrelated to Phase 8).
+For every bar, `gateway.advance(bar)` always runs first — atomically ingesting any delayed fill and
+durably acknowledging it before that bar's strategy dispatch begins, per Task 5D's own architecture
+requirement — then the bar is routed only to strategies whose own `(symbol, timeframe)` match it, in
+construction order, and every `Signal` a strategy's `on_bar()` returns is routed through
+`gateway.route(...)` immediately, one call per Signal. Every `advance()`/`route()` call becomes one
+`EngineEvent` on the returned `EngineRunSummary`, in exact call order — the engine's one neutral,
+mode-agnostic output; a `BacktestResult` composition from the simulator/ledger's own outputs after
+the run is explicitly a later task's job (confirmed against the plan doc — not part of Task 6's own
+checklist), not built here.
+
+**Fail-closed throughout.** A genuine admission/accounting error raised by `gateway.advance`/
+`gateway.route` (or a malformed bar/strategy/signal) propagates immediately out of `run()`, which
+then never returns a summary, and no later bar or signal is ever processed — proven by tests that
+inject a real `RuntimeError` mid-run and assert nothing after that point ran. Construction fails
+closed on a duplicate `strategy_id`, a non-`Strategy` element, a non-gateway, or a feed without
+`next_bar()`. `run()` itself fails closed on a non-monotonic bar and on a `Signal` whose symbol/
+timeframe/strategy_id/decision_time disagrees with the bar/strategy that supposedly produced it. A
+second `run()` call after feed exhaustion is a safe, deterministic no-op (proven via a feed call
+counter) — never a re-processed bar or a double-routed signal.
+
+**Tested.** 14 new tests (`tests/test_engine.py`) plus 2 new architecture-boundary tests
+(`core/engine.py`'s import purity and mode-flag absence) — independently spot-verified this session
+by rerunning both files directly (14/14, 67/67). Two independently bootstrapped `RiskContextService`/
+`SimulatedExecutionHandler`/`AdmissionExecutionGateway` triples running the identical ENTER→fill→EXIT
+scenario produce identical `(kind, bar_end, symbol, strategy_id, outcome, action)` traces. Combined
+focused gate (`test_engine.py`, `test_architecture_boundaries.py`, `test_admission_execution_
+gateway.py`, `tests/strategies`) passes 304 tests, both normal and under `python -O`. Repo-wide Ruff,
+Black, and `git diff --check` clean. No credential, network, broker endpoint, paper/live operation,
+or Phase 9 work occurred. Task 7 (complete metrics and comparison) is next.
