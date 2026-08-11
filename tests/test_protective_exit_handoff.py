@@ -1866,6 +1866,411 @@ class TestStageConfirmedReplacement:
 
 
 # ---------------------------------------------------------------------------
+# Task5D independent-review remediation (Important 1): the missing durable
+# staging primitive for an AMBIGUOUS `ReplacementResult`. `resolve()`'s own
+# fresh authentication (`_authenticate_resolution_evidence`'s "AMBIGUOUS"
+# branch) requires the replacement order's durable row to already show
+# SUBMITTED with a real broker identity before it will accept an AMBIGUOUS
+# outcome -- exactly the same "known limitation"
+# `stage_confirmed_replacement` closed for CONFIRMED. `_stage_ambiguous_
+# projection` above stays a raw-SQL, tests-only representation of "a
+# handler's already-durable projection" (used by TestAmbiguousQuarantineAuthority
+# to exercise `resolve()`/`get()` in isolation); every test below instead
+# drives the real `store.stage_ambiguous_replacement(...)` primitive.
+# ---------------------------------------------------------------------------
+
+_AMBIGUOUS_STAGING_TARGET_STATUS = {
+    "submitted": OrderStatus.SUBMITTED,
+    "canceled": OrderStatus.CANCELED,
+    "filled": OrderStatus.FILLED,
+}
+
+# `_AMBIGUOUS_PROFILES` (the shared (profile, target_status) parametrize
+# list `TestAmbiguousQuarantineAuthority` also uses) is defined later in
+# this file -- duplicated here in the same shape so this section can be
+# read/collected top-to-bottom without a forward reference.
+_AMBIGUOUS_STAGING_PROFILES = [
+    pytest.param("submitted", OrderStatus.SUBMITTED, id="submitted"),
+    pytest.param("canceled", OrderStatus.CANCELED, id="canceled"),
+    pytest.param("filled", OrderStatus.FILLED, id="filled"),
+]
+
+
+def _ambiguous_result_for_staging(
+    evidence: dict, profile: str, *, observed_at: datetime
+) -> ReplacementResult:
+    """Builds a real, fully-evidenced AMBIGUOUS `ReplacementResult` for one
+    of the three sanctioned quarantine profiles. Unlike `_result()`'s own
+    AMBIGUOUS branch (matched to `_stage_ambiguous_projection`'s raw-SQL
+    fixture, which never durably sets `orders.submitted_at`/`updated_at`),
+    the "filled" profile here must carry real `submitted_at`/`updated_at`
+    evidence: `ExecutionLifecycleStore.ingest_execution_batch` (lifecycle
+    authority for a genuine fill -- the only sanctioned way to durably
+    stage this profile) requires both non-null for any non-PENDING_SUBMIT
+    order."""
+    target_status = _AMBIGUOUS_STAGING_TARGET_STATUS[profile]
+    if profile == "filled":
+        target = _target_order(evidence, status=OrderStatus.FILLED).model_copy(
+            update={
+                "filled_quantity": evidence["quantity_units"],
+                "filled_avg_price": 20.0,
+                "submitted_at": EVALUATED_AT,
+                "updated_at": observed_at,
+            }
+        )
+    else:
+        target = _target_order(evidence, status=target_status)
+    replacement = _replacement_order(evidence)
+    return ReplacementResult(
+        outcome=ReplacementOutcome.AMBIGUOUS,
+        target_order=target,
+        replacement_order=replacement,
+        observed_at=observed_at,
+        reconciliation_evidence=ReplacementReconciliationEvidence(
+            reason=f"ambiguous-{profile}-observed",
+            target_client_order_id=target.client_order_id,
+            target_status=target.status,
+            replacement_client_order_id=replacement.client_order_id,
+            replacement_status=replacement.status,
+        ),
+    )
+
+
+def _prestage_ambiguous_filled_lifecycle_fill(conn, result: ReplacementResult) -> None:
+    """Mirrors what a real caller (`AdmissionExecutionGateway._route_exit_long`)
+    must do before `store.stage_ambiguous_replacement()` can accept the
+    "filled" profile: `ProtectiveExitHandoffStore` never imports
+    `ExecutionLifecycleStore` (architecture boundary,
+    `TestReconcileAmbiguity.
+    test_no_handler_lifecycle_or_broker_execution_surface_referenced`), so
+    the genuine fill must already be durably routed through
+    `ExecutionLifecycleStore.ingest_execution_batch` -- lifecycle authority
+    for a genuine fill, never a hand-written fills insert -- by the caller
+    first."""
+    target = result.target_order
+    fill = Fill(
+        fill_id=f"protective-exit-ambiguous-fill-{target.client_order_id}",
+        client_order_id=target.client_order_id,
+        symbol=target.symbol,
+        side=OrderSide.SELL,
+        quantity=target.filled_quantity,
+        price=target.filled_avg_price,
+        filled_at=target.updated_at if target.updated_at is not None else result.observed_at,
+    )
+    ExecutionLifecycleStore(conn).ingest_execution_batch(
+        orders=(target,),
+        fills=(fill,),
+        event_at=result.observed_at,
+        protection_expires_at=result.observed_at + timedelta(days=1),
+    )
+
+
+class TestStageAmbiguousReplacement:
+    """Stages each sanctioned AMBIGUOUS profile through the real production
+    primitive, resolves to AMBIGUOUS, and proves a replay (of staging, of
+    resolve, and of the full stage+resolve sequence) is a zero-DML no-op
+    that releases neither the superseded protective close reservation nor
+    the new strategy-exit close reservation -- the finding's own required
+    proof that replay never releases either capital owner."""
+
+    @pytest.mark.parametrize(("profile", "target_status"), _AMBIGUOUS_STAGING_PROFILES)
+    def test_stages_each_sanctioned_profile_and_resolve_succeeds(
+        self, tmp_path, profile, target_status
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix=f"stage-ambiguous-{profile}")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _ambiguous_result_for_staging(evidence, profile, observed_at=observed_at)
+            if profile == "filled":
+                _prestage_ambiguous_filled_lifecycle_fill(conn, result)
+
+            store.stage_ambiguous_replacement(handoff_id=prepared.record.handoff_id, result=result)
+
+            target_row = conn.execute(
+                "SELECT status, filled_quantity FROM orders WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            ).fetchone()
+            replacement_row = conn.execute(
+                "SELECT status, broker_order_id FROM orders WHERE client_order_id=?",
+                (prepared.record.replacement_client_order_id,),
+            ).fetchone()
+            assert replacement_row["status"] == "submitted"
+            assert replacement_row["broker_order_id"] == result.replacement_order.broker_order_id
+            if profile == "submitted":
+                assert target_row["status"] == "submitted"
+                assert target_row["filled_quantity"] == 0
+            elif profile == "canceled":
+                assert target_row["status"] == "can" + "celed"
+            else:
+                assert target_row["status"] == "filled"
+                assert target_row["filled_quantity"] == evidence["quantity_units"]
+
+            resolved = store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=result,
+                resolved_at=observed_at + timedelta(seconds=1),
+            )
+            assert resolved.state == "AMBIGUOUS"
+            fetched = store.get(resolved.handoff_id)
+            assert fetched == resolved
+
+            for reservation_id in (
+                evidence["protective_close_reservation_id"],
+                prepared.record.strategy_exit_close_reservation_id,
+            ):
+                reservation = conn.execute(
+                    "SELECT release_reason, released_at FROM close_reservations "
+                    "WHERE close_reservation_id=?",
+                    (reservation_id,),
+                ).fetchone()
+                assert reservation["release_reason"] is None
+                assert reservation["released_at"] is None
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(("profile", "target_status"), _AMBIGUOUS_STAGING_PROFILES)
+    def test_replay_before_resolve_is_idempotent_zero_dml(self, tmp_path, profile, target_status):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix=f"stage-ambiguous-replay-pre-{profile}")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _ambiguous_result_for_staging(evidence, profile, observed_at=observed_at)
+            if profile == "filled":
+                _prestage_ambiguous_filled_lifecycle_fill(conn, result)
+            store.stage_ambiguous_replacement(handoff_id=prepared.record.handoff_id, result=result)
+
+            before = conn.total_changes
+            if profile == "filled":
+                _prestage_ambiguous_filled_lifecycle_fill(conn, result)
+            store.stage_ambiguous_replacement(handoff_id=prepared.record.handoff_id, result=result)
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(("profile", "target_status"), _AMBIGUOUS_STAGING_PROFILES)
+    def test_replay_after_resolve_releases_neither_owner_with_zero_dml(
+        self, tmp_path, profile, target_status
+    ):
+        """The finding's own required proof: stage, resolve to AMBIGUOUS,
+        then replay (both re-staging and re-resolving with the identical
+        result) -- prove zero further DML and that neither the original
+        protective-stop's close reservation nor the replacement's own
+        strategy-exit close reservation is released, canceled, or otherwise
+        mutated by the replay."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix=f"stage-ambiguous-replay-post-{profile}")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _ambiguous_result_for_staging(evidence, profile, observed_at=observed_at)
+            if profile == "filled":
+                _prestage_ambiguous_filled_lifecycle_fill(conn, result)
+            store.stage_ambiguous_replacement(handoff_id=prepared.record.handoff_id, result=result)
+            resolved_at = observed_at + timedelta(seconds=1)
+            resolved = store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+            )
+            assert resolved.state == "AMBIGUOUS"
+
+            reservation_ids = (
+                evidence["protective_close_reservation_id"],
+                prepared.record.strategy_exit_close_reservation_id,
+            )
+            before_snapshots = {
+                reservation_id: dict(
+                    conn.execute(
+                        "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                        (reservation_id,),
+                    ).fetchone()
+                )
+                for reservation_id in reservation_ids
+            }
+
+            before = conn.total_changes
+            if profile == "filled":
+                _prestage_ambiguous_filled_lifecycle_fill(conn, result)
+            store.stage_ambiguous_replacement(handoff_id=prepared.record.handoff_id, result=result)
+            replayed = store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+            )
+            assert conn.total_changes == before, "a replay of stage+resolve must make zero DML"
+            assert replayed == resolved
+
+            for reservation_id in reservation_ids:
+                after_snapshot = dict(
+                    conn.execute(
+                        "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                        (reservation_id,),
+                    ).fetchone()
+                )
+                assert after_snapshot == before_snapshots[reservation_id]
+                assert after_snapshot["release_reason"] is None
+                assert after_snapshot["released_at"] is None
+
+            # Routing the identical trigger through the gateway's own "no
+            # live target" resolver again must also report the still-live
+            # AMBIGUOUS handoff -- never a fresh target -- so a caller can
+            # never re-attempt admission against a capital owner this
+            # quarantine already claims.
+            resolved_live_target = store.resolve_live_target_for_exit(
+                trigger_key=evidence["exit_trigger_key"]
+            )
+            assert resolved_live_target.target is None
+            assert resolved_live_target.existing_handoff is not None
+            assert resolved_live_target.existing_handoff.state == "AMBIGUOUS"
+        finally:
+            conn.close()
+
+    def test_rejects_unknown_handoff_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-ambiguous-unknown-handoff")
+            store = _store(conn, evidence=evidence)
+            result = _ambiguous_result_for_staging(evidence, "submitted", observed_at=EVALUATED_AT)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffNotFoundError):
+                store.stage_ambiguous_replacement(handoff_id="peh-does-not-exist", result=result)
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_non_ambiguous_outcome_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-ambiguous-wrong-outcome")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            result = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=EVALUATED_AT)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.stage_ambiguous_replacement(
+                    handoff_id=prepared.record.handoff_id, result=result
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_non_replacement_result_type(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-ambiguous-hostile-type")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.stage_ambiguous_replacement(
+                    handoff_id=prepared.record.handoff_id, result="not-a-result"
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("leg", "field", "value"),
+        [
+            ("target", "client_order_id", "tb-other-target"),
+            ("target", "broker_order_id", "broker-other-target"),
+            ("target", "symbol", "QQQ"),
+            ("target", "quantity", 99.0),
+            ("target", "stop_price", 19.99),
+            ("replacement", "client_order_id", "tb-other-replacement"),
+            ("replacement", "quantity", 99.0),
+        ],
+    )
+    def test_rejects_hostile_result_before_any_write(self, tmp_path, leg, field, value):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix=f"stage-ambiguous-hostile-{leg}-{field}")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            clean = _ambiguous_result_for_staging(evidence, "submitted", observed_at=observed_at)
+            order = clean.target_order if leg == "target" else clean.replacement_order
+            hostile_order = order.model_copy(update={field: value})
+            hostile = clean.model_copy(
+                update={"target_order" if leg == "target" else "replacement_order": hostile_order}
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.stage_ambiguous_replacement(
+                    handoff_id=prepared.record.handoff_id, result=hostile
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT status FROM orders WHERE client_order_id=?",
+                    (evidence["target_client_order_id"],),
+                ).fetchone()["status"]
+                == "submitted"
+            )
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (prepared.record.handoff_id,),
+                ).fetchone()["state"]
+                == "PREPARED"
+            )
+        finally:
+            conn.close()
+
+    def test_rejects_replay_with_disagreeing_result_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-ambiguous-replay-conflict")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _ambiguous_result_for_staging(evidence, "submitted", observed_at=observed_at)
+            store.stage_ambiguous_replacement(handoff_id=prepared.record.handoff_id, result=result)
+
+            hostile = result.model_copy(
+                update={
+                    "replacement_order": result.replacement_order.model_copy(
+                        update={"broker_order_id": "broker-forged-replay"}
+                    )
+                }
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.stage_ambiguous_replacement(
+                    handoff_id=prepared.record.handoff_id, result=hostile
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_missing_replacement_order_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-ambiguous-missing-replacement")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _ambiguous_result_for_staging(
+                evidence, "submitted", observed_at=observed_at
+            ).model_copy(update={"replacement_order": None})
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.stage_ambiguous_replacement(
+                    handoff_id=prepared.record.handoff_id, result=result
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
 # RED 2/3: exact PREPARED positive paths, all five committed symbols.
 # ---------------------------------------------------------------------------
 

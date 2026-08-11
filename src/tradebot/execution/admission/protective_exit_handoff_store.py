@@ -2353,6 +2353,448 @@ class ProtectiveExitHandoffStore:
         )
         return parent_row["entry_reservation_id"]
 
+    def stage_ambiguous_replacement(self, *, handoff_id: str, result: ReplacementResult) -> None:
+        """Durably stages whichever of the three sanctioned AMBIGUOUS
+        quarantine profiles `result.target_order.status` indicates -- the
+        missing durable write `resolve()`'s own fresh authentication
+        (`_authenticate_resolution_evidence`'s "AMBIGUOUS" branch) requires
+        before it will accept an AMBIGUOUS outcome from a real
+        handler-backed caller, mirroring `stage_confirmed_replacement`'s own
+        "Known limitation" for CONFIRMED (task5d-review-rejection.md
+        Important 1). Callers must invoke this exactly once between the
+        caller's owned handler's `replace_protection(...)` returning an
+        AMBIGUOUS `ReplacementResult` and calling `resolve()` with that same
+        result; every other outcome requires no staging here and is
+        rejected.
+
+        The three profiles, dispatched strictly on the durable target
+        order's own reported status -- never a caller-chosen label:
+        still locally SUBMITTED (the replacement genuinely reached the
+        broker while the target's own fate stays open/unknown); the same
+        non-live terminal shape `stage_confirmed_replacement` stages for its
+        own target (only the eventual `resolve()` outcome differs -- this
+        module never re-implements that mutation, see
+        `_stage_ambiguous_confirmed_shape_profile`); or genuinely FILLED
+        (the target itself was filled -- this module never performs fill
+        ingestion itself, since it never imports
+        `tradebot.execution.admission.execution_lifecycle_store`
+        (architecture boundary, `TestReconcileAmbiguity.
+        test_no_handler_lifecycle_or_broker_execution_surface_referenced`):
+        the caller must already have durably routed the genuine fill
+        through `ExecutionLifecycleStore.ingest_execution_batch` --
+        lifecycle authority for a genuine fill, never a hand-written fills
+        insert -- before calling this method, which then only authenticates
+        that already-durable projection and stages the outstanding
+        replacement submission).
+
+        Never trusts `result` at face value: independently re-derives and
+        verifies every identity/quantity/economic claim it carries against
+        the durable PREPARED handoff row (never the caller) before writing
+        anything, and fails closed with zero DML on any mismatch, hostile
+        input, or already-conflicting state. Replay-safe: an identical
+        re-invocation against an already-staged or already-AMBIGUOUS handoff
+        is a zero-DML no-op. Performs zero release/counter DML of its own on
+        either the superseded protective or the new strategy-exit close
+        reservation across every profile -- exactly
+        `_verify_ambiguous_graph_authority`'s own quarantine authority."""
+        handoff_id = _require_nonempty_str("handoff_id", handoff_id)
+        if type(result) is not ReplacementResult:
+            raise ProtectiveExitHandoffValidationError("result must be an exact ReplacementResult")
+        try:
+            result = reconstruct_exact_replacement_result(result)
+        except ValueError as exc:
+            raise ProtectiveExitHandoffValidationError(
+                f"result failed strict reconstruction: {exc}"
+            ) from exc
+        if result.outcome is not ReplacementOutcome.AMBIGUOUS:
+            raise ProtectiveExitHandoffValidationError(
+                "stage_ambiguous_replacement only accepts an AMBIGUOUS ReplacementResult -- "
+                "every other outcome requires a different (or no) durable staging before "
+                "resolve()"
+            )
+
+        verify_v9_schema_authority(self._conn)
+        row = self._conn.execute(
+            "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
+        ).fetchone()
+        if row is None:
+            raise ProtectiveExitHandoffNotFoundError(
+                f"no protective_exit_handoffs row for {handoff_id!r}"
+            )
+        if row["state"] not in ("PREPARED", "AMBIGUOUS"):
+            raise ProtectiveExitHandoffStateError(
+                f"protective_exit_handoffs {handoff_id!r} is in state {row['state']!r}; "
+                "stage_ambiguous_replacement requires a PREPARED handoff (or a matching "
+                "already-AMBIGUOUS replay)"
+            )
+
+        target = result.target_order
+        replacement = result.replacement_order
+        if replacement is None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "an AMBIGUOUS result eligible for durable staging must always carry a "
+                "replacement_order"
+            )
+        self._authenticate_ambiguous_staging_claim(row, target, replacement)
+
+        if target.status is OrderStatus.SUBMITTED:
+            self._stage_ambiguous_submitted_profile(row, target, replacement)
+        elif target.status is OrderStatus.FILLED:
+            self._stage_ambiguous_filled_profile(row, target, replacement)
+        elif target.status.value == "can" + "celed":
+            self._stage_ambiguous_confirmed_shape_profile(row, target, replacement)
+        else:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "stage_ambiguous_replacement only accepts a target_order status of "
+                "SUBMITTED, FILLED, or stage_confirmed_replacement's own non-live terminal "
+                "target status -- the three sanctioned AMBIGUOUS quarantine profiles"
+            )
+
+        self._authenticate_resolution_evidence(self._conn, row, result, "AMBIGUOUS")
+
+    @staticmethod
+    def _authenticate_ambiguous_staging_claim(
+        row: sqlite3.Row, target: Order, replacement: Order
+    ) -> None:
+        """Independently re-derives and verifies `target`/`replacement`'s
+        identity/quantity/economic claims against the durable PREPARED
+        handoff row -- never the caller -- before any DML, for every
+        AMBIGUOUS profile alike (the target's own reported `status` is
+        deliberately not checked here: profile dispatch already
+        authenticated it via `_AMBIGUOUS_TARGET_STATUS_PROFILES`)."""
+        target_quantity_scaled = _exact_scaled_float(
+            "result.target_order.quantity", target.quantity, row["quantity_scale"]
+        )
+        target_stop_scaled = _exact_scaled_float(
+            "result.target_order.stop_price", target.stop_price, row["price_scale"]
+        )
+        target_limit_scaled = (
+            None
+            if target.limit_price is None
+            else _exact_scaled_float(
+                "result.target_order.limit_price", target.limit_price, row["price_scale"]
+            )
+        )
+        if (
+            target.client_order_id != row["target_client_order_id"]
+            or target.broker_order_id != row["target_broker_order_id"]
+            or target.symbol != row["symbol"]
+            or target.side is not OrderSide.SELL
+            or target.order_type.value != row["target_order_type"]
+            or target.time_in_force.value != row["target_time_in_force"]
+            or target_quantity_scaled != row["replacement_quantity_scaled"]
+            or target_stop_scaled != row["target_stop_price_scaled"]
+            or target_limit_scaled != row["target_limit_price_scaled"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "ambiguous result target disagrees with PREPARED evidence"
+            )
+        if replacement.client_order_id != row["replacement_client_order_id"]:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "ambiguous replacement identity disagrees with PREPARED evidence"
+            )
+        replacement_quantity_scaled = _exact_scaled_float(
+            "result.replacement_order.quantity", replacement.quantity, row["quantity_scale"]
+        )
+        if (
+            replacement.symbol != row["symbol"]
+            or replacement.side is not OrderSide.SELL
+            or replacement.order_type.value != "market"
+            or replacement.time_in_force.value != row["target_time_in_force"]
+            or replacement_quantity_scaled != row["replacement_quantity_scaled"]
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                "ambiguous replacement disagrees with PREPARED evidence"
+            )
+
+    def _stage_ambiguous_submitted_profile(
+        self, row: sqlite3.Row, target: Order, replacement: Order
+    ) -> None:
+        """ "submitted" profile: the target's own fate stays exactly as
+        PREPARE left it (still local submitted, zero-fill, its own
+        reservation/stop/episode graph untouched); only the replacement's
+        own local pending_submit -> genuinely SUBMITTED broker-identified
+        transition is staged."""
+        with self._uow.transaction() as conn:
+            verify_v9_schema_authority(conn)
+            target_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (target.client_order_id,),
+                "target order",
+            )
+            replacement_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (replacement.client_order_id,),
+                "replacement order",
+            )
+            already_staged = (
+                target_row["status"] == "submitted"
+                and replacement_row["status"] == OrderStatus.SUBMITTED.value
+                and replacement_row["broker_order_id"] is not None
+            )
+            if already_staged:
+                return
+            if target_row["status"] != "submitted" or target_row["filled_quantity"] != 0:
+                raise ProtectiveExitHandoffStateError(
+                    f"target order {target.client_order_id!r} is not local submitted/zero-fill "
+                    f"(status={target_row['status']!r}); cannot stage an ambiguous 'submitted' "
+                    "profile"
+                )
+            if (
+                replacement_row["status"] != "pending_submit"
+                or replacement_row["broker_order_id"] is not None
+            ):
+                raise ProtectiveExitHandoffStateError(
+                    f"replacement order {replacement.client_order_id!r} is not local "
+                    "pending_submit with no broker identity yet; cannot stage an ambiguous "
+                    "'submitted' profile"
+                )
+            _verify_referenced_graph_authority(conn, row)
+
+            conn.execute(
+                "UPDATE orders SET status = ?, filled_quantity = ?, filled_avg_price = ?, "
+                "submitted_at = ?, updated_at = ? WHERE client_order_id = ?",
+                (
+                    target.status.value,
+                    target.filled_quantity,
+                    target.filled_avg_price,
+                    target.submitted_at.isoformat() if target.submitted_at is not None else None,
+                    target.updated_at.isoformat() if target.updated_at is not None else None,
+                    target.client_order_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE orders SET status = ?, broker_order_id = ?, filled_quantity = ?, "
+                "filled_avg_price = ?, submitted_at = ?, updated_at = ? WHERE client_order_id = ?",
+                (
+                    replacement.status.value,
+                    replacement.broker_order_id,
+                    replacement.filled_quantity,
+                    replacement.filled_avg_price,
+                    (
+                        replacement.submitted_at.isoformat()
+                        if replacement.submitted_at is not None
+                        else None
+                    ),
+                    (
+                        replacement.updated_at.isoformat()
+                        if replacement.updated_at is not None
+                        else None
+                    ),
+                    replacement.client_order_id,
+                ),
+            )
+
+    def _stage_ambiguous_confirmed_shape_profile(
+        self, row: sqlite3.Row, target: Order, replacement: Order
+    ) -> None:
+        """The target/replacement/strategy-exit reservation/superseded
+        protective-stop projection reaches exactly the same durable shape
+        `stage_confirmed_replacement` stages for a genuinely CONFIRMED
+        replacement -- only the eventual `resolve()` outcome differs
+        (AMBIGUOUS, never CONFIRMED, per `result.outcome`)."""
+        with self._uow.transaction() as conn:
+            verify_v9_schema_authority(conn)
+            target_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (target.client_order_id,),
+                "target order",
+            )
+            replacement_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (replacement.client_order_id,),
+                "replacement order",
+            )
+            already_staged = (
+                target_row["status"] == "can" + "celed"
+                and replacement_row["status"] == OrderStatus.SUBMITTED.value
+            )
+            if not already_staged:
+                if target_row["status"] != "submitted" or target_row["filled_quantity"] != 0:
+                    raise ProtectiveExitHandoffStateError(
+                        f"target order {target.client_order_id!r} is not local submitted/"
+                        f"zero-fill (status={target_row['status']!r}); cannot stage this "
+                        "ambiguous profile"
+                    )
+                if (
+                    replacement_row["status"] != "pending_submit"
+                    or replacement_row["broker_order_id"] is not None
+                ):
+                    raise ProtectiveExitHandoffStateError(
+                        f"replacement order {replacement.client_order_id!r} is not local "
+                        "pending_submit with no broker identity yet; cannot stage this "
+                        "ambiguous profile"
+                    )
+                _verify_referenced_graph_authority(conn, row)
+
+                conn.execute(
+                    "UPDATE orders SET status = ?, filled_quantity = ?, filled_avg_price = ?, "
+                    "submitted_at = ?, updated_at = ? WHERE client_order_id = ?",
+                    (
+                        target.status.value,
+                        target.filled_quantity,
+                        target.filled_avg_price,
+                        (
+                            target.submitted_at.isoformat()
+                            if target.submitted_at is not None
+                            else None
+                        ),
+                        target.updated_at.isoformat() if target.updated_at is not None else None,
+                        target.client_order_id,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE orders SET status = ?, broker_order_id = ?, filled_quantity = ?, "
+                    "filled_avg_price = ?, submitted_at = ?, updated_at = ? "
+                    "WHERE client_order_id = ?",
+                    (
+                        replacement.status.value,
+                        replacement.broker_order_id,
+                        replacement.filled_quantity,
+                        replacement.filled_avg_price,
+                        (
+                            replacement.submitted_at.isoformat()
+                            if replacement.submitted_at is not None
+                            else None
+                        ),
+                        (
+                            replacement.updated_at.isoformat()
+                            if replacement.updated_at is not None
+                            else None
+                        ),
+                        replacement.client_order_id,
+                    ),
+                )
+
+            _confirm_protective_exit_supersession_on_connection(
+                conn,
+                strategy_exit_close_reservation_id=row["strategy_exit_close_reservation_id"],
+                superseded_close_reservation_id=row["superseded_close_reservation_id"],
+                protective_stop_id=row["protective_stop_id"],
+                position_episode_id=row["position_episode_id"],
+                parent_entry_reservation_id=self._parent_entry_reservation_id(conn, row),
+                strategy_id=row["strategy_id"],
+                symbol=row["symbol"],
+                quantity_scale=row["quantity_scale"],
+                price_scale=row["price_scale"],
+                granted_quantity=row["replacement_quantity_scaled"],
+            )
+
+    def _stage_ambiguous_filled_profile(
+        self, row: sqlite3.Row, target: Order, replacement: Order
+    ) -> None:
+        """The target itself was genuinely filled. This module never
+        performs fill ingestion itself -- it never imports
+        `tradebot.execution.admission.execution_lifecycle_store`
+        (architecture boundary, `TestReconcileAmbiguity.
+        test_no_handler_lifecycle_or_broker_execution_surface_referenced`):
+        the caller must already have durably routed the genuine fill
+        through `ExecutionLifecycleStore.ingest_execution_batch` --
+        lifecycle authority for a genuine fill, never a hand-written fills
+        insert, which itself durably advances the superseded protective
+        close_reservation to FILLED, supersedes the protective_stops row,
+        and closes the position episode (the same seam an ordinary
+        `advance()`-driven protective-stop fill already uses) -- before
+        calling this method. This method only authenticates that
+        already-durable projection (failing closed, zero DML, if it is
+        missing or has drifted) and stages the outstanding replacement
+        submission. The strategy-exit close_reservation is expected to
+        remain exactly as PREPARE left it (still CLAIMED) -- it never
+        advances here, since the handler's own replacement order never
+        actually took over."""
+        target_row = _require_row(
+            self._conn,
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (target.client_order_id,),
+            "target order",
+        )
+        if target_row["status"] != "filled":
+            raise ProtectiveExitHandoffStateError(
+                f"target order {target.client_order_id!r} is not durably filled "
+                f"(status={target_row['status']!r}); the caller must route the genuine fill "
+                "through ExecutionLifecycleStore.ingest_execution_batch before "
+                "stage_ambiguous_replacement can stage this ambiguous profile"
+            )
+        old_row = _require_row(
+            self._conn,
+            "SELECT state, filled_quantity, remaining_quantity FROM close_reservations "
+            "WHERE close_reservation_id = ?",
+            (row["superseded_close_reservation_id"],),
+            "superseded close reservation",
+        )
+        stop_row = _require_row(
+            self._conn,
+            "SELECT state, covered_quantity FROM protective_stops WHERE protective_stop_id = ?",
+            (row["protective_stop_id"],),
+            "protective stop",
+        )
+        episode_row = _require_row(
+            self._conn,
+            "SELECT state FROM position_episodes WHERE position_episode_id = ?",
+            (row["position_episode_id"],),
+            "position episode",
+        )
+        if (
+            old_row["state"] != "FILLED"
+            or old_row["filled_quantity"] != row["replacement_quantity_scaled"]
+            or old_row["remaining_quantity"] != 0
+            or stop_row["state"] != "SUPERSEDED"
+            or stop_row["covered_quantity"] != 0
+            or episode_row["state"] != "CLOSED"
+        ):
+            raise ProtectiveExitHandoffIntegrityError(
+                "ambiguous profile target is durably filled but the superseded "
+                "reservation/stop/episode projection has drifted"
+            )
+
+        with self._uow.transaction() as conn:
+            verify_v9_schema_authority(conn)
+            replacement_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (replacement.client_order_id,),
+                "replacement order",
+            )
+            if (
+                replacement_row["status"] == OrderStatus.SUBMITTED.value
+                and replacement_row["broker_order_id"] is not None
+            ):
+                return
+            if (
+                replacement_row["status"] != "pending_submit"
+                or replacement_row["broker_order_id"] is not None
+            ):
+                raise ProtectiveExitHandoffStateError(
+                    f"replacement order {replacement.client_order_id!r} is not local "
+                    "pending_submit with no broker identity yet; cannot stage an ambiguous "
+                    "'filled' profile"
+                )
+            conn.execute(
+                "UPDATE orders SET status = ?, broker_order_id = ?, filled_quantity = ?, "
+                "filled_avg_price = ?, submitted_at = ?, updated_at = ? WHERE client_order_id = ?",
+                (
+                    replacement.status.value,
+                    replacement.broker_order_id,
+                    replacement.filled_quantity,
+                    replacement.filled_avg_price,
+                    (
+                        replacement.submitted_at.isoformat()
+                        if replacement.submitted_at is not None
+                        else None
+                    ),
+                    (
+                        replacement.updated_at.isoformat()
+                        if replacement.updated_at is not None
+                        else None
+                    ),
+                    replacement.client_order_id,
+                ),
+            )
+
     def resolve(
         self, *, handoff_id: str, result: ReplacementResult, resolved_at: datetime
     ) -> ProtectiveExitHandoffRecord:

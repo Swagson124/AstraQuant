@@ -41,14 +41,20 @@ seam on `Phase7BCloseReservationStore`, the "confirm" half of
 `_route_exit_long` calls it between `replace_protection(...)` and
 `store.resolve(...)` whenever the outcome is CONFIRMED.
 
-Known limitation (still open): a genuinely AMBIGUOUS outcome has no staging
-primitive yet -- `resolve()`'s AMBIGUOUS path still requires the replacement
-order's durable row to already show SUBMITTED, which
-`stage_confirmed_replacement` deliberately does not produce (it only accepts
-CONFIRMED). `REJECTED_NO_CHANGE` (no order state actually changes),
-`FILLED_INSTEAD` (a fill-driven transition `advance()`/
-`ExecutionLifecycleStore.ingest_execution_batch` already durably records
-separately), and a `no live target` resolution are unaffected.
+A genuinely AMBIGUOUS outcome has its own dedicated staging primitive,
+`ProtectiveExitHandoffStore.stage_ambiguous_replacement(...)`
+(task5d-review-rejection.md Important 1): it durably stages whichever of the
+three sanctioned quarantine profiles the handler's own reported
+`target_order.status` indicates -- "submitted" (the replacement reached the
+broker while the target's own fate stays open), "canceled" (the same
+CANCELED/SUBMITTED shape `stage_confirmed_replacement` stages, just resolved
+to AMBIGUOUS rather than CONFIRMED), or "filled" (the target itself was
+genuinely filled, staged through `ExecutionLifecycleStore.
+ingest_execution_batch`, never a hand-written fills insert) -- before
+`resolve()`'s own fresh authentication will accept it. `REJECTED_NO_CHANGE`
+(no order state actually changes), `FILLED_INSTEAD` (a fill-driven transition
+`advance()`/`ExecutionLifecycleStore.ingest_execution_batch` already durably
+records separately), and a `no live target` resolution need no staging here.
 
 Crash recovery (Task5D Critical 2): a process crash between `store.prepare()`
 returning and `store.resolve(...)` completing leaves a durable `PREPARED`
@@ -79,7 +85,7 @@ from datetime import datetime, timedelta
 
 from tradebot.backtest.models import ExecutionResult
 from tradebot.core.identity import build_bar_identity
-from tradebot.core.models import Bar, Fill, Order, Signal, SignalAction
+from tradebot.core.models import Bar, Fill, Order, OrderSide, OrderStatus, Signal, SignalAction
 from tradebot.execution.admission.execution_lifecycle_models import ExecutionLifecycleReceipt
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.models import T2bIngestionOutcome
@@ -366,18 +372,59 @@ class AdmissionExecutionGateway:
                 target_client_order_id=prepared.record.target_client_order_id,
                 replacement=prepared.replacement,
             )
-            # The missing durable "stage confirmed replacement projection"
-            # primitive (module docstring): `resolve()`'s own fresh
-            # authentication requires the target/replacement orders' durable
-            # rows to already reflect this exact CONFIRMED outcome before it
-            # runs. Every other outcome (REJECTED_NO_CHANGE, FILLED_INSTEAD,
-            # AMBIGUOUS) requires no staging -- REJECTED_NO_CHANGE changes no
-            # order state, FILLED_INSTEAD is a fill-driven transition
+            # `resolve()`'s own fresh authentication requires the
+            # target/replacement orders' durable rows to already reflect the
+            # exact outcome before it runs. REJECTED_NO_CHANGE changes no
+            # order state and FILLED_INSTEAD is a fill-driven transition
             # `advance()`/`ingest_execution_batch` already durably records,
-            # and AMBIGUOUS quarantine staging remains a known, documented
-            # gap (module docstring).
+            # so neither needs staging here. CONFIRMED and AMBIGUOUS each
+            # have their own dedicated staging primitive
+            # (`stage_confirmed_replacement`/`stage_ambiguous_replacement`,
+            # task5d-review-rejection.md Important 1).
             if replacement_result.outcome is ReplacementOutcome.CONFIRMED:
                 store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result=replacement_result
+                )
+            elif replacement_result.outcome is ReplacementOutcome.AMBIGUOUS:
+                if replacement_result.target_order.status is OrderStatus.FILLED:
+                    # This module owns every genuine fill-ingestion call
+                    # (`ExecutionLifecycleStore.ingest_execution_batch`) --
+                    # `ProtectiveExitHandoffStore` never imports that store
+                    # (architecture boundary,
+                    # tests/test_protective_exit_handoff.py's own
+                    # `TestReconcileAmbiguity.
+                    # test_no_handler_lifecycle_or_broker_execution_surface_referenced`).
+                    # `stage_ambiguous_replacement`'s own "the target itself
+                    # was genuinely filled" profile therefore requires this
+                    # genuine fill already durably routed through lifecycle
+                    # authority -- never a hand-written fills insert --
+                    # before it runs.
+                    target_order = replacement_result.target_order
+                    fill = Fill(
+                        fill_id=f"protective-exit-ambiguous-fill-{target_order.client_order_id}",
+                        client_order_id=target_order.client_order_id,
+                        symbol=target_order.symbol,
+                        side=OrderSide.SELL,
+                        quantity=target_order.filled_quantity,
+                        price=target_order.filled_avg_price,
+                        filled_at=(
+                            target_order.updated_at
+                            if target_order.updated_at is not None
+                            else replacement_result.observed_at
+                        ),
+                    )
+                    # protection_expires_at is structurally required but
+                    # semantically inert here: this order is close-kind (the
+                    # superseded protective stop's own reservation), never
+                    # entry-kind, so ingest_execution_batch never applies it
+                    # to materialize anything.
+                    ExecutionLifecycleStore(conn).ingest_execution_batch(
+                        orders=(target_order,),
+                        fills=(fill,),
+                        event_at=replacement_result.observed_at,
+                        protection_expires_at=replacement_result.observed_at + timedelta(days=1),
+                    )
+                store.stage_ambiguous_replacement(
                     handoff_id=prepared.record.handoff_id, result=replacement_result
                 )
             resolved_at = max(replacement_result.observed_at, evaluated_at) + timedelta(

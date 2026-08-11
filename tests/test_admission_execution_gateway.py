@@ -24,7 +24,17 @@ from tradebot.core.identity import (
     build_atr_evidence_stable_identity,
     build_trigger_key_for_signal,
 )
-from tradebot.core.models import AccountInfo, Bar, Order, Position, Signal, SignalAction
+from tradebot.core.models import (
+    AccountInfo,
+    Bar,
+    Order,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Position,
+    Signal,
+    SignalAction,
+)
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import Timeframe
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
@@ -43,7 +53,11 @@ from tradebot.execution.admission_gateway import (
     GatewayHandlerCapabilityError,
     GatewayInputError,
 )
-from tradebot.execution.replacement_models import ReplacementOutcome
+from tradebot.execution.replacement_models import (
+    ReplacementOutcome,
+    ReplacementReconciliationEvidence,
+    ReplacementResult,
+)
 
 # entry_reservations.claimed_at (Phase 7's own T1 claim step) is still
 # stamped from the real wall clock, never the injected evaluated_at/broker
@@ -707,6 +721,144 @@ def test_exit_long_confirmed_end_to_end_sell(tmp_path):
     assert filled_replacement.status.value == "filled"
     assert filled_replacement.filled_quantity == protective_stop.quantity
     assert handler.list_open_orders() == []
+
+
+def test_exit_long_ambiguous_submitted_profile_stages_and_blocks_replay_for_reconciliation(
+    tmp_path,
+):
+    """Task5D independent-review remediation (Important 1): `route()`
+    durably stages the "submitted" AMBIGUOUS quarantine profile through the
+    real `ProtectiveExitHandoffStore.stage_ambiguous_replacement(...)`
+    primitive (exactly parallel to `test_exit_long_confirmed_end_to_end_sell`'s
+    own CONFIRMED proof), resolves to AMBIGUOUS, and a second `route()` call
+    for the identical trigger returns BLOCKED_FOR_RECONCILIATION without
+    releasing either the superseded protective close reservation or the new
+    strategy-exit close reservation -- the finding's own required replay
+    proof, exercised through the real gateway rather than the store alone.
+    The handler's own genuine AMBIGUOUS outcome
+    (`SimulatedExecutionHandler.replace_protection`'s own
+    `replacement_identity_conflict` branch) is racy/internal-index-driven to
+    reproduce deterministically, so `replace_protection` is patched for
+    exactly this one call to return a real, fully-evidenced AMBIGUOUS
+    `ReplacementResult` built from the handler's own still-live target order
+    and the store's own real `AdmittedOrderInstruction` -- every other call
+    in this test (admission, advance, prepare, resolve) is the real,
+    unmocked production path."""
+    strategy, timeframe, _service, handler, gateway, db_path, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    parent = handler.get_order(receipt.parent_client_order_id)
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert parent.status.value == "filled"
+    assert protective_stop.status.value == "submitted"
+
+    exit_bar_end = fill_end + timeframe.nominal_duration
+    exit_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=exit_bar_end, price=parent.limit_price
+    )
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+
+    def _ambiguous_replace_protection(self, *, target_client_order_id, replacement):
+        target = self.get_order(target_client_order_id)
+        replacement_order = Order(
+            client_order_id=replacement.instruction_id,
+            symbol=replacement.symbol,
+            side=OrderSide.SELL,
+            quantity=replacement.quantity,
+            order_type=OrderType.MARKET,
+            time_in_force=replacement.time_in_force,
+            status=OrderStatus.SUBMITTED,
+            broker_order_id=f"broker-ambiguous-{replacement.instruction_id}",
+            filled_quantity=0.0,
+            filled_avg_price=None,
+            submitted_at=None,
+            updated_at=exit_bar_end,
+        )
+        return ReplacementResult(
+            outcome=ReplacementOutcome.AMBIGUOUS,
+            target_order=target,
+            replacement_order=replacement_order,
+            observed_at=exit_bar_end,
+            reconciliation_evidence=ReplacementReconciliationEvidence(
+                reason="ambiguous-race-observed",
+                target_client_order_id=target.client_order_id,
+                target_status=target.status,
+                replacement_client_order_id=replacement_order.client_order_id,
+                replacement_status=replacement_order.status,
+            ),
+        )
+
+    with patch.object(
+        SimulatedExecutionHandler, "replace_protection", _ambiguous_replace_protection
+    ):
+        route_receipt = gateway.route(
+            signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+        )
+
+    assert route_receipt.outcome == "HANDOFF_AMBIGUOUS"
+    assert route_receipt.replacement_outcome == ReplacementOutcome.AMBIGUOUS
+    assert route_receipt.protective_client_order_id == protective_client_order_id
+    assert route_receipt.handoff_id is not None
+
+    still_live_target = handler.get_order(protective_client_order_id)
+    assert still_live_target.status.value == "submitted"
+
+    conn = open_connection(db_path)
+    try:
+        handoff_row = conn.execute(
+            "SELECT superseded_close_reservation_id, strategy_exit_close_reservation_id "
+            "FROM protective_exit_handoffs WHERE handoff_id=?",
+            (route_receipt.handoff_id,),
+        ).fetchone()
+        assert handoff_row is not None
+        before_snapshots = {}
+        for reservation_id in (
+            handoff_row["superseded_close_reservation_id"],
+            handoff_row["strategy_exit_close_reservation_id"],
+        ):
+            reservation = conn.execute(
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+            assert reservation["release_reason"] is None
+            assert reservation["released_at"] is None
+            before_snapshots[reservation_id] = dict(reservation)
+    finally:
+        conn.close()
+
+    # Replay: the identical trigger, routed again, must report
+    # BLOCKED_FOR_RECONCILIATION -- resolve_live_target_for_exit's own "no
+    # live target" branch short-circuits before ever calling
+    # handler.replace_protection() or store.resolve() again, so neither
+    # capital owner is touched a second time.
+    replay_receipt = gateway.route(
+        signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+    )
+    assert replay_receipt.outcome == "BLOCKED_FOR_RECONCILIATION"
+    assert replay_receipt.handoff_id == route_receipt.handoff_id
+
+    conn = open_connection(db_path)
+    try:
+        for reservation_id, before_snapshot in before_snapshots.items():
+            after_snapshot = dict(
+                conn.execute(
+                    "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                    (reservation_id,),
+                ).fetchone()
+            )
+            assert after_snapshot == before_snapshot
+    finally:
+        conn.close()
+
+    replayed_target = handler.get_order(protective_client_order_id)
+    assert replayed_target.status.value == "submitted"
 
 
 def test_exit_long_confirmed_after_the_protection_materialization_deadline_has_long_elapsed(
