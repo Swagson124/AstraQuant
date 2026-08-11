@@ -1946,12 +1946,18 @@ class RiskContextService:
         builds (`_evaluate_and_admit_entry_in_transaction`, same
         `SUPPORTED_RISK_EVALUATOR_VERSION` constant) -- this service is the
         sole bootstrap-owned holder of `config_dir`/evaluator-version
-        authority; a caller never supplies or guesses one. Delegates
-        entirely to the public `Phase7BSignalIntakeStore.
-        record_strategy_signal`, which owns the trigger/envelope/policy-
-        snapshot transaction and all replay validation -- no broker/ATR
-        read, entry attempt, verdict, reservation, handler call, or raw
-        SQL write of signal evidence happens here.
+        authority; a caller never supplies or guesses one. Opens exactly
+        one explicit `BEGIN IMMEDIATE` transaction on its own connection
+        (mirroring `evaluate_and_admit_entry`'s own pattern) and calls the
+        narrow, connection-scoped `Phase7BSignalIntakeStore.
+        _record_strategy_signal_using_connection` primitive -- the same
+        primitive `_evaluate_and_admit_entry_in_transaction` already uses --
+        committing or rolling back explicitly around it, instead of calling
+        the public, transaction-owning `record_strategy_signal` directly
+        (which would nest a second transaction inside whatever transaction a
+        future caller might already hold open; independent-review
+        remediation, Task5D Minor 1). No broker/ATR read, entry attempt,
+        verdict, reservation, or handler call happens here.
 
         Independent-review remediation (Task5D Slice A2, High): a
         `StrEnum` raw-string action compares equal to
@@ -1996,12 +2002,23 @@ class RiskContextService:
         conn = open_connection(self._db_path)
         try:
             self._ensure_schema(conn)
-            return Phase7BSignalIntakeStore(conn).record_strategy_signal(
-                signal=canonical_signal,
-                source_bar=canonical_bar,
-                policy_snapshot=policy_snapshot_input,
-                economic_expiry_at=economic_expiry_at,
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                record = Phase7BSignalIntakeStore(
+                    conn
+                )._record_strategy_signal_using_connection(  # noqa: SLF001
+                    conn,
+                    signal=canonical_signal,
+                    source_bar=canonical_bar,
+                    policy_snapshot=policy_snapshot_input,
+                    economic_expiry_at=economic_expiry_at,
+                )
+            except Exception:
+                conn.rollback()
+                raise
+            else:
+                conn.commit()
+            return record
         finally:
             conn.close()
 

@@ -4795,6 +4795,56 @@ class TestRecordStrategyExitSignal:
                 economic_expiry_at=hostile_expiry,
             )
 
+    def test_failure_inside_intake_primitive_rolls_back_the_service_owned_transaction(
+        self, tmp_path, monkeypatch
+    ):
+        """Independent-review remediation (Task5D, Minor 1):
+        `record_strategy_exit_signal` must own its own explicit transaction
+        around the connection-scoped `_record_strategy_signal_using_connection`
+        primitive rather than delegating to the transaction-owning public
+        `record_strategy_signal` (`test_architecture_boundaries.py::
+        test_risk_context_service_never_opens_a_nested_store_owned_transaction`).
+        This proves the economics of that transaction boundary directly: a
+        primitive that partially writes a `triggers` row and then raises
+        must leave zero durable rows behind, because the service's own
+        `BEGIN IMMEDIATE`/rollback wraps the whole call, not just whatever
+        the primitive itself might roll back internally."""
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+
+        def _partial_write_then_raise(conn, **_kwargs):
+            conn.execute(
+                "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, "
+                "source_signal_key, control_epoch_id, liquidation_batch_id, created_at) "
+                "VALUES (?, ?, 'strategy_signal', NULL, NULL, NULL, ?)",
+                ("injected-trigger-id", "injected-trigger-key", "2020-01-01T00:00:00+00:00"),
+            )
+            raise RuntimeError("injected mid-signal-intake failure")
+
+        monkeypatch.setattr(
+            rcs.Phase7BSignalIntakeStore,
+            "_record_strategy_signal_using_connection",
+            staticmethod(_partial_write_then_raise),
+        )
+
+        with pytest.raises(RuntimeError, match="injected mid-signal-intake failure"):
+            service.record_strategy_exit_signal(
+                signal=_signal(action=SignalAction.EXIT_LONG),
+                source_bar=_bar(),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            )
+
+        conn = open_connection(db_path)
+        try:
+            injected_count = conn.execute(
+                "SELECT COUNT(*) FROM triggers WHERE trigger_key = ?", ("injected-trigger-key",)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert injected_count == 0
+
 
 class TestServiceOwnedDatabaseAuthority:
     """Task5D B2 (task5d-architecture-map.md): the three narrow public

@@ -57,6 +57,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from tradebot.backtest.models import ExecutionResult
+from tradebot.core.identity import build_bar_identity
 from tradebot.core.models import Bar, Fill, Order, Signal, SignalAction
 from tradebot.execution.admission.execution_lifecycle_models import ExecutionLifecycleReceipt
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
@@ -104,7 +105,12 @@ class GatewayAdvanceProtocolError(AdmissionExecutionGatewayError):
     """Raised when `advance(bar)` is called for a new bar/symbol while an
     earlier bar's captured batch for that same symbol has not yet been
     durably ingested -- a caller must retry `advance()` with the identical
-    bar until it succeeds, never silently skip ahead."""
+    bar until it succeeds, never silently skip ahead. Also raised when a
+    retry's `symbol`/`end` match the pending batch's but the bar's full
+    canonical content (`build_bar_identity`) does not -- a same-symbol/end
+    OHLC mutation is a different bar, not a legitimate retry of the one
+    already captured, and independent-review remediation (Task5D, Minor 2)
+    requires it to fail closed rather than being silently accepted."""
 
 
 @dataclass(frozen=True)
@@ -141,6 +147,7 @@ class ExecutionAdvanceReceipt:
 @dataclass(frozen=True)
 class _PendingExecutionBatch:
     bar_end: datetime
+    bar_identity: str
     orders: tuple[Order, ...]
     fills: tuple[Fill, ...]
     execution_results: tuple[ExecutionResult, ...]
@@ -376,6 +383,15 @@ class AdmissionExecutionGateway:
                     f"bar_end {pending.bar_end!r} -- retry advance() with that exact bar before "
                     f"advancing to bar_end {bar.end!r}"
                 )
+            bar_identity = build_bar_identity(bar)
+            if pending.bar_identity != bar_identity:
+                raise GatewayAdvanceProtocolError(
+                    f"advance: symbol {bar.symbol!r} has an uningested captured batch for "
+                    f"bar_end {pending.bar_end!r} whose content does not match this retry's bar "
+                    f"(pending bar_identity {pending.bar_identity!r} != retry bar_identity "
+                    f"{bar_identity!r}) -- retry advance() with the exact same bar, never a "
+                    "same-symbol/end bar with different OHLC/volume content"
+                )
             orders = pending.orders
             fills = pending.fills
             execution_results = pending.execution_results
@@ -396,6 +412,7 @@ class AdmissionExecutionGateway:
             if orders:
                 self._pending_batches[bar.symbol] = _PendingExecutionBatch(
                     bar_end=bar.end,
+                    bar_identity=build_bar_identity(bar),
                     orders=orders,
                     fills=fills,
                     execution_results=execution_results,

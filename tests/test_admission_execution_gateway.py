@@ -573,6 +573,31 @@ def test_advance_rejects_a_new_bar_while_a_batch_is_still_pending(tmp_path):
         gateway.advance(next_bar)
 
 
+def test_advance_rejects_a_retry_bar_with_the_same_symbol_and_end_but_mutated_ohlc(tmp_path):
+    """Independent-review remediation (Task5D, Minor 2): a retry must
+    authenticate the full canonical Bar identity (`build_bar_identity`), not
+    only `(symbol, end)`. A caller retrying `advance()` with the same
+    `symbol`/`end` but different OHLC/volume content is not the same pending
+    batch and must be rejected, never silently accepted as a match."""
+    _strategy, _timeframe, _service, _handler, gateway, _db, _receipt, fill_bar, _fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+
+    with patch.object(
+        ExecutionLifecycleStore, "ingest_execution_batch", side_effect=RuntimeError("boom")
+    ):
+        with pytest.raises(RuntimeError):
+            gateway.advance(fill_bar)
+
+    mutated_bar = fill_bar.model_copy(update={"volume": fill_bar.volume + 1.0})
+    assert mutated_bar.symbol == fill_bar.symbol
+    assert mutated_bar.end == fill_bar.end
+    assert mutated_bar != fill_bar
+
+    with pytest.raises(GatewayAdvanceProtocolError):
+        gateway.advance(mutated_bar)
+
+
 # ---------------------------------------------------------------------------
 # EXIT_LONG routing: record_strategy_exit_signal -> resolve_live_target_for_
 # exit -> prepare() are real, sanctioned, and exercised here end to end.
