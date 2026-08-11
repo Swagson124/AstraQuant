@@ -29,27 +29,26 @@ only (`SimulatedExecutionHandler` implements both directly); a handler that
 lacks them fails closed with `GatewayHandlerCapabilityError` rather than an
 opaque `AttributeError`.
 
-Known limitation (discovered during this packet, not fixed here):
 `ProtectiveExitHandoffStore.resolve()`'s own fresh-authentication requires
 the target/replacement orders' durable `orders` rows to already reflect the
 handler's post-`replace_protection()` projection (target CANCELED,
-replacement SUBMITTED) *before* `resolve()` runs -- see
-`tests/test_protective_exit_handoff.py`'s own `_stage_confirmed_projection`,
-documented there as "a handler/lifecycle boundary['s] already-durable local
-confirmed projection" the resolver only authenticates, never itself
-produces. No production code anywhere under `execution/admission/` performs
-that durable staging write today, and
-`ExecutionLifecycleStore.ingest_execution_batch` explicitly rejects a
-submitted->canceled transition as illegal (it is scoped to fill-driven
-transitions). `_route_exit_long` therefore reaches `store.resolve()` with a
-structurally correct call, but a CONFIRMED/AMBIGUOUS outcome will currently
-fail there for any real handler-backed caller until that missing durable
-projection primitive is built (plausibly on
-`Phase7BCloseReservationStore`, per its own private
-`_prepare_protective_exit_supersession_on_connection` seam).
-`REJECTED_NO_CHANGE` (no order state actually changes) and a `no live
-target` resolution are unaffected and are what this packet's own tests
-exercise.
+replacement SUBMITTED) *before* `resolve()` runs.
+`ProtectiveExitHandoffStore.stage_confirmed_replacement(...)` is the durable
+staging primitive that performs exactly that write for a CONFIRMED outcome
+(composing the private `_confirm_protective_exit_supersession_on_connection`
+seam on `Phase7BCloseReservationStore`, the "confirm" half of
+`_prepare_protective_exit_supersession_on_connection`'s "prepare" half);
+`_route_exit_long` calls it between `replace_protection(...)` and
+`store.resolve(...)` whenever the outcome is CONFIRMED.
+
+Known limitation (still open): a genuinely AMBIGUOUS outcome has no staging
+primitive yet -- `resolve()`'s AMBIGUOUS path still requires the replacement
+order's durable row to already show SUBMITTED, which
+`stage_confirmed_replacement` deliberately does not produce (it only accepts
+CONFIRMED). `REJECTED_NO_CHANGE` (no order state actually changes),
+`FILLED_INSTEAD` (a fill-driven transition `advance()`/
+`ExecutionLifecycleStore.ingest_execution_batch` already durably records
+separately), and a `no live target` resolution are unaffected.
 """
 
 from __future__ import annotations
@@ -329,6 +328,20 @@ class AdmissionExecutionGateway:
                 target_client_order_id=prepared.record.target_client_order_id,
                 replacement=prepared.replacement,
             )
+            # The missing durable "stage confirmed replacement projection"
+            # primitive (module docstring): `resolve()`'s own fresh
+            # authentication requires the target/replacement orders' durable
+            # rows to already reflect this exact CONFIRMED outcome before it
+            # runs. Every other outcome (REJECTED_NO_CHANGE, FILLED_INSTEAD,
+            # AMBIGUOUS) requires no staging -- REJECTED_NO_CHANGE changes no
+            # order state, FILLED_INSTEAD is a fill-driven transition
+            # `advance()`/`ingest_execution_batch` already durably records,
+            # and AMBIGUOUS quarantine staging remains a known, documented
+            # gap (module docstring).
+            if replacement_result.outcome is ReplacementOutcome.CONFIRMED:
+                store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result=replacement_result
+                )
             resolved_at = max(replacement_result.observed_at, evaluated_at) + timedelta(
                 microseconds=1
             )

@@ -2885,3 +2885,126 @@ def _prepare_protective_exit_supersession_on_connection(
         clock_at=evaluated_at,
         protective_client_order_id_to_exclude=target_client_order_id,
     )
+
+
+def _confirm_protective_exit_supersession_on_connection(
+    conn: sqlite3.Connection,
+    *,
+    strategy_exit_close_reservation_id: str,
+    superseded_close_reservation_id: str,
+    protective_stop_id: str,
+    position_episode_id: str,
+    parent_entry_reservation_id: str,
+    strategy_id: str,
+    symbol: str,
+    quantity_scale: int,
+    price_scale: int,
+    granted_quantity: int,
+) -> None:
+    """The "confirm" half of the protective-exit supersession lifecycle,
+    mirroring `_prepare_protective_exit_supersession_on_connection`'s
+    "prepare" half (Phase 8 Task 5D): durably stages the strategy-exit
+    close_reservations row's SUBMITTED claim and the superseded
+    protective_stops row's SUPERSEDED projection that a genuinely CONFIRMED
+    protective-stop replacement requires, before
+    `ProtectiveExitHandoffStore.resolve()`'s own fresh authentication will
+    accept it (`ProtectiveExitHandoffStore.stage_confirmed_replacement`'s
+    sole caller).
+
+    Never trusts a caller-supplied identity: independently re-derives and
+    verifies the exact CLAIMED strategy-exit close reservation and ACTIVE
+    superseded protective stop this confirmation targets against `conn`'s
+    own durable rows before writing anything, and fails closed with zero DML
+    on any mismatch or unexpected state. Idempotent: an already-SUBMITTED/
+    SUPERSEDED durable projection matching these exact identities is a
+    zero-DML no-op, never a duplicate write."""
+    reservation_row = conn.execute(
+        "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
+        (strategy_exit_close_reservation_id,),
+    ).fetchone()
+    if reservation_row is None:
+        raise CloseReservationNotFoundError(
+            f"no close_reservations row for {strategy_exit_close_reservation_id!r}"
+        )
+    if reservation_row["reservation_kind"] != "strategy_exit":
+        raise CloseReservationKindMismatchError(
+            f"close_reservation {strategy_exit_close_reservation_id!r} has reservation_kind "
+            f"{reservation_row['reservation_kind']!r}, not strategy_exit"
+        )
+    basis_mismatches = {
+        field: (reservation_row[field], expected)
+        for field, expected in (
+            ("position_episode_id", position_episode_id),
+            ("parent_entry_reservation_id", parent_entry_reservation_id),
+            ("strategy_id", strategy_id),
+            ("symbol", symbol),
+            ("quantity_scale", quantity_scale),
+            ("price_scale", price_scale),
+            ("granted_quantity", granted_quantity),
+            ("supersedes_close_reservation_id", superseded_close_reservation_id),
+        )
+        if reservation_row[field] != expected
+    }
+    if basis_mismatches:
+        raise ProtectiveSupersessionEvidenceError(
+            f"close_reservation {strategy_exit_close_reservation_id!r} disagrees with the "
+            f"requested confirmation's own basis: {basis_mismatches!r}"
+        )
+
+    stop_row = conn.execute(
+        "SELECT * FROM protective_stops WHERE protective_stop_id = ?", (protective_stop_id,)
+    ).fetchone()
+    if stop_row is None:
+        raise ProtectiveSupersessionEvidenceError(
+            f"no protective_stops row for {protective_stop_id!r}"
+        )
+    # `covered_quantity` is state-dependent (ACTIVE: still `granted_quantity`;
+    # SUPERSEDED: already released to zero by a prior staging call) -- never
+    # compared against a single fixed expectation regardless of state.
+    stop_mismatches = {
+        field: (stop_row[field], expected)
+        for field, expected in (
+            ("close_reservation_id", superseded_close_reservation_id),
+            ("position_episode_id", position_episode_id),
+            ("parent_entry_reservation_id", parent_entry_reservation_id),
+            ("quantity_scale", quantity_scale),
+            ("price_scale", price_scale),
+        )
+        if stop_row[field] != expected
+    }
+    if stop_mismatches:
+        raise ProtectiveSupersessionEvidenceError(
+            f"protective_stops {protective_stop_id!r} disagrees with the requested "
+            f"confirmation's own basis: {stop_mismatches!r}"
+        )
+
+    if reservation_row["state"] == "SUBMITTED" and stop_row["state"] == "SUPERSEDED":
+        if stop_row["covered_quantity"] != 0:
+            raise ProtectiveSupersessionEvidenceError(
+                f"protective_stops {protective_stop_id!r} is SUPERSEDED with a nonzero "
+                "covered_quantity"
+            )
+        # Already staged (or already resolved -- resolve()'s own release
+        # triggers never touch protective_stops/exit-reservation state) --
+        # replay-safe zero-DML no-op.
+        return
+    if reservation_row["state"] != "CLAIMED":
+        raise InvalidCloseReservationStateError(
+            f"close_reservation {strategy_exit_close_reservation_id!r} is in state "
+            f"{reservation_row['state']!r}, not CLAIMED"
+        )
+    if stop_row["state"] != "ACTIVE" or stop_row["covered_quantity"] != granted_quantity:
+        raise ProtectiveSupersessionEvidenceError(
+            f"protective_stops {protective_stop_id!r} is not ACTIVE with the requested "
+            "confirmation's own granted_quantity as its covered_quantity"
+        )
+
+    conn.execute(
+        "UPDATE close_reservations SET state = 'SUBMITTED' WHERE close_reservation_id = ?",
+        (strategy_exit_close_reservation_id,),
+    )
+    conn.execute(
+        "UPDATE protective_stops SET state = 'SUPERSEDED', covered_quantity = 0 "
+        "WHERE protective_stop_id = ?",
+        (protective_stop_id,),
+    )

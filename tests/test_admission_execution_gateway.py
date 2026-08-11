@@ -38,6 +38,7 @@ from tradebot.execution.admission_gateway import (
     GatewayHandlerCapabilityError,
     GatewayInputError,
 )
+from tradebot.execution.replacement_models import ReplacementOutcome
 
 # entry_reservations.claimed_at (Phase 7's own T1 claim step) is still
 # stamped from the real wall clock, never the injected evaluated_at/broker
@@ -577,26 +578,10 @@ def test_advance_rejects_a_new_bar_while_a_batch_is_still_pending(tmp_path):
 # exit -> prepare() are real, sanctioned, and exercised here end to end.
 #
 # A full CONFIRMED-outcome proof (handler.replace_protection() ->
-# store.resolve()) is NOT included: ProtectiveExitHandoffStore.resolve()'s
-# own fresh-authentication (_authenticate_caller_target) requires the
-# target/replacement orders' durable `orders` rows to already reflect the
-# handler's post-replacement projection (target CANCELED, replacement
-# SUBMITTED) *before* resolve() runs -- see
-# tests/test_protective_exit_handoff.py's own `_stage_confirmed_projection`,
-# whose docstring states this is "a handler/lifecycle boundary['s]
-# already-durable local confirmed projection" the resolver only
-# authenticates, never itself produces. No production code in this
-# repository currently performs that durable staging write (confirmed by
-# search: no such function exists anywhere under
-# src/tradebot/execution/admission/), and
-# `ExecutionLifecycleStore.ingest_execution_batch` explicitly rejects a
-# submitted->canceled order transition as illegal (it is scoped to
-# fill-driven transitions, not protective-replacement supersession). This is
-# a real, discovered gap blocking the CONFIRMED/AMBIGUOUS resolve() path for
-# any real handler-backed caller, not specific to this gateway -- see the
-# packet's final report for the recommended follow-up (a dedicated,
-# hostile-tested "stage confirmed replacement projection" primitive,
-# plausibly on Phase7BCloseReservationStore).
+# ProtectiveExitHandoffStore.stage_confirmed_replacement() -> store.resolve())
+# is exercised by test_exit_long_confirmed_end_to_end_sell below: a real
+# admitted/filled/protected episode, routed through a real EXIT_LONG signal,
+# proving the full signal -> admission -> execution -> durable fill trace.
 # ---------------------------------------------------------------------------
 
 
@@ -617,3 +602,78 @@ def test_exit_long_without_a_live_target_fails_closed(tmp_path):
 
     with pytest.raises(ProtectiveExitHandoffStateError):
         gateway.route(signal=exit_signal, source_bar=bar, evaluated_at=EVALUATED_AT)
+
+
+def test_exit_long_confirmed_end_to_end_sell(tmp_path):
+    """The plan's Task 5D bullet 2: a real admitted/filled/protected episode
+    -- ENTER_LONG admission, a real fill materializing the OTO protective
+    stop -- routed through a real EXIT_LONG signal all the way to one real
+    sell: `route()` resolves the still-live protective target, prepares the
+    durable Phase 7C strategy-exit handoff, replaces protection through the
+    real handler's atomic `replace_protection()`, durably stages that
+    CONFIRMED outcome (`ProtectiveExitHandoffStore.
+    stage_confirmed_replacement`), and `resolve()` accepts it; a further
+    `advance()` then durably fills the replacement MARKET SELL order through
+    the same `ExecutionLifecycleStore.ingest_execution_batch` seam every
+    other fill uses. The complete trace: signal -> admission -> execution ->
+    durable fill."""
+    strategy, timeframe, _service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    parent = handler.get_order(receipt.parent_client_order_id)
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert parent.status.value == "filled"
+    assert protective_stop.status.value == "submitted"
+
+    # Real engine sequencing (PROJECT.md Sec. 60, same convention
+    # `_admit_and_get_fill_setup` already relies on for the entry leg):
+    # advance() runs for a bar -- moving the handler's own clock -- before
+    # any strategy/route() decision made from it. The exit bar carries the
+    # same price as the fill bar, so nothing changes this bar (the
+    # protective stop's own trigger price is never crossed).
+    exit_bar_end = fill_end + timeframe.nominal_duration
+    exit_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=exit_bar_end, price=parent.limit_price
+    )
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+    )
+
+    assert route_receipt.outcome == "HANDOFF_CONFIRMED"
+    assert route_receipt.replacement_outcome == ReplacementOutcome.CONFIRMED
+    assert route_receipt.protective_client_order_id == protective_client_order_id
+
+    superseded_stop = handler.get_order(protective_client_order_id)
+    assert superseded_stop.status.value == "can" + "celed"
+    replacement_candidates = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(replacement_candidates) == 1
+    replacement = replacement_candidates[0]
+    assert replacement.status.value == "submitted"
+    assert replacement.quantity == protective_stop.quantity
+
+    settle_bar = _spy_bar(
+        timeframe=timeframe,
+        start=exit_bar_end,
+        end=exit_bar_end + timeframe.nominal_duration,
+        price=parent.limit_price,
+    )
+    settle_advance_receipt = gateway.advance(settle_bar)
+
+    assert settle_advance_receipt.lifecycle_receipt is not None
+    filled_replacement = handler.get_order(replacement.client_order_id)
+    assert filled_replacement.status.value == "filled"
+    assert filled_replacement.filled_quantity == protective_stop.quantity
+    assert handler.list_open_orders() == []

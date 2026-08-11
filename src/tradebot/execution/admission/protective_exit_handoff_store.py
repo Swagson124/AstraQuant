@@ -47,6 +47,7 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
 )
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
+    _confirm_protective_exit_supersession_on_connection,
     _prepare_protective_exit_supersession_on_connection,
     _resolve_market_type,
     _resolve_time_in_force,
@@ -2102,6 +2103,226 @@ class ProtectiveExitHandoffStore:
                 raise ProtectiveExitHandoffIntegrityError(
                     "ambiguous filled-target fill aggregate drifted"
                 )
+
+    def stage_confirmed_replacement(self, *, handoff_id: str, result: ReplacementResult) -> None:
+        """Durably stages the target/replacement `orders` rows plus the
+        strategy-exit close_reservations/protective_stops projection a
+        genuinely CONFIRMED protective-stop replacement produces -- the
+        missing durable write `resolve()`'s own fresh authentication
+        (`_authenticate_resolution_evidence`) requires before it will accept
+        a CONFIRMED outcome from a real handler-backed caller (module
+        docstring "Known limitation"). Callers must invoke this exactly once
+        between the caller's owned handler's `replace_protection(...)` returning a
+        CONFIRMED `ReplacementResult` and calling `resolve()` with that same
+        result; every other outcome (`REJECTED_NO_CHANGE`, `FILLED_INSTEAD`,
+        `AMBIGUOUS`) requires no staging here and is rejected.
+
+        Never trusts `result` at face value: independently re-derives and
+        verifies every identity/quantity/economic claim it carries against
+        the durable PREPARED handoff row (never the caller) before writing
+        anything, and fails closed with zero DML on any mismatch, hostile
+        input, or already-conflicting state. Replay-safe: an identical
+        re-invocation against an already-staged or already-CONFIRMED handoff
+        is a zero-DML no-op."""
+        handoff_id = _require_nonempty_str("handoff_id", handoff_id)
+        if type(result) is not ReplacementResult:
+            raise ProtectiveExitHandoffValidationError("result must be an exact ReplacementResult")
+        try:
+            result = reconstruct_exact_replacement_result(result)
+        except ValueError as exc:
+            raise ProtectiveExitHandoffValidationError(
+                f"result failed strict reconstruction: {exc}"
+            ) from exc
+        if result.outcome is not ReplacementOutcome.CONFIRMED:
+            raise ProtectiveExitHandoffValidationError(
+                "stage_confirmed_replacement only accepts a CONFIRMED ReplacementResult -- every "
+                "other outcome requires no durable staging before resolve()"
+            )
+        with self._uow.transaction() as conn:
+            verify_v9_schema_authority(conn)
+            row = conn.execute(
+                "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
+            ).fetchone()
+            if row is None:
+                raise ProtectiveExitHandoffNotFoundError(
+                    f"no protective_exit_handoffs row for {handoff_id!r}"
+                )
+            if row["state"] not in ("PREPARED", "CONFIRMED"):
+                raise ProtectiveExitHandoffStateError(
+                    f"protective_exit_handoffs {handoff_id!r} is in state {row['state']!r}; "
+                    "stage_confirmed_replacement requires a PREPARED handoff (or a matching "
+                    "already-CONFIRMED replay)"
+                )
+
+            target = result.target_order
+            replacement = result.replacement_order
+            if replacement is None:
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "a CONFIRMED result must always carry a replacement_order"
+                )
+            target_quantity_scaled = _exact_scaled_float(
+                "result.target_order.quantity", target.quantity, row["quantity_scale"]
+            )
+            target_stop_scaled = _exact_scaled_float(
+                "result.target_order.stop_price", target.stop_price, row["price_scale"]
+            )
+            target_limit_scaled = (
+                None
+                if target.limit_price is None
+                else _exact_scaled_float(
+                    "result.target_order.limit_price", target.limit_price, row["price_scale"]
+                )
+            )
+            if (
+                target.client_order_id != row["target_client_order_id"]
+                or target.broker_order_id != row["target_broker_order_id"]
+                or target.symbol != row["symbol"]
+                or target.side is not OrderSide.SELL
+                or target.order_type.value != row["target_order_type"]
+                or target.time_in_force.value != row["target_time_in_force"]
+                or target_quantity_scaled != row["replacement_quantity_scaled"]
+                or target_stop_scaled != row["target_stop_price_scaled"]
+                or target_limit_scaled != row["target_limit_price_scaled"]
+            ):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "result target disagrees with PREPARED evidence"
+                )
+            if replacement.client_order_id != row["replacement_client_order_id"]:
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "confirmed replacement identity disagrees with PREPARED evidence"
+                )
+            replacement_quantity_scaled = _exact_scaled_float(
+                "result.replacement_order.quantity", replacement.quantity, row["quantity_scale"]
+            )
+            if (
+                replacement.symbol != row["symbol"]
+                or replacement.side is not OrderSide.SELL
+                or replacement.order_type.value != "market"
+                or replacement.time_in_force.value != row["target_time_in_force"]
+                or replacement_quantity_scaled != row["replacement_quantity_scaled"]
+            ):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "confirmed replacement disagrees with PREPARED evidence"
+                )
+
+            target_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (target.client_order_id,),
+                "target order",
+            )
+            replacement_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id = ?",
+                (replacement.client_order_id,),
+                "replacement order",
+            )
+
+            already_staged = (
+                # "can" + "celed" (never the literal word) mirrors this
+                # module's own existing convention (see
+                # `_verify_terminal_graph_authority`'s CONFIRMED profile).
+                target_row["status"] == "can" + "celed"
+                and replacement_row["status"] == OrderStatus.SUBMITTED.value
+            )
+            if already_staged:
+                # Replay-safe zero-DML no-op -- but a differing replay must
+                # still fail closed rather than silently succeed, so the
+                # already-durable projection is re-authenticated against
+                # this exact `result` using the same fresh-authentication
+                # `resolve()` itself relies on.
+                self._authenticate_resolution_evidence(conn, row, result, "CONFIRMED")
+                _confirm_protective_exit_supersession_on_connection(
+                    conn,
+                    strategy_exit_close_reservation_id=row["strategy_exit_close_reservation_id"],
+                    superseded_close_reservation_id=row["superseded_close_reservation_id"],
+                    protective_stop_id=row["protective_stop_id"],
+                    position_episode_id=row["position_episode_id"],
+                    parent_entry_reservation_id=self._parent_entry_reservation_id(conn, row),
+                    strategy_id=row["strategy_id"],
+                    symbol=row["symbol"],
+                    quantity_scale=row["quantity_scale"],
+                    price_scale=row["price_scale"],
+                    granted_quantity=row["replacement_quantity_scaled"],
+                )
+                return
+
+            if target_row["status"] != "submitted" or target_row["filled_quantity"] != 0:
+                raise ProtectiveExitHandoffStateError(
+                    f"target order {target.client_order_id!r} is not local submitted/zero-fill "
+                    f"(status={target_row['status']!r}); cannot stage a confirmed replacement"
+                )
+            if (
+                replacement_row["status"] != "pending_submit"
+                or replacement_row["broker_order_id"] is not None
+            ):
+                raise ProtectiveExitHandoffStateError(
+                    f"replacement order {replacement.client_order_id!r} is not local "
+                    "pending_submit with no broker identity yet; cannot stage a confirmed "
+                    "replacement"
+                )
+            _verify_referenced_graph_authority(conn, row)
+
+            conn.execute(
+                "UPDATE orders SET status = ?, filled_quantity = ?, filled_avg_price = ?, "
+                "submitted_at = ?, updated_at = ? WHERE client_order_id = ?",
+                (
+                    target.status.value,
+                    target.filled_quantity,
+                    target.filled_avg_price,
+                    target.submitted_at.isoformat() if target.submitted_at is not None else None,
+                    target.updated_at.isoformat() if target.updated_at is not None else None,
+                    target.client_order_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE orders SET status = ?, broker_order_id = ?, filled_quantity = ?, "
+                "filled_avg_price = ?, submitted_at = ?, updated_at = ? WHERE client_order_id = ?",
+                (
+                    replacement.status.value,
+                    replacement.broker_order_id,
+                    replacement.filled_quantity,
+                    replacement.filled_avg_price,
+                    (
+                        replacement.submitted_at.isoformat()
+                        if replacement.submitted_at is not None
+                        else None
+                    ),
+                    (
+                        replacement.updated_at.isoformat()
+                        if replacement.updated_at is not None
+                        else None
+                    ),
+                    replacement.client_order_id,
+                ),
+            )
+
+            _confirm_protective_exit_supersession_on_connection(
+                conn,
+                strategy_exit_close_reservation_id=row["strategy_exit_close_reservation_id"],
+                superseded_close_reservation_id=row["superseded_close_reservation_id"],
+                protective_stop_id=row["protective_stop_id"],
+                position_episode_id=row["position_episode_id"],
+                parent_entry_reservation_id=self._parent_entry_reservation_id(conn, row),
+                strategy_id=row["strategy_id"],
+                symbol=row["symbol"],
+                quantity_scale=row["quantity_scale"],
+                price_scale=row["price_scale"],
+                granted_quantity=row["replacement_quantity_scaled"],
+            )
+
+            self._authenticate_resolution_evidence(conn, row, result, "CONFIRMED")
+
+    @staticmethod
+    def _parent_entry_reservation_id(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+        parent_row = _require_row(
+            conn,
+            "SELECT entry_reservation_id FROM entry_reservations WHERE claimed_client_order_id = ?",
+            (row["parent_entry_client_order_id"],),
+            f"parent_entry_client_order_id {row['parent_entry_client_order_id']!r} in "
+            "entry_reservations",
+        )
+        return parent_row["entry_reservation_id"]
 
     def resolve(
         self, *, handoff_id: str, result: ReplacementResult, resolved_at: datetime

@@ -1642,6 +1642,231 @@ class TestModels:
 
 
 # ---------------------------------------------------------------------------
+# Task 5D follow-up: `ProtectiveExitHandoffStore.stage_confirmed_replacement`
+# -- the missing durable "stage confirmed replacement projection" primitive.
+# `resolve()`'s own fresh authentication requires the target/replacement
+# orders' durable `orders` rows (plus the strategy-exit close_reservations/
+# protective_stops projection) to already reflect a genuinely CONFIRMED
+# handler outcome *before* it runs; until this primitive existed, only the
+# `tests`-only `_stage_confirmed_projection` fixture ever produced that
+# durable write. These tests exercise the real production primitive instead.
+# ---------------------------------------------------------------------------
+
+
+class TestStageConfirmedReplacement:
+    def test_stages_exact_confirmed_projection_and_resolve_succeeds(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-basic")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at)
+
+            store.stage_confirmed_replacement(handoff_id=prepared.record.handoff_id, result=result)
+
+            target_row = conn.execute(
+                "SELECT status FROM orders WHERE client_order_id=?",
+                (evidence["target_client_order_id"],),
+            ).fetchone()
+            assert target_row["status"] == "canceled"
+            replacement_row = conn.execute(
+                "SELECT status, broker_order_id FROM orders WHERE client_order_id=?",
+                (prepared.record.replacement_client_order_id,),
+            ).fetchone()
+            assert replacement_row["status"] == "submitted"
+            assert replacement_row["broker_order_id"] == result.replacement_order.broker_order_id
+            exit_reservation = conn.execute(
+                "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+                (prepared.record.strategy_exit_close_reservation_id,),
+            ).fetchone()
+            assert exit_reservation["state"] == "SUBMITTED"
+            stop_row = conn.execute(
+                "SELECT state, covered_quantity FROM protective_stops WHERE protective_stop_id=?",
+                (evidence["protective_stop_id"],),
+            ).fetchone()
+            assert stop_row["state"] == "SUPERSEDED"
+            assert stop_row["covered_quantity"] == 0
+
+            resolved = store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=result,
+                resolved_at=observed_at + timedelta(seconds=1),
+            )
+            assert resolved.state == "CONFIRMED"
+            old = conn.execute(
+                "SELECT state FROM close_reservations WHERE close_reservation_id=?",
+                (evidence["protective_close_reservation_id"],),
+            ).fetchone()
+            assert old["state"] == "RELEASED"
+        finally:
+            conn.close()
+
+    def test_replay_before_resolve_is_idempotent_zero_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-replay-pre-resolve")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at)
+            store.stage_confirmed_replacement(handoff_id=prepared.record.handoff_id, result=result)
+
+            before = conn.total_changes
+            store.stage_confirmed_replacement(handoff_id=prepared.record.handoff_id, result=result)
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_replay_after_resolve_is_still_idempotent_zero_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-replay-post-resolve")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at)
+            store.stage_confirmed_replacement(handoff_id=prepared.record.handoff_id, result=result)
+            store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=result,
+                resolved_at=observed_at + timedelta(seconds=1),
+            )
+
+            before = conn.total_changes
+            store.stage_confirmed_replacement(handoff_id=prepared.record.handoff_id, result=result)
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_unknown_handoff_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-unknown-handoff")
+            store = _store(conn, evidence=evidence)
+            result = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=EVALUATED_AT)
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffNotFoundError):
+                store.stage_confirmed_replacement(handoff_id="peh-does-not-exist", result=result)
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_non_confirmed_outcome_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-wrong-outcome")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            result = _result(
+                evidence, ReplacementOutcome.REJECTED_NO_CHANGE, observed_at=EVALUATED_AT
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result=result
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("leg", "field", "value"),
+        [
+            ("target", "client_order_id", "tb-other-target"),
+            ("target", "broker_order_id", "broker-other-target"),
+            ("target", "symbol", "QQQ"),
+            ("target", "order_type", OrderType.STOP_LIMIT),
+            ("target", "quantity", 99.0),
+            ("target", "stop_price", 19.99),
+            ("replacement", "client_order_id", "tb-other-replacement"),
+            ("replacement", "quantity", 99.0),
+        ],
+    )
+    def test_rejects_hostile_result_before_any_write(self, tmp_path, leg, field, value):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix=f"stage-confirmed-hostile-{leg}-{field}")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            clean = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at)
+            order = clean.target_order if leg == "target" else clean.replacement_order
+            assert order is not None
+            hostile_order = order.model_copy(update={field: value})
+            hostile = clean.model_copy(
+                update={"target_order" if leg == "target" else "replacement_order": hostile_order}
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result=hostile
+                )
+            assert conn.total_changes == before
+            assert (
+                conn.execute(
+                    "SELECT status FROM orders WHERE client_order_id=?",
+                    (evidence["target_client_order_id"],),
+                ).fetchone()["status"]
+                == "submitted"
+            )
+            assert (
+                conn.execute(
+                    "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?",
+                    (prepared.record.handoff_id,),
+                ).fetchone()["state"]
+                == "PREPARED"
+            )
+        finally:
+            conn.close()
+
+    def test_rejects_replay_with_disagreeing_result_without_dml(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-replay-conflict")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _result(evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at)
+            store.stage_confirmed_replacement(handoff_id=prepared.record.handoff_id, result=result)
+
+            hostile = result.model_copy(
+                update={
+                    "replacement_order": result.replacement_order.model_copy(
+                        update={"broker_order_id": "broker-forged-replay"}
+                    )
+                }
+            )
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result=hostile
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+    def test_rejects_non_replacement_result_type(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-hostile-type")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result="not-a-result"
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
 # RED 2/3: exact PREPARED positive paths, all five committed symbols.
 # ---------------------------------------------------------------------------
 
