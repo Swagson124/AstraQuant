@@ -1298,6 +1298,57 @@ def test_risk_context_service_never_opens_a_nested_store_owned_transaction():
     )
 
 
+# --- core/engine.py purity (Phase 8 Task 6) ---
+#
+# EventDrivenEngine is the one shared synchronous event loop for backtest,
+# paper, and live composition alike -- it must never import anything
+# backtest-specific (tradebot.backtest.*) or any concrete broker SDK/mode
+# flag of its own; only core/, the admission gateway, and the strategy base
+# class it dispatches bars to. This is the structural proof for the plan's
+# own "no backtest/paper/live branch" requirement -- a future contributor
+# adding a BacktestResult-shaped import here, or importing MergedDataFeed
+# directly, would be silently reintroducing exactly the mode-coupling this
+# module is designed never to have.
+
+
+def test_engine_never_imports_backtest_specific_modules():
+    path = SRC_ROOT / "core" / "engine.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+
+    offenders = [
+        module
+        for module in imported_modules
+        if module == "tradebot.backtest" or module.startswith("tradebot.backtest.")
+    ]
+    assert offenders == [], f"core/engine.py imports backtest-specific modules: {offenders}"
+
+
+def test_engine_has_no_mode_flag_or_broker_sdk_surface():
+    """No `mode`/`is_backtest`/`is_live`/`is_paper`-shaped branch anywhere
+    in the engine, and no direct broker SDK import -- the same "one path"
+    guarantee `test_broker_agnostic_packages_never_import_alpaca` already
+    proves for execution/risk/strategies/portfolio, checked here for
+    core/engine.py specifically since core/ is not itself in
+    BROKER_AGNOSTIC_PACKAGES above."""
+    path = SRC_ROOT / "core" / "engine.py"
+    text = path.read_text(encoding="utf-8")
+    assert "import alpaca" not in text and "from alpaca" not in text
+    tree = ast.parse(text, filename=str(path))
+    forbidden_names = {"mode", "is_backtest", "is_live", "is_paper", "backtest_mode"}
+    offenders = [
+        node.arg
+        for node in ast.walk(tree)
+        if isinstance(node, ast.arg) and node.arg in forbidden_names
+    ]
+    assert offenders == [], f"core/engine.py has a mode-flag-shaped parameter: {offenders}"
+
+
 def test_risk_context_service_never_mutates_broker_state_or_touches_phase8():
     text = RISK_CONTEXT_SERVICE_PATH.read_text(encoding="utf-8")
     forbidden_substrings = [
