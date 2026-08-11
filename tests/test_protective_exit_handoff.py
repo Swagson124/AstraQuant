@@ -44,7 +44,6 @@ from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission import phase7d_schema, phase7e_admission_verdict_schema
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.phase7b_close_reservation_models import (
-    CloseReservationExpiredError,
     CloseReservationSignalActionMismatchError,
     EnvelopeEconomicallyExpiredError,
     InsufficientClosableQuantityError,
@@ -2806,7 +2805,15 @@ class TestMismatchMatrix:
         finally:
             conn.close()
 
-    def test_stale_protective_close_reservation_expiry_rejected(self, tmp_path):
+    def test_stale_protective_close_reservation_expiry_does_not_block_prepare(self, tmp_path):
+        """Task5D Important 2 remediation (Mark, 2026-08-10 binding
+        decision): the protective_stop close reservation's own `expires_at`
+        is initial OTO materialization/retry metadata only
+        (`OtoProtectionLifecycleStore.materialize_from_entry_fill`'s own
+        first-materialization deadline) -- it must never invalidate a later
+        handoff prepared against a still-open, still-SUBMITTED/ACTIVE
+        episode. `prepare()` must succeed even though this reservation's own
+        `expires_at` is already at or before `evaluated_at`."""
         conn = _fully_migrated_connection(tmp_path)
         try:
             evidence = _seed_baseline(conn, suffix="miss-stale-reservation")
@@ -2816,8 +2823,13 @@ class TestMismatchMatrix:
             )
             conn.commit()
             store = _store(conn, evidence=evidence)
-            with pytest.raises(CloseReservationExpiredError):
-                store.prepare(**_prepare_kwargs(evidence))
+
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+
+            assert prepared.record.state == "PREPARED"
+            assert prepared.record.superseded_close_reservation_id == (
+                evidence["protective_close_reservation_id"]
+            )
         finally:
             conn.close()
 

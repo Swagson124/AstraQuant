@@ -709,6 +709,74 @@ def test_exit_long_confirmed_end_to_end_sell(tmp_path):
     assert handler.list_open_orders() == []
 
 
+def test_exit_long_confirmed_after_the_protection_materialization_deadline_has_long_elapsed(
+    tmp_path,
+):
+    """Task5D Important 2 remediation (Mark, 2026-08-10 binding decision):
+    protection remains episode-bound until flat; the one-bar deadline
+    `advance()` supplies as `protection_expires_at` (derived from this bar's
+    own `timeframe.nominal_duration`, mirroring `route()`'s own expiry
+    derivation) is initial OTO materialization/retry metadata only -- it
+    must never invalidate a later EXIT_LONG handoff prepared/resolved
+    against the still-open episode long after that deadline has objectively
+    elapsed. Advances through many further no-change bars, each far beyond
+    one bar's own nominal duration past the fill bar, before routing a real
+    EXIT_LONG through to CONFIRMED resolution -- proving the handoff is not
+    rejected and not silently treated as expired/invalid."""
+    strategy, timeframe, _service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    parent = handler.get_order(receipt.parent_client_order_id)
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert parent.status.value == "filled"
+    assert protective_stop.status.value == "submitted"
+
+    # Many further no-change bars (the protective stop's own trigger price
+    # is never crossed), each spanning far more than one bar's own nominal
+    # duration -- an arbitrarily late point relative to the original
+    # entry-fill bar's own one-bar materialization deadline, while the
+    # episode remains open the entire time. The total gap deliberately
+    # exceeds even a decade (3650 days) so this test cannot pass merely
+    # because some other still-generous placeholder horizon happens not to
+    # bind yet -- it must hold for a genuinely unbounded gap.
+    bar_end = fill_end
+    for _ in range(8):
+        next_end = bar_end + timedelta(days=500)
+        far_bar = _spy_bar(
+            timeframe=timeframe, start=bar_end, end=next_end, price=parent.limit_price
+        )
+        no_change_receipt = gateway.advance(far_bar)
+        assert no_change_receipt.lifecycle_receipt is None
+        bar_end = next_end
+
+    assert bar_end - fill_end > timedelta(days=3650)
+    assert bar_end - fill_end > 100 * timeframe.nominal_duration
+
+    exit_bar_end = bar_end + timeframe.nominal_duration
+    exit_bar = _spy_bar(
+        timeframe=timeframe, start=bar_end, end=exit_bar_end, price=parent.limit_price
+    )
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+    )
+
+    assert route_receipt.outcome == "HANDOFF_CONFIRMED"
+    assert route_receipt.replacement_outcome == ReplacementOutcome.CONFIRMED
+    assert route_receipt.protective_client_order_id == protective_client_order_id
+
+    superseded_stop = handler.get_order(protective_client_order_id)
+    assert superseded_stop.status.value == "can" + "celed"
+
+
 # ---------------------------------------------------------------------------
 # Task 5D Critical 2 remediation: a crashed prior process can leave a
 # durable PREPARED protective-exit handoff at three distinct points --

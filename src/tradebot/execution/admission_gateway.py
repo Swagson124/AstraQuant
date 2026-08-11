@@ -89,13 +89,6 @@ from tradebot.execution.handler import ExecutionHandler
 from tradebot.execution.oto_submitter import OtoSubmitter
 from tradebot.execution.replacement_models import ReplacementOutcome
 
-# Protection is episode-bound until flat (Mark, 2026-08-10 human decision) --
-# `ExecutionLifecycleStore.ingest_execution_batch` still requires a concrete
-# `protection_expires_at` strictly after `event_at`, so this horizon is a
-# deliberately generous, effectively-non-operational placeholder, never a
-# real operational deadline a still-open position could be invalidated by.
-_PROTECTION_HORIZON = timedelta(days=3650)
-
 _SUPPORTED_SIGNAL_ACTIONS = frozenset({SignalAction.ENTER_LONG, SignalAction.EXIT_LONG})
 
 
@@ -464,11 +457,24 @@ class AdmissionExecutionGateway:
 
         conn = self._risk_context_service.open_execution_connection()
         try:
+            # Honestly derived from this bar's own timeframe (mirrors
+            # route()'s own expiry derivation from
+            # signal.timeframe.nominal_duration above) -- Task5D Important 2
+            # remediation (Mark, 2026-08-10 binding decision): protection
+            # remains episode-bound until flat. This value is initial OTO
+            # materialization/retry metadata only
+            # (`OtoProtectionLifecycleStore.materialize_from_entry_fill`'s
+            # own first-materialization deadline,
+            # `oto_protection_store._canonical_first_materialization_expiry`)
+            # -- never an ongoing per-episode deadline. Elapsed
+            # materialization time cannot invalidate a later handoff:
+            # `ProtectiveExitHandoffStore._prepare_on_connection` never
+            # re-checks this stored value against wall/event time.
             receipt = ExecutionLifecycleStore(conn).ingest_execution_batch(
                 orders=orders,
                 fills=fills,
                 event_at=bar.end,
-                protection_expires_at=bar.end + _PROTECTION_HORIZON,
+                protection_expires_at=bar.end + bar.timeframe.nominal_duration,
             )
         finally:
             conn.close()

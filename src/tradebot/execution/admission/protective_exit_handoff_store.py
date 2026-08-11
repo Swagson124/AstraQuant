@@ -43,7 +43,6 @@ from tradebot.core.portfolio_snapshot import BrokerOnlyEvidence
 from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
 from tradebot.execution.admission.phase7b_close_reservation_models import (
     CloseReservationBasisMismatchError,
-    CloseReservationExpiredError,
 )
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
@@ -2807,15 +2806,18 @@ class ProtectiveExitHandoffStore:
                 f"{reservation_row['state']!r}, not SUBMITTED"
             )
 
-        protective_expires_at = _datetime_module.datetime.fromisoformat(
-            reservation_row["expires_at"]
-        )
-        if evaluated_at >= protective_expires_at:
-            raise CloseReservationExpiredError(
-                f"protective close_reservation {protective_close_reservation_id!r} expired at "
-                f"{protective_expires_at.isoformat()!r}, evaluated_at="
-                f"{evaluated_at.isoformat()!r}"
-            )
+        # Task5D Important 2 remediation (Mark, 2026-08-10 binding decision):
+        # this reservation's own `expires_at` is initial OTO
+        # materialization/retry metadata only
+        # (`OtoProtectionLifecycleStore.materialize_from_entry_fill`'s own
+        # first-materialization deadline,
+        # `oto_protection_store._canonical_first_materialization_expiry`) --
+        # protection is episode-bound until flat, never invalidated by
+        # elapsed materialization time. This reservation's own SUBMITTED
+        # state (checked above) and its protective_stops row's own ACTIVE
+        # state (checked below) are the only liveness gates a later handoff
+        # prepare may apply here; wall/event time elapsed since
+        # materialization is deliberately never consulted.
 
         position_episode_id = reservation_row["position_episode_id"]
         parent_entry_reservation_id = reservation_row["parent_entry_reservation_id"]
