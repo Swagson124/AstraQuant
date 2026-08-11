@@ -4,8 +4,8 @@
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "f9602a7b592baad23d58734e13f9f8861fa9212d",
-  "last_completed_head_subject": "fix(automation): enable productive Claude supervision",
+  "last_completed_head": "61008b2052aa7f8acbfe430dd3df8f1b2ff576c8",
+  "last_completed_head_subject": "feat(execution): route signals through phase 7 admission",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
@@ -16,11 +16,13 @@
     "phase8-task-5c3",
     "phase8-task-5c4",
     "phase8-all-five-shared-handler-compatibility",
-    "phase8-task-5d-exit-routing-seams"
+    "phase8-task-5d-exit-routing-seams",
+    "phase8-task-5d-enter-long-routing-and-advance"
   ],
-  "next_task": "phase8-task-5d-shared-admission-execution-gateway",
+  "next_task": "phase8-task-5d-exit-confirmed-staging-primitive",
   "remaining_roadmap": [
-    "phase8-task-5d-shared-admission-execution-gateway",
+    "phase8-task-5d-exit-confirmed-staging-primitive",
+    "phase8-task-5d-codex-review",
     "phase8-task-6-shared-event-driven-engine",
     "phase8-task-7-complete-metrics-and-comparison",
     "phase8-task-8-canonical-artifacts-and-cli",
@@ -30,5 +32,5 @@
   "open_findings": [],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "last_completed_head (f9602a7, 78b737a) are local automation-infra commits (persistent supervisor + permission fix), not Phase 8 roadmap work; the last roadmap commit remains 7e5e946 (in-flight/unreviewed execution-store exposure), one commit ahead of integration_branch_head (bedebd1) and of PROJECT.md's own log (last entry: Sec. 70, f1838a0). remaining_roadmap is verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md Tasks 5D-10; never Phase 9. Write/Edit tool permission was blocked for an extended prior span of this session (\"don't ask mode\"); f9602a7 fixed it. See automation/claude/phase8-handoff.md."
+  "notes": "61008b2 lands AdmissionExecutionGateway (src/tradebot/execution/admission_gateway.py): ENTER_LONG routing through real RiskContextService+OtoSubmitter (rejection/admission/replay-no-duplicate all tested), advance(bar) with pending-batch crash-retry safety, EXIT_LONG routing through record_strategy_exit_signal/resolve_live_target_for_exit/prepare() for the 'no live target' outcomes, plus a genuine AdmissionStore clock-injection fix (T2a/T2b order timestamps were hardcoded to wall-clock). 14 new gateway tests + 2 AdmissionStore tests, full affected set green normal and -O, Ruff/Black/diff clean. NOT done: ProtectiveExitHandoffStore.resolve()'s CONFIRMED/AMBIGUOUS path needs a durable 'stage confirmed replacement projection' primitive (target CANCELED, replacement SUBMITTED rows) that no production code currently writes -- see admission_gateway.py's module docstring for the full trace; plausibly belongs on Phase7BCloseReservationStore per its own _prepare_protective_exit_supersession_on_connection seam. This blocks the plan's second Task 5D bullet (real EXIT_LONG CONFIRMED end-to-end sell test). One pre-existing test_architecture_boundaries.py failure (test_risk_context_service_never_opens_a_nested_store_owned_transaction, from the earlier 7e5e946 record_strategy_exit_signal addition) confirmed present before this commit too (checked out c9fd990, reran); not introduced by this work, not yet fixed. Full suite has pre-existing tzdata/datetime-identity gaps unrelated to Phase 8 (Windows Python 3.14). remaining_roadmap verified against docs/superpowers/plans/2026-08-08-phase-8-backtesting.md Tasks 5D-10; never Phase 9. See automation/claude/phase8-handoff.md."
 }
