@@ -49,6 +49,27 @@ CONFIRMED). `REJECTED_NO_CHANGE` (no order state actually changes),
 `FILLED_INSTEAD` (a fill-driven transition `advance()`/
 `ExecutionLifecycleStore.ingest_execution_batch` already durably records
 separately), and a `no live target` resolution are unaffected.
+
+Crash recovery (Task5D Critical 2): a process crash between `store.prepare()`
+returning and `store.resolve(...)` completing leaves a durable `PREPARED`
+handoff with no further forward progress from this process. `_route_exit_long`
+is unconditionally crash-safe for this: `resolve_live_target_for_exit`'s own
+`existing_handoff` result already reports a still-`PREPARED` handoff (with its
+still-live `target`) whenever one exists for the trigger; `_route_exit_long`
+detects it and resumes via `store.reconstruct_prepared_replacement(...)`
+(never a second `store.prepare()` call, which is not a safe resume -- see that
+method's own docstring) instead of `store.prepare()`. The remaining sequence
+-- `handler.replace_protection(...)`, `stage_confirmed_replacement(...)` on
+CONFIRMED, `store.resolve(...)` -- is unchanged and is itself what makes every
+crash point converge: `SimulatedExecutionHandler.replace_protection`'s own
+`authenticated_replay` branch recognizes an already-CONFIRMED target/
+replacement pair and returns the identical `CONFIRMED` result again rather
+than re-mutating anything; `stage_confirmed_replacement` is its own
+documented zero-DML replay-safe no-op against an already-staged projection;
+and `resolve()` itself already tolerates a replay carrying the identical
+evidence. No caller-invoked recovery method is needed -- a caller never needs
+to invoke anything beyond routing the same signal/trigger through `route()`
+again after a restart.
 """
 
 from __future__ import annotations
@@ -327,13 +348,27 @@ class AdmissionExecutionGateway:
                     handoff_id=existing.handoff_id if existing is not None else None,
                 )
 
-            prepared = store.prepare(
-                trigger_key=trigger_key,
-                protective_close_reservation_id=resolved.protective_close_reservation_id,
-                target=resolved.target,
-                evaluated_at=evaluated_at,
-                expires_at=expiry,
-            )
+            existing = resolved.existing_handoff
+            if existing is not None and existing.state == "PREPARED":
+                # Task5D Critical 2 crash-recovery: a prior route() call
+                # already durably PREPARED this handoff and then crashed
+                # somewhere before this call's own prepare()/
+                # replace_protection()/resolve() sequence completed
+                # (immediately after prepare(); after the handler's own
+                # CONFIRMED return before staging; or after staging before
+                # resolve()). Never call store.prepare() again -- resume
+                # from durable evidence only (reconstruct_prepared_
+                # replacement's own docstring explains why a second
+                # prepare() call is not a safe resume).
+                prepared = store.reconstruct_prepared_replacement(existing.handoff_id)
+            else:
+                prepared = store.prepare(
+                    trigger_key=trigger_key,
+                    protective_close_reservation_id=resolved.protective_close_reservation_id,
+                    target=resolved.target,
+                    evaluated_at=evaluated_at,
+                    expires_at=expiry,
+                )
             replacement_result = self._handler.replace_protection(
                 target_client_order_id=prepared.record.target_client_order_id,
                 replacement=prepared.replacement,

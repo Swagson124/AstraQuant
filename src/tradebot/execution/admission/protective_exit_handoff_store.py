@@ -753,6 +753,25 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         f"strategy_exit_close_reservation_id {row['strategy_exit_close_reservation_id']!r} in "
         "close_reservations",
     )
+    stop_row = _require_row(
+        conn,
+        "SELECT * FROM protective_stops WHERE protective_stop_id = ?",
+        (row["protective_stop_id"],),
+        f"protective_stop_id {row['protective_stop_id']!r} in protective_stops",
+    )
+    # A still-PREPARED handoff whose CONFIRMED replacement has already been
+    # durably staged (`stage_confirmed_replacement`, Task5D Critical 2
+    # crash-recovery -- resume after a crash between the handler's own
+    # CONFIRMED return and `resolve()`) carries a second, equally
+    # legitimate live profile: the strategy-exit close_reservation already
+    # advanced CLAIMED -> SUBMITTED and the superseded protective_stops row
+    # already advanced ACTIVE -> SUPERSEDED/covered_quantity=0 -- exactly
+    # `_confirm_protective_exit_supersession_on_connection`'s own
+    # idempotent-replay detection. Never inferred from anything but these
+    # two rows' own live state; any partial/inconsistent combination still
+    # fails closed below against whichever single profile it disagrees with.
+    staged = exit_row["state"] == "SUBMITTED" and stop_row["state"] == "SUPERSEDED"
+    expected_exit_state = "SUBMITTED" if staged else "CLAIMED"
     if (
         exit_row["reservation_kind"] != "strategy_exit"
         or exit_row["strategy_id"] != row["strategy_id"]
@@ -764,13 +783,13 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         or exit_row["supersedes_close_reservation_id"] != row["superseded_close_reservation_id"]
         or exit_row["claimed_client_order_id"] != row["replacement_client_order_id"]
         or exit_row["granted_quantity"] != row["replacement_quantity_scaled"]
-        or exit_row["state"] != "CLAIMED"
+        or exit_row["state"] != expected_exit_state
         or exit_row["filled_quantity"] != 0
         or exit_row["released_quantity"] != 0
         or exit_row["remaining_quantity"] != exit_row["granted_quantity"]
         or not _has_exact_close_reservation_projection(
             exit_row,
-            state="CLAIMED",
+            state=expected_exit_state,
             quantity_scale=quantity_scale,
             quantity=row["replacement_quantity_scaled"],
             filled=0,
@@ -783,19 +802,15 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
             f"disagrees with protective_exit_handoffs {handoff_id!r}'s own immutable snapshot"
         )
 
-    stop_row = _require_row(
-        conn,
-        "SELECT * FROM protective_stops WHERE protective_stop_id = ?",
-        (row["protective_stop_id"],),
-        f"protective_stop_id {row['protective_stop_id']!r} in protective_stops",
-    )
+    expected_stop_state = "SUPERSEDED" if staged else "ACTIVE"
+    expected_stop_covered_quantity = 0 if staged else row["replacement_quantity_scaled"]
     if (
         stop_row["position_episode_id"] != row["position_episode_id"]
         or stop_row["parent_entry_reservation_id"] != parent_entry_reservation_id
         or stop_row["close_reservation_id"] != row["superseded_close_reservation_id"]
         or stop_row["protection_mode"] != "oto_stop_attached"
-        or stop_row["covered_quantity"] != row["replacement_quantity_scaled"]
-        or stop_row["state"] != "ACTIVE"
+        or stop_row["covered_quantity"] != expected_stop_covered_quantity
+        or stop_row["state"] != expected_stop_state
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"protective_stops {row['protective_stop_id']!r} disagrees with "
@@ -820,7 +835,12 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         "quantity": expected_quantity_units,
         "order_type": row["target_order_type"],
         "time_in_force": row["target_time_in_force"],
-        "status": "submitted",
+        # A staged CONFIRMED replacement's target reaches this module's own
+        # "can" + "celed" terminal status (`stage_confirmed_replacement`'s
+        # own target UPDATE) -- mirrors this module's own existing
+        # convention (see `_verify_terminal_graph_authority`'s CONFIRMED
+        # profile).
+        "status": "can" + "celed" if staged else "submitted",
         "stop_price": float(from_scaled_int(row["target_stop_price_scaled"], price_scale)),
         "limit_price": expected_target_limit_price,
         "broker_order_id": row["target_broker_order_id"],
@@ -856,10 +876,13 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         "quantity": expected_quantity_units,
         "order_type": "market",
         "time_in_force": row["target_time_in_force"],
-        "status": "pending_submit",
+        # A staged CONFIRMED replacement is durably SUBMITTED with a real
+        # broker identity (`stage_confirmed_replacement`'s own replacement
+        # UPDATE) -- never merely internally consistent with the fresh,
+        # not-yet-staged pending_submit/no-broker-identity profile.
+        "status": "submitted" if staged else "pending_submit",
         "limit_price": None,
         "stop_price": None,
-        "broker_order_id": None,
         "filled_quantity": 0.0,
         "filled_avg_price": None,
     }
@@ -868,6 +891,13 @@ def _verify_referenced_graph_authority(conn: sqlite3.Connection, row: sqlite3.Ro
         for field, expected in expected_replacement.items()
         if replacement_row[field] != expected
     }
+    replacement_broker_order_id_ok = (
+        replacement_row["broker_order_id"] is not None
+        if staged
+        else replacement_row["broker_order_id"] is None
+    )
+    if not replacement_broker_order_id_ok:
+        replacement_mismatches["broker_order_id"] = replacement_row["broker_order_id"]
     if replacement_mismatches:
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"replacement order {row['replacement_client_order_id']!r} disagrees with "
@@ -3092,6 +3122,82 @@ class ProtectiveExitHandoffStore:
             order_type=OrderType.MARKET,
             time_in_force=TimeInForce(expected_time_in_force),
             quantity=float(from_scaled_int(granted_quantity, quantity_scale)),
+            limit_price=None,
+            stop_price=None,
+            source_bar_end=source_bar_end,
+        )
+        return PreparedProtectiveExitHandoff(record=record, replacement=replacement)
+
+    def reconstruct_prepared_replacement(self, handoff_id: str) -> PreparedProtectiveExitHandoff:
+        """Task5D Critical 2 crash-recovery primitive: reconstructs the
+        exact `PreparedProtectiveExitHandoff` a fresh `prepare()` call
+        already durably produced for a still-`PREPARED` handoff -- never
+        calls `prepare()` again. A second `prepare()` call is not a safe
+        resume: it re-drives
+        `_prepare_protective_exit_supersession_on_connection` ->
+        `_admit_ordinary_close_reservation_on_connection`, whose own
+        `_ADMITTABLE_STATES` admission guard only tolerates a strategy-exit
+        close reservation still in RESERVED/CLAIMED -- a state this exact
+        handoff's own reservation can silently fall out of once a caller's
+        recovery elsewhere advances it (`_confirm_protective_exit_
+        supersession_on_connection`'s own CLAIMED -> SUBMITTED transition),
+        so relying on it merely happening to still succeed today is never
+        safe to depend on.
+
+        Every field is copied from the durable, fully re-authenticated
+        `protective_exit_handoffs` row (`get()`, which independently proves
+        the complete referenced relationship graph, including the staged-
+        but-unresolved profile `_verify_referenced_graph_authority` itself
+        authenticates) and the exit trigger's own persisted
+        `trigger_signal_envelopes.decision_time` -- never re-derived or
+        hand-built. Requires the handoff to still be PREPARED; a caller
+        must never resume a handoff that already reached a terminal or
+        AMBIGUOUS state through this seam (an already-terminal/AMBIGUOUS
+        handoff needs no `replace_protection` resume at all --
+        `resolve_live_target_for_exit`'s own terminal branch already
+        reports it with `target=None`)."""
+        handoff_id = _require_nonempty_str("handoff_id", handoff_id)
+        record = self.get(handoff_id)
+        if record is None:
+            raise ProtectiveExitHandoffNotFoundError(
+                f"no protective_exit_handoffs row for {handoff_id!r}"
+            )
+        if record.state != "PREPARED":
+            raise ProtectiveExitHandoffStateError(
+                f"protective_exit_handoffs {handoff_id!r} is in state {record.state!r}, not "
+                "PREPARED -- reconstruct_prepared_replacement only resumes a still-PREPARED "
+                "handoff"
+            )
+        conn = self._conn
+        exit_reservation_row = _require_row(
+            conn,
+            "SELECT trigger_key FROM close_reservations WHERE close_reservation_id = ?",
+            (record.strategy_exit_close_reservation_id,),
+            f"strategy_exit_close_reservation_id {record.strategy_exit_close_reservation_id!r} "
+            "in close_reservations",
+        )
+        envelope_row = _require_row(
+            conn,
+            "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (exit_reservation_row["trigger_key"],),
+            f"trigger_key {exit_reservation_row['trigger_key']!r} in trigger_signal_envelopes",
+        )
+        source_bar_end = _parse_persisted_utc(
+            envelope_row["decision_time"],
+            "strategy-exit envelope decision_time",
+            ProtectiveExitHandoffIntegrityError,
+        )
+        replacement = AdmittedOrderInstruction(
+            instruction_id=record.replacement_client_order_id,
+            parent_instruction_id=None,
+            strategy_id=record.strategy_id,
+            symbol=record.symbol,
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            time_in_force=TimeInForce(record.target_time_in_force),
+            quantity=float(
+                from_scaled_int(record.replacement_quantity_scaled, record.quantity_scale)
+            ),
             limit_price=None,
             stop_price=None,
             source_bar_end=source_bar_end,

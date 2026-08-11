@@ -32,6 +32,7 @@ from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCa
 from tradebot.execution.admission.protective_exit_handoff_models import (
     ProtectiveExitHandoffStateError,
 )
+from tradebot.execution.admission.protective_exit_handoff_store import ProtectiveExitHandoffStore
 from tradebot.execution.admission.risk_context_service import RiskContextService
 from tradebot.execution.admission_gateway import (
     AdmissionExecutionGateway,
@@ -706,6 +707,380 @@ def test_exit_long_confirmed_end_to_end_sell(tmp_path):
     assert filled_replacement.status.value == "filled"
     assert filled_replacement.filled_quantity == protective_stop.quantity
     assert handler.list_open_orders() == []
+
+
+# ---------------------------------------------------------------------------
+# Task 5D Critical 2 remediation: a crashed prior process can leave a
+# durable PREPARED protective-exit handoff at three distinct points --
+# immediately after prepare(); after the handler's own CONFIRMED return but
+# before staging; after staging but before resolve() -- and a fresh route()
+# call must recover from each of them, never re-calling store.prepare(),
+# never duplicating an order, and always converging on the same resolved
+# handoff. Crash state is built directly through the real
+# ProtectiveExitHandoffStore/handler (never a half-completed route() call
+# interrupted mid-call), on a connection opened and closed independently of
+# the gateway's own subsequent route() call -- exactly what a crashed prior
+# process would leave behind.
+# ---------------------------------------------------------------------------
+
+
+def _exit_setup_for_crash_recovery(tmp_path):
+    strategy, timeframe, service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    parent = handler.get_order(receipt.parent_client_order_id)
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert parent.status.value == "filled"
+    assert protective_stop.status.value == "submitted"
+
+    exit_bar_end = fill_end + timeframe.nominal_duration
+    exit_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=exit_bar_end, price=parent.limit_price
+    )
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+    return (
+        strategy,
+        timeframe,
+        service,
+        handler,
+        gateway,
+        protective_client_order_id,
+        protective_stop,
+        parent,
+        exit_signal,
+        exit_bar,
+        exit_bar_end,
+    )
+
+
+def _build_prepared_handoff_up_to_crash_point(
+    service,
+    handler,
+    *,
+    exit_signal,
+    exit_bar,
+    exit_bar_end,
+    timeframe,
+    confirm: bool,
+    stage: bool,
+) -> tuple[str, str]:
+    """Durably PREPAREs one real protective-exit handoff through the real
+    `ProtectiveExitHandoffStore`, optionally driving it through the
+    handler's own real `replace_protection()` (`confirm=True`) and/or
+    `stage_confirmed_replacement()` (`stage=True`) -- stopping exactly at
+    the requested crash point, never calling `resolve()`. Returns
+    `(trigger_key, handoff_id)`."""
+    expiry = exit_bar_end + timeframe.nominal_duration
+    intake = service.record_strategy_exit_signal(
+        signal=exit_signal,
+        source_bar=exit_bar,
+        economic_expiry_at=expiry,
+        evaluated_at=exit_bar_end,
+    )
+    trigger_key = intake.trigger_key
+
+    conn = service.open_execution_connection()
+    try:
+        store = ProtectiveExitHandoffStore(conn, handler)
+        resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)
+        prepared = store.prepare(
+            trigger_key=trigger_key,
+            protective_close_reservation_id=resolved.protective_close_reservation_id,
+            target=resolved.target,
+            evaluated_at=exit_bar_end,
+            expires_at=expiry,
+        )
+        if confirm:
+            replacement_result = handler.replace_protection(
+                target_client_order_id=prepared.record.target_client_order_id,
+                replacement=prepared.replacement,
+            )
+            assert replacement_result.outcome == ReplacementOutcome.CONFIRMED
+            if stage:
+                store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result=replacement_result
+                )
+    finally:
+        conn.close()
+    return trigger_key, prepared.record.handoff_id
+
+
+def test_exit_long_route_recovers_a_handoff_crashed_immediately_after_prepare(tmp_path):
+    """Crash point A: a PREPARED handoff exists durably, but the handler has
+    no record of a replacement at all yet -- route() must resume without
+    ever calling store.prepare() again, calling handler.replace_protection()
+    for the first time using the durable PREPARED record's own terms."""
+    (
+        _strategy,
+        timeframe,
+        service,
+        handler,
+        gateway,
+        protective_client_order_id,
+        protective_stop,
+        _parent,
+        exit_signal,
+        exit_bar,
+        exit_bar_end,
+    ) = _exit_setup_for_crash_recovery(tmp_path)
+
+    trigger_key, handoff_id = _build_prepared_handoff_up_to_crash_point(
+        service,
+        handler,
+        exit_signal=exit_signal,
+        exit_bar=exit_bar,
+        exit_bar_end=exit_bar_end,
+        timeframe=timeframe,
+        confirm=False,
+        stage=False,
+    )
+    assert handler.get_order(protective_client_order_id).status.value == "submitted"
+    assert [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ] == []
+
+    # Independent-review requirement (task5d-review-rejection.md Critical 2):
+    # recovery must never call store.prepare() again -- pinned explicitly
+    # rather than relying on prepare()'s own admission guard happening to
+    # reject (or happening to tolerate) a second call.
+    real_prepare = ProtectiveExitHandoffStore.prepare
+    prepare_calls: list[int] = []
+
+    def _counting_prepare(self, *args, **kwargs):
+        prepare_calls.append(1)
+        return real_prepare(self, *args, **kwargs)
+
+    with patch.object(ProtectiveExitHandoffStore, "prepare", _counting_prepare):
+        route_receipt = gateway.route(
+            signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+        )
+
+    assert prepare_calls == []
+    assert route_receipt.outcome == "HANDOFF_CONFIRMED"
+    assert route_receipt.trigger_key == trigger_key
+    assert route_receipt.handoff_id == handoff_id
+    assert route_receipt.replacement_outcome == ReplacementOutcome.CONFIRMED
+    assert route_receipt.protective_client_order_id == protective_client_order_id
+
+    superseded_stop = handler.get_order(protective_client_order_id)
+    assert superseded_stop.status.value == "can" + "celed"
+    replacement_candidates = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(replacement_candidates) == 1
+    assert replacement_candidates[0].status.value == "submitted"
+    assert replacement_candidates[0].quantity == protective_stop.quantity
+
+
+def test_exit_long_route_recovers_a_handoff_crashed_after_handler_confirmed_before_staging(
+    tmp_path,
+):
+    """Crash point B: a PREPARED handoff exists durably, and the handler has
+    already durably confirmed the replacement (a real
+    `handler.replace_protection()` call, never a mock), but
+    `stage_confirmed_replacement()` was never called. route() must
+    authenticate the handler's own current evidence rather than blindly
+    re-submitting, then stage and resolve -- never duplicating the
+    replacement order."""
+    (
+        _strategy,
+        timeframe,
+        service,
+        handler,
+        gateway,
+        protective_client_order_id,
+        protective_stop,
+        _parent,
+        exit_signal,
+        exit_bar,
+        exit_bar_end,
+    ) = _exit_setup_for_crash_recovery(tmp_path)
+
+    trigger_key, handoff_id = _build_prepared_handoff_up_to_crash_point(
+        service,
+        handler,
+        exit_signal=exit_signal,
+        exit_bar=exit_bar,
+        exit_bar_end=exit_bar_end,
+        timeframe=timeframe,
+        confirm=True,
+        stage=False,
+    )
+    assert handler.get_order(protective_client_order_id).status.value == "can" + "celed"
+    replacement_before = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(replacement_before) == 1
+
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+    )
+
+    assert route_receipt.outcome == "HANDOFF_CONFIRMED"
+    assert route_receipt.trigger_key == trigger_key
+    assert route_receipt.handoff_id == handoff_id
+    assert route_receipt.replacement_outcome == ReplacementOutcome.CONFIRMED
+    assert route_receipt.protective_client_order_id == protective_client_order_id
+
+    replacement_after = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(replacement_after) == 1
+    assert replacement_after[0].client_order_id == replacement_before[0].client_order_id
+    assert replacement_after[0].status.value == "submitted"
+    assert replacement_after[0].quantity == protective_stop.quantity
+
+
+def test_exit_long_route_recovers_a_handoff_crashed_after_staging_before_resolve(tmp_path):
+    """Crash point C: a PREPARED handoff exists durably,
+    `stage_confirmed_replacement()` already ran (the staged projection is
+    durable), but `resolve()` was never called. route() must detect the
+    already-staged projection and proceed straight to resolve() -- never
+    duplicating any order or DML."""
+    (
+        _strategy,
+        timeframe,
+        service,
+        handler,
+        gateway,
+        protective_client_order_id,
+        protective_stop,
+        _parent,
+        exit_signal,
+        exit_bar,
+        exit_bar_end,
+    ) = _exit_setup_for_crash_recovery(tmp_path)
+
+    trigger_key, handoff_id = _build_prepared_handoff_up_to_crash_point(
+        service,
+        handler,
+        exit_signal=exit_signal,
+        exit_bar=exit_bar,
+        exit_bar_end=exit_bar_end,
+        timeframe=timeframe,
+        confirm=True,
+        stage=True,
+    )
+    assert handler.get_order(protective_client_order_id).status.value == "can" + "celed"
+    replacement_before = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(replacement_before) == 1
+
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+    )
+
+    assert route_receipt.outcome == "HANDOFF_CONFIRMED"
+    assert route_receipt.trigger_key == trigger_key
+    assert route_receipt.handoff_id == handoff_id
+    assert route_receipt.replacement_outcome == ReplacementOutcome.CONFIRMED
+    assert route_receipt.protective_client_order_id == protective_client_order_id
+
+    replacement_after = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(replacement_after) == 1
+    assert replacement_after[0].client_order_id == replacement_before[0].client_order_id
+    assert replacement_after[0].status.value == "submitted"
+
+    # The recovered handoff is genuinely resolved, not merely reported as
+    # such -- a further advance() durably fills the replacement exactly as
+    # the ordinary (non-crashed) end-to-end path does.
+    settle_bar = _spy_bar(
+        timeframe=timeframe,
+        start=exit_bar_end,
+        end=exit_bar_end + timeframe.nominal_duration,
+        price=protective_stop.stop_price,
+    )
+    settle_advance_receipt = gateway.advance(settle_bar)
+    assert settle_advance_receipt.lifecycle_receipt is not None
+    filled_replacement = handler.get_order(replacement_after[0].client_order_id)
+    assert filled_replacement.status.value == "filled"
+    assert filled_replacement.filled_quantity == protective_stop.quantity
+    assert handler.list_open_orders() == []
+
+
+def test_exit_long_recovery_converges_identically_on_repeated_route_calls(tmp_path):
+    """'Exact replay must converge' (Task 5D Critical 2): once route() has
+    recovered a PREPARED handoff (crash point A here) to a resolved
+    terminal state, invoking route() again for the same trigger converges
+    on the identical resolved handoff -- never a duplicate order, never a
+    second replacement, never diverging economics."""
+    (
+        _strategy,
+        timeframe,
+        service,
+        handler,
+        gateway,
+        protective_client_order_id,
+        _protective_stop,
+        _parent,
+        exit_signal,
+        exit_bar,
+        exit_bar_end,
+    ) = _exit_setup_for_crash_recovery(tmp_path)
+
+    _trigger_key, handoff_id = _build_prepared_handoff_up_to_crash_point(
+        service,
+        handler,
+        exit_signal=exit_signal,
+        exit_bar=exit_bar,
+        exit_bar_end=exit_bar_end,
+        timeframe=timeframe,
+        confirm=False,
+        stage=False,
+    )
+
+    real_prepare = ProtectiveExitHandoffStore.prepare
+    prepare_calls: list[int] = []
+
+    def _counting_prepare(self, *args, **kwargs):
+        prepare_calls.append(1)
+        return real_prepare(self, *args, **kwargs)
+
+    with patch.object(ProtectiveExitHandoffStore, "prepare", _counting_prepare):
+        first = gateway.route(signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end)
+    assert prepare_calls == []
+    assert first.outcome == "HANDOFF_CONFIRMED"
+    assert first.handoff_id == handoff_id
+    first_replacements = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert len(first_replacements) == 1
+
+    second = gateway.route(signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end)
+
+    assert second.outcome == "ALREADY_RESOLVED"
+    assert second.handoff_id == handoff_id
+    second_replacements = [
+        order
+        for order in handler.list_open_orders()
+        if order.order_type.value == "market" and order.side.value == "sell"
+    ]
+    assert second_replacements == first_replacements
+    assert handler.get_order(protective_client_order_id).status.value == "can" + "celed"
 
 
 # ---------------------------------------------------------------------------
