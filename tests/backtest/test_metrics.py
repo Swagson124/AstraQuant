@@ -326,6 +326,43 @@ class TestZeroDenominators:
 
 
 # ---------------------------------------------------------------------------
+# All trades are losses (Task 7 plan bullet: "all losses" as its own
+# distinct edge case, symmetric to the all-wins/no-losses cases above but
+# exercised with more than one losing trade).
+# ---------------------------------------------------------------------------
+
+
+class TestAllTradesAreLosses:
+    def test_win_metrics_undefined_loss_metrics_defined_profit_factor_zero(self) -> None:
+        trades = (
+            _round_trip(realized_pnl=Decimal("-10"), exit_time=NOW + timedelta(hours=1)),
+            _round_trip(realized_pnl=Decimal("-30"), exit_time=NOW + timedelta(hours=2)),
+            _round_trip(realized_pnl=Decimal("-20"), exit_time=NOW + timedelta(hours=3)),
+        )
+        result = compute_metrics(_result(round_trip_trades=trades))
+        trade_metrics = result.trades
+        # gross_win == 0 with real losses present: profit_factor is a
+        # genuine, well-defined 0.0 (0 / 60), never "undefined" merely for
+        # lack of a win.
+        assert trade_metrics.profit_factor.value == pytest.approx(0.0)
+        assert trade_metrics.win_rate.value == pytest.approx(0.0)
+        assert trade_metrics.loss_rate.value == pytest.approx(1.0)
+        assert trade_metrics.average_win.value is None
+        assert trade_metrics.average_win.undefined_reason
+        assert trade_metrics.median_win.value is None
+        assert trade_metrics.largest_win.value is None
+        assert trade_metrics.payoff_ratio.value is None
+        assert trade_metrics.average_loss.value == pytest.approx(-20.0)
+        assert trade_metrics.median_loss.value == pytest.approx(-20.0)
+        assert trade_metrics.largest_loss.value == pytest.approx(-30.0)
+        assert trade_metrics.net_profit == pytest.approx(-60.0)
+        assert trade_metrics.expectancy.value == pytest.approx(-20.0)
+        assert trade_metrics.win_streak == 0
+        assert trade_metrics.loss_streak == 3
+        assert trade_metrics.trade_count == 3
+
+
+# ---------------------------------------------------------------------------
 # Zero variance (Sharpe / Sortino)
 # ---------------------------------------------------------------------------
 
@@ -538,6 +575,120 @@ class TestNegativeEquity:
         result = compute_metrics(_result(equity_curve=curve))
         assert math.isfinite(result.equity.ending_equity)
         assert result.equity.total_return.value is not None
+
+
+# ---------------------------------------------------------------------------
+# Hand-calculated defined-value equity metrics: total/annualized return,
+# exposure, turnover (Task 7 plan bullet: "hand-calculated tests for
+# total/annualized return ... exposure; turnover" -- distinct from the
+# undefined-reason edge cases exercised elsewhere in this file).
+# ---------------------------------------------------------------------------
+
+
+class TestHandCalculatedEquityMetrics:
+    def test_total_return_is_ending_minus_starting_over_starting(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(days=1), 100000, 110000),
+        )
+        result = compute_metrics(_result(equity_curve=curve))
+        # (110000 - 100000) / 100000 = 0.10
+        assert result.equity.total_return.value == pytest.approx(0.10)
+
+    def test_annualized_return_over_exactly_one_year_equals_total_return(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(days=365), 100000, 110000),
+        )
+        result = compute_metrics(_result(equity_curve=curve))
+        # elapsed_days == 365 -> exponent 365/365 == 1, so annualized return
+        # collapses to the total return exactly: (1.10)**1 - 1 = 0.10.
+        assert result.equity.annualized_return.value == pytest.approx(0.10)
+
+    def test_annualized_return_compounds_over_a_non_annual_period(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(days=730), 100000, 121000),
+        )
+        result = compute_metrics(_result(equity_curve=curve))
+        # total_return = (121000 - 100000) / 100000 = 0.21; elapsed_days=730
+        # (2 years) -> exponent 365/730 = 0.5, so annualized =
+        # (1.21 ** 0.5) - 1 = sqrt(1.21) - 1 = 1.1 - 1 = 0.10 exactly, since
+        # 1.1 * 1.1 = 1.21.
+        assert result.equity.annualized_return.value == pytest.approx(0.10)
+
+    def test_exposure_time_is_covered_seconds_over_total_elapsed_seconds(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(hours=10), 100000, 100000),
+        )
+        trades = (
+            _round_trip(
+                entry_time=NOW + timedelta(hours=1),
+                exit_time=NOW + timedelta(hours=3),
+            ),
+        )
+        result = compute_metrics(_result(equity_curve=curve, round_trip_trades=trades))
+        # Covered interval [+1h, +3h] = 2h out of a 10h total window: 0.2.
+        assert result.equity.exposure_time.value == pytest.approx(2.0 / 10.0)
+
+    def test_exposure_time_merges_overlapping_trade_intervals(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(hours=10), 100000, 100000),
+        )
+        trades = (
+            _round_trip(
+                strategy_id=STRATEGY_A,
+                symbol="SPY",
+                entry_time=NOW + timedelta(hours=1),
+                exit_time=NOW + timedelta(hours=4),
+            ),
+            _round_trip(
+                strategy_id=STRATEGY_B,
+                symbol="QQQ",
+                entry_time=NOW + timedelta(hours=3),
+                exit_time=NOW + timedelta(hours=6),
+            ),
+        )
+        result = compute_metrics(_result(equity_curve=curve, round_trip_trades=trades))
+        # [+1h,+4h] union [+3h,+6h] = [+1h,+6h] = 5h covered out of 10h,
+        # never double-counted for the [+3h,+4h] overlap: 0.5.
+        assert result.equity.exposure_time.value == pytest.approx(5.0 / 10.0)
+
+    def test_turnover_is_total_round_trip_notional_over_average_equity(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(hours=10), 100000, 100000),
+        )
+        trades = (_round_trip(quantity=10.0, entry_price=100.0, exit_price=110.0),)
+        result = compute_metrics(_result(equity_curve=curve, round_trip_trades=trades))
+        # entry notional 10*100=1000, exit notional 10*110=1100, total 2100;
+        # average equity over the flat curve is 100000: 2100 / 100000 = 0.021.
+        assert result.equity.turnover.value == pytest.approx(2100.0 / 100000.0)
+
+    def test_turnover_sums_every_round_trip_and_averages_a_moving_curve(self) -> None:
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(hours=10), 100000, 120000),
+        )
+        trades = (
+            _round_trip(quantity=10.0, entry_price=100.0, exit_price=110.0),
+            _round_trip(
+                strategy_id=STRATEGY_B,
+                symbol="QQQ",
+                quantity=5.0,
+                entry_price=200.0,
+                exit_price=190.0,
+                entry_time=NOW + timedelta(hours=2),
+                exit_time=NOW + timedelta(hours=3),
+            ),
+        )
+        result = compute_metrics(_result(equity_curve=curve, round_trip_trades=trades))
+        # Trade 1 notional: 10*100 + 10*110 = 2100. Trade 2 notional:
+        # 5*200 + 5*190 = 1950. Total = 4050. Average equity over the two
+        # curve points (100000, 120000) = 110000. 4050 / 110000.
+        assert result.equity.turnover.value == pytest.approx(4050.0 / 110000.0)
 
 
 # ---------------------------------------------------------------------------
