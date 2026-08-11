@@ -598,6 +598,134 @@ def test_t2a_then_t2b_full_resolution(tmp_path):
         conn.close()
 
 
+def test_t2a_and_t2b_stamp_order_timestamps_from_an_injected_clock(tmp_path):
+    """`AdmissionStore` defaults to the real wall clock for `orders.
+    submitted_at`/`updated_at` (correct for live/paper, where a T2a/T2b
+    write genuinely happens at real "now") -- but a caller composing it
+    against historical-clock evidence (Phase 8 backtest replay) must be able
+    to inject an explicit clock so those durable order-row timestamps agree
+    with the same historical instant every other admission-layer evidence
+    (broker acquisition, OTO materialization) already uses. Omitting the
+    clock preserves the exact pre-existing real-wall-clock behavior."""
+    store = phase7b_v5_admission_case(tmp_path)
+    _admit_decision_with_entry_reservation(store)
+
+    injected_now = datetime(2019, 3, 4, 5, 6, 7, tzinfo=UTC)
+    clocked_store = AdmissionStore(db_path=tmp_path / "journal.sqlite3", clock=lambda: injected_now)
+    clocked_store.t2a_presubmit_admission(
+        entry_reservation_id="er-trg-1",
+        contingent_authorization_id="cpa-er-trg-1",
+        parent_client_order_id=store.parent_client_order_id,
+        canonical_identity=store.canonical_identity,
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        quantity=100.0,
+        limit_price=10.00,
+        time_in_force="day",
+        expected_child=store.expected_child,
+    )
+    clocked_store.t2b_response_ingestion(
+        parent_client_order_id=store.parent_client_order_id,
+        parent_broker_order_id="alpaca-parent-clock",
+        parent_status="accepted",
+        parent_filled_quantity=0.0,
+        children=[
+            ResolvedChildEvidence(
+                child_client_order_id="alpaca-child-clock",
+                broker_child_order_id="alpaca-child-broker-clock",
+                symbol="SPY",
+                side="sell",
+                quantity=100_000_000,
+                quantity_scale=6,
+                stop_price=500,
+                price_scale=2,
+                order_type="stop",
+                limit_price=None,
+                time_in_force="day",
+                status="held",
+                evidence="submit_order() synchronous response, legs[0]",
+            )
+        ],
+    )
+
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        # The parent order row is adopted from the pre-existing Phase 7B
+        # claim (test_t2a_adopts_phase7b_claim_without_reinserting_parent)
+        # -- T2a/T2b never re-insert or stamp its submitted_at. The freshly
+        # T2b-inserted child row is the one `_insert_order_row` call this
+        # scenario actually exercises.
+        child = conn.execute(
+            "SELECT submitted_at, updated_at, created_at FROM orders WHERE client_order_id = ?",
+            ("alpaca-child-clock",),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert child["submitted_at"] == injected_now.isoformat()
+    assert child["updated_at"] == injected_now.isoformat()
+    assert child["created_at"] == injected_now.isoformat()
+
+
+def test_admission_store_defaults_to_the_real_wall_clock_when_none_is_injected(tmp_path):
+    """No `clock` argument at all must reproduce the exact pre-existing
+    real-wall-clock behavior -- never silently default to some fixed
+    epoch/placeholder value."""
+    store = phase7b_v5_admission_case(tmp_path)
+    _admit_decision_with_entry_reservation(store)
+
+    before = datetime.now(UTC)
+    plain_store = AdmissionStore(db_path=tmp_path / "journal.sqlite3")
+    plain_store.t2a_presubmit_admission(
+        entry_reservation_id="er-trg-1",
+        contingent_authorization_id="cpa-er-trg-1",
+        parent_client_order_id=store.parent_client_order_id,
+        canonical_identity=store.canonical_identity,
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        quantity=100.0,
+        limit_price=10.00,
+        time_in_force="day",
+        expected_child=store.expected_child,
+    )
+    plain_store.t2b_response_ingestion(
+        parent_client_order_id=store.parent_client_order_id,
+        parent_broker_order_id="alpaca-parent-default-clock",
+        parent_status="accepted",
+        parent_filled_quantity=0.0,
+        children=[
+            ResolvedChildEvidence(
+                child_client_order_id="alpaca-child-default-clock",
+                broker_child_order_id="alpaca-child-broker-default-clock",
+                symbol="SPY",
+                side="sell",
+                quantity=100_000_000,
+                quantity_scale=6,
+                stop_price=500,
+                price_scale=2,
+                order_type="stop",
+                limit_price=None,
+                time_in_force="day",
+                status="held",
+                evidence="submit_order() synchronous response, legs[0]",
+            )
+        ],
+    )
+    after = datetime.now(UTC)
+
+    conn = open_connection(tmp_path / "journal.sqlite3")
+    try:
+        child = conn.execute(
+            "SELECT submitted_at FROM orders WHERE client_order_id = ?",
+            ("alpaca-child-default-clock",),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    stamped = datetime.fromisoformat(child["submitted_at"])
+    assert before <= stamped <= after
+
+
 # --- T2a idempotency and conflict ---
 
 

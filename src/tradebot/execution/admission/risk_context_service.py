@@ -2020,8 +2020,14 @@ class RiskContextService:
         """Builds an `AdmissionStore` bound to this service's own
         bootstrap-owned `_db_path`/`_config_dir` (task5d-architecture-
         map.md, B2) -- a caller never supplies a raw database path or
-        config directory, and can never target a different journal."""
-        return AdmissionStore(db_path=self._db_path, config_dir=self._config_dir)
+        config directory, and can never target a different journal. Also
+        threads this service's own bootstrap-owned clock through, so a
+        freshly T2a/T2b-inserted order's `submitted_at`/`updated_at`/
+        `created_at` agree with the same historical instant every other
+        admission-layer evidence (broker acquisition, OTO materialization)
+        this service already uses -- never real wall-clock "now" during
+        historical replay."""
+        return AdmissionStore(db_path=self._db_path, config_dir=self._config_dir, clock=self._clock)
 
     def open_execution_connection(self) -> sqlite3.Connection:
         """Opens one fully schema-initialized, caller-owned SQLite

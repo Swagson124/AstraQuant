@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import math
 import sqlite3
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -359,10 +360,27 @@ class StrategySignalEntryReservationActionMismatchError(Exception):
 
 class AdmissionStore:
     def __init__(
-        self, db_path: Path = DEFAULT_DB_PATH, *, config_dir: Path = DEFAULT_CONFIG_DIR
+        self,
+        db_path: Path = DEFAULT_DB_PATH,
+        *,
+        config_dir: Path = DEFAULT_CONFIG_DIR,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._db_path = db_path
         self._config_dir = config_dir
+        # Defaults to the real wall clock -- correct for live/paper, where a
+        # T2a/T2b write genuinely happens at real "now". A caller composing
+        # this store against historical-clock evidence (Phase 8 backtest
+        # replay, via RiskContextService.new_admission_store()) injects its
+        # own bootstrap-owned clock so freshly inserted orders.submitted_at/
+        # updated_at/created_at agree with the same historical instant every
+        # other admission-layer evidence (broker acquisition, OTO
+        # materialization) already uses (mirrors BrokerEvidenceAdapter's own
+        # optional-clock pattern, Task 5A1).
+        self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
+
+    def _now_iso(self) -> str:
+        return self._clock().isoformat()
 
     @contextmanager
     def _unit_of_work(self):
@@ -403,7 +421,7 @@ class AdmissionStore:
         broker_order_id: str | None = None,
         filled_quantity: float = 0.0,
     ) -> None:
-        now = _now_iso()
+        now = self._now_iso()
         conn.execute(
             """
             INSERT INTO orders (
@@ -451,7 +469,7 @@ class AdmissionStore:
         conn.execute(
             "UPDATE orders SET status = ?, broker_order_id = COALESCE(?, broker_order_id), "
             "filled_quantity = ?, updated_at = ? WHERE client_order_id = ?",
-            (status, broker_order_id, new_filled, _now_iso(), client_order_id),
+            (status, broker_order_id, new_filled, self._now_iso(), client_order_id),
         )
 
     # --- T1: decision_and_initial_reservation (Phase 7A primitive) ---

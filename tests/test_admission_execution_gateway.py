@@ -1,0 +1,619 @@
+"""Real-SQLite tests for tradebot.execution.admission_gateway (Phase 8 Task
+5D): the only path from a strategy Signal through real Phase 7 admission to
+execution. Real RiskContextService, real ProtectiveExitHandoffStore, real
+ExecutionLifecycleStore, and Task 4's real SimulatedExecutionHandler -- no
+mocked DB, no broker/network/paper/live access."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from unittest.mock import patch
+
+import pytest
+
+from tradebot.backtest.config import BacktestConfig
+from tradebot.backtest.costs import CommissionSchedule, CompositeCostModel
+from tradebot.backtest.execution import SimulatedExecutionHandler
+from tradebot.backtest.portfolio import PortfolioLedger
+from tradebot.brokers.base import BrokerInterface, HealthCheckResult
+from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
+from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings, load_strategy_configs
+from tradebot.core.identity import build_atr_evidence_identity, build_atr_evidence_stable_identity
+from tradebot.core.models import AccountInfo, Bar, Order, Position, Signal, SignalAction
+from tradebot.core.sqlite_util import open_connection
+from tradebot.core.timeframe import Timeframe
+from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
+from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
+from tradebot.execution.admission.protective_exit_handoff_models import (
+    ProtectiveExitHandoffStateError,
+)
+from tradebot.execution.admission.risk_context_service import RiskContextService
+from tradebot.execution.admission_gateway import (
+    AdmissionExecutionGateway,
+    AdmissionRouteReceipt,
+    ExecutionAdvanceReceipt,
+    GatewayAdvanceProtocolError,
+    GatewayConstructionError,
+    GatewayHandlerCapabilityError,
+    GatewayInputError,
+)
+
+# entry_reservations.claimed_at (Phase 7's own T1 claim step) is still
+# stamped from the real wall clock, never the injected evaluated_at/broker
+# clock (only broker-evidence acquisition and first OTO materialization
+# were made historical-clock-aware, per PROJECT.md Sec. 61/70) --
+# ProtectiveExitHandoffStore's own chronology check requires
+# entry decision_time <= claimed_at (real "now") <= opening fill's
+# filled_at <= exit decision_time. EVALUATED_AT is therefore pinned safely
+# before real "now" so admission's own claim always satisfies the lower
+# bound regardless of when this test actually runs.
+EVALUATED_AT = datetime.now(UTC) - timedelta(days=2)
+
+
+class _Broker(BrokerInterface):
+    """Read-only, fixed broker evidence for RiskContextService's own
+    entry-admission path (never consulted by EXIT_LONG routing at all --
+    ProtectiveExitHandoffStore's broker-evidence source is the gateway's own
+    handler, matching a real backtest composition)."""
+
+    def health_check(self) -> HealthCheckResult:  # pragma: no cover - unused
+        raise AssertionError("health_check is outside this component path")
+
+    def get_account(self) -> AccountInfo:
+        return AccountInfo(
+            account_id="gateway-test-account",
+            is_active=True,
+            is_trading_blocked=False,
+            currency="USD",
+            cash=100_000.0,
+            equity=100_000.0,
+            buying_power=100_000.0,
+        )
+
+    def get_positions(self) -> list[Position]:
+        return []
+
+    def list_open_orders(self) -> list[Order]:
+        return []
+
+    def submit_order(self, order: Order) -> Order:  # pragma: no cover - forbidden
+        raise AssertionError("RiskContextService must not submit to a broker")
+
+    def cancel_order(self, client_order_id: str) -> Order:  # pragma: no cover - forbidden
+        raise AssertionError("RiskContextService must not cancel a broker order")
+
+    def get_order(self, client_order_id: str):  # pragma: no cover - forbidden
+        raise AssertionError("RiskContextService must not query individual broker orders")
+
+    def get_nested_order(self, broker_order_id: str):  # pragma: no cover - forbidden
+        raise AssertionError("RiskContextService must not query nested broker orders")
+
+    def query_order_history(self, query):  # pragma: no cover - forbidden
+        raise AssertionError("RiskContextService must not query broker history")
+
+
+class _AtrProvider:
+    def get_atr_evidence(self, *, symbol, timeframe, decision_time, bar_identity, atr_period):
+        atr_value = Decimal("3.00")
+        identity = build_atr_evidence_identity(
+            symbol=symbol,
+            timeframe=timeframe,
+            decision_time=decision_time,
+            bar_identity=bar_identity,
+            atr_period=atr_period,
+            atr_value=atr_value,
+            atr_scale=2,
+            source_identity="gateway-test-atr",
+            source_version="v1",
+            acquired_at=EVALUATED_AT,
+        )
+        return AtrEvidence(
+            schema_version=ATR_EVIDENCE_SCHEMA_VERSION,
+            symbol=symbol,
+            timeframe=timeframe,
+            decision_time=decision_time,
+            bar_identity=bar_identity,
+            atr_period=atr_period,
+            atr_value=atr_value,
+            atr_scale=2,
+            source_identity="gateway-test-atr",
+            source_version="v1",
+            acquired_at=EVALUATED_AT,
+            evidence_identity=identity,
+            stable_identity=build_atr_evidence_stable_identity(
+                symbol=symbol,
+                timeframe=timeframe,
+                decision_time=decision_time,
+                bar_identity=bar_identity,
+                atr_period=atr_period,
+                atr_value=atr_value,
+                atr_scale=2,
+                source_identity="gateway-test-atr",
+                source_version="v1",
+            ),
+        )
+
+
+def _seed_real_capital_anchors(
+    service: RiskContextService, db_path, *, daily_baseline_equity: Decimal = Decimal("100000")
+) -> None:
+    conn = open_connection(db_path)
+    try:
+        service._ensure_schema(conn)  # noqa: SLF001 - service owns migration-chain authority
+        store = Phase7DCapitalControlStore(conn, clock=lambda: EVALUATED_AT)
+        store.initialize_or_roll_daily_baseline(
+            snapshot_acquired_at=EVALUATED_AT,
+            account_equity=daily_baseline_equity,
+            money_scale=2,
+            account_snapshot_identity="gateway-test-anchor",
+        )
+        store.advance_high_water_mark(
+            snapshot_acquired_at=EVALUATED_AT,
+            account_equity=Decimal("100000"),
+            money_scale=2,
+            account_snapshot_identity="gateway-test-anchor",
+        )
+    finally:
+        conn.close()
+
+
+def _spy_strategy_and_timeframe():
+    configs = {config.symbol: config for config in load_strategy_configs(DEFAULT_CONFIG_DIR)}
+    strategy = configs["SPY"]
+    market_types = {
+        item.symbol: item.market_type for item in load_settings(DEFAULT_CONFIG_DIR).symbols
+    }
+    timeframe = Timeframe.from_config(strategy.timeframe, market_types["SPY"])
+    return strategy, timeframe
+
+
+def _spy_bar(*, timeframe: Timeframe, start: datetime, end: datetime, price: float) -> Bar:
+    return Bar(
+        symbol="SPY",
+        timeframe=timeframe,
+        start=start,
+        end=end,
+        open=price,
+        high=price + 1.0,
+        low=price - 1.0,
+        close=price,
+        volume=10_000.0,
+        is_partial=False,
+    )
+
+
+def _spy_signal(
+    strategy_name: str, timeframe: Timeframe, decision_time: datetime, action: SignalAction
+) -> Signal:
+    return Signal(
+        strategy_id=strategy_name,
+        symbol="SPY",
+        timeframe=timeframe,
+        action=action,
+        decision_time=decision_time,
+        reason="gateway test",
+    )
+
+
+def _build_gateway(
+    tmp_path, strategy_name: str, *, daily_baseline_equity: Decimal = Decimal("100000")
+):
+    db_path = tmp_path / "gateway.sqlite3"
+    RiskContextService._reset_for_testing()
+    service = RiskContextService.bootstrap(
+        db_path=db_path, broker=_Broker(), atr_provider=_AtrProvider(), clock=lambda: EVALUATED_AT
+    )
+    _seed_real_capital_anchors(service, db_path, daily_baseline_equity=daily_baseline_equity)
+
+    ledger = PortfolioLedger(BacktestConfig(starting_cash=Decimal("100000")))
+    cost_model = CompositeCostModel(
+        cost_models=(),
+        commission_schedule=CommissionSchedule(
+            per_order=Decimal("0"), per_unit=Decimal("0"), minimum=Decimal("0")
+        ),
+    )
+    handler = SimulatedExecutionHandler(
+        ledger,
+        cost_model,
+        lambda client_order_id: strategy_name,
+        {"SPY": 8},
+        {"SPY": 2},
+    )
+    gateway = AdmissionExecutionGateway(risk_context_service=service, handler=handler)
+    return service, handler, gateway, db_path
+
+
+@pytest.fixture(autouse=True)
+def _reset_risk_context_service():
+    yield
+    RiskContextService._reset_for_testing()
+
+
+# ---------------------------------------------------------------------------
+# Construction / input guards
+# ---------------------------------------------------------------------------
+
+
+def test_construction_rejects_a_handler_missing_the_execution_handler_protocol(tmp_path):
+    db_path = tmp_path / "j.sqlite3"
+    RiskContextService._reset_for_testing()
+    service = RiskContextService.bootstrap(
+        db_path=db_path, broker=_Broker(), atr_provider=_AtrProvider(), clock=lambda: EVALUATED_AT
+    )
+
+    class _NotAHandler:
+        pass
+
+    with pytest.raises(GatewayConstructionError):
+        AdmissionExecutionGateway(risk_context_service=service, handler=_NotAHandler())
+
+
+def test_construction_rejects_a_non_risk_context_service():
+    handler = SimulatedExecutionHandler(
+        PortfolioLedger(BacktestConfig(starting_cash=Decimal("100000"))),
+        CompositeCostModel(
+            cost_models=(),
+            commission_schedule=CommissionSchedule(
+                per_order=Decimal("0"), per_unit=Decimal("0"), minimum=Decimal("0")
+            ),
+        ),
+        lambda client_order_id: "spy",
+        {"SPY": 0},
+        {"SPY": 2},
+    )
+    with pytest.raises(GatewayConstructionError):
+        AdmissionExecutionGateway(risk_context_service=object(), handler=handler)
+
+
+def test_route_rejects_unsupported_signal_action(tmp_path):
+    """SignalAction currently has only ENTER_LONG/EXIT_LONG, both supported
+    -- a third action can only ever reach this guard via a hostile
+    model_construct bypass (never real Signal construction), exactly the
+    kind of copied/forged model this codebase's admission layer always
+    fails closed against rather than trusting."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, _handler, gateway, _db_path = _build_gateway(tmp_path, strategy.name)
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    hostile_signal = Signal.model_construct(
+        strategy_id=strategy.name,
+        symbol="SPY",
+        timeframe=timeframe,
+        action="hold",
+        decision_time=EVALUATED_AT,
+        reason="unsupported",
+    )
+    with pytest.raises(GatewayInputError):
+        gateway.route(signal=hostile_signal, source_bar=bar, evaluated_at=EVALUATED_AT)
+
+
+def test_route_rejects_a_non_signal_instance(tmp_path):
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, _handler, gateway, _db_path = _build_gateway(tmp_path, strategy.name)
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    with pytest.raises(GatewayInputError):
+        gateway.route(signal="not-a-signal", source_bar=bar, evaluated_at=EVALUATED_AT)
+
+
+def test_advance_rejects_a_non_bar_instance(tmp_path):
+    strategy, _timeframe = _spy_strategy_and_timeframe()
+    _service, _handler, gateway, _db_path = _build_gateway(tmp_path, strategy.name)
+    with pytest.raises(GatewayInputError):
+        gateway.advance("not-a-bar")
+
+
+# ---------------------------------------------------------------------------
+# ENTER_LONG: rejection submits nothing; admission creates one OTO
+# submission; replay cannot duplicate a position.
+# ---------------------------------------------------------------------------
+
+
+def test_enter_long_rejection_submits_nothing(tmp_path):
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    # Daily baseline far above current broker equity forces a real
+    # daily-loss-guard REJECTED verdict -- never a raised exception.
+    _service, handler, gateway, _db_path = _build_gateway(
+        tmp_path, strategy.name, daily_baseline_equity=Decimal("200000")
+    )
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.ENTER_LONG)
+
+    receipt = gateway.route(
+        signal=signal, source_bar=bar, evaluated_at=EVALUATED_AT, ownership_token="owner-reject"
+    )
+
+    assert isinstance(receipt, AdmissionRouteReceipt)
+    assert receipt.outcome == "REJECTED"
+    assert receipt.rejection_reason is not None
+    assert receipt.parent_client_order_id is None
+    assert handler.list_open_orders() == []
+
+
+def test_enter_long_requires_a_handler_with_oto_submission_capability(tmp_path):
+    """ENTER_LONG admission must fail closed with a clear, typed error --
+    never an opaque AttributeError -- when the owned handler lacks
+    submit_oto/recover_oto (Phase 8 proves simulator semantics only)."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    db_path = tmp_path / "no_oto.sqlite3"
+    RiskContextService._reset_for_testing()
+    service = RiskContextService.bootstrap(
+        db_path=db_path, broker=_Broker(), atr_provider=_AtrProvider(), clock=lambda: EVALUATED_AT
+    )
+    _seed_real_capital_anchors(service, db_path)
+
+    class _HandlerWithoutOtoSubmission:
+        def on_bar(self, bar):
+            return ()
+
+        def submit(self, instruction):
+            raise AssertionError("not exercised")
+
+        def cancel(self, client_order_id):
+            raise AssertionError("not exercised")
+
+        def get_account(self):
+            raise AssertionError("not exercised")
+
+        def get_positions(self):
+            return []
+
+        def list_open_orders(self):
+            return []
+
+        def get_order(self, client_order_id):
+            return None
+
+        def replace_protection(self, *, target_client_order_id, replacement):
+            raise AssertionError("not exercised")
+
+    gateway = AdmissionExecutionGateway(
+        risk_context_service=service, handler=_HandlerWithoutOtoSubmission()
+    )
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.ENTER_LONG)
+
+    with pytest.raises(GatewayHandlerCapabilityError):
+        gateway.route(
+            signal=signal, source_bar=bar, evaluated_at=EVALUATED_AT, ownership_token="owner-no-oto"
+        )
+
+
+def test_enter_long_admission_creates_one_oto_submission(tmp_path):
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, handler, gateway, _db_path = _build_gateway(tmp_path, strategy.name)
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.ENTER_LONG)
+
+    receipt = gateway.route(
+        signal=signal, source_bar=bar, evaluated_at=EVALUATED_AT, ownership_token="owner-admit"
+    )
+
+    assert receipt.outcome == "ADMITTED"
+    assert receipt.parent_client_order_id is not None
+    parent = handler.get_order(receipt.parent_client_order_id)
+    child = handler.get_order(f"{receipt.parent_client_order_id}-oto-stop")
+    assert parent is not None and child is not None
+    assert parent.side.value == "buy" and child.side.value == "sell"
+    assert parent.symbol == "SPY" and child.symbol == "SPY"
+    assert len(handler.list_open_orders()) == 2
+
+
+def test_enter_long_replay_cannot_duplicate_a_position(tmp_path):
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, handler, gateway, _db_path = _build_gateway(tmp_path, strategy.name)
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.ENTER_LONG)
+
+    first = gateway.route(
+        signal=signal, source_bar=bar, evaluated_at=EVALUATED_AT, ownership_token="owner-replay"
+    )
+    second = gateway.route(
+        signal=signal, source_bar=bar, evaluated_at=EVALUATED_AT, ownership_token="owner-replay"
+    )
+
+    assert first.outcome == second.outcome == "ADMITTED"
+    assert first.parent_client_order_id == second.parent_client_order_id
+    assert first.entry_reservation_id == second.entry_reservation_id
+    assert len(handler.list_open_orders()) == 2
+    assert handler.get_positions() == []
+
+
+# ---------------------------------------------------------------------------
+# advance(): fills are journaled; a pending retry re-ingests the captured
+# batch rather than calling on_bar again.
+# ---------------------------------------------------------------------------
+
+
+def _admit_and_get_fill_setup(tmp_path):
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    service, handler, gateway, db_path = _build_gateway(tmp_path, strategy.name)
+    entry_bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    # Real engine sequencing (PROJECT.md Sec. 60): advance() runs for a bar
+    # before any strategy/route() decision made from it -- this also
+    # advances the handler's own clock to EVALUATED_AT before OTO
+    # submission, so the handler's in-memory order timestamps agree with
+    # the durable admission-layer's own (now historical-clock-injected)
+    # order-row timestamps.
+    gateway.advance(entry_bar)
+    signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.ENTER_LONG)
+    receipt = gateway.route(
+        signal=signal, source_bar=entry_bar, evaluated_at=EVALUATED_AT, ownership_token="owner-fill"
+    )
+    assert receipt.outcome == "ADMITTED"
+    parent = handler.get_order(receipt.parent_client_order_id)
+    # entry_reservations.claimed_at (Phase 7's own T1 claim) is stamped from
+    # the real wall clock (see the EVALUATED_AT comment above) -- the fill
+    # bar is deliberately anchored to real "now" plus a safety margin, never
+    # to EVALUATED_AT itself, so ProtectiveExitHandoffStore's own
+    # `claimed_at <= opening fill's filled_at` chronology bound always holds
+    # regardless of how long admission itself took to run.
+    fill_start = datetime.now(UTC) + timedelta(days=2)
+    fill_end = fill_start + timeframe.nominal_duration
+    fill_bar = _spy_bar(
+        timeframe=timeframe, start=fill_start, end=fill_end, price=parent.limit_price
+    )
+    return strategy, timeframe, service, handler, gateway, db_path, receipt, fill_bar, fill_end
+
+
+def test_advance_ingests_a_fill_and_materializes_protection(tmp_path):
+    _strategy, _tf, _service, handler, gateway, _db, receipt, fill_bar, _fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+
+    advance_receipt = gateway.advance(fill_bar)
+
+    assert isinstance(advance_receipt, ExecutionAdvanceReceipt)
+    assert len(advance_receipt.execution_results) == 1
+    assert advance_receipt.lifecycle_receipt is not None
+    assert advance_receipt.lifecycle_receipt.materialized_episode_ids
+    parent = handler.get_order(receipt.parent_client_order_id)
+    child = handler.get_order(f"{receipt.parent_client_order_id}-oto-stop")
+    assert parent.status.value == "filled"
+    assert child.status.value == "submitted"
+
+
+def test_advance_on_an_already_processed_bar_returns_no_lifecycle_receipt(tmp_path):
+    _strategy, _tf, _service, _handler, gateway, _db, _receipt, fill_bar, _fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    first = gateway.advance(fill_bar)
+    assert first.lifecycle_receipt is not None
+
+    second = gateway.advance(fill_bar)
+    assert second.execution_results == ()
+    assert second.lifecycle_receipt is None
+
+
+def test_advance_retries_a_pending_batch_without_calling_on_bar_again(tmp_path):
+    _strategy, _tf, _service, handler, gateway, _db, _receipt, fill_bar, _fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+
+    real_on_bar = SimulatedExecutionHandler.on_bar
+    on_bar_calls: list[int] = []
+
+    def _counting_on_bar(self, bar):
+        on_bar_calls.append(1)
+        return real_on_bar(self, bar)
+
+    with patch.object(
+        ExecutionLifecycleStore, "ingest_execution_batch", side_effect=RuntimeError("boom")
+    ):
+        with patch.object(SimulatedExecutionHandler, "on_bar", _counting_on_bar):
+            with pytest.raises(RuntimeError):
+                gateway.advance(fill_bar)
+
+    assert len(on_bar_calls) == 1
+    assert "SPY" in gateway._pending_batches  # noqa: SLF001 - proving retry-safety internals
+
+    with patch.object(SimulatedExecutionHandler, "on_bar", _counting_on_bar):
+        retried = gateway.advance(fill_bar)
+
+    # on_bar was never called a second time -- the captured batch from the
+    # failed attempt was re-ingested directly.
+    assert len(on_bar_calls) == 1
+    assert retried.lifecycle_receipt is not None
+    assert "SPY" not in gateway._pending_batches  # noqa: SLF001
+
+
+def test_advance_rejects_a_new_bar_while_a_batch_is_still_pending(tmp_path):
+    _strategy, timeframe, _service, _handler, gateway, _db, _receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+
+    with patch.object(
+        ExecutionLifecycleStore, "ingest_execution_batch", side_effect=RuntimeError("boom")
+    ):
+        with pytest.raises(RuntimeError):
+            gateway.advance(fill_bar)
+
+    next_bar = _spy_bar(
+        timeframe=timeframe,
+        start=fill_end,
+        end=fill_end + timeframe.nominal_duration,
+        price=100.0,
+    )
+    with pytest.raises(GatewayAdvanceProtocolError):
+        gateway.advance(next_bar)
+
+
+# ---------------------------------------------------------------------------
+# EXIT_LONG routing: record_strategy_exit_signal -> resolve_live_target_for_
+# exit -> prepare() are real, sanctioned, and exercised here end to end.
+#
+# A full CONFIRMED-outcome proof (handler.replace_protection() ->
+# store.resolve()) is NOT included: ProtectiveExitHandoffStore.resolve()'s
+# own fresh-authentication (_authenticate_caller_target) requires the
+# target/replacement orders' durable `orders` rows to already reflect the
+# handler's post-replacement projection (target CANCELED, replacement
+# SUBMITTED) *before* resolve() runs -- see
+# tests/test_protective_exit_handoff.py's own `_stage_confirmed_projection`,
+# whose docstring states this is "a handler/lifecycle boundary['s]
+# already-durable local confirmed projection" the resolver only
+# authenticates, never itself produces. No production code in this
+# repository currently performs that durable staging write (confirmed by
+# search: no such function exists anywhere under
+# src/tradebot/execution/admission/), and
+# `ExecutionLifecycleStore.ingest_execution_batch` explicitly rejects a
+# submitted->canceled order transition as illegal (it is scoped to
+# fill-driven transitions, not protective-replacement supersession). This is
+# a real, discovered gap blocking the CONFIRMED/AMBIGUOUS resolve() path for
+# any real handler-backed caller, not specific to this gateway -- see the
+# packet's final report for the recommended follow-up (a dedicated,
+# hostile-tested "stage confirmed replacement projection" primitive,
+# plausibly on Phase7BCloseReservationStore).
+# ---------------------------------------------------------------------------
+
+
+def test_exit_long_without_a_live_target_fails_closed(tmp_path):
+    """No admitted/filled position exists for this strategy/symbol -- the
+    real resolver (SELECT-only, no handler/broker call) must fail closed
+    with its own typed exception rather than the gateway silently doing
+    nothing or fabricating a receipt."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, _handler, gateway, _db_path = _build_gateway(tmp_path, strategy.name)
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    exit_signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.EXIT_LONG)
+
+    with pytest.raises(ProtectiveExitHandoffStateError):
+        gateway.route(signal=exit_signal, source_bar=bar, evaluated_at=EVALUATED_AT)

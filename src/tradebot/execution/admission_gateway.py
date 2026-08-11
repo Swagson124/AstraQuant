@@ -1,0 +1,411 @@
+"""AdmissionExecutionGateway: the only path from a strategy Signal through
+real Phase 7 admission to execution (Phase 8 Task 5D).
+
+Owns exactly one `ExecutionHandler` and one `RiskContextService`. `route(...)`
+admits (or rejects) one Signal and, for an ADMITTED entry, submits the real
+Phase 7 OTO parent/protective-child pair through the same
+`OtoSubmitter`/T2a-T2b mechanics the sanctioned entry-admission path already
+uses; for an exit, it resolves the still-live protective target, prepares the
+durable Phase 7C strategy-exit close-reservation handoff, and replaces the
+protective stop through the handler's own atomic `replace_protection(...)` --
+never a raw cancel-then-submit. `advance(bar)` is the only place this
+handler's clock moves: it calls `on_bar`, discovers exactly the orders that
+changed (whether filled or merely activated, e.g. an OTO child becoming
+live), and atomically journals that batch through
+`ExecutionLifecycleStore.ingest_execution_batch`. A pending `advance()` retry
+(the batch was captured but ingestion did not yet commit) re-ingests that
+exact captured batch on the next call for the same bar rather than calling
+`on_bar` again, which would otherwise silently return `()` a second time and
+lose the batch (`on_bar`'s own idempotent-replay contract).
+
+Deliberately carries no mode flag: this module is shared by backtest, paper,
+and live composition alike (only the concrete `ExecutionHandler`/broker
+differ). Backtest-specific behavior (feeds, cost models, result composition)
+never lives here.
+
+The OTO submission surface (`submit_oto`/`recover_oto`) is not part of the
+neutral `ExecutionHandler` Protocol -- Phase 8 proves simulator semantics
+only (`SimulatedExecutionHandler` implements both directly); a handler that
+lacks them fails closed with `GatewayHandlerCapabilityError` rather than an
+opaque `AttributeError`.
+
+Known limitation (discovered during this packet, not fixed here):
+`ProtectiveExitHandoffStore.resolve()`'s own fresh-authentication requires
+the target/replacement orders' durable `orders` rows to already reflect the
+handler's post-`replace_protection()` projection (target CANCELED,
+replacement SUBMITTED) *before* `resolve()` runs -- see
+`tests/test_protective_exit_handoff.py`'s own `_stage_confirmed_projection`,
+documented there as "a handler/lifecycle boundary['s] already-durable local
+confirmed projection" the resolver only authenticates, never itself
+produces. No production code anywhere under `execution/admission/` performs
+that durable staging write today, and
+`ExecutionLifecycleStore.ingest_execution_batch` explicitly rejects a
+submitted->canceled transition as illegal (it is scoped to fill-driven
+transitions). `_route_exit_long` therefore reaches `store.resolve()` with a
+structurally correct call, but a CONFIRMED/AMBIGUOUS outcome will currently
+fail there for any real handler-backed caller until that missing durable
+projection primitive is built (plausibly on
+`Phase7BCloseReservationStore`, per its own private
+`_prepare_protective_exit_supersession_on_connection` seam).
+`REJECTED_NO_CHANGE` (no order state actually changes) and a `no live
+target` resolution are unaffected and are what this packet's own tests
+exercise.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from tradebot.backtest.models import ExecutionResult
+from tradebot.core.models import Bar, Fill, Order, Signal, SignalAction
+from tradebot.execution.admission.execution_lifecycle_models import ExecutionLifecycleReceipt
+from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
+from tradebot.execution.admission.models import T2bIngestionOutcome
+from tradebot.execution.admission.protective_exit_handoff_store import ProtectiveExitHandoffStore
+from tradebot.execution.admission.risk_context_service import RiskContextService
+from tradebot.execution.handler import ExecutionHandler
+from tradebot.execution.oto_submitter import OtoSubmitter
+from tradebot.execution.replacement_models import ReplacementOutcome
+
+# Protection is episode-bound until flat (Mark, 2026-08-10 human decision) --
+# `ExecutionLifecycleStore.ingest_execution_batch` still requires a concrete
+# `protection_expires_at` strictly after `event_at`, so this horizon is a
+# deliberately generous, effectively-non-operational placeholder, never a
+# real operational deadline a still-open position could be invalidated by.
+_PROTECTION_HORIZON = timedelta(days=3650)
+
+_SUPPORTED_SIGNAL_ACTIONS = frozenset({SignalAction.ENTER_LONG, SignalAction.EXIT_LONG})
+
+
+class AdmissionExecutionGatewayError(Exception):
+    """Base class for every domain exception this module raises."""
+
+
+class GatewayConstructionError(AdmissionExecutionGatewayError):
+    """Raised when the gateway is constructed against a non-conforming
+    `risk_context_service`/`handler` pair -- the "engine/handler mismatch"
+    guard: a caller must never be able to wire a handler that does not
+    actually implement `ExecutionHandler`."""
+
+
+class GatewayInputError(AdmissionExecutionGatewayError):
+    """Raised when `route`/`advance` is called with a hostile or
+    structurally invalid argument -- never silently coerced."""
+
+
+class GatewayHandlerCapabilityError(AdmissionExecutionGatewayError):
+    """Raised when the owned handler lacks a capability an ENTER_LONG route
+    requires (`submit_oto`/`recover_oto`) -- Phase 8 proves simulator
+    semantics only; a future paper/live handler must fail closed here until
+    it independently implements equivalent OTO submission mechanics."""
+
+
+class GatewayAdvanceProtocolError(AdmissionExecutionGatewayError):
+    """Raised when `advance(bar)` is called for a new bar/symbol while an
+    earlier bar's captured batch for that same symbol has not yet been
+    durably ingested -- a caller must retry `advance()` with the identical
+    bar until it succeeds, never silently skip ahead."""
+
+
+@dataclass(frozen=True)
+class AdmissionRouteReceipt:
+    """The outcome of one `AdmissionExecutionGateway.route(...)` call.
+    Never carries a hand-built verdict/reservation/handoff -- every field is
+    copied from what `RiskContextService`/`ProtectiveExitHandoffStore`
+    itself already durably decided."""
+
+    signal_action: SignalAction
+    trigger_key: str
+    outcome: str
+    rejection_reason: str | None = None
+    entry_reservation_id: str | None = None
+    contingent_authorization_id: str | None = None
+    parent_client_order_id: str | None = None
+    protective_client_order_id: str | None = None
+    handoff_id: str | None = None
+    replacement_outcome: ReplacementOutcome | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionAdvanceReceipt:
+    """The outcome of one `AdmissionExecutionGateway.advance(bar)` call.
+    `lifecycle_receipt` is `None` exactly when nothing changed this bar (no
+    order the handler owns changed state) -- `ingest_execution_batch` is
+    never called with an empty batch."""
+
+    bar_end: datetime
+    execution_results: tuple[ExecutionResult, ...]
+    lifecycle_receipt: ExecutionLifecycleReceipt | None
+
+
+@dataclass(frozen=True)
+class _PendingExecutionBatch:
+    bar_end: datetime
+    orders: tuple[Order, ...]
+    fills: tuple[Fill, ...]
+    execution_results: tuple[ExecutionResult, ...]
+
+
+def _require_oto_port(handler: ExecutionHandler) -> ExecutionHandler:
+    if not (
+        callable(getattr(handler, "submit_oto", None))
+        and callable(getattr(handler, "recover_oto", None))
+    ):
+        raise GatewayHandlerCapabilityError(
+            "route: ENTER_LONG admission requires a handler exposing submit_oto/recover_oto "
+            f"(Phase 8 simulator scope only); got {type(handler)!r}"
+        )
+    return handler
+
+
+class AdmissionExecutionGateway:
+    """The one router/advancer (Phase 8 Task 5D). See module docstring."""
+
+    def __init__(
+        self, *, risk_context_service: RiskContextService, handler: ExecutionHandler
+    ) -> None:
+        if type(risk_context_service) is not RiskContextService:
+            raise GatewayConstructionError(
+                "AdmissionExecutionGateway: risk_context_service must be an exact "
+                f"RiskContextService, got {type(risk_context_service)!r}"
+            )
+        if not isinstance(handler, ExecutionHandler):
+            raise GatewayConstructionError(
+                "AdmissionExecutionGateway: handler must implement the ExecutionHandler "
+                f"protocol, got {type(handler)!r}"
+            )
+        self._risk_context_service = risk_context_service
+        self._handler = handler
+        self._pending_batches: dict[str, _PendingExecutionBatch] = {}
+
+    # --- routing ---
+
+    def route(
+        self,
+        *,
+        signal: Signal,
+        source_bar: Bar,
+        evaluated_at: datetime,
+        ownership_token: str | None = None,
+    ) -> AdmissionRouteReceipt:
+        if type(signal) is not Signal:
+            raise GatewayInputError(f"route: signal must be an exact Signal, got {type(signal)!r}")
+        if type(source_bar) is not Bar:
+            raise GatewayInputError(
+                f"route: source_bar must be an exact Bar, got {type(source_bar)!r}"
+            )
+        if signal.action not in _SUPPORTED_SIGNAL_ACTIONS:
+            raise GatewayInputError(f"route: unsupported signal.action {signal.action!r}")
+
+        # Derived from the signal's own timeframe (Task 5D plan: "Derive
+        # expiries from timeframe/config and persisted event evidence") --
+        # never a caller-supplied guess, never hand-built evidence.
+        expiry = evaluated_at + signal.timeframe.nominal_duration
+
+        if signal.action is SignalAction.ENTER_LONG:
+            if ownership_token is None:
+                raise GatewayInputError("route: ENTER_LONG requires an ownership_token")
+            return self._route_enter_long(
+                signal=signal,
+                source_bar=source_bar,
+                evaluated_at=evaluated_at,
+                expiry=expiry,
+                ownership_token=ownership_token,
+            )
+        return self._route_exit_long(
+            signal=signal, source_bar=source_bar, evaluated_at=evaluated_at, expiry=expiry
+        )
+
+    def _route_enter_long(
+        self,
+        *,
+        signal: Signal,
+        source_bar: Bar,
+        evaluated_at: datetime,
+        expiry: datetime,
+        ownership_token: str,
+    ) -> AdmissionRouteReceipt:
+        verdict = self._risk_context_service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=source_bar,
+            economic_expiry_at=expiry,
+            entry_reservation_expires_at=expiry,
+            evaluated_at=evaluated_at,
+            ownership_token=ownership_token,
+        )
+        if verdict.outcome != "ADMITTED":
+            return AdmissionRouteReceipt(
+                signal_action=signal.action,
+                trigger_key=verdict.trigger_key,
+                outcome="REJECTED",
+                rejection_reason=verdict.rejection_reason,
+            )
+
+        spec = self._risk_context_service.resolve_executable_entry_submission_spec(
+            trigger_key=verdict.trigger_key
+        )
+        port = _require_oto_port(self._handler)
+        submitter = OtoSubmitter(port, self._risk_context_service.new_admission_store())
+        # A replay of an already-ADMITTED trigger_key (verdict replay) whose
+        # OTO submission already fully resolved (T2a and T2b both already
+        # committed in an earlier route() call) must never re-submit --
+        # AdmissionStore.t2a_presubmit_admission's own replay path only
+        # tolerates a retry *before* T2b converts the contingent
+        # authorization, not after. `recover` is the sanctioned idempotent
+        # seam for "already resolved" (mirrors the precedent all-five
+        # entry/protection component test's own recovery call); it returns
+        # None only when the broker genuinely has no record yet, in which
+        # case this is a real first submission.
+        result = submitter.recover(parent_client_order_id=spec.parent_client_order_id)
+        if result is None:
+            result = submitter.submit(
+                entry_reservation_id=spec.entry_reservation_id,
+                contingent_authorization_id=spec.contingent_authorization_id,
+                parent_client_order_id=spec.parent_client_order_id,
+                canonical_identity=spec.canonical_identity,
+                strategy_id=spec.strategy_id,
+                symbol=spec.symbol,
+                quantity=spec.entry_quantity_scaled,
+                limit_price=spec.entry_limit_price_scaled,
+                stop_price=spec.protective_stop_price_scaled,
+                protective_order_type=spec.protective_order_type,
+                protective_limit_price=spec.protective_limit_price_scaled,
+                time_in_force=spec.entry_time_in_force,
+                quantity_scale=spec.quantity_scale,
+                price_scale=spec.price_scale,
+            )
+        if result.outcome not in (
+            T2bIngestionOutcome.RESOLVED,
+            T2bIngestionOutcome.ALREADY_RESOLVED_MATCHING,
+        ):
+            raise AdmissionExecutionGatewayError(
+                f"route: OTO submission integrity failure {result.outcome!r}: {result.detail}"
+            )
+
+        return AdmissionRouteReceipt(
+            signal_action=signal.action,
+            trigger_key=verdict.trigger_key,
+            outcome="ADMITTED",
+            entry_reservation_id=spec.entry_reservation_id,
+            contingent_authorization_id=spec.contingent_authorization_id,
+            parent_client_order_id=spec.parent_client_order_id,
+        )
+
+    def _route_exit_long(
+        self, *, signal: Signal, source_bar: Bar, evaluated_at: datetime, expiry: datetime
+    ) -> AdmissionRouteReceipt:
+        intake = self._risk_context_service.record_strategy_exit_signal(
+            signal=signal, source_bar=source_bar, economic_expiry_at=expiry
+        )
+        trigger_key = intake.trigger_key
+
+        conn = self._risk_context_service.open_execution_connection()
+        try:
+            store = ProtectiveExitHandoffStore(conn, self._handler)
+            resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)
+            if resolved.target is None:
+                existing = resolved.existing_handoff
+                outcome = (
+                    "BLOCKED_FOR_RECONCILIATION"
+                    if existing is not None and existing.state == "AMBIGUOUS"
+                    else "ALREADY_RESOLVED"
+                )
+                return AdmissionRouteReceipt(
+                    signal_action=signal.action,
+                    trigger_key=trigger_key,
+                    outcome=outcome,
+                    handoff_id=existing.handoff_id if existing is not None else None,
+                )
+
+            prepared = store.prepare(
+                trigger_key=trigger_key,
+                protective_close_reservation_id=resolved.protective_close_reservation_id,
+                target=resolved.target,
+                evaluated_at=evaluated_at,
+                expires_at=expiry,
+            )
+            replacement_result = self._handler.replace_protection(
+                target_client_order_id=prepared.record.target_client_order_id,
+                replacement=prepared.replacement,
+            )
+            resolved_at = max(replacement_result.observed_at, evaluated_at) + timedelta(
+                microseconds=1
+            )
+            resolved_record = store.resolve(
+                handoff_id=prepared.record.handoff_id,
+                result=replacement_result,
+                resolved_at=resolved_at,
+            )
+        finally:
+            conn.close()
+
+        return AdmissionRouteReceipt(
+            signal_action=signal.action,
+            trigger_key=trigger_key,
+            outcome=f"HANDOFF_{resolved_record.state}",
+            handoff_id=resolved_record.handoff_id,
+            protective_client_order_id=resolved_record.target_client_order_id,
+            replacement_outcome=replacement_result.outcome,
+        )
+
+    # --- advancement ---
+
+    def advance(self, bar: Bar) -> ExecutionAdvanceReceipt:
+        if type(bar) is not Bar:
+            raise GatewayInputError(f"advance: bar must be an exact Bar, got {type(bar)!r}")
+
+        pending = self._pending_batches.get(bar.symbol)
+        if pending is not None:
+            if pending.bar_end != bar.end:
+                raise GatewayAdvanceProtocolError(
+                    f"advance: symbol {bar.symbol!r} has an uningested captured batch for "
+                    f"bar_end {pending.bar_end!r} -- retry advance() with that exact bar before "
+                    f"advancing to bar_end {bar.end!r}"
+                )
+            orders = pending.orders
+            fills = pending.fills
+            execution_results = pending.execution_results
+        else:
+            pre_snapshot = {
+                order.client_order_id: order for order in self._handler.list_open_orders()
+            }
+            execution_results = self._handler.on_bar(bar)
+            changed_ids = {result.fill.client_order_id for result in execution_results}
+            for client_order_id, pre_order in pre_snapshot.items():
+                post_order = self._handler.get_order(client_order_id)
+                if post_order is not None and post_order != pre_order:
+                    changed_ids.add(client_order_id)
+            orders = tuple(
+                self._handler.get_order(client_order_id) for client_order_id in sorted(changed_ids)
+            )
+            fills = tuple(result.fill for result in execution_results)
+            if orders:
+                self._pending_batches[bar.symbol] = _PendingExecutionBatch(
+                    bar_end=bar.end,
+                    orders=orders,
+                    fills=fills,
+                    execution_results=execution_results,
+                )
+
+        if not orders:
+            self._pending_batches.pop(bar.symbol, None)
+            return ExecutionAdvanceReceipt(
+                bar_end=bar.end, execution_results=execution_results, lifecycle_receipt=None
+            )
+
+        conn = self._risk_context_service.open_execution_connection()
+        try:
+            receipt = ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=orders,
+                fills=fills,
+                event_at=bar.end,
+                protection_expires_at=bar.end + _PROTECTION_HORIZON,
+            )
+        finally:
+            conn.close()
+
+        self._pending_batches.pop(bar.symbol, None)
+        return ExecutionAdvanceReceipt(
+            bar_end=bar.end, execution_results=execution_results, lifecycle_receipt=receipt
+        )
