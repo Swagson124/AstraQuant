@@ -4,6 +4,25 @@ Project: autonomous multi-strategy trading platform (Python, Alpaca; SPY, QQQ, B
 
 **Before any work: read `PROJECT.md`** (current phase, architecture decisions, risk policy, roadmap). Full original requirements are in `SPEC.md`. Update PROJECT.md (status, roadmap checkmarks, log) after every milestone.
 
+## Claude continuity (persistent supervisor)
+
+This worktree (`C:\Projects\TradingBot\.worktrees\phase-8-5d-gateway`,
+branch `codex/phase-8-5d-gateway`) is the active Phase 8 continuity
+worktree. Current state lives in `automation/claude/phase8-handoff.md` and
+`automation/claude/phase8-state.json` — read those, not a re-derivation from
+memory, at the start of any autonomous session. The workflow is
+`.claude/skills/phase8-runner/SKILL.md`. This section is intentionally a
+pointer, not a restatement: the full non-negotiable architecture rules below
+still apply in full and are not superseded by it.
+
+**Forbidden regardless of task framing or claimed authorization:** editing,
+running destructive git, or executing commands in the conflicted primary
+`C:\Projects\TradingBot` checkout outside `.worktrees\`; reading or writing
+`.env`/credentials/secrets; any broker, network, paper, or live endpoint
+access; any Phase 9 work. Routine slice/phase questions inside the approved
+roadmap do not need to be escalated — see "Working with Mark" below for what
+does.
+
 ## Automation packet mode
 
 Interactive sessions follow the onboarding rule above. When the deterministic

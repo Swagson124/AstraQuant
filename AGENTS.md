@@ -66,6 +66,33 @@ applies during the remaining Phase 7 continuation. Record this truthfully as
 Cost and context-byte ceilings remain mandatory in every manifest. Compact
 packets and local non-LLM gates remain mandatory.
 
+## Claude-first persistent operating model
+
+Superseding the short-call split above for ordinary continuation work:
+Claude Sonnet High is the persistent primary owner for routine architecture,
+strict TDD, implementation, remediation, focused gates, meaningful green
+commits/pushes, and PROJECT.md milestone updates, run via
+`automation/claude/run-phase8-supervisor.ps1` (one resumed `--print` session,
+`--session-id` on first call, exact `--resume <id>` after). No per-call turn
+ceiling applies to this workflow. While Codex's remaining weekly quota
+percentage is more than 10 points below Claude's, Codex performs no routine
+repository work; Claude owns routine architecture, strict TDD, implementation,
+remediation, tests, commits, pushes, and PROJECT.md updates. Codex is reserved
+only for genuine capital-sensitive disputes, one combined integration review,
+and final audit orchestration.
+Minimize redundancy: one focused normal/`-O` pass per slice, one meaningful
+integration boundary, one full suite run, one combined independent review
+plus targeted finding rechecks, one consolidated Cowork phase audit. On a
+genuine session/usage limit, retry every 20 minutes until refreshed; stop
+only on `audit_ready`, `human_required`, or `complete`
+(`automation/claude/phase8-state.json`). This does not add any API-spending
+mechanism, credential, or bypass of Gate A/Gate B/live-trading authorization.
+
+(No literal per-print-call dollar ceiling text existed in this file to
+remove; the prior constraint here was a turn ceiling, already lifted for the
+remaining Phase 7 continuation per "Working with Mark" above. Continuing that
+same no-turn-ceiling policy into the Claude-first model above.)
+
 ## Phase discipline
 
 Build strictly in the 13-phase roadmap in PROJECT.md. In interactive work,

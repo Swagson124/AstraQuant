@@ -35,3 +35,8 @@ Thumbs.db
 
 # Claude Code local settings (machine-specific)
 .claude/settings.local.json
+
+# Claude continuity supervisor: local session/runtime/log artifacts only
+# (phase8-handoff.md, phase8-state.json, and the *.ps1 scripts are tracked)
+/automation/claude/runtime/
+/automation/claude/logs/
