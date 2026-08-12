@@ -4,8 +4,8 @@
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "cccbb21dfb9da07163598cc2203b39a79d84e99b",
-  "last_completed_head_subject": "docs(project): close phase 8 task 8, point handoff at task 9",
+  "last_completed_head": "3baa929f3413ea0297b15072ba38a3ec0e72720d",
+  "last_completed_head_subject": "feat(backtest): emit canonical artifacts and local runner",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
