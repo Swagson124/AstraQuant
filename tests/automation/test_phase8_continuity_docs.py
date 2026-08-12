@@ -62,18 +62,29 @@ class TestPhase8StateHumanDecision:
         assert "Gate A" in decision
         assert "no paper/live authorization" in decision.lower()
 
-    def test_remaining_roadmap_is_not_just_task_5d(self):
+    def test_remaining_roadmap_never_lists_an_already_completed_gate(self):
+        """A durable regression guard, not a snapshot of one moment's task
+        list: as each Phase 8 task closes, it moves from `remaining_roadmap`
+        into `completed_gates` (see phase8-runner's own workflow) -- an
+        earlier version of this test hardcoded specific task keywords
+        ("5d", "task-6", "metrics", ...) that were true only while those
+        tasks were still pending, and went stale (silently asserting
+        content a *correct*, fully up-to-date roadmap could never contain)
+        the moment they were completed. This version instead checks the
+        one invariant that must hold at every point in the roadmap: nothing
+        already completed is still listed as remaining, and `next_task` is
+        always the remaining roadmap's own head."""
         state = self._state()
         assert "remaining_roadmap" in state
         roadmap = state["remaining_roadmap"]
         assert isinstance(roadmap, list)
-        assert len(roadmap) > 1
-        joined = " ".join(roadmap).lower()
-        assert "5d" in joined
-        assert "task-6" in joined or "task_6" in joined
-        assert "metrics" in joined
-        assert "e2e" in joined or "all-five" in joined
-        assert "closure" in joined or "verification" in joined
+        assert len(roadmap) >= 1
+        completed_gates = state["completed_gates"]
+        assert isinstance(completed_gates, list)
+        assert len(completed_gates) > 1
+        for gate in completed_gates:
+            assert gate not in roadmap, f"{gate!r} is completed but still listed as remaining"
+        assert state["next_task"] == roadmap[0]
 
     def test_head_hash_is_factual_full_length_sha(self):
         state = self._state()
