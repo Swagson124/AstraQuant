@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, Task 5D (Codex-rejected once and remediated), Task 6 (shared event-driven engine), and Task 7 (metrics/comparison) are complete.** Task 8 (canonical artifacts and local CLI) is next. Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-11 (Phase 8 Task 7 verified complete, §74; Task 8 is next.)
+> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, Task 5D (Codex-rejected once and remediated), Task 6 (shared event-driven engine), Task 7 (metrics/comparison), and Task 8 (canonical artifacts and local CLI) are complete.** Task 9 (all-five-strategy end-to-end and determinism proof) is next. Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
+> **Last updated:** 2026-08-11 (Phase 8 Task 8 verified complete, §75; Task 9 is next.)
 
-> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer; `EventDrivenEngine` (§73) is the one shared synchronous event loop for backtest/paper/live alike; `compute_metrics`/`compare_strategies` (§74) produce deterministic per-run metrics and stable strategy comparison. Task 8 (canonical artifacts and local CLI) is next per the approved plan. Phase 9 has not started.
+> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer; `EventDrivenEngine` (§73) is the one shared synchronous event loop for backtest/paper/live alike; `compute_metrics`/`compare_strategies` (§74) produce deterministic per-run metrics and stable strategy comparison; `BacktestArtifactWriter`/`run_backtest` (§75) produce deterministic, byte-identical canonical artifacts from explicit local inputs only. Task 9 (all-five-strategy end-to-end and determinism proof) is next per the approved plan. Phase 9 (the numbered project phase) has not started.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2207,3 +2207,80 @@ passed against the unmodified implementation, confirming correctness rather than
 gap): **668 passed**. Ruff, Black, `git diff --check` clean. No credential, network, broker endpoint,
 paper/live operation, or Phase 9 work occurred. Task 8 (canonical artifacts and local CLI) is next —
 confirmed genuinely unstarted this session (`artifacts.py`/`runner.py`/their test files all absent).
+
+## 75. Phase 8 Task 8 — canonical artifacts and local CLI (2026-08-11)
+
+**`src/tradebot/backtest/artifacts.py`** (`BacktestArtifactWriter`/`build_run_id`) writes the closed,
+six-file canonical artifact set (`config.json`, `equity_curve.jsonl`, `execution_results.jsonl`,
+`metrics.json`, `round_trip_trades.jsonl`, `strategy_comparison.json`) plus a `manifest.json`
+(schema version, run ID, SHA-256 per file) into `output_dir/run_id`. Every artifact is a pure
+function of its logical inputs only — canonical `sort_keys=True`/compact-separator/`allow_nan=False`
+JSON, sorted JSONL records with a documented composite tiebreak, Decimal/datetime rendered through
+Pydantic's own `model_dump(mode="json")` boundary — never of the caller's output path or wall-clock
+write time; two fresh, differently-located directories from identical inputs are byte-identical.
+`build_run_id` derives a content-sensitive, path-insensitive run ID from `BacktestConfig`'s own
+canonical fields plus sorted per-file SHA-256 digests of the supplied data paths. Every write goes
+through a sibling-temp-file atomic rename (`os.replace`), each file an independent commit — a failure
+partway through the six-file loop leaves earlier files intact and no orphaned temp file behind.
+
+**`src/tradebot/backtest/runner.py`** (`run_backtest(config_path, data_paths, output_dir)`) composes
+every earlier Phase 8 piece — a strictly-loaded local `BacktestConfig`, a local multi-file merged bar
+feed (a documented, narrowly-justified reimplementation of `MergedDataFeed`'s own merge order that
+avoids `tradebot.data.feed`'s transitive `tradebot.core.calendar` import, which fails at import time
+in this repository's current Windows/Python-3.14 environment on a pre-existing, already-documented
+`tzdata` gap), real Wilder ATR evidence computed from the replayed local bars, a read-only no-network
+`BrokerInterface` double, and Task 5D/6/7's own `RiskContextService`/`SimulatedExecutionHandler`/
+`AdmissionExecutionGateway`/`EventDrivenEngine`/`compute_metrics`/`compare_strategies` — into one
+local, deterministic backtest run. Every input is explicit and local: no environment variable is ever
+consulted, no URL is ever accepted (checked on the *original string*, before `Path()` construction,
+since Windows `pathlib` silently collapses `"https://x"` into `"https:\\x"`), and this module never
+imports a broker SDK or reads `.env`. Strategy composition uses the real `build_strategies_from_config`
+registry filtered to symbols present in the supplied data — under the repository's currently committed
+`config/strategies/*.yaml` (every strategy still `enabled: false` pending Gate A), a real run
+legitimately composes zero strategies and still produces an honest, complete, empty-of-trades artifact
+set; this module never flips that flag itself. More than one matched strategy in a single run is a
+documented, explicit `RunBacktestUnsupportedError` (the simulated handler's own `client_order_id ->
+strategy_id` resolver authority can only be built correctly for zero or exactly one strategy right
+now) — never a silently-wrong multi-strategy guess. Real admitted entries require Phase 7D capital
+anchors this composition does not seed; that is Task 9's own explicit scope, not a silent gap here.
+`scripts/run_backtest.py` is a thin argparse CLI over `run_backtest` — explicit `--config`/`--data`
+(one or more)/`--output` flags only, a clean one-line stderr refusal and exit 1 for an ordinary input
+problem (never a raw traceback), the exact output directory printed to stdout and exit 0 on success.
+
+**Hardening found while inspecting the in-flight implementation.** `BacktestArtifactWriter.__init__`'s
+own construction guard used `type(output_dir) is not Path`, which is unconditionally `True` for every
+genuine `Path(...)` on Windows (`Path.__new__` only ever returns a concrete `WindowsPath`/`PosixPath`,
+never `Path` itself) — fixed to check membership in `(PosixPath, WindowsPath)`. Separately, the atomic
+`os.replace` rename intermittently raised a transient Windows `PermissionError` (WinError 32, "used by
+another process") for a freshly-created sibling temp file — independently reproduced on this
+development machine, most likely real-time antivirus/indexer scanning; `_replace_with_retry` now
+retries a `PermissionError` specifically, up to 5 attempts with a short sleep, never masking a genuine
+ACL/permission failure (which raises deterministically on every attempt and still propagates once the
+bounded retry budget is exhausted). Both fixes are proven with dedicated, deterministic tests
+(`test_artifacts.py`), not just observed empirically.
+
+**Also fixed:** a stale Phase 8 continuity-docs regression guard
+(`test_remaining_roadmap_is_not_just_task_5d`) hardcoded task keywords ("5d", "task-6", "metrics", …)
+that were only true while those specific tasks were still pending — the test started failing the
+moment Tasks 5D/6/7 legitimately closed and were removed from `remaining_roadmap`, since a *correct*,
+up-to-date roadmap could never contain that stale content again. Replaced with a durable invariant:
+`remaining_roadmap` must never list a gate already present in `completed_gates`, and `next_task` must
+always equal `remaining_roadmap[0]` — holds at every point in the roadmap, not just one snapshot of it.
+
+**Tested.** `tests/backtest/test_artifacts.py` + `tests/backtest/test_runner.py`: 68 new/updated tests,
+covering the exact artifact set, sorted-record tiebreaks, canonical key sort at every nesting level,
+UTC/Decimal encoding, NaN/Infinity fail-closed rejection (with a manual RED/GREEN proof), atomic
+completion including the new retry behavior, byte identity across two output directories, content-
+sensitive/path-insensitive run IDs, `run_backtest`'s explicit-local-input validation (URL/missing
+file/malformed YAML/malformed bar/invalid config), zero/one/more-than-one matched strategy
+composition, and the CLI's explicit-inputs/environment-refusal/missing-inputs/URL-refusal/output-path-
+printing behavior. Combined `tests/backtest` sweep (excluding the two pre-existing tzdata-gap files):
+**736 passed**, both normal and under `python -O`. Full-repository sweep (excluding the same 13
+pre-existing tzdata-gap collection errors): **5616 passed, 7 skipped**, with exactly the same 2
+pre-existing, already-documented, unrelated failures carried forward from Task 5D's own gate
+(`test_portfolio_adapter.py::test_journal_delay_and_rows_cannot_extend_or_change_broker_identity`) and
+from before this session's own continuity-docs fix. Ruff, Black, `git diff --check` clean. No
+credential, network, broker endpoint, paper/live operation, or Phase 9 work occurred. A plan-required
+Codex High review of this exact candidate is outstanding (external to this session, per Task 5D's own
+precedent) — per Mark's explicit instruction after Task 5D's rejection cycle, this is noted here rather
+than blocking on it. Task 9 (all-five-strategy end-to-end and determinism proof) is next.
