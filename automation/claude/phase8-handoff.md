@@ -110,37 +110,42 @@ repository state (Task 5D now done, struck through, kept for history):**
    that exact candidate. **Never Phase 9** — stop after documentation-only
    closure and the `phase-8-complete` tag.
 
-## Next task — `phase8-task-8-canonical-artifacts-and-cli` (status: `ready`)
+## Next task — `phase8-task-9-all-five-e2e-and-determinism` (status: `ready`)
 
 Task 5D is closed (§72), Task 6 (shared event-driven engine) landed at
-`624b1d8` (§73), and Task 7 (metrics/comparison) is closed — its substantive
-implementation (`src/tradebot/backtest/metrics.py`) turned out to already be
-committed *before* this continuity session even started (`f487750`,
-`adc1198`, dated 2026-08-09, deep in this branch's history); this session
-independently verified it against every plan bullet and added 8 missing
-hand-calculated-value tests at `1bfd97c`. **Lesson recorded here so it isn't
-repeated:** before assuming any task is "not started," check the actual
-filesystem (`ls`/`git log -- <path>`), not just this handoff's own prior
-narrative — it had been carrying a stale claim about Task 7 since before
-this session began.
+`624b1d8` (§73), Task 7 (metrics/comparison) is closed at `1bfd97c` (§74),
+and Task 8 (canonical artifacts and local CLI) is closed at `3baa929`,
+independently re-verified and reconciled into PROJECT.md §75 at `cccbb21`
+(`BacktestArtifactWriter`/`build_run_id`/`run_backtest`/CLI; 736 passed
+normal and under `python -O` — the `-O` pass required pytest's `-s` to
+avoid a Windows subprocess-handle-duplication artifact in five unrelated
+"survives python -O" self-tests, confirmed a harness quirk, not a Task 8
+regression; Ruff/Black/diff-check clean). **Lesson recorded here so it
+isn't repeated:** before assuming any task is "not started," check the
+actual filesystem (`ls`/`git log -- <path>`), not just this handoff's own
+prior narrative — it had been carrying a stale claim about Task 7 since
+before this session began, and separately the state/handoff files still
+pointed at Task 8 as "next" for one reconciliation pass after Task 8's
+code had already landed at `3baa929` — always verify `git log`/`git status`
+against this file's own claims before trusting them.
 
-Task 8 (`docs/superpowers/plans/2026-08-08-phase-8-backtesting.md`, "Task 8:
-Canonical artifacts and local CLI") is next — **confirmed genuinely
-unstarted this session** (`src/tradebot/backtest/artifacts.py`, `runner.py`,
-`tests/backtest/test_artifacts.py`, `test_runner.py` all confirmed absent).
-Create those files plus modify `scripts/run_backtest.py`, producing
-`BacktestArtifactWriter.write`, `build_run_id`, and `run_backtest(config_path,
-data_paths, output_dir)`. Failing tests for exact artifact set, sorted
-keys/records, UTC/Decimal encoding, no NaN/Infinity, atomic completion, byte
-identity across directories, and content-sensitive/path-insensitive run IDs;
-canonical JSON/JSONL with sibling-temp atomic rename; schema/version and
-SHA-256 per file in the manifest; failing CLI tests for explicit local
-inputs, environment refusal, missing inputs, URL refusal, successful
-output-path printing; replace the Phase 8 stub without importing Alpaca or
-reading `.env`; normal/optimized focused gates, formatting, whitespace;
-commit `feat(backtest): emit canonical artifacts and local runner`; push.
-Read the plan document's Task 8 section yourself in full before starting —
-this is a summary, not a substitute.
+Task 9 (`docs/superpowers/plans/2026-08-08-phase-8-backtesting.md`, "Task 9:
+all-five-strategy end-to-end and determinism proof") is next —
+`tests/backtest/test_all_strategies_e2e.py` and `test_determinism_e2e.py`
+confirmed absent; the deterministic all-five-strategy fixture corpus
+(`tests/backtest/fixtures.py`) already exists and is committed. Read the
+plan document's Task 9 section yourself in full before starting — this is
+a summary, not a substitute. Route all five strategies through the one
+shared `EventDrivenEngine`/`AdmissionExecutionGateway`/risk/simulated-
+execution/accounting/metrics/artifact path with no risk bypass; prove
+exact deterministic byte-identical artifacts and run IDs across fresh
+output directories; fix any real integration defects found in their owning
+production paths, not in the tests. The plan requires Codex High
+exact-candidate review of Task 9's own candidate before its commit — do
+not set `status: audit_ready` for that intermediate checkpoint (reserved
+for Task 10 only); land the code/tests, push, note the outstanding review
+in `open_findings`/notes, and continue toward Task 10 preparation only
+after that review feedback is supplied.
 
 **Note for Tasks 9 and 10 downstream:** both have their own mandatory
 external Codex High review gates in the plan (Task 9: "Obtain Codex High
