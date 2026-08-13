@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🚧 **Phase 8 implementation is in progress; Tasks 1–4, 5A, 5B, 5C1–5C4, the all-five shared-handler compatibility boundary, Task 5D (Codex-rejected once and remediated), Task 6 (shared event-driven engine), Task 7 (metrics/comparison), and Task 8 (canonical artifacts and local CLI) are complete.** Task 9 (all-five-strategy end-to-end and determinism proof) is next. Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`.
-> **Last updated:** 2026-08-11 (Phase 8 Task 8 verified complete, §75; Task 9 is next.)
+> **Status:** 🧾 **Phase 8 Tasks 1–10 are implementation- and verification-complete at code candidate `2011bfef22c87b3be52819f50d0009544830440a`; the consolidated Cowork audit is the only remaining Phase 8 gate.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`. Phase 9 and Gate A have not started.
+> **Last updated:** 2026-08-12 (Phase 8 Task 10 verified; consolidated Cowork audit is next, §77.)
 
-> **Current checkpoint:** `AdmissionExecutionGateway` (§71-72) is the one router/advancer; `EventDrivenEngine` (§73) is the one shared synchronous event loop for backtest/paper/live alike; `compute_metrics`/`compare_strategies` (§74) produce deterministic per-run metrics and stable strategy comparison; `BacktestArtifactWriter`/`run_backtest` (§75) produce deterministic, byte-identical canonical artifacts from explicit local inputs only. Task 9 (all-five-strategy end-to-end and determinism proof) is next per the approved plan. Phase 9 (the numbered project phase) has not started.
+> **Current checkpoint:** The one shared gateway/engine path, deterministic metrics/artifacts/runner, and all-five real-YAML proof are complete. Fresh full verification, optimized capital-sensitive verification, independent exact-candidate Codex review, and consolidated important-only Semgrep coverage are green. The repository is audit-ready; do not tag `phase-8-complete` or start Phase 9 until Cowork approves this exact candidate.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2328,3 +2328,28 @@ rule to actual nested transaction risks, the architecture/risk/gateway boundary 
 normally and **237 tests** under `python -O`. Repo-wide Ruff, Black, and `git diff --check` are clean.
 No credential, network, broker endpoint, paper/live operation, Gate A action, or Phase 9 work occurred.
 Task 10 (final Phase 8 verification, structured evidence, and Cowork-audit handoff) is next.
+
+## 77. Phase 8 Task 10 — exact-candidate verification and Cowork handoff (2026-08-12)
+
+**The implementation candidate is fully green and independently approved.** Exact code candidate
+`2011bfef22c87b3be52819f50d0009544830440a` is pushed on
+`origin/codex/phase-8-5d-gateway`. A fresh full normal suite passed **5,985 tests with 7 intentional
+skips** in 947.76 seconds. The selected optimized capital-sensitive suite passed **2,608 tests with
+1 intentional skip** in 808.24 seconds. Full Ruff, Black, working-tree diff, and Phase 6-to-candidate
+diff checks are clean. Independent exact-candidate Codex review returned **APPROVE — 0 Critical,
+0 Important, 0 Minor** after the final deterministic-artifact boundary remediation.
+
+**Static analysis is clean with upstream limitations recorded, not hidden.** Semgrep OSS 1.171.0
+ran important-only with metrics disabled. Official `p/security-audit`, `p/secrets`, and `p/python`
+covered 209, 264, and 131 files respectively with zero findings. Narrowed Trail of Bits Python,
+generic, and YAML rules covered 131, 264, and 8 files; elttam YAML covered 8 files; all produced zero
+important findings. The documented `p/yaml` registry identifier returned HTTP 404, and whole-repo
+third-party invocations rejected upstream non-rule/legacy YAML; those failures are retained in
+`scans.json`, while the actual language rule directories were scanned successfully. The merged SARIF
+contains zero findings. No Semgrep Pro engine was available.
+
+**Audit boundary.** Structured verification and Codex-review evidence are tracked under `reports/`.
+The Cowork audit report is intentionally absent until the external audit occurs. Phase 8 is
+`audit_ready`, not complete: no `phase-8-complete` tag, Phase 9 work, Gate A approval, broker endpoint,
+paper trade, live trade, credential access, or `.env` access occurred. The consolidated Cowork audit
+of the exact final evidence commit is the sole remaining Phase 8 action.

@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "status": "ready",
+  "status": "audit_ready",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "3baa929f3413ea0297b15072ba38a3ec0e72720d",
-  "last_completed_head_subject": "feat(backtest): emit canonical artifacts and local runner",
+  "last_completed_head": "2011bfef22c87b3be52819f50d0009544830440a",
+  "last_completed_head_subject": "fix(backtest): harden deterministic artifact boundaries",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
@@ -22,15 +22,16 @@
     "phase8-task-5d-remediate-codex-rejection",
     "phase8-task-6-shared-event-driven-engine",
     "phase8-task-7-complete-metrics-and-comparison",
-    "phase8-task-8-canonical-artifacts-and-cli"
-  ],
-  "next_task": "phase8-task-9-all-five-e2e-and-determinism",
-  "remaining_roadmap": [
+    "phase8-task-8-canonical-artifacts-and-cli",
     "phase8-task-9-all-five-e2e-and-determinism",
     "phase8-task-10-exact-candidate-verification-and-closure"
+  ],
+  "next_task": "phase8-consolidated-cowork-audit",
+  "remaining_roadmap": [
+    "phase8-consolidated-cowork-audit"
   ],
   "open_findings": [],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "Mark, 2026-08-11: Task 5D closed after Codex rejection remediation (six commits; PROJECT.md SS72). Task 6 shared event-driven engine landed at 624b1d8 (PROJECT.md SS73). Task 7 (metrics/comparison) closed at 1bfd97c after independent verification of a pre-existing implementation (PROJECT.md SS74). Task 8 (canonical artifacts and local CLI) landed at 3baa929 (BacktestArtifactWriter/build_run_id, run_backtest, scripts/run_backtest.py CLI, a Path-construction-guard fix, an atomic-rename PermissionError retry, a continuity-docs regression-guard fix) -- this session independently re-verified it before writing PROJECT.md SS75/committing this reconciliation at cccbb21: tests/backtest 736 passed under normal Python; also 736 passed under python -O once observed with pytest's own output capturing disabled (-s) -- combining an outer python -O interpreter with pytest's default fd-level capture triggers a Windows handle-duplication artifact (WinError 6) in these five files' own 'validation survives python -O' subprocess self-tests, reproduced from a minimal repro as a pytest/Windows-harness quirk, not a Task 8 regression: normal-mode runs and -O runs with -s both pass those same five tests cleanly. Scoped Ruff/Black/git diff --check clean on all Task 8 files. A plan-required Codex High review of the Task 8 exact candidate is outstanding (external to this session, noted per Task 5D precedent, not blocking). Task 9 (all-five-strategy end-to-end and determinism proof) is next -- tests/backtest/test_all_strategies_e2e.py and test_determinism_e2e.py still confirmed absent; fixtures.py (the deterministic all-five-strategy fixture corpus) already exists. Never Phase 9. See automation/claude/phase8-handoff.md."
+  "notes": "Phase 8 Tasks 1-10 are implementation- and verification-complete at code candidate 2011bfef22c87b3be52819f50d0009544830440a. Fresh full normal: 5985 passed, 7 skipped. Selected optimized capital-sensitive: 2608 passed, 1 skipped. Independent exact-candidate Codex review: APPROVE, 0 Critical/0 Important/0 Minor. Important-only Semgrep OSS coverage completed with zero findings; upstream p/yaml and whole-repository third-party rule-definition failures are explicitly retained in evidence, and narrowed actual Python/YAML rule directories scanned clean. Consolidated Cowork audit is the sole remaining Phase 8 gate. Never Phase 9, Gate A, paper, or live before that audit and the roadmap's later human gates."
 }

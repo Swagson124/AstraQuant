@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "phase": 8,
+  "status": "audit_ready",
+  "generated_at": "2026-08-13T03:17:41.2875348Z",
+  "branch": "codex/phase-8-5d-gateway",
+  "verified_implementation_commit": "2011bfef22c87b3be52819f50d0009544830440a",
+  "gates": {
+    "full_normal": {
+      "passed": 5985,
+      "skipped": 7,
+      "duration_seconds": 947.76,
+      "output_sha256": "11EFF1606A4C58517729E63C1CD5865AD04FA58C733367D3C1666AD4133AC370"
+    },
+    "capital_sensitive_optimized": {
+      "passed": 2608,
+      "skipped": 1,
+      "duration_seconds": 808.24,
+      "output_sha256": "056C6094953DB8064E0BD8438726769CB3543270F5FC81767F076E35673C3D96"
+    },
+    "ruff": "pass",
+    "black": "pass",
+    "working_diff_check": "pass",
+    "phase6_to_candidate_diff_check": "pass"
+  },
+  "static_analysis": {
+    "tool": "Semgrep OSS 1.171.0",
+    "mode": "important-only",
+    "metrics": "off",
+    "merged_findings": 0,
+    "merged_sarif_sha256": "21CAEF373B79165A54E5A9A97E1F6EA7CFD7E362A1946D0A4E7D36D0BD6F2528",
+    "successful_coverage": [
+      {"rules": "p/secrets", "files": 264, "findings": 0},
+      {"rules": "p/security-audit", "files": 209, "findings": 0},
+      {"rules": "p/python", "files": 131, "findings": 0},
+      {"rules": "Trail of Bits python", "files": 131, "findings": 0},
+      {"rules": "Trail of Bits generic", "files": 264, "findings": 0},
+      {"rules": "Trail of Bits yaml", "files": 8, "findings": 0},
+      {"rules": "elttam yaml", "files": 8, "findings": 0}
+    ],
+    "recorded_upstream_failures": [
+      "p/yaml returned HTTP 404 from the Semgrep registry",
+      "whole Trail of Bits repository included a non-rule GitHub workflow YAML",
+      "whole elttam repository included non-rule and legacy pattern YAML"
+    ],
+    "pro_engine_available": false
+  },
+  "safety": {
+    "credentials_accessed": false,
+    "env_file_accessed": false,
+    "broker_network_used": false,
+    "paper_trading_used": false,
+    "live_trading_used": false,
+    "phase9_started": false,
+    "gate_a_granted": false
+  },
+  "remaining_gate": "phase8-consolidated-cowork-audit"
+}

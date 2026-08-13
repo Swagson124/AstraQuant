@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "phase": 8,
+  "review_type": "independent_exact_candidate",
+  "candidate_commit": "2011bfef22c87b3be52819f50d0009544830440a",
+  "decision": "APPROVE",
+  "critical_findings": 0,
+  "important_findings": 0,
+  "minor_findings": 0,
+  "findings": [],
+  "evidence": {
+    "full_normal": "5985 passed, 7 skipped",
+    "capital_sensitive_optimized": "2608 passed, 1 skipped",
+    "post_commit_hostile_and_isolation": "23 passed normal and 23 passed under python -O",
+    "quality": "Ruff clean; Black unchanged; git diff checks clean",
+    "binding": "HEAD and origin/codex/phase-8-5d-gateway both 2011bfef22c87b3be52819f50d0009544830440a with a clean tree"
+  },
+  "cowork_audit_required": true
+}

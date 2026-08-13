@@ -21,6 +21,9 @@ __pycache__/
 !/reports/agent-loop/
 !/reports/agent-loop/**/*.json
 !/reports/agent-loop/.gitkeep
+!/reports/phase8_verification_summary.json
+!/reports/phase8_codex_review.json
+!/reports/phase8_cowork_audit.json
 
 # Local autonomous-loop state and raw model evidence
 /.agent-loop/

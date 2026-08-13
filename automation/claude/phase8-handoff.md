@@ -5,6 +5,28 @@ the narrative companion; the JSON file is authoritative for the supervisor.
 Do not restate this content in CLAUDE.md, AGENTS.md, or the skill file —
 they point here instead.
 
+## Current authoritative handoff (2026-08-12)
+
+- **Status:** `audit_ready`. Phase 8 Tasks 1–10 are implementation- and
+  verification-complete; the consolidated Cowork audit is the only remaining
+  Phase 8 gate.
+- **Verified code candidate:** `2011bfef22c87b3be52819f50d0009544830440a`
+  on `codex/phase-8-5d-gateway`, pushed to the matching origin branch.
+- **Fresh gates:** full normal 5,985 passed/7 skipped; selected optimized
+  capital-sensitive 2,608 passed/1 skipped; full Ruff and Black clean;
+  working and Phase 6-to-candidate diff checks clean.
+- **Independent review:** APPROVE, 0 Critical/0 Important/0 Minor.
+- **Static analysis:** important-only Semgrep OSS, metrics disabled, zero
+  merged findings. The unavailable `p/yaml` registry pack and invalid
+  whole-repository upstream rule YAML are recorded; narrowed actual
+  Trail of Bits/elttam Python/YAML rule directories scanned clean.
+- **Next task:** `phase8-consolidated-cowork-audit`. Do not tag
+  `phase-8-complete`, create `phase8_cowork_audit.json`, start Phase 9, or
+  authorize paper/live trading until the audit outcome is recorded.
+
+Everything below is retained as chronological history and is superseded by
+this section wherever it describes Task 6, Task 9, or Task 10 as pending.
+
 ## Verified git/PROJECT.md state (2026-08-10, updated same day after Task 5D
 ## enter-long/advance slice)
 
