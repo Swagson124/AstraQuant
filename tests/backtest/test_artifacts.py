@@ -1,4 +1,4 @@
-"""Tests for tradebot.backtest.artifacts: canonical, deterministic, atomic
+﻿"""Tests for tradebot.backtest.artifacts: canonical, deterministic, atomic
 Phase 8 backtest artifact writing (BacktestArtifactWriter.write) and
 content-sensitive/path-insensitive run-id derivation (build_run_id) --
 Task 8.
@@ -27,14 +27,22 @@ import pytest
 
 from tradebot.backtest.artifacts import (
     ARTIFACT_SCHEMA_VERSION,
+    RUN_ID_SCHEMA_VERSION,
     ArtifactWriteError,
     BacktestArtifactManifest,
     BacktestArtifactWriter,
+    BacktestRunProvenance,
     build_run_id,
 )
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.metrics import compare_strategies, compute_metrics
 from tradebot.backtest.models import BacktestResult, EquityPoint, ExecutionResult, RoundTripTrade
+from tradebot.core.config import (
+    DEFAULT_CONFIG_DIR,
+    load_risk_config,
+    load_settings,
+    load_strategy_configs,
+)
 from tradebot.core.models import Fill, OrderSide
 
 NOW = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
@@ -48,6 +56,7 @@ EXPECTED_ARTIFACT_NAMES = (
     "equity_curve.jsonl",
     "execution_results.jsonl",
     "metrics.json",
+    "provenance.json",
     "round_trip_trades.jsonl",
     "strategy_comparison.json",
 )
@@ -139,12 +148,34 @@ def _artifact_inputs(**kwargs):
     return result, metrics, comparison
 
 
+def _provenance() -> BacktestRunProvenance:
+    """A real `BacktestRunProvenance`, loaded from the real committed
+    `config/` directory (`DEFAULT_CONFIG_DIR`) -- read-only, never mutated,
+    never touches `enabled` flags. This module's own tests care about
+    artifact-writing/run-id-derivation mechanics, not particular
+    settings/risk/strategy content, so the real committed content is a
+    convenient, always-valid source of one."""
+    return BacktestRunProvenance(
+        settings=load_settings(DEFAULT_CONFIG_DIR),
+        risk_config=load_risk_config(DEFAULT_CONFIG_DIR),
+        strategy_configs=tuple(
+            sorted(load_strategy_configs(DEFAULT_CONFIG_DIR), key=lambda config: config.name)
+        ),
+    )
+
+
 def _write(
     tmp_path: Path, run_id: str = "a" * 64, **kwargs
 ) -> tuple[Path, BacktestArtifactManifest]:
     result, metrics, comparison = _artifact_inputs(**kwargs)
     writer = BacktestArtifactWriter(tmp_path)
-    manifest = writer.write(run_id=run_id, result=result, metrics=metrics, comparison=comparison)
+    manifest = writer.write(
+        run_id=run_id,
+        result=result,
+        metrics=metrics,
+        comparison=comparison,
+        provenance=_provenance(),
+    )
     return tmp_path / run_id, manifest
 
 
@@ -163,9 +194,42 @@ class TestBuildRunId:
     def test_is_a_64_char_lowercase_hex_digest(self, tmp_path: Path) -> None:
         data_path = tmp_path / "spy.jsonl"
         data_path.write_text("bar-data\n", encoding="utf-8")
-        run_id = build_run_id(config=_config(), data_paths=(data_path,))
+        run_id = build_run_id(config=_config(), data_paths=(data_path,), provenance=_provenance())
         assert len(run_id) == 64
         assert all(c in "0123456789abcdef" for c in run_id)
+
+    def test_run_id_schema_version_participates_in_identity(self, tmp_path: Path) -> None:
+        """`RUN_ID_SCHEMA_VERSION` (Task 9's v2) is genuinely part of the
+        hashed payload, not merely a decorative constant -- reconstructing
+        the exact same payload with a *different* schema_version produces a
+        different digest than `build_run_id`'s own real answer."""
+        import hashlib
+        import json
+
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        config = _config()
+        provenance = _provenance()
+        run_id = build_run_id(config=config, data_paths=(data_path,), provenance=provenance)
+
+        real_payload = {
+            "schema_version": RUN_ID_SCHEMA_VERSION,
+            "config": config.model_dump(mode="json"),
+            "data_file_digests": [hashlib.sha256(data_path.read_bytes()).hexdigest()],
+            "provenance": provenance.model_dump(mode="json"),
+        }
+        real_digest = hashlib.sha256(
+            (json.dumps(real_payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        ).hexdigest()
+        assert run_id == real_digest
+
+        tampered_payload = {**real_payload, "schema_version": RUN_ID_SCHEMA_VERSION + 1}
+        tampered_digest = hashlib.sha256(
+            (json.dumps(tampered_payload, sort_keys=True, separators=(",", ":")) + "\n").encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        assert run_id != tampered_digest
 
     def test_path_insensitive_across_two_directories(self, tmp_path: Path) -> None:
         """Identical content at two entirely different absolute paths must
@@ -181,18 +245,22 @@ class TestBuildRunId:
         path_a.write_text(content, encoding="utf-8")
         path_b.write_text(content, encoding="utf-8")
 
-        run_id_a = build_run_id(config=_config(), data_paths=(path_a,))
-        run_id_b = build_run_id(config=_config(), data_paths=(path_b,))
+        run_id_a = build_run_id(config=_config(), data_paths=(path_a,), provenance=_provenance())
+        run_id_b = build_run_id(config=_config(), data_paths=(path_b,), provenance=_provenance())
         assert run_id_a == run_id_b
 
     def test_content_sensitive_to_a_single_byte_change(self, tmp_path: Path) -> None:
         """Changing one byte of one data file must change the run_id."""
         data_path = tmp_path / "spy.jsonl"
         data_path.write_text("bar-data-A\n", encoding="utf-8")
-        run_id_before = build_run_id(config=_config(), data_paths=(data_path,))
+        run_id_before = build_run_id(
+            config=_config(), data_paths=(data_path,), provenance=_provenance()
+        )
 
         data_path.write_text("bar-data-B\n", encoding="utf-8")
-        run_id_after = build_run_id(config=_config(), data_paths=(data_path,))
+        run_id_after = build_run_id(
+            config=_config(), data_paths=(data_path,), provenance=_provenance()
+        )
 
         assert run_id_before != run_id_after
 
@@ -200,12 +268,44 @@ class TestBuildRunId:
         data_path = tmp_path / "spy.jsonl"
         data_path.write_text("bar-data\n", encoding="utf-8")
         run_id_a = build_run_id(
-            config=_config(starting_cash=Decimal("100000")), data_paths=(data_path,)
+            config=_config(starting_cash=Decimal("100000")),
+            data_paths=(data_path,),
+            provenance=_provenance(),
         )
         run_id_b = build_run_id(
-            config=_config(starting_cash=Decimal("50000")), data_paths=(data_path,)
+            config=_config(starting_cash=Decimal("50000")),
+            data_paths=(data_path,),
+            provenance=_provenance(),
         )
         assert run_id_a != run_id_b
+
+    def test_content_sensitive_to_provenance_change(self, tmp_path: Path) -> None:
+        """A real settings/risk/strategy content change must change the
+        run_id -- Task 9's own new identity dimension."""
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        baseline = _provenance()
+        changed = baseline.model_copy(
+            update={
+                "risk_config": baseline.risk_config.model_copy(
+                    update={"risk_per_trade_pct": baseline.risk_config.risk_per_trade_pct + 0.5}
+                )
+            }
+        )
+        run_id_a = build_run_id(config=_config(), data_paths=(data_path,), provenance=baseline)
+        run_id_b = build_run_id(config=_config(), data_paths=(data_path,), provenance=changed)
+        assert run_id_a != run_id_b
+
+    def test_provenance_path_insensitive_for_identical_content(self, tmp_path: Path) -> None:
+        """Two independently loaded but content-identical
+        `BacktestRunProvenance` instances (mirroring two runtime-config
+        directories at different paths holding byte-identical YAML) must
+        produce the identical run_id."""
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        run_id_a = build_run_id(config=_config(), data_paths=(data_path,), provenance=_provenance())
+        run_id_b = build_run_id(config=_config(), data_paths=(data_path,), provenance=_provenance())
+        assert run_id_a == run_id_b
 
     def test_data_path_order_never_matters(self, tmp_path: Path) -> None:
         """Per-file digests are sorted before hashing -- the caller's own
@@ -215,35 +315,151 @@ class TestBuildRunId:
         path_a.write_text("alpha\n", encoding="utf-8")
         path_b.write_text("beta\n", encoding="utf-8")
 
-        forward = build_run_id(config=_config(), data_paths=(path_a, path_b))
-        reversed_ = build_run_id(config=_config(), data_paths=(path_b, path_a))
+        forward = build_run_id(
+            config=_config(), data_paths=(path_a, path_b), provenance=_provenance()
+        )
+        reversed_ = build_run_id(
+            config=_config(), data_paths=(path_b, path_a), provenance=_provenance()
+        )
         assert forward == reversed_
 
     def test_rejects_non_backtestconfig(self, tmp_path: Path) -> None:
         data_path = tmp_path / "spy.jsonl"
         data_path.write_text("bar-data\n", encoding="utf-8")
         with pytest.raises(ArtifactWriteError):
-            build_run_id(config={"starting_cash": "100000"}, data_paths=(data_path,))
+            build_run_id(
+                config={"starting_cash": "100000"},
+                data_paths=(data_path,),
+                provenance=_provenance(),
+            )
 
     def test_rejects_list_data_paths(self, tmp_path: Path) -> None:
         data_path = tmp_path / "spy.jsonl"
         data_path.write_text("bar-data\n", encoding="utf-8")
         with pytest.raises(ArtifactWriteError):
-            build_run_id(config=_config(), data_paths=[data_path])  # type: ignore[arg-type]
+            build_run_id(
+                config=_config(), data_paths=[data_path], provenance=_provenance()
+            )  # type: ignore[arg-type]
 
     def test_rejects_non_path_element(self, tmp_path: Path) -> None:
         data_path = tmp_path / "spy.jsonl"
         data_path.write_text("bar-data\n", encoding="utf-8")
         with pytest.raises(ArtifactWriteError):
-            build_run_id(config=_config(), data_paths=(str(data_path),))  # type: ignore[arg-type]
+            build_run_id(
+                config=_config(), data_paths=(str(data_path),), provenance=_provenance()
+            )  # type: ignore[arg-type]
 
     def test_rejects_empty_data_paths(self) -> None:
         with pytest.raises(ArtifactWriteError):
-            build_run_id(config=_config(), data_paths=())
+            build_run_id(config=_config(), data_paths=(), provenance=_provenance())
 
     def test_rejects_missing_data_file(self, tmp_path: Path) -> None:
         with pytest.raises(ArtifactWriteError):
-            build_run_id(config=_config(), data_paths=(tmp_path / "does-not-exist.jsonl",))
+            build_run_id(
+                config=_config(),
+                data_paths=(tmp_path / "does-not-exist.jsonl",),
+                provenance=_provenance(),
+            )
+
+    def test_rejects_wrong_type_provenance(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(
+                config=_config(), data_paths=(data_path,), provenance=object()
+            )  # type: ignore[arg-type]
+
+    # -----------------------------------------------------------------
+    # Task 9 exact-review remediation (Important 6): `model_copy`/
+    # `model_construct` bypass a pydantic model's own validators entirely
+    # -- the exact top-level `type(x) is BacktestRunProvenance` check alone
+    # cannot detect either. `build_run_id` must perform genuine bottom-up
+    # canonical reconstruction (re-running every real validator) before
+    # ever hashing anything derived from `provenance`.
+    # -----------------------------------------------------------------
+
+    def test_rejects_model_copy_unsorted_strategy_configs(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        baseline = _provenance()
+        hostile = baseline.model_copy(
+            update={"strategy_configs": tuple(reversed(baseline.strategy_configs))}
+        )
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(config=_config(), data_paths=(data_path,), provenance=hostile)
+
+    def test_rejects_model_copy_duplicate_strategy_configs(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        baseline = _provenance()
+        hostile = baseline.model_copy(
+            update={"strategy_configs": (baseline.strategy_configs[0],) * 2}
+        )
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(config=_config(), data_paths=(data_path,), provenance=hostile)
+
+    def test_rejects_model_construct_settings_bypassing_validation(self, tmp_path: Path) -> None:
+        """`Settings.model_construct` reports the exact right `type()` while
+        never running the real `environment: Literal["paper", "live"]`
+        validator -- reconstruction must catch this a `type()` check alone
+        cannot."""
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        baseline = _provenance()
+        real = baseline.settings
+        hostile_settings = type(real).model_construct(
+            environment="hostile-not-a-real-environment",
+            timezone=real.timezone,
+            symbols=real.symbols,
+            data=real.data,
+            logging=real.logging,
+            execution=real.execution,
+        )
+        hostile = baseline.model_copy(update={"settings": hostile_settings})
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(config=_config(), data_paths=(data_path,), provenance=hostile)
+
+    def test_rejects_model_construct_risk_config_out_of_bound_field(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        baseline = _provenance()
+        real = baseline.risk_config
+        hostile_risk_config = type(real).model_construct(
+            **{**real.__dict__, "risk_per_trade_pct": -999.0}
+        )
+        hostile = baseline.model_copy(update={"risk_config": hostile_risk_config})
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(config=_config(), data_paths=(data_path,), provenance=hostile)
+
+    def test_rejects_model_construct_strategy_config_unregistered_type(
+        self, tmp_path: Path
+    ) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        baseline = _provenance()
+        real = baseline.strategy_configs[0]
+        hostile_config = type(real).model_construct(
+            **{**real.__dict__, "strategy_type": "hostile-not-a-real-strategy-type"}
+        )
+        hostile = baseline.model_copy(
+            update={"strategy_configs": (hostile_config, *baseline.strategy_configs[1:])}
+        )
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(config=_config(), data_paths=(data_path,), provenance=hostile)
+
+    def test_rejects_top_level_model_construct_with_missing_fields(self, tmp_path: Path) -> None:
+        """`BacktestRunProvenance.model_construct()` (no fields at all)
+        reports the exact right top-level `type()` while leaving
+        `strategy_configs`/`settings`/`risk_config` entirely unset --
+        accessing any of them raises a raw `AttributeError`, not a
+        `ValidationError`, from *before* the reconstruction `try` used to
+        begin. This must still fail closed as `ArtifactWriteError`, never
+        leak the raw `AttributeError`."""
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        hostile = BacktestRunProvenance.model_construct()
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(config=_config(), data_paths=(data_path,), provenance=hostile)
 
 
 # ---------------------------------------------------------------------------
@@ -267,33 +483,133 @@ class TestWriteInputValidation:
         result, metrics, comparison = _artifact_inputs()
         writer = BacktestArtifactWriter(tmp_path)
         with pytest.raises(ArtifactWriteError):
-            writer.write(run_id="   ", result=result, metrics=metrics, comparison=comparison)
+            writer.write(
+                run_id="   ",
+                result=result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
 
     def test_rejects_non_str_run_id(self, tmp_path: Path) -> None:
         result, metrics, comparison = _artifact_inputs()
         writer = BacktestArtifactWriter(tmp_path)
         with pytest.raises(ArtifactWriteError):
-            writer.write(run_id=12345, result=result, metrics=metrics, comparison=comparison)  # type: ignore[arg-type]
+            writer.write(  # type: ignore[arg-type]
+                run_id=12345,
+                result=result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
 
     def test_rejects_wrong_type_result(self, tmp_path: Path) -> None:
         _, metrics, comparison = _artifact_inputs()
         writer = BacktestArtifactWriter(tmp_path)
         with pytest.raises(ArtifactWriteError):
             writer.write(  # type: ignore[arg-type]
-                run_id="x" * 64, result={"not": "a result"}, metrics=metrics, comparison=comparison
+                run_id="x" * 64,
+                result={"not": "a result"},
+                metrics=metrics,
+                comparison=comparison,
+                provenance=_provenance(),
             )
 
     def test_rejects_wrong_type_metrics(self, tmp_path: Path) -> None:
         result, _, comparison = _artifact_inputs()
         writer = BacktestArtifactWriter(tmp_path)
         with pytest.raises(ArtifactWriteError):
-            writer.write(run_id="x" * 64, result=result, metrics=object(), comparison=comparison)  # type: ignore[arg-type]
+            writer.write(  # type: ignore[arg-type]
+                run_id="x" * 64,
+                result=result,
+                metrics=object(),
+                comparison=comparison,
+                provenance=_provenance(),
+            )
 
     def test_rejects_wrong_type_comparison(self, tmp_path: Path) -> None:
         result, metrics, _ = _artifact_inputs()
         writer = BacktestArtifactWriter(tmp_path)
         with pytest.raises(ArtifactWriteError):
-            writer.write(run_id="x" * 64, result=result, metrics=metrics, comparison=object())  # type: ignore[arg-type]
+            writer.write(  # type: ignore[arg-type]
+                run_id="x" * 64,
+                result=result,
+                metrics=metrics,
+                comparison=object(),
+                provenance=_provenance(),
+            )
+
+    # -----------------------------------------------------------------
+    # Task 9 exact-review remediation (Important 6): the identical
+    # `model_copy`/`model_construct` bypass proven against `build_run_id`
+    # above must also be rejected at `write`'s own boundary, and must never
+    # create any partial output (no `output_dir/run_id` directory at all)
+    # on rejection.
+    # -----------------------------------------------------------------
+
+    def test_rejects_model_copy_unsorted_strategy_configs(self, tmp_path: Path) -> None:
+        result, metrics, comparison = _artifact_inputs()
+        writer = BacktestArtifactWriter(tmp_path)
+        baseline = _provenance()
+        hostile = baseline.model_copy(
+            update={"strategy_configs": tuple(reversed(baseline.strategy_configs))}
+        )
+        run_id = "y" * 64
+        with pytest.raises(ArtifactWriteError):
+            writer.write(
+                run_id=run_id,
+                result=result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=hostile,
+            )
+        assert not (tmp_path / run_id).exists()
+
+    def test_rejects_model_construct_settings_with_no_partial_output(self, tmp_path: Path) -> None:
+        result, metrics, comparison = _artifact_inputs()
+        writer = BacktestArtifactWriter(tmp_path)
+        baseline = _provenance()
+        real = baseline.settings
+        hostile_settings = type(real).model_construct(
+            environment="hostile-not-a-real-environment",
+            timezone=real.timezone,
+            symbols=real.symbols,
+            data=real.data,
+            logging=real.logging,
+            execution=real.execution,
+        )
+        hostile = baseline.model_copy(update={"settings": hostile_settings})
+        run_id = "z" * 64
+        with pytest.raises(ArtifactWriteError):
+            writer.write(
+                run_id=run_id,
+                result=result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=hostile,
+            )
+        assert not (tmp_path / run_id).exists()
+
+    def test_rejects_top_level_model_construct_with_no_partial_output(self, tmp_path: Path) -> None:
+        """Mirrors `TestBuildRunId.
+        test_rejects_top_level_model_construct_with_missing_fields` at
+        `write`'s own boundary: a `BacktestRunProvenance.model_construct()`
+        with no fields set must fail as `ArtifactWriteError` (never a raw
+        `AttributeError`) and must never create `output_dir/run_id` at
+        all."""
+        result, metrics, comparison = _artifact_inputs()
+        writer = BacktestArtifactWriter(tmp_path)
+        hostile = BacktestRunProvenance.model_construct()
+        run_id = "3" * 64
+        with pytest.raises(ArtifactWriteError):
+            writer.write(
+                run_id=run_id,
+                result=result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=hostile,
+            )
+        assert not (tmp_path / run_id).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -576,7 +892,13 @@ class TestNoNanOrInfinity:
         writer = BacktestArtifactWriter(tmp_path)
 
         with pytest.raises(ArtifactWriteError):
-            writer.write(run_id="d" * 64, result=result, metrics=metrics, comparison=comparison)
+            writer.write(
+                run_id="d" * 64,
+                result=result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
 
         # And nothing was left behind by the failed attempt.
         assert not (tmp_path / ("d" * 64)).exists() or list((tmp_path / ("d" * 64)).iterdir()) == []
@@ -613,7 +935,13 @@ class TestAtomicCompletion:
 
         with patch("tradebot.backtest.artifacts.os.replace", side_effect=_flaky_replace):
             with pytest.raises(OSError):
-                writer.write(run_id=run_id, result=result, metrics=metrics, comparison=comparison)
+                writer.write(
+                    run_id=run_id,
+                    result=result,
+                    metrics=metrics,
+                    comparison=comparison,
+                    provenance=_provenance(),
+                )
 
         run_dir = tmp_path / run_id
         leftover_tmp_files = [p for p in run_dir.iterdir() if p.name.endswith(".tmp")]
@@ -639,7 +967,13 @@ class TestAtomicCompletion:
 
         with patch("tradebot.backtest.artifacts.os.replace", side_effect=_fail_second_replace):
             with pytest.raises(OSError):
-                writer.write(run_id=run_id, result=result, metrics=metrics, comparison=comparison)
+                writer.write(
+                    run_id=run_id,
+                    result=result,
+                    metrics=metrics,
+                    comparison=comparison,
+                    provenance=_provenance(),
+                )
 
         run_dir = tmp_path / run_id
         assert (run_dir / "config.json").exists()
@@ -680,7 +1014,11 @@ class TestAtomicCompletion:
         with patch("tradebot.backtest.artifacts.os.replace", side_effect=_flaky_then_ok_replace):
             with patch("tradebot.backtest.artifacts.time.sleep"):
                 manifest = writer.write(
-                    run_id=run_id, result=result, metrics=metrics, comparison=comparison
+                    run_id=run_id,
+                    result=result,
+                    metrics=metrics,
+                    comparison=comparison,
+                    provenance=_provenance(),
                 )
 
         run_dir = tmp_path / run_id
@@ -708,7 +1046,11 @@ class TestAtomicCompletion:
             with patch("tradebot.backtest.artifacts.time.sleep"):
                 with pytest.raises(PermissionError):
                     writer.write(
-                        run_id=run_id, result=result, metrics=metrics, comparison=comparison
+                        run_id=run_id,
+                        result=result,
+                        metrics=metrics,
+                        comparison=comparison,
+                        provenance=_provenance(),
                     )
 
         run_dir = tmp_path / run_id
@@ -749,8 +1091,20 @@ class TestByteIdentityAcrossDirectories:
         writer_a = BacktestArtifactWriter(dir_a)
         writer_b = BacktestArtifactWriter(dir_b)
 
-        writer_a.write(run_id=run_id, result=result, metrics=metrics, comparison=comparison)
-        writer_b.write(run_id=run_id, result=result, metrics=metrics, comparison=comparison)
+        writer_a.write(
+            run_id=run_id,
+            result=result,
+            metrics=metrics,
+            comparison=comparison,
+            provenance=_provenance(),
+        )
+        writer_b.write(
+            run_id=run_id,
+            result=result,
+            metrics=metrics,
+            comparison=comparison,
+            provenance=_provenance(),
+        )
 
         for name in (*EXPECTED_ARTIFACT_NAMES, "manifest.json"):
             bytes_a = (dir_a / run_id / name).read_bytes()
@@ -762,12 +1116,24 @@ class TestByteIdentityAcrossDirectories:
         writer = BacktestArtifactWriter(tmp_path)
         run_id = "8" * 64
 
-        writer.write(run_id=run_id, result=result, metrics=metrics, comparison=comparison)
+        writer.write(
+            run_id=run_id,
+            result=result,
+            metrics=metrics,
+            comparison=comparison,
+            provenance=_provenance(),
+        )
         first_bytes = {
             name: (tmp_path / run_id / name).read_bytes()
             for name in (*EXPECTED_ARTIFACT_NAMES, "manifest.json")
         }
-        writer.write(run_id=run_id, result=result, metrics=metrics, comparison=comparison)
+        writer.write(
+            run_id=run_id,
+            result=result,
+            metrics=metrics,
+            comparison=comparison,
+            provenance=_provenance(),
+        )
         second_bytes = {
             name: (tmp_path / run_id / name).read_bytes()
             for name in (*EXPECTED_ARTIFACT_NAMES, "manifest.json")

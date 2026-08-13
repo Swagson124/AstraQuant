@@ -39,13 +39,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output", required=True, help="Directory to write the run's artifact set into."
     )
+    parser.add_argument(
+        "--runtime-config-dir",
+        required=False,
+        default=None,
+        help="Local directory holding settings.yaml/risk.yaml/strategies/ to compose this run "
+        "from (Task 9). Defaults to the committed config/ directory if omitted.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    kwargs = {}
+    if args.runtime_config_dir is not None:
+        kwargs["runtime_config_dir"] = args.runtime_config_dir
     try:
-        result_dir = run_backtest(args.config, args.data, args.output)
+        result_dir = run_backtest(args.config, args.data, args.output, **kwargs)
     except RunBacktestError as exc:
         print(f"run_backtest refused: {exc}", file=sys.stderr)
         return 1

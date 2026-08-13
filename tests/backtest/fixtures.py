@@ -26,6 +26,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from functools import cache
 from pathlib import Path
 
@@ -91,6 +92,49 @@ def _predict_next_atr(
     high/low and the prior bar's close), matching indicators.py's ATR."""
     true_range = max(high - low, abs(high - prev_close), abs(low - prev_close))
     return (atr_before * (period - 1) + true_range) / period
+
+
+def _quantize_price(value: float, *, rounding: str) -> float:
+    """Quantize a computed (non-literal) price to `risk_context_service.
+    PRICE_SCALE`'s own 2 fractional digits (Task 9) -- `mean - sigma * std`/
+    ATR-trailing-stop float arithmetic otherwise leaves an 13-14-fractional-
+    digit binary-float artifact (e.g. `97.72448979591837`) that fails
+    `SimulatedExecutionHandler`'s own `_positive_float_to_exact_decimal`
+    scale guard the first time a fixture bar is actually replayed through
+    real admission/execution (this module's earlier Signal-only lane never
+    exercised that guard). Applied once, at the exact point each computed
+    close is produced, so every downstream indicator update (this module's
+    own `rolling`/`atr` scratch state) and the real strategy replaying the
+    same bars both observe the identical, already-rounded value -- never a
+    silent late rounding that could let the two drift apart.
+
+    Directional, never nearest/banker's rounding: `round(value, 2)` can move
+    a computed close to the *wrong* side of the exact strategy inequality it
+    must satisfy (e.g. rounding a mean-reversion exit's `mean_after_dip`
+    down below the live strategy's own recomputed `mean`, silently breaking
+    `bar.close >= mean` and dropping the fixture's own guaranteed EXIT_LONG).
+    Every call site here picks the one rounding direction that can only ever
+    make its own exact inequality *more* true, never less: `ROUND_FLOOR` for
+    a `<=` threshold (mean-reversion entry dip; momentum/trend-following
+    trailing-stop exit), `ROUND_CEILING` for a `>=` threshold (mean-
+    reversion exit back to the mean). Uses `Decimal(str(value))` (the same
+    shortest-round-trip-string idiom `backtest.execution`'s own exact-Decimal
+    helpers use), never the binary-float-context-consulting `round()`
+    builtin, so the direction is exact at the decimal-string level, not
+    merely "usually right"."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=rounding))
+
+
+def _round_price_floor(value: float) -> float:
+    """Round DOWN to 2 decimals -- safe wherever the rounded close must
+    stay `<=` an exact unrounded threshold (see `_quantize_price`)."""
+    return _quantize_price(value, rounding=ROUND_FLOOR)
+
+
+def _round_price_ceiling(value: float) -> float:
+    """Round UP to 2 decimals -- safe wherever the rounded close must stay
+    `>=` an exact unrounded threshold (see `_quantize_price`)."""
+    return _quantize_price(value, rounding=ROUND_CEILING)
 
 
 def _minute_bar(
@@ -197,7 +241,7 @@ def _mean_reversion_raw_bars_and_targets(
     if current is None:
         raise ValueError("fixture construction: rolling mean/std not seeded after warm-up")
     mean, std = current
-    dip_close = mean - sigma * std
+    dip_close = _round_price_floor(mean - sigma * std)
     entry_start = session_open + timedelta(minutes=15 * period)
     raw_bars.append(
         _minute_bar(
@@ -212,12 +256,57 @@ def _mean_reversion_raw_bars_and_targets(
     rolling.update(dip_close)
 
     mean_after_dip, _ = rolling.value()
-    exit_close = mean_after_dip
+    exit_close = _round_price_ceiling(mean_after_dip)
     exit_start = session_open + timedelta(minutes=15 * (period + 1))
+    # This exit bar's own `low` is widened down to at most `dip_close - 0.5`
+    # (never its `open`/`close`, which stay exactly at the strategy's own
+    # rolling-mean recovery target -- mean reversion never reads high/low;
+    # see `MeanReversionStrategy.on_bar`) so a real risk-sized entry LIMIT
+    # order (`floor(entry_bar.close)`, i.e. `floor(dip_close)`) can actually
+    # fill against it: `advance(bar)` always runs before that same bar's
+    # own strategy dispatch (`EventDrivenEngine`'s own architecture), so
+    # this bar's own `advance()` durably fills the entry -- materializing
+    # the OTO protective stop -- strictly before the strategy's own real
+    # EXIT_LONG signal for this identical bar is ever dispatched. Without
+    # this widening, a real admission-layer replay of this fixture (Task 9)
+    # would see the strategy emit EXIT_LONG for a position that was never
+    # actually admitted/filled, which `AdmissionExecutionGateway.
+    # _route_exit_long` correctly raises `ProtectiveExitHandoffStateError`
+    # for -- a genuine fixture-construction defect, not a production one,
+    # since `dip_close` is by construction the lowest close in this whole
+    # stream (mean reversion's own entry condition), so widening down to it
+    # never crosses back above any earlier bar's own low/high range.
+    exit_low = min(exit_close - 0.5, dip_close - 0.5)
     raw_bars.append(
         _minute_bar(
             symbol,
             exit_start,
+            open_=exit_close,
+            high=exit_close + 0.5,
+            low=exit_low,
+            close=exit_close,
+        )
+    )
+
+    # One more bar strictly after the exit bar. A still-live protective stop
+    # at exit time makes `AdmissionExecutionGateway._route_exit_long`'s own
+    # CONFIRMED outcome submit a standalone replacement MARKET SELL -- it is
+    # never filled synchronously; it only fills on this symbol's own *next*
+    # `advance()` call (`EventDrivenEngine`'s architecture: `advance(bar)`
+    # always runs before that same bar's own strategy dispatch). Without a
+    # bar after the exit bar, that replacement order stays SUBMITTED forever
+    # and the local position never actually closes -- `risk.
+    # account_exclusivity` (compared against a backtest's own flat-starting
+    # broker double) then blocks any later entry for a different symbol
+    # sharing the same run. This settle bar's own close intentionally stays
+    # at `exit_close` -- already close to the rolling mean, safely above
+    # `lower_threshold` -- so it never itself re-triggers a fresh ENTER_LONG
+    # (proven by `test_stream_emits_exactly_one_enter_and_one_exit`).
+    settle_start = session_open + timedelta(minutes=15 * (period + 2))
+    raw_bars.append(
+        _minute_bar(
+            symbol,
+            settle_start,
             open_=exit_close,
             high=exit_close + 0.5,
             low=exit_close - 0.5,
@@ -331,7 +420,7 @@ def _build_momentum_breakout_stream() -> FixtureStream:
         current_atr, params.atr_period, prev_close=entry_close, high=exit_high, low=exit_low
     )
     peak_after = max(peak, exit_high)
-    trailing_stop = peak_after - params.atr_trail_multiple * atr_after
+    trailing_stop = _round_price_floor(peak_after - params.atr_trail_multiple * atr_after)
     if not (exit_low <= trailing_stop <= exit_high):
         raise ValueError("fixture construction: momentum-breakout exit stop out of high/low range")
     exit_close = trailing_stop
@@ -430,7 +519,7 @@ def _build_trend_following_stream(name: str, symbol: str, session_start: date) -
         current_atr, params.atr_period, prev_close=entry_close, high=exit_high, low=exit_low
     )
     peak_after = max(peak, exit_high)
-    trailing_stop = peak_after - params.atr_trail_multiple * atr_after
+    trailing_stop = _round_price_floor(peak_after - params.atr_trail_multiple * atr_after)
     if not (exit_low <= trailing_stop <= exit_high):
         raise ValueError("fixture construction: trend-following exit stop out of high/low range")
     exit_close = trailing_stop

@@ -89,6 +89,9 @@ from tradebot.core.models import Bar, Fill, Order, OrderSide, OrderStatus, Signa
 from tradebot.execution.admission.execution_lifecycle_models import ExecutionLifecycleReceipt
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.models import T2bIngestionOutcome
+from tradebot.execution.admission.protective_exit_handoff_models import (
+    ProtectiveExitHandoffNoLiveTargetError,
+)
 from tradebot.execution.admission.protective_exit_handoff_store import ProtectiveExitHandoffStore
 from tradebot.execution.admission.risk_context_service import RiskContextService
 from tradebot.execution.handler import ExecutionHandler
@@ -123,14 +126,16 @@ class GatewayHandlerCapabilityError(AdmissionExecutionGatewayError):
 
 class GatewayAdvanceProtocolError(AdmissionExecutionGatewayError):
     """Raised when `advance(bar)` is called for a new bar/symbol while an
-    earlier bar's captured batch for that same symbol has not yet been
-    durably ingested -- a caller must retry `advance()` with the identical
-    bar until it succeeds, never silently skip ahead. Also raised when a
-    retry's `symbol`/`end` match the pending batch's but the bar's full
-    canonical content (`build_bar_identity`) does not -- a same-symbol/end
-    OHLC mutation is a different bar, not a legitimate retry of the one
-    already captured, and independent-review remediation (Task5D, Minor 2)
-    requires it to fail closed rather than being silently accepted."""
+    earlier bar's batch for that same symbol is still pending -- either not
+    yet durably ingested, or (Task9 exact-review remediation, Finding 2)
+    already ingested but not yet synchronized into the high-water mark -- a
+    caller must retry `advance()` with the identical bar until it succeeds,
+    never silently skip ahead. Also raised when a retry's `symbol`/`end`
+    match the pending batch's but the bar's full canonical content
+    (`build_bar_identity`) does not -- a same-symbol/end OHLC mutation is a
+    different bar, not a legitimate retry of the one already captured, and
+    independent-review remediation (Task5D, Minor 2) requires it to fail
+    closed rather than being silently accepted."""
 
 
 @dataclass(frozen=True)
@@ -166,11 +171,19 @@ class ExecutionAdvanceReceipt:
 
 @dataclass(frozen=True)
 class _PendingExecutionBatch:
+    """`lifecycle_receipt` is `None` until `ingest_execution_batch` commits
+    it (Task9 exact-review remediation, Finding 2) -- a batch pending only
+    on the still-uningested side of that call is retried by re-ingesting
+    `orders`/`fills` unchanged; a batch already carrying a `lifecycle_
+    receipt` is retried by skipping `handler.on_bar`/re-ingestion entirely
+    and retrying only the still-pending `synchronize_high_water_mark`."""
+
     bar_end: datetime
     bar_identity: str
     orders: tuple[Order, ...]
     fills: tuple[Fill, ...]
     execution_results: tuple[ExecutionResult, ...]
+    lifecycle_receipt: ExecutionLifecycleReceipt | None = None
 
 
 def _require_oto_port(handler: ExecutionHandler) -> ExecutionHandler:
@@ -332,7 +345,33 @@ class AdmissionExecutionGateway:
         conn = self._risk_context_service.open_execution_connection()
         try:
             store = ProtectiveExitHandoffStore(conn, self._handler)
-            resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)
+            try:
+                resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)
+            except ProtectiveExitHandoffNoLiveTargetError:
+                # `advance(bar)` always runs before that same bar's own
+                # strategy dispatch (`EventDrivenEngine`'s own architecture):
+                # the protective stop can genuinely have already filled and
+                # closed this episode through `ExecutionLifecycleStore.
+                # ingest_execution_batch` before this EXIT_LONG signal was
+                # ever dispatched. Only this exact resolver failure (zero
+                # candidate graphs, no existing handoff) is checked against
+                # that sanctioned possibility -- every other
+                # `ProtectiveExitHandoffStateError` sibling (malformed
+                # trigger/envelope, multiple candidates, relationship
+                # mismatches) is a genuine hard failure and propagates
+                # unchanged.
+                if (
+                    store.find_protective_fill_closed_episode(
+                        trigger_key=trigger_key, source_bar=source_bar
+                    )
+                    is None
+                ):
+                    raise
+                return AdmissionRouteReceipt(
+                    signal_action=signal.action,
+                    trigger_key=trigger_key,
+                    outcome="ALREADY_RESOLVED",
+                )
             if resolved.target is None:
                 existing = resolved.existing_handoff
                 outcome = (
@@ -457,23 +496,55 @@ class AdmissionExecutionGateway:
         if pending is not None:
             if pending.bar_end != bar.end:
                 raise GatewayAdvanceProtocolError(
-                    f"advance: symbol {bar.symbol!r} has an uningested captured batch for "
+                    f"advance: symbol {bar.symbol!r} has an unfinished captured batch for "
                     f"bar_end {pending.bar_end!r} -- retry advance() with that exact bar before "
                     f"advancing to bar_end {bar.end!r}"
                 )
             bar_identity = build_bar_identity(bar)
             if pending.bar_identity != bar_identity:
                 raise GatewayAdvanceProtocolError(
-                    f"advance: symbol {bar.symbol!r} has an uningested captured batch for "
+                    f"advance: symbol {bar.symbol!r} has an unfinished captured batch for "
                     f"bar_end {pending.bar_end!r} whose content does not match this retry's bar "
                     f"(pending bar_identity {pending.bar_identity!r} != retry bar_identity "
                     f"{bar_identity!r}) -- retry advance() with the exact same bar, never a "
                     "same-symbol/end bar with different OHLC/volume content"
                 )
+            if pending.lifecycle_receipt is not None:
+                # Task9 exact-review remediation, Finding 2: this bar's own
+                # order/fill batch already durably committed through
+                # ExecutionLifecycleStore.ingest_execution_batch on an
+                # earlier advance() call that then failed before
+                # synchronize_high_water_mark completed. Never re-run
+                # handler.on_bar or re-ingest here -- on_bar's own
+                # idempotent-replay contract would otherwise silently
+                # return () a second time, and this call would report an
+                # empty batch/no lifecycle receipt for a bar that already
+                # durably committed one. Only the still-pending
+                # high-water-mark sync is retried; on success, the
+                # original execution_results/lifecycle_receipt this batch
+                # already produced are returned unchanged.
+                self._risk_context_service.synchronize_high_water_mark(observed_at=bar.end)
+                self._pending_batches.pop(bar.symbol, None)
+                return ExecutionAdvanceReceipt(
+                    bar_end=bar.end,
+                    execution_results=pending.execution_results,
+                    lifecycle_receipt=pending.lifecycle_receipt,
+                )
             orders = pending.orders
             fills = pending.fills
             execution_results = pending.execution_results
         else:
+            # Task 9 exact-review remediation (CRITICAL ordering fix): the
+            # Phase7D daily-loss baseline must roll from broker evidence
+            # acquired *before* `handler.on_bar` ever mutates this bar's own
+            # equity -- otherwise a loss on the first bar of a new UTC day
+            # is silently absorbed into that same day's own opening
+            # baseline instead of being measured against it. Only reached
+            # on a genuinely fresh (non-retry) attempt: a captured-batch
+            # retry after a mid-ingestion crash must never re-roll (the
+            # first attempt's roll, using the true pre-bar evidence, is
+            # already durable by the time any retry runs).
+            self._risk_context_service.roll_daily_baseline_for_new_trading_day(observed_at=bar.end)
             pre_snapshot = {
                 order.client_order_id: order for order in self._handler.list_open_orders()
             }
@@ -487,10 +558,11 @@ class AdmissionExecutionGateway:
                 self._handler.get_order(client_order_id) for client_order_id in sorted(changed_ids)
             )
             fills = tuple(result.fill for result in execution_results)
+            bar_identity = build_bar_identity(bar)
             if orders:
                 self._pending_batches[bar.symbol] = _PendingExecutionBatch(
                     bar_end=bar.end,
-                    bar_identity=build_bar_identity(bar),
+                    bar_identity=bar_identity,
                     orders=orders,
                     fills=fills,
                     execution_results=execution_results,
@@ -498,6 +570,20 @@ class AdmissionExecutionGateway:
 
         if not orders:
             self._pending_batches.pop(bar.symbol, None)
+            # Task 9 exact-review remediation: high-water-mark sync runs
+            # every bar this gateway advances through -- even a bar with
+            # zero order/fill changes for this symbol -- since equity can
+            # have moved from a different symbol's own fill this identical
+            # bar. Always after this bar's own handler state is already
+            # current, always before this exact bar's own strategy
+            # dispatch/admission: `EventDrivenEngine.run` calls
+            # `gateway.advance(bar)` then immediately dispatches that same
+            # bar object's own signals -- this bar's own advance() always
+            # precedes its own dispatch, but the engine does not wait for
+            # every other same-timestamp symbol's own `advance()` call to
+            # return first. The daily baseline was already rolled (if a
+            # new day) from pre-bar evidence above -- never here.
+            self._risk_context_service.synchronize_high_water_mark(observed_at=bar.end)
             return ExecutionAdvanceReceipt(
                 bar_end=bar.end, execution_results=execution_results, lifecycle_receipt=None
             )
@@ -526,6 +612,28 @@ class AdmissionExecutionGateway:
         finally:
             conn.close()
 
+        # Task9 exact-review remediation, Finding 2: this batch just
+        # durably committed -- retain it (now carrying its own
+        # lifecycle_receipt) rather than popping immediately, so a
+        # synchronize_high_water_mark failure below leaves this exact
+        # committed batch retrievable by the retry branch above on the
+        # next advance() call for this identical bar, instead of that
+        # retry silently re-running handler.on_bar and losing the batch
+        # from its own return value. Only popped once the sync below also
+        # succeeds.
+        self._pending_batches[bar.symbol] = _PendingExecutionBatch(
+            bar_end=bar.end,
+            bar_identity=bar_identity,
+            orders=orders,
+            fills=fills,
+            execution_results=execution_results,
+            lifecycle_receipt=receipt,
+        )
+        # Task 9 exact-review remediation: see the identical sync call/
+        # rationale on the "no orders" early-return path above -- this
+        # bar's own lifecycle batch is now durable, so equity is current;
+        # strategy dispatch/admission for this bar has not started.
+        self._risk_context_service.synchronize_high_water_mark(observed_at=bar.end)
         self._pending_batches.pop(bar.symbol, None)
         return ExecutionAdvanceReceipt(
             bar_end=bar.end, execution_results=execution_results, lifecycle_receipt=receipt

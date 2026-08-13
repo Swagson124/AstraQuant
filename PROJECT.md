@@ -2284,3 +2284,47 @@ credential, network, broker endpoint, paper/live operation, or Phase 9 work occu
 Codex High review of this exact candidate is outstanding (external to this session, per Task 5D's own
 precedent) — per Mark's explicit instruction after Task 5D's rejection cycle, this is noted here rather
 than blocking on it. Task 9 (all-five-strategy end-to-end and determinism proof) is next.
+
+## 76. Phase 8 Task 9 — all-five end-to-end and determinism proof (2026-08-12)
+
+**The production runner now exercises all five committed strategy configurations through the one
+event-driven path.** A caller supplies an explicit local runtime-config directory; the runner copies
+the exact settings/risk/strategy YAML and every data input into a runner-owned immutable snapshot,
+then uses only that snapshot for provenance, run-ID construction, strategy composition, risk/admission
+configuration, and bar parsing. This closes the prior hash-then-reread race: changing an original YAML
+or bar file after identity construction cannot change what is executed. `BacktestRunProvenance` is
+bottom-up reconstructed at both public artifact boundaries, participates in run-ID schema v2, and is
+persisted as canonical `provenance.json` under manifest schema v2. The Task 8 closed artifact set is
+therefore intentionally superseded from six to seven payload files so an auditor can reproduce the
+runtime identity actually hashed by the run ID.
+
+**The real composition is broker- and risk-coherent.** `SimulatedExecutionHandler` is the one handler
+and the broker-evidence source seen by `RiskContextService`; replay clocks and ATR acquisition derive
+from the historical bar stream rather than wall time. The gateway rolls a new UTC-day loss baseline
+from pre-bar equity, advances the drawdown high-water mark only after lifecycle ingestion, and retains
+a captured execution batch plus its receipt across the post-ingestion/pre-HWM crash window. Same-day
+baseline checks are SELECT-only and make zero broker calls. Fill prices remain pessimistic after costs
+and are quantized to each instrument's authoritative persistence scale, including BTC/USD GTC
+STOP_LIMIT protection. No zero-cost or flat-broker test double is used to claim the runner proof.
+
+**Exit and recovery authority is fail closed.** The historical protected-exit fallback is bound to the
+exact current trigger/source bar, immutable execution batch, closed episode, parent fill, CPA/OEC/v6
+companion, protective reservation/stop/target economics, complete fill chronology, canonical
+`SignalEnvelopeAdapter` evidence, and canonical persisted risk policy. A stale closed episode,
+counterfeit trigger/envelope, malformed policy, out-of-bar fill, or sell STOP_LIMIT fill below its
+limit cannot masquerade as the current exit. Gateway crash/retry tests cover captured batches before
+and after lifecycle commit without advancing the handler twice or losing the successful receipt.
+
+**Acceptance evidence.** The real-YAML five-strategy scenario proves exactly five closed round trips,
+per-strategy entry/exit fills, flat ending positions, durable equity/cash reconciliation, nonzero costs,
+equity DAY/STOP protection, and BTC/USD GTC/STOP_LIMIT protection. Two fresh runs from differently
+located but byte-identical inputs/configs produce the same run ID and byte-identical complete artifact
+directories. The independent exact Codex review exercised 129 focused tests normally and 129 under
+`python -O`, including all prior hostile findings, and returned **APPROVE — 0 Critical, 0 Important,
+0 Minor**. A broader owning selector reached 848 passed/1 skipped in each mode; its sole red result was
+an outdated static rule that categorically banned the new standalone capital-anchor transactions even
+though they run on fresh connections outside the retained admission transaction. After narrowing that
+rule to actual nested transaction risks, the architecture/risk/gateway boundary passed **237 tests**
+normally and **237 tests** under `python -O`. Repo-wide Ruff, Black, and `git diff --check` are clean.
+No credential, network, broker endpoint, paper/live operation, Gate A action, or Phase 9 work occurred.
+Task 10 (final Phase 8 verification, structured evidence, and Cowork-audit handoff) is next.

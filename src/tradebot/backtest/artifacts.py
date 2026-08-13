@@ -36,14 +36,139 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path, PosixPath, WindowsPath
 
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+
 from tradebot.backtest.metrics import MetricsResult, StrategyComparison
 from tradebot.backtest.models import BacktestResult, ExecutionResult, RoundTripTrade
+from tradebot.core.config import RiskConfig, Settings, StrategyConfig
 
-ARTIFACT_SCHEMA_VERSION = 1
+ARTIFACT_SCHEMA_VERSION = 2
 """The one canonical Phase 8 artifact-set schema version this module
 produces. A future incompatible change to the artifact set/shape bumps
 this constant; nothing here ever writes an artifact without recording it
-in ``manifest.json``."""
+in ``manifest.json``. v2 (Task 9) adds ``provenance.json`` (the exact
+``BacktestRunProvenance`` -- settings/risk/strategy config content -- this
+run's own composition was built from) to the closed artifact set."""
+
+RUN_ID_SCHEMA_VERSION = 2
+"""v2 (Task 9) replaces v1's optional, raw-byte-hashed
+``strategy_config_dir`` binding with a required, parsed-and-validated
+``BacktestRunProvenance`` binding -- content-sensitive (any real
+settings/risk/strategy field change always changes the run ID) and
+path/comment/formatting-insensitive (two directories holding differently
+laid-out but semantically identical YAML always agree)."""
+
+
+class BacktestRunProvenance(BaseModel):
+    """The exact settings/risk/strategy configuration content one
+    `run_backtest` composition was built from -- `Settings`/`RiskConfig`
+    loaded from the run's own `runtime_config_dir`, plus every strategy
+    config found there (`build_strategies_from_config`'s own full
+    candidate set, before its `enabled` filter -- so a currently-disabled
+    strategy's own content still participates in identity, matching
+    `build_run_id`'s own "content the run depends on" contract even though
+    it contributes no strategy instance to this particular run).
+
+    `strategy_configs` must already be sorted by `name` with no duplicate
+    `name` -- `load_strategy_configs`'s own `sorted(strategies_dir.glob(
+    "*.yaml"))` load order already produces this for a well-formed
+    `config/strategies/` directory; this model never re-sorts it, so a
+    caller assembling one from a differently-ordered or duplicate-named
+    source fails closed here instead of silently producing an ambiguous
+    identity."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    settings: Settings
+    risk_config: RiskConfig
+    strategy_configs: tuple[StrategyConfig, ...]
+
+    @model_validator(mode="after")
+    def _validate(self) -> BacktestRunProvenance:
+        names = [config.name for config in self.strategy_configs]
+        if names != sorted(names):
+            raise ValueError("BacktestRunProvenance.strategy_configs must be sorted by name")
+        if len(set(names)) != len(names):
+            raise ValueError("BacktestRunProvenance.strategy_configs names must be unique")
+        return self
+
+
+def _reconstruct_canonical_provenance(provenance: object) -> BacktestRunProvenance:
+    """Task 9 exact-review remediation (Important 6): both public
+    boundaries that consume a caller-supplied `BacktestRunProvenance`
+    (`build_run_id`, `BacktestArtifactWriter.write`) previously checked
+    only the exact top-level type -- `pydantic`'s own `model_copy(update=
+    {...})` never re-runs a model's validators, so a caller could hand in
+    a `BacktestRunProvenance` whose own top-level type is genuine but whose
+    `strategy_configs` were swapped post-construction (bypassing this
+    class's own sorted/no-duplicate `_validate` invariant above), or whose
+    nested `settings`/`risk_config`/each `StrategyConfig` was built via
+    `model_construct` (skips validation entirely while still reporting the
+    exact right `type()`) or a hostile subclass. `type(x) is not Y` alone
+    catches a subclass but never a same-class validator bypass.
+
+    This performs genuine bottom-up canonical reconstruction: each nested
+    `StrategyConfig`, then `Settings`/`RiskConfig`, then the top-level
+    `BacktestRunProvenance` itself, are each rebuilt via `model_validate`
+    on a plain-Python `model_dump` of the caller's own instance -- never
+    `model_copy`, which would silently carry forward the same bypassed
+    state. `model_validate` genuinely re-runs every real field/model
+    validator (including `StrategyConfig`'s own `parameters` dispatch and
+    this class's own sorted/no-duplicate check), so any hostile bypass at
+    any nesting level fails closed here, before either caller ever hashes
+    or writes anything derived from it. Returns the reconstructed,
+    fully-revalidated instance -- callers must use it, never the original
+    caller-supplied object, for any further hashing/serialization.
+
+    Every attribute access below (including the very first
+    `provenance.strategy_configs`) is deliberately inside this same `try`:
+    a `BacktestRunProvenance.model_construct()` built with missing fields
+    reports the exact right top-level `type()` (so the check above lets it
+    through) while leaving those fields entirely unset, so merely reading
+    them raises a raw `AttributeError` -- that must fail closed exactly
+    like a `ValidationError`/`TypeError`, never propagate past this
+    function uncaught."""
+    if type(provenance) is not BacktestRunProvenance:
+        raise ArtifactWriteError(
+            f"provenance must be an exact BacktestRunProvenance, got {provenance!r}"
+        )
+    try:
+        strategy_configs = provenance.strategy_configs
+        if type(strategy_configs) is not tuple:
+            raise ArtifactWriteError(
+                "provenance.strategy_configs must be an exact tuple, got "
+                f"{type(strategy_configs)!r}"
+            )
+        for config in strategy_configs:
+            if type(config) is not StrategyConfig:
+                raise ArtifactWriteError(
+                    f"provenance.strategy_configs entries must be exact StrategyConfig, got "
+                    f"{type(config)!r}"
+                )
+        settings = provenance.settings
+        if type(settings) is not Settings:
+            raise ArtifactWriteError(
+                f"provenance.settings must be an exact Settings, got {type(settings)!r}"
+            )
+        risk_config = provenance.risk_config
+        if type(risk_config) is not RiskConfig:
+            raise ArtifactWriteError(
+                f"provenance.risk_config must be an exact RiskConfig, got " f"{type(risk_config)!r}"
+            )
+        reconstructed_strategy_configs = tuple(
+            StrategyConfig.model_validate(config.model_dump(mode="python"))
+            for config in strategy_configs
+        )
+        reconstructed_settings = Settings.model_validate(settings.model_dump(mode="python"))
+        reconstructed_risk_config = RiskConfig.model_validate(risk_config.model_dump(mode="python"))
+        return BacktestRunProvenance(
+            settings=reconstructed_settings,
+            risk_config=reconstructed_risk_config,
+            strategy_configs=reconstructed_strategy_configs,
+        )
+    except (AttributeError, TypeError, ValidationError) as exc:
+        raise ArtifactWriteError(f"provenance failed canonical reconstruction: {exc}") from exc
+
 
 _CONCRETE_PATH_TYPES = (PosixPath, WindowsPath)
 """The only two concrete classes `pathlib.Path.__new__` ever actually
@@ -60,6 +185,7 @@ _ARTIFACT_NAMES = (
     "equity_curve.jsonl",
     "execution_results.jsonl",
     "metrics.json",
+    "provenance.json",
     "round_trip_trades.jsonl",
     "strategy_comparison.json",
 )
@@ -70,9 +196,11 @@ pinned so an accidental future addition/removal is caught by
 
 __all__ = [
     "ARTIFACT_SCHEMA_VERSION",
+    "RUN_ID_SCHEMA_VERSION",
     "ArtifactWriteError",
     "BacktestArtifactManifest",
     "BacktestArtifactWriter",
+    "BacktestRunProvenance",
     "ManifestFileEntry",
     "build_run_id",
 ]
@@ -159,16 +287,25 @@ def _atomic_write(final_path: Path, data: bytes) -> None:
         raise
 
 
-def build_run_id(*, config: object, data_paths: tuple[Path, ...]) -> str:
-    """Derives a deterministic run ID from the exact *content* a run
-    depends on -- ``config``'s own canonical field values plus a SHA-256
-    digest of each data file's bytes -- never from the literal filesystem
-    paths supplied. Two directory layouts holding byte-identical
-    config/data content, at any paths and in any ``data_paths`` order,
-    always produce the identical run ID (the per-file digests are sorted
-    before hashing, so caller-supplied order never matters either); a
-    single-byte change to any data file, or any config field, always
-    changes it."""
+def build_run_id(
+    *,
+    config: object,
+    data_paths: tuple[Path, ...],
+    provenance: BacktestRunProvenance,
+) -> str:
+    """Derives a deterministic run ID (schema v2, Task 9) from the exact
+    *content* a run depends on -- ``config``'s own canonical field values,
+    a SHA-256 digest of each data file's bytes, and ``provenance``'s own
+    parsed-and-validated settings/risk/strategy content -- never from the
+    literal filesystem paths supplied for any of them. Two directory
+    layouts holding byte-identical (or merely semantically identical --
+    provenance is parsed content, not raw bytes, so whitespace/comment/key-
+    order differences never matter) config/data/runtime-config content, at
+    any paths and in any ``data_paths`` order, always produce the identical
+    run ID (the per-file digests are sorted before hashing, so caller-
+    supplied order never matters either); a single real change to any data
+    file, any ``config`` field, or any settings/risk/strategy field
+    ``provenance`` carries, always changes it."""
     from tradebot.backtest.config import BacktestConfig
 
     if type(config) is not BacktestConfig:
@@ -181,6 +318,10 @@ def build_run_id(*, config: object, data_paths: tuple[Path, ...]) -> str:
         raise ArtifactWriteError("build_run_id: data_paths must be a tuple of Path")
     if not data_paths:
         raise ArtifactWriteError("build_run_id: data_paths must not be empty")
+    try:
+        canonical_provenance = _reconstruct_canonical_provenance(provenance)
+    except ArtifactWriteError as exc:
+        raise ArtifactWriteError(f"build_run_id: {exc}") from exc
 
     digests = []
     for path in data_paths:
@@ -188,9 +329,11 @@ def build_run_id(*, config: object, data_paths: tuple[Path, ...]) -> str:
             raise ArtifactWriteError(f"build_run_id: data path {path!r} is not a file")
         digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
 
-    payload = {
+    payload: dict[str, object] = {
+        "schema_version": RUN_ID_SCHEMA_VERSION,
         "config": config.model_dump(mode="json"),
         "data_file_digests": sorted(digests),
+        "provenance": canonical_provenance.model_dump(mode="json"),
     }
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 
@@ -253,6 +396,7 @@ class BacktestArtifactWriter:
         result: BacktestResult,
         metrics: MetricsResult,
         comparison: StrategyComparison,
+        provenance: BacktestRunProvenance,
     ) -> BacktestArtifactManifest:
         """Writes every artifact in ``_ARTIFACT_NAMES`` plus
         ``manifest.json`` into ``output_dir / run_id``, each via its own
@@ -274,6 +418,10 @@ class BacktestArtifactWriter:
             raise ArtifactWriteError(
                 f"write: comparison must be an exact StrategyComparison, got {type(comparison)!r}"
             )
+        try:
+            canonical_provenance = _reconstruct_canonical_provenance(provenance)
+        except ArtifactWriteError as exc:
+            raise ArtifactWriteError(f"write: {exc}") from exc
 
         run_dir = self._output_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -296,6 +444,7 @@ class BacktestArtifactWriter:
                 ]
             ),
             "metrics.json": _canonical_json_bytes(metrics.model_dump(mode="json")),
+            "provenance.json": _canonical_json_bytes(canonical_provenance.model_dump(mode="json")),
             "strategy_comparison.json": _canonical_json_bytes(comparison.model_dump(mode="json")),
         }
         if set(contents) != set(_ARTIFACT_NAMES):

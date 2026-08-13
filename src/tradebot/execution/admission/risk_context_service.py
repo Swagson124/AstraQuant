@@ -2080,6 +2080,155 @@ class RiskContextService:
             raise
         return conn
 
+    def _acquire_canonical_account_equity(self, *, caller: str) -> tuple[Decimal, str]:
+        """Shared evidence-acquisition primitive for both capital-anchor
+        seams below: acquires broker evidence fresh (never a cached/prior
+        reading -- each call is its own independent broker read, so a
+        caller invoking this twice at two different points in one
+        `advance()` call genuinely observes that account's own state at
+        each of those two distinct instants), requires coherence, and
+        bottom-up reconstructs the account before ever deriving an equity
+        value from it (the same canonical-reconstruction defense
+        `evaluate_and_admit_entry`/`_synchronize_high_water_mark_
+        checkpoint` already apply). Returns `(account_equity,
+        account_snapshot_identity)`. No SQLite connection/transaction is
+        open while this runs."""
+        broker_evidence = BrokerEvidenceAdapter(self._broker, clock=self._clock).acquire()
+        if not broker_evidence.is_coherent:
+            raise IncoherentBrokerEvidenceError(
+                f"{caller}: broker evidence did not stabilize after "
+                f"{broker_evidence.retry_count} attempt(s) -- refusing to derive a durable "
+                "capital-control anchor from unconfirmed evidence"
+            )
+        canonical_account = _reconstruct_canonical_broker_account(broker_evidence.account)
+        if canonical_account is None:
+            raise BrokerAccountEvidenceIntegrityError(
+                f"{caller}: broker_evidence.account does not satisfy AccountInfo's own "
+                "canonical bottom-up reconstruction -- refusing to derive a durable "
+                "capital-control anchor from unvalidated broker account evidence"
+            )
+        return Decimal(str(canonical_account.equity)), broker_evidence.account_snapshot_identity
+
+    @staticmethod
+    def _require_observed_at(observed_at: object) -> datetime:
+        if type(observed_at) is not datetime:
+            raise RiskContextServiceInputError(
+                f"observed_at must be an exact datetime, got {type(observed_at)!r}"
+            )
+        _require_utc("observed_at", observed_at)
+        return observed_at
+
+    def roll_daily_baseline_for_new_trading_day(self, *, observed_at: datetime) -> None:
+        """Task 9 exact-review remediation (CRITICAL ordering fix):
+        rolls the Phase7D daily-loss baseline to `observed_at`'s own UTC
+        trading day *only* when that day genuinely differs from the
+        currently-recorded baseline's own `trading_day` -- a pure no-op
+        on every other call the same day (`Phase7DCapitalControlStore.
+        initialize_or_roll_daily_baseline` itself additionally guards
+        this: a same-day call is only ever a safe re-verification, never
+        a second write).
+
+        `AdmissionExecutionGateway.advance` calls this *before*
+        `handler.on_bar(bar)` ever runs for a bar's first (non-retry)
+        attempt -- broker evidence acquired here is therefore always the
+        real pre-bar equity, the correct anchor for "how much has today
+        lost from where it started," never the post-bar equity that bar's
+        own fills/marks are about to produce (the prior combined
+        `synchronize_capital_anchors` sequenced this *after* `on_bar`,
+        so a loss on the first bar of a new day was silently absorbed
+        into that same day's own opening baseline instead of being
+        measured against it -- independent real-handler repro: prior-day
+        equity $100,000, first-new-day bar marks to $90,000, the old
+        combined call recorded that day's baseline as $90,000 instead of
+        the true $100,000). Never called again on a captured-batch retry
+        for the same bar (the caller only calls this on a genuinely fresh
+        `on_bar` attempt), so a retry after a mid-ingestion crash never
+        double-rolls or contradicts the already-durable first-attempt
+        roll.
+
+        Task9 exact-review remediation, Finding 1: acquiring broker
+        evidence before ever checking whether today's baseline already
+        exists wasted a full account/positions/orders coherence read on
+        every ordinary bar. This now reads the already-durable baseline
+        first and returns with zero broker calls whenever it already
+        matches `observed_at`'s own trading day; broker evidence is only
+        ever acquired -- outside any open connection/transaction -- when
+        the baseline is genuinely missing or the trading day genuinely
+        changed."""
+        observed_at = self._require_observed_at(observed_at)
+        trading_day = observed_at.date().isoformat()
+
+        # Task9 exact-review remediation, Finding 1: read the already-
+        # durable baseline first, with zero broker calls -- the
+        # overwhelming majority of real bars are same-day and return here.
+        conn = self.open_execution_connection()
+        try:
+            existing_baseline = Phase7DCapitalControlStore(
+                conn, clock=self._clock
+            ).get_current_daily_baseline()
+        finally:
+            conn.close()
+        if existing_baseline is not None and existing_baseline.trading_day == trading_day:
+            return
+
+        # Missing or genuinely new trading day only: acquire broker
+        # evidence outside any open connection/transaction, then reopen.
+        # initialize_or_roll_daily_baseline's own transaction independently
+        # rechecks this same condition before writing, so a concurrent
+        # roller that already committed in between is resolved by that
+        # already-idempotent replay path -- never a stale decision made
+        # from this function's own pre-acquisition read above.
+        account_equity, account_snapshot_identity = self._acquire_canonical_account_equity(
+            caller="roll_daily_baseline_for_new_trading_day"
+        )
+
+        conn = self.open_execution_connection()
+        try:
+            Phase7DCapitalControlStore(conn, clock=self._clock).initialize_or_roll_daily_baseline(
+                snapshot_acquired_at=observed_at,
+                account_equity=account_equity,
+                money_scale=MONEY_SCALE,
+                account_snapshot_identity=account_snapshot_identity,
+            )
+        finally:
+            conn.close()
+
+    def synchronize_high_water_mark(self, *, observed_at: datetime) -> None:
+        """Task 9 exact-review remediation (CRITICAL ordering fix): advances
+        (never regresses) the Phase7D drawdown high-water mark from
+        current broker/handler equity at `observed_at`. `AdmissionExecutionGateway.
+        advance` calls this once per bar, *after* that bar's own handler/
+        lifecycle state (including a just-retried captured batch) is
+        already durable, and before any strategy dispatch/admission for
+        that same bar -- so a later real `ENTER_LONG` evaluation's own
+        drawdown guard always reads whatever this call most recently made
+        durable, never a stale anchor left over from whenever this
+        process last happened to evaluate an entry
+        (`_synchronize_high_water_mark_checkpoint` alone only ever ran on
+        an `ENTER_LONG` evaluation attempt, so equity that moved purely
+        from an `EXIT_LONG` fill or from many signal-free bars between
+        entries was never reflected until, if ever, the next entry
+        attempt). Self-initializes on the very first call in a fresh
+        journal (`Phase7DCapitalControlStore.advance_high_water_mark`'s
+        own `current is None` branch), so the very first bar any real run
+        ever processes already has a durable anchor before any
+        `ENTER_LONG` can be evaluated."""
+        observed_at = self._require_observed_at(observed_at)
+        account_equity, account_snapshot_identity = self._acquire_canonical_account_equity(
+            caller="synchronize_high_water_mark"
+        )
+
+        conn = self.open_execution_connection()
+        try:
+            Phase7DCapitalControlStore(conn, clock=self._clock).advance_high_water_mark(
+                snapshot_acquired_at=observed_at,
+                account_equity=account_equity,
+                money_scale=MONEY_SCALE,
+                account_snapshot_identity=account_snapshot_identity,
+            )
+        finally:
+            conn.close()
+
     def _synchronize_high_water_mark_checkpoint(
         self, conn: sqlite3.Connection, *, broker_evidence, evaluated_at: datetime
     ) -> None:

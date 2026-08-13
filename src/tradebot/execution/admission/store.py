@@ -3190,6 +3190,24 @@ class AdmissionStore:
                     f"{cursor.rowcount}"
                 )
 
+    # --- parent-client-order-id -> strategy_id authority (Phase 8 Task 9) ---
+
+    def resolve_strategy_id_for_client_order_id(self, client_order_id: str) -> str:
+        """The exact, durable parent-order-id -> strategy_id authority
+        (`entry_reservations.claimed_client_order_id`) -- the same lookup
+        `_strategy_id_for_parent` already performs internally for a
+        protective-child insert, now exposed for any caller (e.g. a
+        multi-strategy `SimulatedExecutionHandler.strategy_resolver`) that
+        needs to resolve a real admitted parent's strategy identity without
+        maintaining its own in-memory `client_order_id -> strategy_id`
+        table. Correct for any number of concurrently admitted strategies
+        sharing this store -- never limited to exactly one caller-known
+        mapping. Raises `ValueError` (mirroring `_strategy_id_for_parent`'s
+        own contract) if no `entry_reservation` was ever claimed by
+        `client_order_id`."""
+        with self._unit_of_work() as conn:
+            return self._strategy_id_for_parent(conn, client_order_id)
+
     # --- account-activity cursor (architecture review v5.1 item 6) ---
 
     def get_account_activity_cursor(self) -> str | None:

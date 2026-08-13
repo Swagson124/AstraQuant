@@ -15,10 +15,21 @@ import pytest
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.costs import CommissionSchedule, CompositeCostModel
 from tradebot.backtest.execution import SimulatedExecutionHandler
+from tradebot.backtest.models import AdmittedOrderInstruction
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
-from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings, load_strategy_configs
+from tradebot.core.config import (
+    DEFAULT_CONFIG_DIR,
+    load_risk_config,
+    load_settings,
+    load_strategy_configs,
+)
+from tradebot.core.exposure_ledger import (
+    EXPOSURE_LEDGER_SCHEMA_VERSION,
+    ExposureLedgerSnapshot,
+    compute_exposure_ledger_snapshot_identity,
+)
 from tradebot.core.identity import (
     build_atr_evidence_identity,
     build_atr_evidence_stable_identity,
@@ -34,6 +45,7 @@ from tradebot.core.models import (
     Position,
     Signal,
     SignalAction,
+    TimeInForce,
 )
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import Timeframe
@@ -58,6 +70,7 @@ from tradebot.execution.replacement_models import (
     ReplacementReconciliationEvidence,
     ReplacementResult,
 )
+from tradebot.risk.daily_loss_guard import evaluate_daily_loss
 
 # entry_reservations.claimed_at (Phase 7's own T1 claim step) is still
 # stamped from the real wall clock, never the injected evaluated_at/broker
@@ -242,6 +255,90 @@ def _build_gateway(
     )
     gateway = AdmissionExecutionGateway(risk_context_service=service, handler=handler)
     return service, handler, gateway, db_path
+
+
+def _build_gateway_with_handler_as_broker(tmp_path, strategy_name: str):
+    """Wires `RiskContextService`'s own `broker` directly to the real
+    `SimulatedExecutionHandler`/`PortfolioLedger` this test's own `advance()`
+    calls mutate -- the identical composition `run_backtest` itself uses
+    (`src/tradebot/backtest/runner.py`'s own "one state path only" remediation
+    comment), never a broker double independent of the handler's own equity.
+    This is what makes a real pre-bar-vs-post-bar equity distinction
+    observable at all: a broker double that does not share the handler's own
+    ledger cannot prove `advance()`'s own ordering, since its equity would
+    never actually change as a result of `handler.on_bar` running. No capital
+    anchors are pre-seeded here (unlike `_build_gateway`) -- these tests
+    exercise `advance()`'s own self-initialization from real broker evidence
+    directly."""
+    db_path = tmp_path / "gateway.sqlite3"
+    RiskContextService._reset_for_testing()
+    ledger = PortfolioLedger(BacktestConfig(starting_cash=Decimal("100000")))
+    cost_model = CompositeCostModel(
+        cost_models=(),
+        commission_schedule=CommissionSchedule(
+            per_order=Decimal("0"), per_unit=Decimal("0"), minimum=Decimal("0")
+        ),
+    )
+    handler = SimulatedExecutionHandler(
+        ledger,
+        cost_model,
+        lambda client_order_id: strategy_name,
+        {"SPY": 8, "QQQ": 8},
+        {"SPY": 2, "QQQ": 2},
+    )
+    service = RiskContextService.bootstrap(
+        db_path=db_path, broker=handler, atr_provider=_AtrProvider(), clock=lambda: EVALUATED_AT
+    )
+    gateway = AdmissionExecutionGateway(risk_context_service=service, handler=handler)
+    return service, handler, ledger, gateway, db_path
+
+
+def _seed_filled_long_position(
+    handler: SimulatedExecutionHandler,
+    *,
+    strategy_name: str,
+    symbol: str,
+    quantity: float,
+    price: float,
+    timeframe: Timeframe,
+    fill_bar_end: datetime,
+) -> None:
+    """Submits and fills one real MARKET BUY through the handler's own
+    ordinary `submit`/`on_bar` path (never a direct `ledger.apply_fill` --
+    that would leave the handler's own internal clock at its unset default,
+    which the ledger's own chronology guard would then reject as preceding
+    an already-advanced ledger clock) -- so the resulting position, and the
+    handler's own clock, are exactly what a real admitted-and-filled entry
+    would have produced."""
+    handler.submit(
+        AdmittedOrderInstruction(
+            instruction_id=f"seed-{symbol.lower()}-buy",
+            parent_instruction_id=None,
+            strategy_id=strategy_name,
+            symbol=symbol,
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            time_in_force=TimeInForce.DAY,
+            quantity=quantity,
+            limit_price=None,
+            stop_price=None,
+            source_bar_end=fill_bar_end - (2 * timeframe.nominal_duration),
+        )
+    )
+    fill_bar = Bar(
+        symbol=symbol,
+        timeframe=timeframe,
+        start=fill_bar_end - timeframe.nominal_duration,
+        end=fill_bar_end,
+        open=price,
+        high=price + 1.0,
+        low=price - 1.0,
+        close=price,
+        volume=10_000.0,
+        is_partial=False,
+    )
+    results = handler.on_bar(fill_bar)
+    assert len(results) == 1  # the seed MARKET order must fill on this bar
 
 
 @pytest.fixture(autouse=True)
@@ -618,6 +715,388 @@ def test_advance_rejects_a_retry_bar_with_the_same_symbol_and_end_but_mutated_oh
 
 
 # ---------------------------------------------------------------------------
+# Task 9 exact-review remediation (CRITICAL ordering fix): advance() must
+# roll the Phase7D daily-loss baseline from real *pre-bar* broker evidence,
+# never that same bar's own not-yet-applied mark, and must advance the
+# drawdown high-water mark only after that bar's own handler/lifecycle state
+# is already durable. `_build_gateway_with_handler_as_broker` wires
+# RiskContextService's own broker directly to the real handler/ledger these
+# tests mutate -- the same composition `run_backtest` itself uses -- so a
+# real equity change from `handler.on_bar` is what these tests observe.
+# ---------------------------------------------------------------------------
+
+
+def test_advance_rolls_new_day_baseline_from_true_pre_bar_equity_and_same_bar_risk_sees_the_loss(
+    tmp_path,
+):
+    """Independently reproduced root cause (Task 9): prior-day equity
+    $100,000, the first bar of a new UTC day marks that same position down to
+    $90,000. Before the fix, `advance()` rolled the daily-loss baseline
+    *after* `handler.on_bar` had already applied that bar's own mark, so the
+    new day's own baseline was wrongly recorded as $90,000 -- silently
+    erasing the entire day's loss. This also proves the narrower "fresh first
+    bar self-initializes both anchors" property along the way: no capital
+    anchor is pre-seeded here."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, handler, _ledger, gateway, db_path = _build_gateway_with_handler_as_broker(
+        tmp_path, strategy.name
+    )
+
+    # Seed a real filled long position (never through admission -- this test
+    # isolates advance()'s own baseline/HWM ordering) at exactly $100,000
+    # notional against the $100,000 starting cash, so the position's own
+    # entry mark reads exactly $100,000 -- the independent repro's own
+    # starting equity.
+    _seed_filled_long_position(
+        handler,
+        strategy_name=strategy.name,
+        symbol="SPY",
+        quantity=1000.0,
+        price=100.0,
+        timeframe=timeframe,
+        fill_bar_end=datetime(2026, 3, 9, 20, 0, tzinfo=UTC),
+    )
+
+    day1_end = datetime(2026, 3, 10, 20, 0, tzinfo=UTC)
+    day1_bar = _spy_bar(
+        timeframe=timeframe, start=day1_end - timeframe.nominal_duration, end=day1_end, price=100.0
+    )
+    gateway.advance(day1_bar)
+
+    conn = open_connection(db_path)
+    try:
+        store = Phase7DCapitalControlStore(conn)
+        baseline_day1 = store.get_current_daily_baseline()
+        hwm_day1 = store.get_current_high_water_mark()
+    finally:
+        conn.close()
+    assert baseline_day1 is not None and baseline_day1.trading_day == "2026-03-10"
+    assert baseline_day1.baseline_equity == Decimal("100000")
+    assert hwm_day1 is not None and hwm_day1.high_water_mark_equity == Decimal("100000")
+    assert handler.get_account().equity == 100_000.0
+
+    # The first bar of the next UTC day marks the same position down to
+    # $90,000 -- exactly the independently reproduced repro.
+    day2_end = datetime(2026, 3, 11, 14, 30, tzinfo=UTC)
+    day2_bar = _spy_bar(
+        timeframe=timeframe, start=day2_end - timeframe.nominal_duration, end=day2_end, price=90.0
+    )
+    gateway.advance(day2_bar)
+
+    assert handler.get_account().equity == 90_000.0  # this bar's own real post-mark equity
+
+    conn = open_connection(db_path)
+    try:
+        store = Phase7DCapitalControlStore(conn)
+        baseline_day2 = store.get_current_daily_baseline()
+        hwm_day2 = store.get_current_high_water_mark()
+    finally:
+        conn.close()
+    assert baseline_day2.trading_day == "2026-03-11"
+    # The critical assertion: the new day's own baseline is the real
+    # pre-bar equity ($100,000, already durable from day 1) -- never that
+    # same bar's own not-yet-applied $90,000 mark.
+    assert baseline_day2.baseline_equity == Decimal("100000")
+    # A real equity drop must never regress the high-water mark.
+    assert hwm_day2.high_water_mark_equity == Decimal("100000")
+
+    # Same-bar risk: evaluate_daily_loss (the real production guard) against
+    # this exact durable baseline and this exact real post-bar equity must
+    # see the breach the old bug's own $90,000-baseline would have erased
+    # (a 0% loss measured against itself).
+    risk_config = load_risk_config(DEFAULT_CONFIG_DIR)
+    identity = compute_exposure_ledger_snapshot_identity(
+        schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
+        account_snapshot_identity="b" * 64,
+        account_currency="USD",
+        account_equity=Decimal("90000"),
+        positions=(),
+        entry_obligations=(),
+        gross_position_notional=Decimal("0"),
+        reserved_entry_notional=Decimal("0"),
+        gross_committed_notional=Decimal("0"),
+        computed_at=day2_end,
+    )
+    snapshot = ExposureLedgerSnapshot(
+        schema_version=EXPOSURE_LEDGER_SCHEMA_VERSION,
+        account_snapshot_identity="b" * 64,
+        account_currency="USD",
+        account_equity=Decimal("90000"),
+        positions=(),
+        entry_obligations=(),
+        gross_position_notional=Decimal("0"),
+        reserved_entry_notional=Decimal("0"),
+        gross_committed_notional=Decimal("0"),
+        computed_at=day2_end,
+        exposure_ledger_snapshot_identity=identity,
+    )
+    result = evaluate_daily_loss(
+        snapshot=snapshot,
+        risk_config=risk_config,
+        daily_baseline_equity=baseline_day2.baseline_equity,
+    )
+    assert result.is_breached is True
+    assert "daily loss limit" in result.detail
+
+
+def test_advance_synchronizes_high_water_mark_from_true_post_bar_equity_on_an_intraday_gain(
+    tmp_path,
+):
+    """A real intraday equity high (never a new UTC day, so the baseline
+    must never re-roll) must still be visible in the durable high-water mark
+    -- `synchronize_high_water_mark` runs after `handler.on_bar`, so it reads
+    the bar's own real post-mark equity, never the pre-bar value."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, handler, _ledger, gateway, db_path = _build_gateway_with_handler_as_broker(
+        tmp_path, strategy.name
+    )
+    _seed_filled_long_position(
+        handler,
+        strategy_name=strategy.name,
+        symbol="SPY",
+        quantity=1000.0,
+        price=100.0,
+        timeframe=timeframe,
+        fill_bar_end=datetime(2026, 3, 9, 20, 0, tzinfo=UTC),
+    )
+
+    morning_end = datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+    morning_bar = _spy_bar(
+        timeframe=timeframe,
+        start=morning_end - timeframe.nominal_duration,
+        end=morning_end,
+        price=100.0,
+    )
+    gateway.advance(morning_bar)
+
+    afternoon_end = datetime(2026, 3, 10, 20, 0, tzinfo=UTC)
+    afternoon_bar = _spy_bar(
+        timeframe=timeframe,
+        start=afternoon_end - timeframe.nominal_duration,
+        end=afternoon_end,
+        price=110.0,
+    )
+    gateway.advance(afternoon_bar)
+
+    conn = open_connection(db_path)
+    try:
+        store = Phase7DCapitalControlStore(conn)
+        baseline = store.get_current_daily_baseline()
+        hwm = store.get_current_high_water_mark()
+        baseline_row_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM daily_baseline_events"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    # Same trading day both times -- the baseline never re-rolls.
+    assert baseline.trading_day == "2026-03-10"
+    assert baseline.baseline_equity == Decimal("100000")
+    assert baseline_row_count == 1
+    # The real intraday gain (equity now $110,000) is durably captured.
+    assert hwm.high_water_mark_equity == Decimal("110000")
+
+
+def test_pending_batch_retry_never_rerolls_the_baseline_or_readvances_the_handler_and_a_failed_ingestion_never_advances_the_high_water_mark(  # noqa: E501
+    tmp_path,
+):
+    """Covers two adjacent Task 9 remediation properties in one real crash-
+    recovery sequence: (1) a captured-batch retry (after a mid-ingestion
+    crash) must never call `handler.on_bar` again or re-roll/contradict the
+    already-durable daily baseline -- the fresh attempt's own pre-`on_bar`
+    roll is already durable by the time any retry runs; (2) the failed
+    ingestion attempt itself must never have advanced the high-water mark --
+    `synchronize_high_water_mark` only ever runs after `ingest_execution_
+    batch` actually commits, never before or instead of it."""
+    _strategy, _tf, _service, handler, gateway, db_path, _receipt, fill_bar, _fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+
+    conn = open_connection(db_path)
+    try:
+        store = Phase7DCapitalControlStore(conn)
+        baseline_rows_before = conn.execute(
+            "SELECT COUNT(*) AS n FROM daily_baseline_events"
+        ).fetchone()["n"]
+        hwm_before = store.get_current_high_water_mark()
+        hwm_rows_before = conn.execute(
+            "SELECT COUNT(*) AS n FROM high_water_mark_events"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+
+    with patch.object(
+        ExecutionLifecycleStore, "ingest_execution_batch", side_effect=RuntimeError("boom")
+    ):
+        with pytest.raises(RuntimeError):
+            gateway.advance(fill_bar)
+
+    conn = open_connection(db_path)
+    try:
+        store = Phase7DCapitalControlStore(conn)
+        baseline_rows_after_failed_attempt = conn.execute(
+            "SELECT COUNT(*) AS n FROM daily_baseline_events"
+        ).fetchone()["n"]
+        hwm_after_failed_attempt = store.get_current_high_water_mark()
+        hwm_rows_after_failed_attempt = conn.execute(
+            "SELECT COUNT(*) AS n FROM high_water_mark_events"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    # The fresh (first) attempt's own pre-on_bar roll already ran and is
+    # durable -- exactly one new trading day's worth of baseline evidence,
+    # from real pre-bar evidence, regardless of the later ingestion failure.
+    assert baseline_rows_after_failed_attempt == baseline_rows_before + 1
+    # The failed ingestion must never have advanced the high-water mark --
+    # synchronize_high_water_mark only ever runs after ingest_execution_batch
+    # itself already committed.
+    assert hwm_rows_after_failed_attempt == hwm_rows_before
+    assert hwm_after_failed_attempt.high_water_mark_equity == hwm_before.high_water_mark_equity
+
+    real_on_bar = SimulatedExecutionHandler.on_bar
+    on_bar_calls: list[int] = []
+
+    def _counting_on_bar(self, bar):
+        on_bar_calls.append(1)
+        return real_on_bar(self, bar)
+
+    with patch.object(SimulatedExecutionHandler, "on_bar", _counting_on_bar):
+        retried = gateway.advance(fill_bar)
+
+    assert retried.lifecycle_receipt is not None
+    # The retry never re-advanced the handler's own clock/state...
+    assert on_bar_calls == []
+    conn = open_connection(db_path)
+    try:
+        baseline_rows_after_retry = conn.execute(
+            "SELECT COUNT(*) AS n FROM daily_baseline_events"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    # ...and never re-rolled or contradicted the already-durable baseline.
+    assert baseline_rows_after_retry == baseline_rows_after_failed_attempt
+
+
+def test_advance_multi_symbol_same_trading_day_does_not_conflict_the_daily_baseline(tmp_path):
+    """Two different symbols' own `advance()` calls on the same UTC trading
+    day must never conflict or duplicate the shared daily-loss baseline --
+    `roll_daily_baseline_for_new_trading_day`'s own same-day no-op guard is
+    account-wide, not per-symbol."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, handler, _ledger, gateway, db_path = _build_gateway_with_handler_as_broker(
+        tmp_path, strategy.name
+    )
+    _seed_filled_long_position(
+        handler,
+        strategy_name=strategy.name,
+        symbol="SPY",
+        quantity=1000.0,
+        price=100.0,
+        timeframe=timeframe,
+        fill_bar_end=datetime(2026, 3, 9, 20, 0, tzinfo=UTC),
+    )
+
+    spy_end = datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+    spy_bar = _spy_bar(
+        timeframe=timeframe, start=spy_end - timeframe.nominal_duration, end=spy_end, price=100.0
+    )
+    gateway.advance(spy_bar)
+
+    qqq_end = datetime(2026, 3, 10, 14, 35, tzinfo=UTC)
+    qqq_bar = Bar(
+        symbol="QQQ",
+        timeframe=timeframe,
+        start=qqq_end - timeframe.nominal_duration,
+        end=qqq_end,
+        open=300.0,
+        high=301.0,
+        low=299.0,
+        close=300.0,
+        volume=10_000.0,
+        is_partial=False,
+    )
+    gateway.advance(qqq_bar)
+
+    conn = open_connection(db_path)
+    try:
+        store = Phase7DCapitalControlStore(conn)
+        baseline = store.get_current_daily_baseline()
+        baseline_row_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM daily_baseline_events"
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    assert baseline.trading_day == "2026-03-10"
+    assert baseline.baseline_equity == Decimal("100000")
+    assert baseline_row_count == 1
+
+
+def test_advance_retries_high_water_mark_failure_after_committed_ingestion_without_reingesting_or_rerunning_on_bar(  # noqa: E501
+    tmp_path,
+):
+    """Task9 exact-review remediation, Finding 2: a `synchronize_high_water_
+    mark` failure that happens *after* `ingest_execution_batch` has already
+    committed must never lose that already-durable batch. Popping
+    `_pending_batches` before the high-water-mark sync (the prior behavior)
+    left a retry unable to tell ingestion had already committed, so it fell
+    back to calling `handler.on_bar` again -- which returns `()` a second
+    time (`on_bar`'s own idempotent-replay contract) -- silently reporting an
+    empty batch/no lifecycle receipt for a bar that already durably
+    committed one. The fix retains the committed batch's own
+    execution_results/lifecycle_receipt in pending state until the
+    high-water-mark sync also succeeds."""
+    _strategy, _tf, _service, handler, gateway, _db, _receipt, fill_bar, _fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+
+    real_on_bar = SimulatedExecutionHandler.on_bar
+    on_bar_calls: list[int] = []
+
+    def _counting_on_bar(self, bar):
+        on_bar_calls.append(1)
+        return real_on_bar(self, bar)
+
+    real_ingest = ExecutionLifecycleStore.ingest_execution_batch
+    ingest_calls: list[int] = []
+
+    def _counting_ingest(self, **kwargs):
+        ingest_calls.append(1)
+        return real_ingest(self, **kwargs)
+
+    with patch.object(SimulatedExecutionHandler, "on_bar", _counting_on_bar):
+        with patch.object(ExecutionLifecycleStore, "ingest_execution_batch", _counting_ingest):
+            with patch.object(
+                RiskContextService,
+                "synchronize_high_water_mark",
+                side_effect=RuntimeError("boom"),
+            ):
+                with pytest.raises(RuntimeError):
+                    gateway.advance(fill_bar)
+
+    assert len(on_bar_calls) == 1
+    assert len(ingest_calls) == 1
+    assert "SPY" in gateway._pending_batches  # noqa: SLF001 - proving retry-safety internals
+    pending = gateway._pending_batches["SPY"]  # noqa: SLF001
+    assert pending.lifecycle_receipt is not None
+    assert pending.lifecycle_receipt.materialized_episode_ids
+
+    with patch.object(SimulatedExecutionHandler, "on_bar", _counting_on_bar):
+        with patch.object(ExecutionLifecycleStore, "ingest_execution_batch", _counting_ingest):
+            retried = gateway.advance(fill_bar)
+
+    # Neither on_bar nor ingest_execution_batch ran again on retry -- only
+    # the still-pending high-water-mark sync was retried.
+    assert len(on_bar_calls) == 1
+    assert len(ingest_calls) == 1
+    assert retried.lifecycle_receipt is not None
+    assert retried.lifecycle_receipt == pending.lifecycle_receipt
+    assert retried.execution_results == pending.execution_results
+    assert "SPY" not in gateway._pending_batches  # noqa: SLF001
+
+    parent = handler.get_order(_receipt.parent_client_order_id)
+    assert parent.status.value == "filled"
+
+
+# ---------------------------------------------------------------------------
 # EXIT_LONG routing: record_strategy_exit_signal -> resolve_live_target_for_
 # exit -> prepare() are real, sanctioned, and exercised here end to end.
 #
@@ -721,6 +1200,48 @@ def test_exit_long_confirmed_end_to_end_sell(tmp_path):
     assert filled_replacement.status.value == "filled"
     assert filled_replacement.filled_quantity == protective_stop.quantity
     assert handler.list_open_orders() == []
+
+
+def test_exit_long_returns_already_resolved_for_a_same_bar_protective_fill_closure(tmp_path):
+    """Task 9 Critical remediation: `advance(bar)` always runs before that
+    same bar's own strategy dispatch (`EventDrivenEngine`'s own
+    architecture). When a bar's own price crosses the protective stop and
+    `advance()` genuinely fills it -- durably closing the episode through
+    `ExecutionLifecycleStore.ingest_execution_batch` alone -- before the
+    strategy's own EXIT_LONG signal for that identical bar is ever
+    dispatched, `route()` must recognize this exact, freshly-closed episode
+    (never any unrelated historical episode for the same strategy/symbol)
+    and return ALREADY_RESOLVED rather than failing closed."""
+    strategy, timeframe, _service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert protective_stop.status.value == "submitted"
+
+    stop_bar_end = fill_end + timeframe.nominal_duration
+    stop_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=stop_bar_end, price=protective_stop.stop_price
+    )
+
+    stop_advance_receipt = gateway.advance(stop_bar)
+
+    assert stop_advance_receipt.lifecycle_receipt is not None
+    filled_stop = handler.get_order(protective_client_order_id)
+    assert filled_stop.status.value == "filled"
+    assert handler.list_open_orders() == []
+
+    exit_signal = _spy_signal(strategy.name, timeframe, stop_bar_end, SignalAction.EXIT_LONG)
+
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=stop_bar, evaluated_at=stop_bar_end
+    )
+
+    assert route_receipt.outcome == "ALREADY_RESOLVED"
+    assert route_receipt.handoff_id is None
 
 
 def test_exit_long_ambiguous_submitted_profile_stages_and_blocks_replay_for_reconciliation(

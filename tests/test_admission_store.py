@@ -453,6 +453,55 @@ def phase7b_v5_admission_case(tmp_path: Path) -> Phase7BV5AdmissionCase:
     return case
 
 
+# --- resolve_strategy_id_for_client_order_id (Phase 8 Task 9) ---
+
+
+def test_resolve_strategy_id_for_client_order_id_returns_the_durable_claim(tmp_path):
+    store = phase7b_v5_admission_case(tmp_path)
+    _admit_decision_with_entry_reservation(store, claim=True)
+
+    resolved = store.resolve_strategy_id_for_client_order_id(store.parent_client_order_id)
+
+    assert resolved == store.primary.strategy_id
+
+
+def test_resolve_strategy_id_for_client_order_id_raises_for_an_unclaimed_id(tmp_path):
+    store = phase7b_v5_admission_case(tmp_path)
+    _admit_decision_with_entry_reservation(store, claim=False)
+
+    with pytest.raises(ValueError):
+        store.resolve_strategy_id_for_client_order_id(store.parent_client_order_id)
+
+
+def test_resolve_strategy_id_for_client_order_id_raises_for_an_unknown_id(tmp_path):
+    store = phase7b_v5_admission_case(tmp_path)
+    _admit_decision_with_entry_reservation(store, claim=True)
+
+    with pytest.raises(ValueError):
+        store.resolve_strategy_id_for_client_order_id("never-admitted-client-order-id")
+
+
+def test_resolve_strategy_id_for_client_order_id_resolves_each_parent_independently(
+    tmp_path,
+):
+    """The exact scenario Task 9 removes runner.py's own single-strategy
+    limitation for: two independently admitted parents sharing one
+    AdmissionStore each resolve from their own durable row, never a single
+    caller-built closure that only ever knows about one parent at a time."""
+    first = phase7b_v5_admission_case(tmp_path)
+    _admit_decision_with_entry_reservation(first, trigger_key="trg-1", claim=True)
+    second_identity = first.admit("trg-2", claim=True)
+
+    assert (
+        first.resolve_strategy_id_for_client_order_id(first.primary.parent_client_order_id)
+        == first.primary.strategy_id
+    )
+    assert (
+        first.resolve_strategy_id_for_client_order_id(second_identity.parent_client_order_id)
+        == second_identity.strategy_id
+    )
+
+
 # --- T1 ---
 
 

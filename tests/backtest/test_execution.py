@@ -31,6 +31,7 @@ from tradebot.backtest.execution import SimulatedExecutionHandler, _reference_pr
 from tradebot.backtest.models import AdmittedOrderInstruction
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.core.models import Bar, OrderSide, OrderStatus, OrderType, TimeInForce
+from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission.models import ResolvedChildEvidence
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceSource
@@ -1350,12 +1351,23 @@ def test_on_bar_rejects_a_conflicting_replay_for_the_same_symbol_end():
 
 
 def test_cost_model_pessimistically_adjusts_execution_price_and_commission():
+    """`SimulatedExecutionHandler` re-quantizes `CompositeCostModel.
+    execution_price`'s own MAX_SUPPORTED_SCALE(8)-exact result down to this
+    symbol's own (coarser) admission-layer `price_scale`, in the identical
+    pessimistic direction (CEIL for a BUY) -- required so a real fill can
+    ever satisfy `ExecutionLifecycleStore.ingest_execution_batch`'s own
+    price_scale-exactness contract (Task 9 remediation); `expected_price`
+    is derived through that identical two-step process, never the
+    cost model's own unquantized-to-price_scale answer."""
     cost_model = _real_cost_model()
     handler = _handler(cost_model=cost_model)
     handler.submit(_instruction(order_type=OrderType.MARKET, quantity=10.0, source_bar_end=T0))
     handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000))
 
-    expected_price = cost_model.execution_price(OrderSide.BUY, Decimal("100"))
+    raw_expected_price = cost_model.execution_price(OrderSide.BUY, Decimal("100"))
+    expected_price = from_scaled_int(
+        to_scaled_int(raw_expected_price, 2, RoundingDirection.CEIL), 2
+    )
     expected_commission = cost_model.commission(Decimal("10"), expected_price)
     result = handler.execution_results[0]
     assert Decimal(str(result.fill.price)) == expected_price

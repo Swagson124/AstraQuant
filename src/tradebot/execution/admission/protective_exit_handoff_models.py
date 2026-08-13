@@ -110,6 +110,21 @@ class ProtectiveExitHandoffStateError(ProtectiveExitHandoffError):
     but is not in the exact live state this preparation requires."""
 
 
+class ProtectiveExitHandoffNoLiveTargetError(ProtectiveExitHandoffStateError):
+    """The one `ProtectiveExitHandoffStateError` subtype
+    `resolve_live_target_for_exit` raises specifically when zero candidate
+    live-protective-target graphs exist for a trigger's strategy_id/symbol
+    and no existing handoff governs it -- distinct from every sibling
+    `ProtectiveExitHandoffStateError` this method raises (malformed
+    trigger/envelope, multiple candidates, relationship mismatches), which
+    remain genuine hard failures. `AdmissionExecutionGateway._route_exit_long`
+    catches only this exact subtype to check the sanctioned "the protective
+    stop already filled and closed the episode before the strategy's own
+    EXIT_LONG signal was even dispatched" fallback
+    (`ProtectiveExitHandoffStore.find_protective_fill_closed_episode`) before
+    ever treating this as a hard failure."""
+
+
 class ProtectiveExitHandoffRelationshipMismatchError(ProtectiveExitHandoffError):
     """Raised when two durable rows this preparation binds together
     disagree on strategy/symbol/episode/parent/scale/quantity/price/order-

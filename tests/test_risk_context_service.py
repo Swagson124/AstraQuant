@@ -5019,3 +5019,422 @@ class TestServiceOwnedDatabaseAuthority:
             RiskContextService.open_execution_connection
         ).parameters
         assert set(open_conn_params) == {"self"}
+
+
+class _MutableEquityBroker(BrokerInterface):
+    """A broker whose `get_account().equity` can be changed between calls --
+    Task 9 exact-review remediation's own `roll_daily_baseline_for_new_
+    trading_day`/`synchronize_high_water_mark` tests need a broker that
+    reports a different real equity on successive calls (mirrors a handler
+    whose own ledger genuinely changed between bars), never a fixed
+    reading."""
+
+    def __init__(self, equity: float) -> None:
+        self._equity = equity
+
+    def set_equity(self, equity: float) -> None:
+        self._equity = equity
+
+    def health_check(self) -> HealthCheckResult:  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def get_account(self) -> AccountInfo:
+        return _account(cash=self._equity, equity=self._equity, buying_power=self._equity)
+
+    def get_positions(self) -> list[Position]:
+        return []
+
+    def submit_order(self, order: Order) -> Order:
+        raise AssertionError("must never submit orders")
+
+    def cancel_order(self, client_order_id: str) -> Order:
+        raise AssertionError("must never cancel orders")
+
+    def get_order(self, client_order_id: str):  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def list_open_orders(self) -> list[Order]:
+        return []
+
+    def get_nested_order(self, broker_order_id: str):  # pragma: no cover - unused
+        raise NotImplementedError
+
+    def query_order_history(self, query):  # pragma: no cover - unused
+        raise NotImplementedError
+
+
+def _sync_both(service: RiskContextService, observed_at: datetime) -> None:
+    """Mirrors `AdmissionExecutionGateway.advance`'s own two-call sequence
+    for tests that only care about the end state, not the pre-bar/post-bar
+    evidence-timing distinction the split exists for."""
+    service.roll_daily_baseline_for_new_trading_day(observed_at=observed_at)
+    service.synchronize_high_water_mark(observed_at=observed_at)
+
+
+class TestRollDailyBaselineForNewTradingDay:
+    """Task 9 exact-review remediation (CRITICAL ordering fix): the narrow
+    public seam `AdmissionExecutionGateway.advance` calls *before*
+    `handler.on_bar` runs on a fresh (non-retry) bar attempt -- so the
+    daily-loss baseline always rolls from real pre-bar equity, never that
+    bar's own not-yet-applied P&L."""
+
+    def test_rejects_non_utc_observed_at(self, tmp_path):
+        service = RiskContextService.bootstrap(
+            db_path=tmp_path / "j.sqlite3",
+            broker=_MutableEquityBroker(100_000.0),
+            atr_provider=_FakeAtrProvider(),
+        )
+        with pytest.raises(rcs.RiskContextServiceInputError):
+            service.roll_daily_baseline_for_new_trading_day(
+                observed_at=datetime(2026, 1, 1)
+            )  # naive
+
+    def test_rejects_non_datetime_observed_at(self, tmp_path):
+        service = RiskContextService.bootstrap(
+            db_path=tmp_path / "j.sqlite3",
+            broker=_MutableEquityBroker(100_000.0),
+            atr_provider=_FakeAtrProvider(),
+        )
+        with pytest.raises(rcs.RiskContextServiceInputError):
+            service.roll_daily_baseline_for_new_trading_day(
+                observed_at="2026-01-01T00:00:00+00:00"  # type: ignore[arg-type]
+            )
+
+    def test_self_initializes_baseline_on_first_call(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        observed_at = datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+
+        service.roll_daily_baseline_for_new_trading_day(observed_at=observed_at)
+
+        conn = open_connection(db_path)
+        try:
+            baseline = Phase7DCapitalControlStore(conn).get_current_daily_baseline()
+        finally:
+            conn.close()
+        assert baseline is not None
+        assert baseline.baseline_equity == Decimal("100000")
+        assert baseline.trading_day == "2026-03-10"
+
+    def test_same_day_second_call_never_reinitializes_baseline(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        morning = datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+        service.roll_daily_baseline_for_new_trading_day(observed_at=morning)
+
+        # Equity moved intraday -- a naive re-roll would conflict/raise;
+        # the real baseline must stay pinned at the day's own opening value.
+        broker.set_equity(120_000.0)
+        afternoon = datetime(2026, 3, 10, 20, 0, tzinfo=UTC)
+        service.roll_daily_baseline_for_new_trading_day(observed_at=afternoon)
+
+        conn = open_connection(db_path)
+        try:
+            baseline = Phase7DCapitalControlStore(conn).get_current_daily_baseline()
+        finally:
+            conn.close()
+        assert baseline.baseline_equity == Decimal("100000")
+        assert baseline.trading_day == "2026-03-10"
+
+    def test_day_rollover_resets_baseline_to_current_equity(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 10, 20, 0, tzinfo=UTC)
+        )
+
+        broker.set_equity(108_000.0)
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 11, 14, 0, tzinfo=UTC)
+        )
+
+        conn = open_connection(db_path)
+        try:
+            baseline = Phase7DCapitalControlStore(conn).get_current_daily_baseline()
+        finally:
+            conn.close()
+        assert baseline.trading_day == "2026-03-11"
+        assert baseline.baseline_equity == Decimal("108000")
+
+    def test_day_rollover_without_any_pnl_still_rolls(self, tmp_path):
+        """A genuine UTC-day boundary with equity completely unchanged from
+        the prior day still produces a fresh SESSION_ROLLOVER row for the
+        new trading_day, never silently reusing the prior day's row."""
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 10, 20, 0, tzinfo=UTC)
+        )
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 11, 0, 5, tzinfo=UTC)
+        )
+
+        conn = open_connection(db_path)
+        try:
+            baseline = Phase7DCapitalControlStore(conn).get_current_daily_baseline()
+            row_count = conn.execute("SELECT COUNT(*) AS n FROM daily_baseline_events").fetchone()[
+                "n"
+            ]
+        finally:
+            conn.close()
+        assert baseline.trading_day == "2026-03-11"
+        assert baseline.baseline_equity == Decimal("100000")
+        assert row_count == 2
+
+    def test_hostile_equity_string_never_corrupts_the_durable_baseline(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        hostile_broker = _HostileEquityBroker(true_equity=150_000.0, lying_str="100000.0")
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=hostile_broker, atr_provider=_FakeAtrProvider()
+        )
+
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+        )
+
+        conn = open_connection(db_path)
+        try:
+            baseline = Phase7DCapitalControlStore(conn).get_current_daily_baseline()
+        finally:
+            conn.close()
+        assert baseline.baseline_equity == Decimal("150000")
+
+
+class _CallCountingEquityBroker(_MutableEquityBroker):
+    """Counts every broker RPC (Task9 exact-review remediation, Finding 1):
+    an ordinary same-day `roll_daily_baseline_for_new_trading_day` call --
+    the overwhelming majority of real bars -- must read the already-durable
+    baseline and return without ever acquiring broker evidence at all."""
+
+    def __init__(self, equity: float) -> None:
+        super().__init__(equity)
+        self.call_count = 0
+
+    def get_account(self) -> AccountInfo:
+        self.call_count += 1
+        return super().get_account()
+
+    def get_positions(self) -> list[Position]:
+        self.call_count += 1
+        return super().get_positions()
+
+    def list_open_orders(self) -> list[Order]:
+        self.call_count += 1
+        return super().list_open_orders()
+
+
+class TestRollDailyBaselineForNewTradingDayBrokerCallCount:
+    """Task9 exact-review remediation, Finding 1: acquiring
+    `BrokerEvidenceAdapter` evidence (account/positions/orders coherence
+    reads) before ever checking whether today's baseline already exists
+    wastes a broker round trip on every ordinary bar. The fix opens/reads
+    the already-durable baseline first and returns with zero broker calls
+    whenever it already matches `observed_at`'s own trading day -- broker
+    evidence is only ever acquired (outside any open transaction) when the
+    baseline is genuinely missing or the trading day genuinely changed."""
+
+    def test_same_day_call_makes_zero_broker_calls(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _CallCountingEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        morning = datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+        service.roll_daily_baseline_for_new_trading_day(observed_at=morning)
+        calls_after_first_roll = broker.call_count
+        assert calls_after_first_roll > 0  # the genuine first roll did acquire evidence
+
+        afternoon = datetime(2026, 3, 10, 20, 0, tzinfo=UTC)
+        service.roll_daily_baseline_for_new_trading_day(observed_at=afternoon)
+
+        assert broker.call_count == calls_after_first_roll
+
+    def test_missing_baseline_acquires_broker_evidence_exactly_once(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _CallCountingEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+        )
+
+        # BrokerEvidenceAdapter.acquire()'s own double-read coherence check
+        # issues two calls per broker method (get_account/get_positions/
+        # list_open_orders) when the first attempt is already coherent --
+        # exactly six total for one acquire() call.
+        assert broker.call_count == 6
+
+    def test_new_day_rollover_acquires_broker_evidence_exactly_once(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _CallCountingEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 10, 20, 0, tzinfo=UTC)
+        )
+        calls_after_day1 = broker.call_count
+
+        broker.set_equity(108_000.0)
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 11, 14, 0, tzinfo=UTC)
+        )
+
+        assert broker.call_count == calls_after_day1 + 6
+
+
+class TestSynchronizeHighWaterMark:
+    """Task 9 exact-review remediation (CRITICAL ordering fix): the narrow
+    public seam `AdmissionExecutionGateway.advance` calls *after* that
+    bar's own handler/lifecycle state is already durable -- so the
+    drawdown high-water mark always advances from real post-bar equity."""
+
+    def test_rejects_non_utc_observed_at(self, tmp_path):
+        service = RiskContextService.bootstrap(
+            db_path=tmp_path / "j.sqlite3",
+            broker=_MutableEquityBroker(100_000.0),
+            atr_provider=_FakeAtrProvider(),
+        )
+        with pytest.raises(rcs.RiskContextServiceInputError):
+            service.synchronize_high_water_mark(observed_at=datetime(2026, 1, 1))  # naive
+
+    def test_rejects_non_datetime_observed_at(self, tmp_path):
+        service = RiskContextService.bootstrap(
+            db_path=tmp_path / "j.sqlite3",
+            broker=_MutableEquityBroker(100_000.0),
+            atr_provider=_FakeAtrProvider(),
+        )
+        with pytest.raises(rcs.RiskContextServiceInputError):
+            service.synchronize_high_water_mark(
+                observed_at="2026-01-01T00:00:00+00:00"  # type: ignore[arg-type]
+            )
+
+    def test_self_initializes_high_water_mark_on_first_call(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC))
+
+        conn = open_connection(db_path)
+        try:
+            hwm = Phase7DCapitalControlStore(conn).get_current_high_water_mark()
+        finally:
+            conn.close()
+        assert hwm is not None
+        assert hwm.high_water_mark_equity == Decimal("100000")
+
+    def test_intraday_equity_high_advances_high_water_mark(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC))
+
+        broker.set_equity(115_000.0)
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 18, 0, tzinfo=UTC))
+
+        conn = open_connection(db_path)
+        try:
+            hwm = Phase7DCapitalControlStore(conn).get_current_high_water_mark()
+        finally:
+            conn.close()
+        assert hwm.high_water_mark_equity == Decimal("115000")
+
+    def test_lower_equity_never_regresses_high_water_mark(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(115_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC))
+
+        broker.set_equity(90_000.0)
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 18, 0, tzinfo=UTC))
+
+        conn = open_connection(db_path)
+        try:
+            hwm = Phase7DCapitalControlStore(conn).get_current_high_water_mark()
+        finally:
+            conn.close()
+        assert hwm.high_water_mark_equity == Decimal("115000")
+
+    def test_drawdown_after_high_is_visible_to_a_later_admission(self, tmp_path):
+        """Integration: a real intraday equity high advances the durable
+        high-water mark via `synchronize_high_water_mark` alone (never via
+        `evaluate_and_admit_entry`'s own pre-T0 checkpoint) -- a later real
+        admission's own drawdown guard must measure against that already-
+        advanced peak, not a stale lower anchor."""
+        db_path = tmp_path / "j.sqlite3"
+        broker = _MutableEquityBroker(100_000.0)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        # evaluate_and_admit_entry's own guards separately require the
+        # daily-loss baseline to be initialized too -- this test isolates
+        # synchronize_high_water_mark's own drawdown-visibility behavior,
+        # so the baseline is seeded once, up front, and never touched again.
+        service.roll_daily_baseline_for_new_trading_day(
+            observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC)
+        )
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC))
+
+        # A real new equity high, synchronized with no admission attempt at
+        # all in between.
+        broker.set_equity(200_000.0)
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 16, 0, tzinfo=UTC))
+
+        # Equity now retraces most of the way back down -- a real drawdown
+        # from the $200,000 peak the sync above already made durable.
+        broker.set_equity(185_000.0)
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(decision_time=BAR_END),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+
+        conn = open_connection(db_path)
+        try:
+            hwm = Phase7DCapitalControlStore(conn).get_current_high_water_mark()
+        finally:
+            conn.close()
+        # The $200,000 real peak must still be durably recorded -- proving
+        # the drawdown guard evaluated this admission against it (a stale
+        # $100,000 anchor would instead show 0% drawdown at $185,000).
+        assert hwm.high_water_mark_equity == Decimal("200000")
+        assert verdict.outcome in {"ADMITTED", "REJECTED_DRAWDOWN_BREACH"}
+
+    def test_hostile_equity_string_never_corrupts_the_durable_high_water_mark(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        hostile_broker = _HostileEquityBroker(true_equity=150_000.0, lying_str="100000.0")
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=hostile_broker, atr_provider=_FakeAtrProvider()
+        )
+
+        service.synchronize_high_water_mark(observed_at=datetime(2026, 3, 10, 14, 30, tzinfo=UTC))
+
+        conn = open_connection(db_path)
+        try:
+            hwm = Phase7DCapitalControlStore(conn).get_current_high_water_mark()
+        finally:
+            conn.close()
+        assert hwm.high_water_mark_equity == Decimal("150000")

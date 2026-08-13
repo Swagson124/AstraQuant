@@ -1456,6 +1456,52 @@ class SimulatedExecutionHandler:
             return None, Decimal(0), activated
 
         execution_price = self._cost_model.execution_price(order.side, reference_price)
+        # Task 9 remediation: CompositeCostModel.execution_price quantizes
+        # pessimistically to the generic MAX_SUPPORTED_SCALE (8) -- correct
+        # for its own module's documented contract, but a real nonzero
+        # bps-based spread/slippage adjustment against a real reference
+        # price essentially never lands back on this symbol's own
+        # (typically coarser) admission-layer price_scale exactly.
+        # ExecutionLifecycleStore.ingest_execution_batch requires
+        # fills.price be exact at that same price_scale (never
+        # MAX_SUPPORTED_SCALE) -- this repository's own persisted-order-
+        # price domain -- so every real nonzero-cost fill must be
+        # re-quantized down to it here, in the identical pessimistic
+        # direction the cost model itself already used (CEIL for a BUY,
+        # FLOOR for a SELL), before it becomes a Fill/weighted-average
+        # input. A no-op whenever `reference_price` was already exact at
+        # price_scale (every existing zero-cost caller's own convention).
+        price_scale = self._price_scales.get(order.symbol)
+        if price_scale is None:
+            raise ValueError(f"_plan_fill_one: missing price_scale evidence for {order.symbol!r}")
+        cost_direction = (
+            RoundingDirection.CEIL if order.side is OrderSide.BUY else RoundingDirection.FLOOR
+        )
+        execution_price = from_scaled_int(
+            to_scaled_int(execution_price, price_scale, cost_direction), price_scale
+        )
+        if order.order_type is OrderType.LIMIT and order.limit_price is not None:
+            # A real LIMIT order never fills worse than its own limit --
+            # this repository's own documented "price improvement" invariant
+            # (e.g. protective_exit_handoff_store.py's own parent-entry
+            # authority: a BUY fill may only ever be at or below its limit).
+            # `reference_price` already respects this (`_reference_price`'s
+            # own `min(limit, open_)` for a BUY); a real nonzero cost
+            # adjustment can otherwise push `execution_price` past it, which
+            # a real limit order can never actually do -- capped here at the
+            # limit itself, never rejected, since the limit price is still a
+            # genuine, fillable execution price for this order.
+            limit_price_exact = Decimal(str(order.limit_price))
+            if order.side is OrderSide.BUY and execution_price > limit_price_exact:
+                execution_price = limit_price_exact
+            elif order.side is OrderSide.SELL and execution_price < limit_price_exact:
+                execution_price = limit_price_exact
+        if execution_price <= 0:
+            raise ValueError(
+                f"_plan_fill_one: execution_price must be positive after price_scale "
+                f"quantization, got {execution_price!r} for side={order.side!r} "
+                f"symbol={order.symbol!r} price_scale={price_scale!r}"
+            )
         if order.order_type is OrderType.STOP_LIMIT and execution_price < Decimal(
             str(order.limit_price)
         ):

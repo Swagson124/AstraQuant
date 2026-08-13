@@ -1250,12 +1250,13 @@ def test_risk_context_service_synchronizes_high_water_mark_before_the_admission_
     )
 
 
-# Every composed Phase 7A/7B/7C/7D store's own public, transaction-opening
-# method (each internally opens its own Phase7BUnitOfWork/connection-owned
-# transaction) -- RiskContextService may only call the narrow
-# `*_using_connection` primitives added alongside it, never these, or it
-# would silently open a nested transaction inside its own already-retained
-# one.
+# Every composed Phase 7A/7B/7C/7D store public method that must never be
+# called from RiskContextService's retained admission transaction. The two
+# Task 9 capital-anchor checkpoints are intentionally absent: they open fresh
+# connections before/after bar execution and delegate one standalone
+# transaction to `initialize_or_roll_daily_baseline`/`advance_high_water_mark`;
+# neither runs inside the retained admission transaction. Their exact ordering
+# and transaction isolation are covered by the gateway/risk-context tests.
 _FORBIDDEN_NESTED_TRANSACTION_METHOD_NAMES = {
     "claim_attempt",
     "record_acquisition_evidence",
@@ -1264,8 +1265,6 @@ _FORBIDDEN_NESTED_TRANSACTION_METHOD_NAMES = {
     "abandon_attempt",
     "record_strategy_signal",
     "admit_entry_reservation",
-    "initialize_or_roll_daily_baseline",
-    "advance_high_water_mark",
     "apply_account_activity_adjustment",
     "mint_daily_loss_breach_epoch",
     "mint_drawdown_breach_epoch",
@@ -1295,6 +1294,28 @@ def test_risk_context_service_never_opens_a_nested_store_owned_transaction():
     assert offenders == [], (
         "execution/admission/risk_context_service.py calls a composed store's own "
         f"transaction-opening public method (would nest a second transaction): {offenders}"
+    )
+
+
+def test_capital_anchor_store_transactions_are_only_called_from_outer_checkpoints():
+    tree = ast.parse(RISK_CONTEXT_SERVICE_PATH.read_text(encoding="utf-8"))
+    allowed_outer_calls = {
+        ("roll_daily_baseline_for_new_trading_day", "initialize_or_roll_daily_baseline"),
+        ("synchronize_high_water_mark", "advance_high_water_mark"),
+    }
+    observed: set[tuple[str, str]] = set()
+    for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr
+                in {"initialize_or_roll_daily_baseline", "advance_high_water_mark"}
+            ):
+                observed.add((function.name, node.func.attr))
+    assert observed == allowed_outer_calls, (
+        "capital-anchor store-owned transactions must remain confined to the two outer, "
+        f"standalone checkpoints; found {sorted(observed)}"
     )
 
 
