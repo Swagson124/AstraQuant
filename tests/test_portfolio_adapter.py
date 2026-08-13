@@ -260,24 +260,27 @@ def test_journal_delay_and_rows_cannot_extend_or_change_broker_identity(tmp_path
     broker_completed_at = started_at + timedelta(seconds=3)
     after_journal_delay = started_at + timedelta(minutes=5)
 
-    class _ControlledDateTime:
+    class _ControlledClock:
         calls = 0
 
         @classmethod
-        def now(cls, tz):
-            assert tz is UTC
+        def now(cls):
             values = (started_at, broker_completed_at, after_journal_delay)
             value = values[min(cls.calls, len(values) - 1)]
             cls.calls += 1
             return value
 
-    # Phase 7B Slice 14, Task 2: the broker-only assembly-timestamp calls
-    # this test controls now execute inside BrokerEvidenceAdapter.acquire()
-    # (execution/broker_evidence_adapter.py), not directly inside
-    # PortfolioAdapter.build_snapshot() — Python's global-name resolution
-    # binds `datetime` to whichever module the calling code is defined in,
-    # so the patch target moves with the code, not the caller.
-    monkeypatch.setattr(broker_evidence_adapter_module, "datetime", _ControlledDateTime)
+    class _ClockedBrokerEvidenceAdapter(broker_evidence_adapter_module.BrokerEvidenceAdapter):
+        def __init__(self, broker, max_retries):
+            super().__init__(broker, max_retries=max_retries, clock=_ControlledClock.now)
+
+    # Preserve datetime's exact runtime type authority and inject time through
+    # BrokerEvidenceAdapter's supported clock seam. Replacing the module's
+    # `datetime` name makes its intentional `type(value) is datetime` guard
+    # compare genuine datetime values against the test double's class.
+    monkeypatch.setattr(
+        portfolio_adapter_module, "BrokerEvidenceAdapter", _ClockedBrokerEvidenceAdapter
+    )
     reading = (_account(), [_position()], [])
     broker = _FakeBroker([reading, reading])
     journal = _journal(tmp_path)
@@ -293,8 +296,8 @@ def test_journal_delay_and_rows_cannot_extend_or_change_broker_identity(tmp_path
     original_list_orders = journal.list_orders
 
     def delayed_list_orders():
-        assert _ControlledDateTime.calls == 2
-        _ControlledDateTime.calls += 1  # simulate clock advancing during journal work
+        assert _ControlledClock.calls == 2
+        _ControlledClock.calls += 1  # simulate clock advancing during journal work
         return original_list_orders()
 
     monkeypatch.setattr(journal, "list_orders", delayed_list_orders)

@@ -105,6 +105,10 @@ class _NoopParameters(BaseModel):
     pass
 
 
+class _AtrParameters(BaseModel):
+    atr_period: int = 2
+
+
 class _CountingStrategy(Strategy):
     """A minimal concrete Strategy that never emits a Signal, but records
     how many times `on_bar` was genuinely invoked -- proves run_backtest
@@ -137,6 +141,15 @@ class _RecordingStrategy(Strategy):
     def on_bar(self, bar: Bar) -> list[Signal]:
         if self._advance(bar):
             self.seen_closes.append(bar.close)
+        return []
+
+
+class _AtrNoopStrategy(Strategy):
+    def __init__(self, strategy_id: str, symbol: str, timeframe: Timeframe) -> None:
+        super().__init__(strategy_id, symbol, timeframe, _AtrParameters())
+
+    def on_bar(self, bar: Bar) -> list[Signal]:
+        self._advance(bar)
         return []
 
 
@@ -288,6 +301,27 @@ class TestRunBacktestInputValidation:
         with pytest.raises(RunBacktestInputError, match="URL"):
             run_backtest(str(config_path), ["s3://bucket/spy.jsonl"], str(tmp_path / "out"))
 
+    @pytest.mark.parametrize(
+        "output_dir",
+        ("https://example.com/out", Path("https://example.com/out")),
+        ids=("str", "path"),
+    )
+    def test_rejects_url_output_dir_before_snapshot_or_output(
+        self, tmp_path: Path, output_dir: str | Path
+    ) -> None:
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
+        existing_names = {path.name for path in tmp_path.iterdir()}
+
+        with patch(
+            "tradebot.backtest.runner._snapshot_runtime_config_dir",
+            side_effect=AssertionError("input snapshot must not start"),
+        ):
+            with pytest.raises(RunBacktestInputError, match="output_dir.*URL"):
+                run_backtest(config_path, [data_path], output_dir)
+
+        assert {path.name for path in tmp_path.iterdir()} == existing_names
+
     def test_rejects_missing_config_file(self, tmp_path: Path) -> None:
         data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
         with pytest.raises(RunBacktestInputError):
@@ -301,6 +335,31 @@ class TestRunBacktestInputValidation:
             run_backtest(
                 str(config_path), [str(tmp_path / "does-not-exist.jsonl")], str(tmp_path / "out")
             )
+
+    @pytest.mark.parametrize("reverse", (False, True))
+    def test_rejects_cross_file_duplicate_bar_identity_before_output(
+        self, tmp_path: Path, reverse: bool
+    ) -> None:
+        config_path = _write_config(tmp_path)
+        first = _write_bars(
+            tmp_path,
+            "first.jsonl",
+            [_bar_payload("SPY", 0, close=100, high=101, low=99)],
+        )
+        second = _write_bars(
+            tmp_path,
+            "second.jsonl",
+            [_bar_payload("SPY", 0, close=110, high=111, low=99)],
+        )
+        data_paths = [first, second]
+        if reverse:
+            data_paths.reverse()
+        output_dir = tmp_path / "out"
+
+        with pytest.raises(RunBacktestInputError, match="duplicate bar identity"):
+            run_backtest(config_path, data_paths, output_dir)
+
+        assert not output_dir.exists()
 
     def test_rejects_empty_data_paths(self, tmp_path: Path) -> None:
         config_path = _write_config(tmp_path)
@@ -790,6 +849,78 @@ class TestHandlerAsBrokerOverlappingAdmission:
 # Real historical ATR evidence timing (Task 9 Critical remediation): a real
 # BTC fixture whose bars are months in the past must still be admissible.
 # ---------------------------------------------------------------------------
+
+
+class TestLocalAtrTimeframeIsolation:
+    def test_provider_ignores_same_symbol_bars_from_other_timeframes(self) -> None:
+        target = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR)
+        other = Timeframe(amount=1, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR)
+        provider = runner_module._LocalAtrEvidenceSource(
+            atr_periods_by_stream={("SPY", target): frozenset({2})}
+        )
+        target_bars = (
+            Bar.model_validate(
+                _bar_payload("SPY", 0, timeframe=target, high=101, low=99, close=100)
+            ),
+            Bar.model_validate(
+                _bar_payload("SPY", 2, timeframe=target, high=101, low=99, close=100)
+            ),
+        )
+
+        provider.observe_bar(target_bars[0])
+        provider.observe_bar(
+            Bar.model_validate(_bar_payload("SPY", 1, timeframe=other, high=150, low=50, close=100))
+        )
+        provider.observe_bar(target_bars[1])
+
+        evidence = provider.get_atr_evidence(
+            symbol="SPY",
+            timeframe=target,
+            decision_time=target_bars[1].end,
+            bar_identity="target-bar",
+            atr_period=2,
+        )
+        assert evidence.atr_value == Decimal("2")
+
+    def test_run_backtest_keeps_same_symbol_timeframes_in_separate_atr_trackers(
+        self, tmp_path: Path
+    ) -> None:
+        target = Timeframe(amount=15, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR)
+        other = Timeframe(amount=1, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR)
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(
+            tmp_path,
+            "mixed.jsonl",
+            [
+                _bar_payload("SPY", 0, timeframe=target, high=101, low=99, close=100),
+                _bar_payload("SPY", 1, timeframe=other, high=150, low=50, close=100),
+                _bar_payload("SPY", 2, timeframe=target, high=101, low=99, close=100),
+            ],
+        )
+        strategy = _AtrNoopStrategy("spy_mean_reversion", "SPY", target)
+        captured: list[runner_module._LocalAtrEvidenceSource] = []
+        real_source = runner_module._LocalAtrEvidenceSource
+
+        class RecordingSource(real_source):
+            def __init__(self, **kwargs) -> None:
+                super().__init__(**kwargs)
+                captured.append(self)
+
+        with (
+            patch("tradebot.backtest.runner.build_strategies_from_config", return_value=[strategy]),
+            patch("tradebot.backtest.runner._LocalAtrEvidenceSource", RecordingSource),
+        ):
+            run_backtest(config_path, [data_path], tmp_path / "out")
+
+        assert len(captured) == 1
+        evidence = captured[0].get_atr_evidence(
+            symbol="SPY",
+            timeframe=target,
+            decision_time=NOW + timedelta(minutes=3),
+            bar_identity="target-bar",
+            atr_period=2,
+        )
+        assert evidence.atr_value == Decimal("2")
 
 
 class TestRunBacktestHistoricalAtrEvidence:

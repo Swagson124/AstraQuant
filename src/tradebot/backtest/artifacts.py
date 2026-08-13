@@ -38,7 +38,12 @@ from pathlib import Path, PosixPath, WindowsPath
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
-from tradebot.backtest.metrics import MetricsResult, StrategyComparison
+from tradebot.backtest.metrics import (
+    MetricsResult,
+    StrategyComparison,
+    compare_strategies,
+    compute_metrics,
+)
 from tradebot.backtest.models import BacktestResult, ExecutionResult, RoundTripTrade
 from tradebot.core.config import RiskConfig, Settings, StrategyConfig
 
@@ -312,6 +317,12 @@ def build_run_id(
         raise ArtifactWriteError(
             f"build_run_id: config must be an exact BacktestConfig, got {type(config)!r}"
         )
+    try:
+        canonical_config = BacktestConfig.model_validate(config.model_dump(mode="python"))
+    except (AttributeError, TypeError, ValidationError, ValueError) as exc:
+        raise ArtifactWriteError(
+            f"build_run_id: config failed canonical reconstruction: {exc}"
+        ) from exc
     if type(data_paths) is not tuple or not all(
         type(p) in _CONCRETE_PATH_TYPES for p in data_paths
     ):
@@ -331,7 +342,7 @@ def build_run_id(
 
     payload: dict[str, object] = {
         "schema_version": RUN_ID_SCHEMA_VERSION,
-        "config": config.model_dump(mode="json"),
+        "config": canonical_config.model_dump(mode="json"),
         "data_file_digests": sorted(digests),
         "provenance": canonical_provenance.model_dump(mode="json"),
     }
@@ -404,8 +415,14 @@ class BacktestArtifactWriter:
         the manifest describing them. Idempotent: writing the identical
         logical inputs again (even into a directory that already holds a
         prior identical write) produces byte-identical files."""
-        if not isinstance(run_id, str) or not run_id.strip():
-            raise ArtifactWriteError("write: run_id must be a non-empty str")
+        if (
+            type(run_id) is not str
+            or len(run_id) != 64
+            or any(character not in "0123456789abcdef" for character in run_id)
+        ):
+            raise ArtifactWriteError(
+                "write: run_id must be exactly 64 lowercase hexadecimal SHA-256 characters"
+            )
         if type(result) is not BacktestResult:
             raise ArtifactWriteError(
                 f"write: result must be an exact BacktestResult, got {type(result)!r}"
@@ -419,6 +436,37 @@ class BacktestArtifactWriter:
                 f"write: comparison must be an exact StrategyComparison, got {type(comparison)!r}"
             )
         try:
+            canonical_result = BacktestResult.model_validate(
+                result.model_dump(mode="python", warnings=False)
+            )
+        except (AttributeError, TypeError, ValidationError, ValueError) as exc:
+            raise ArtifactWriteError(
+                f"write: result failed canonical reconstruction: {exc}"
+            ) from exc
+        try:
+            canonical_metrics = MetricsResult.model_validate(
+                metrics.model_dump(mode="python", warnings=False)
+            )
+        except (AttributeError, TypeError, ValidationError, ValueError) as exc:
+            raise ArtifactWriteError(
+                f"write: metrics failed canonical reconstruction: {exc}"
+            ) from exc
+        try:
+            canonical_comparison = StrategyComparison.model_validate(
+                comparison.model_dump(mode="python", warnings=False)
+            )
+        except (AttributeError, TypeError, ValidationError, ValueError) as exc:
+            raise ArtifactWriteError(
+                f"write: comparison failed canonical reconstruction: {exc}"
+            ) from exc
+
+        authoritative_metrics = compute_metrics(canonical_result)
+        if canonical_metrics != authoritative_metrics:
+            raise ArtifactWriteError("write: metrics do not match the supplied result")
+        authoritative_comparison = compare_strategies(authoritative_metrics)
+        if canonical_comparison != authoritative_comparison:
+            raise ArtifactWriteError("write: comparison does not match the supplied metrics")
+        try:
             canonical_provenance = _reconstruct_canonical_provenance(provenance)
         except ArtifactWriteError as exc:
             raise ArtifactWriteError(f"write: {exc}") from exc
@@ -427,25 +475,27 @@ class BacktestArtifactWriter:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         contents: dict[str, bytes] = {
-            "config.json": _canonical_json_bytes(result.config.model_dump(mode="json")),
+            "config.json": _canonical_json_bytes(canonical_result.config.model_dump(mode="json")),
             "equity_curve.jsonl": _canonical_jsonl_bytes(
-                [point.model_dump(mode="json") for point in result.equity_curve]
+                [point.model_dump(mode="json") for point in canonical_result.equity_curve]
             ),
             "execution_results.jsonl": _canonical_jsonl_bytes(
                 [
                     item.model_dump(mode="json")
-                    for item in _sorted_execution_results(result.execution_results)
+                    for item in _sorted_execution_results(canonical_result.execution_results)
                 ]
             ),
             "round_trip_trades.jsonl": _canonical_jsonl_bytes(
                 [
                     item.model_dump(mode="json")
-                    for item in _sorted_round_trip_trades(result.round_trip_trades)
+                    for item in _sorted_round_trip_trades(canonical_result.round_trip_trades)
                 ]
             ),
-            "metrics.json": _canonical_json_bytes(metrics.model_dump(mode="json")),
+            "metrics.json": _canonical_json_bytes(authoritative_metrics.model_dump(mode="json")),
             "provenance.json": _canonical_json_bytes(canonical_provenance.model_dump(mode="json")),
-            "strategy_comparison.json": _canonical_json_bytes(comparison.model_dump(mode="json")),
+            "strategy_comparison.json": _canonical_json_bytes(
+                authoritative_comparison.model_dump(mode="json")
+            ),
         }
         if set(contents) != set(_ARTIFACT_NAMES):
             raise ArtifactWriteError(  # pragma: no cover - defensive, never true in practice

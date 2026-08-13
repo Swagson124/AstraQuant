@@ -127,6 +127,20 @@ def test_merged_data_feed_ordering_is_deterministic_regardless_of_child_order():
     assert forward_order == reversed_order == ["QQQ", "SPY"]
 
 
+@pytest.mark.parametrize("reverse", (False, True))
+def test_merged_data_feed_rejects_equal_canonical_keys_across_children(reverse):
+    first = _bar("SPY", T0)
+    second = first.model_copy(update={"close": first.close + 1, "high": first.high + 1})
+    children = [_ListFeed([first]), _ListFeed([second])]
+    if reverse:
+        children.reverse()
+
+    feed = MergedDataFeed(tuple(children))
+
+    with pytest.raises(ValueError, match="duplicate canonical bar key"):
+        feed.next_bar()
+
+
 def test_merged_data_feed_buffers_at_most_one_bar_per_child():
     bars = [_bar("SPY", T0 + timedelta(minutes=i)) for i in range(5)]
     child = _ListFeed(bars)

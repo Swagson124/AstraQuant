@@ -83,10 +83,16 @@ class MergedDataFeed(DataFeed):
     def _select_next_index(self) -> int | None:
         best_index: int | None = None
         best_key = None
+        keys_seen: set[tuple[datetime, str, str, str, int]] = set()
         for index, bar in enumerate(self._buffers):
             if bar is None:
                 continue
             key = _sort_key(bar)
+            if key in keys_seen:
+                raise ValueError(
+                    "MergedDataFeed: duplicate canonical bar key across child feeds: " f"{key!r}"
+                )
+            keys_seen.add(key)
             if best_key is None or key < best_key:
                 best_key = key
                 best_index = index

@@ -150,6 +150,7 @@ whole snapshot directory is removed in a `finally` block on every exit path
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -240,7 +241,7 @@ def _reject_url_and_resolve(value: str | Path, label: str) -> Path:
     see. Accepting `str | Path` and checking the raw string first is the
     only way this rejection is reliable on every platform."""
     raw = value if isinstance(value, str) else str(value)
-    if "://" in raw:
+    if "://" in raw or re.match(r"^[A-Za-z][A-Za-z0-9+.-]+:[\\/]", raw):
         raise RunBacktestInputError(
             f"{label} must be a local filesystem path, never a URL: {raw!r}"
         )
@@ -558,10 +559,16 @@ class _LocalMergedFeed:
     def _select_next_index(self) -> int | None:
         best_index: int | None = None
         best_key = None
+        keys_seen: set[tuple[datetime, str, str, str, int]] = set()
         for index, bar in enumerate(self._buffers):
             if bar is None:
                 continue
             key = _sort_key(bar)
+            if key in keys_seen:
+                raise RunBacktestInputError(
+                    f"duplicate canonical bar key across data feeds: {key!r}"
+                )
+            keys_seen.add(key)
             if best_key is None or key < best_key:
                 best_key = key
                 best_index = index
@@ -640,16 +647,18 @@ class _LocalAtrEvidenceSource:
     and fail closed with `AtrEvidenceAuthorityViolationError` for every
     admission attempt."""
 
-    def __init__(self, *, atr_periods_by_symbol: Mapping[str, frozenset[int]]) -> None:
-        self._trackers: dict[tuple[str, int], ATR] = {
-            (symbol, period): ATR(period)
-            for symbol, periods in atr_periods_by_symbol.items()
+    def __init__(
+        self, *, atr_periods_by_stream: Mapping[tuple[str, Timeframe], frozenset[int]]
+    ) -> None:
+        self._trackers: dict[tuple[str, Timeframe, int], ATR] = {
+            (symbol, timeframe, period): ATR(period)
+            for (symbol, timeframe), periods in atr_periods_by_stream.items()
             for period in periods
         }
 
     def observe_bar(self, bar: Bar) -> None:
-        for (symbol, _period), tracker in self._trackers.items():
-            if symbol == bar.symbol:
+        for (symbol, timeframe, _period), tracker in self._trackers.items():
+            if symbol == bar.symbol and timeframe == bar.timeframe:
                 tracker.update(bar.high, bar.low, bar.close)
 
     def get_atr_evidence(
@@ -661,7 +670,7 @@ class _LocalAtrEvidenceSource:
         bar_identity: str,
         atr_period: int,
     ) -> AtrEvidence:
-        tracker = self._trackers.get((symbol, atr_period))
+        tracker = self._trackers.get((symbol, timeframe, atr_period))
         if tracker is None:
             raise RunBacktestUnsupportedError(
                 f"no local ATR tracker configured for symbol={symbol!r} atr_period={atr_period!r}"
@@ -799,13 +808,15 @@ def run_backtest(
     )
     if not isinstance(data_paths, (list, tuple)) or len(data_paths) == 0:
         raise RunBacktestInputError("data_paths must be a non-empty list or tuple")
-    checked_data_paths = tuple(
+    checked_data_paths_with_repetitions = tuple(
         _require_local_file(_reject_url_and_resolve(p, "data_paths"), "data_paths")
         for p in data_paths
     )
+    checked_data_paths = tuple(dict.fromkeys(checked_data_paths_with_repetitions))
     checked_runtime_config_dir = _require_valid_runtime_config_dir(
         _reject_url_and_resolve(runtime_config_dir, "runtime_config_dir")
     )
+    output_dir_path = _reject_url_and_resolve(output_dir, "output_dir")
 
     config = _load_backtest_config(checked_config_path)
 
@@ -826,24 +837,36 @@ def run_backtest(
         provenance = _load_run_provenance(snapshot_runtime_config_dir)
         run_id = build_run_id(config=config, data_paths=snapshot_data_paths, provenance=provenance)
 
-        output_dir_path = Path(output_dir)
         per_file_bars = tuple(_load_local_bars(p) for p in snapshot_data_paths)
+        seen_bar_keys: dict[tuple[datetime, str, str, str, int], int] = {}
+        for file_index, bars in enumerate(per_file_bars):
+            for bar in bars:
+                key = _sort_key(bar)
+                prior_file_index = seen_bar_keys.get(key)
+                if prior_file_index is not None and prior_file_index != file_index:
+                    raise RunBacktestInputError(
+                        "duplicate bar identity across data files: "
+                        f"canonical_key={key!r}, file_indexes=({prior_file_index}, {file_index})"
+                    )
+                seen_bar_keys[key] = file_index
         symbols_present = {bar.symbol for bars in per_file_bars for bar in bars}
 
         all_enabled_strategies = build_strategies_from_config(snapshot_runtime_config_dir)
         strategies = tuple(s for s in all_enabled_strategies if s.symbol in symbols_present)
 
-        atr_periods_by_symbol: dict[str, set[int]] = {}
+        atr_periods_by_stream: dict[tuple[str, Timeframe], set[int]] = {}
         for strategy in strategies:
             period = _atr_period_for(strategy.parameters)
             if period is not None:
-                atr_periods_by_symbol.setdefault(strategy.symbol, set()).add(period)
-        frozen_atr_periods_by_symbol = {
-            symbol: frozenset(periods) for symbol, periods in atr_periods_by_symbol.items()
+                atr_periods_by_stream.setdefault((strategy.symbol, strategy.timeframe), set()).add(
+                    period
+                )
+        frozen_atr_periods_by_stream = {
+            stream: frozenset(periods) for stream, periods in atr_periods_by_stream.items()
         }
 
         replay_origin = _compute_replay_origin(per_file_bars)
-        atr_provider = _LocalAtrEvidenceSource(atr_periods_by_symbol=frozen_atr_periods_by_symbol)
+        atr_provider = _LocalAtrEvidenceSource(atr_periods_by_stream=frozen_atr_periods_by_stream)
 
         feeds = tuple(_LocalListFeed(bars) for bars in per_file_bars)
         replay_clock = _ReplayClock(replay_origin)

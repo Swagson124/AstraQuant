@@ -333,6 +333,19 @@ class TestBuildRunId:
                 provenance=_provenance(),
             )
 
+    def test_rejects_bypassed_backtest_config_before_reading_data(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        hostile = _config().model_copy(update={"starting_cash": Decimal("-1")})
+
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("must not read data")):
+            with pytest.raises(ArtifactWriteError, match="config"):
+                build_run_id(
+                    config=hostile,
+                    data_paths=(data_path,),
+                    provenance=_provenance(),
+                )
+
     def test_rejects_list_data_paths(self, tmp_path: Path) -> None:
         data_path = tmp_path / "spy.jsonl"
         data_path.write_text("bar-data\n", encoding="utf-8")
@@ -502,6 +515,145 @@ class TestWriteInputValidation:
                 comparison=comparison,
                 provenance=_provenance(),
             )
+
+    @pytest.mark.parametrize(
+        "run_id",
+        (
+            "../escape",
+            "a/b",
+            r"a\b",
+            "/absolute",
+            r"C:\absolute",
+            "a" * 63,
+            "a" * 65,
+            "A" * 64,
+            "g" * 64,
+            "",
+            "   ",
+        ),
+    )
+    def test_rejects_noncanonical_run_id_before_filesystem_mutation(
+        self, tmp_path: Path, run_id: str
+    ) -> None:
+        """Only the lowercase 64-character SHA-256 representation may
+        select an artifact directory; every other spelling fails before
+        the writer creates even its output root."""
+        output_dir = tmp_path / "artifacts"
+        result, metrics, comparison = _artifact_inputs()
+
+        with pytest.raises(ArtifactWriteError, match="run_id"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id=run_id,
+                result=result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
+
+        assert not output_dir.exists()
+
+    def test_accepts_exact_lowercase_sha256_run_id(self, tmp_path: Path) -> None:
+        run_id = "0123456789abcdef" * 4
+
+        run_dir, manifest = _write(tmp_path, run_id=run_id)
+
+        assert run_dir.is_dir()
+        assert manifest.run_id == run_id
+
+    def test_rejects_model_copy_unsorted_equity_curve_before_output(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "artifacts"
+        result, metrics, comparison = _artifact_inputs(
+            equity_curve=(
+                _equity_point(NOW, "100000", "100000"),
+                _equity_point(NOW + timedelta(minutes=1), "100001", "100001"),
+            )
+        )
+        hostile_result = result.model_copy(
+            update={"equity_curve": tuple(reversed(result.equity_curve))}
+        )
+
+        with pytest.raises(ArtifactWriteError, match="result"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id="4" * 64,
+                result=hostile_result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
+
+        assert not output_dir.exists()
+
+    def test_rejects_model_copy_invalid_nested_config_before_output(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "artifacts"
+        result, metrics, comparison = _artifact_inputs()
+        hostile_config = result.config.model_copy(update={"starting_cash": Decimal("-1")})
+        hostile_result = result.model_copy(update={"config": hostile_config})
+
+        with pytest.raises(ArtifactWriteError, match="result"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id="5" * 64,
+                result=hostile_result,
+                metrics=metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
+
+        assert not output_dir.exists()
+
+    def test_rejects_model_copy_invalid_nested_metrics_before_output(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "artifacts"
+        result, metrics, comparison = _artifact_inputs()
+        hostile_equity = metrics.equity.model_copy(update={"net_profit": math.nan})
+        hostile_metrics = metrics.model_copy(update={"equity": hostile_equity})
+
+        with pytest.raises(ArtifactWriteError, match="metrics"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id="6" * 64,
+                result=result,
+                metrics=hostile_metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
+
+        assert not output_dir.exists()
+
+    def test_rejects_metrics_not_derived_from_supplied_result_before_output(
+        self, tmp_path: Path
+    ) -> None:
+        output_dir = tmp_path / "artifacts"
+        result, _metrics, _comparison = _artifact_inputs()
+        _other_result, other_metrics, other_comparison = _artifact_inputs(
+            round_trip_trades=(_round_trip(),)
+        )
+
+        with pytest.raises(ArtifactWriteError, match="metrics"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id="7" * 64,
+                result=result,
+                metrics=other_metrics,
+                comparison=other_comparison,
+                provenance=_provenance(),
+            )
+
+        assert not output_dir.exists()
+
+    def test_rejects_comparison_not_derived_from_supplied_metrics_before_output(
+        self, tmp_path: Path
+    ) -> None:
+        output_dir = tmp_path / "artifacts"
+        result, metrics, comparison = _artifact_inputs(round_trip_trades=(_round_trip(),))
+        hostile_comparison = comparison.model_copy(update={"entries": ()})
+
+        with pytest.raises(ArtifactWriteError, match="comparison"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id="8" * 64,
+                result=result,
+                metrics=metrics,
+                comparison=hostile_comparison,
+                provenance=_provenance(),
+            )
+
+        assert not output_dir.exists()
 
     def test_rejects_wrong_type_result(self, tmp_path: Path) -> None:
         _, metrics, comparison = _artifact_inputs()
