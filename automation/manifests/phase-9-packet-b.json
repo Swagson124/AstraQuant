@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-b-unbounded-v6a",
-  "objective": "Focused scoring/cache/control-evidence remediation only; preserve every existing dirty Packet B and completed v5 selection/provenance byte except necessary call-site adaptation. Use strict TDD and implement exactly: (A) ValidationRunKey canonically binds run_stage, replay_start/end, and optional score_start/end so inner/training and protected scored runs can never collide, with ordinary bottom-up reconstruction and request/key agreement before grouping, cache lookup, work-dir creation, or subprocess launch; cached receipts must equal the full expected run key and contained runs/<digest> identity, never only digest text. (B) Phase-8 build_run_id canonically binds the validated optional score window and bumps its schema so scored/unscored artifacts cannot overwrite or alias. (C) ControlActivationRecord moves to a canonical BacktestResult authority and an independent hash-bound control_activations.jsonl artifact; metrics are recomputed from that source and cannot authenticate/add/remove their own control data. (D) scoring retains every control epoch whose active interval overlaps the score window, including a warmup activation still active at the boundary. (E) eligibility inspects genuine control activations across every required cost multiplier, including 2x, while configured diagnostic multipliers remain non-gating. (F) add a genuine RiskContextService drawdown-only production mint/read/artifact test with daily loss safe. Add exact RED tests before production edits. Do not touch holdout seals, receipt/report coverage, selection_trace, generic diagnostic aggregation, capital-path files, or broad all-five E2E. Do not run tests/backtest or capital suites. Stop after the named focused normal+optimized selectors, Ruff/Black/diff are green; return outcome IMPLEMENTED and requested_next_state VERIFYING. No Task 8 data, Gate A, strategy enablement, broker credential, paper, or live action.",
-  "baseline_commit": "9c111fe749ca96db06efde3093c8068351324a97",
+  "slice_id": "phase-9-packet-b-unbounded-v6b",
+  "objective": "Focused capital EXIT causality remediation only; preserve every existing dirty Packet B and completed v5/v6a byte outside the four named capital files. Use strict TDD. ENTRY_NEVER_ADMITTED may soften the exact ProtectiveExitHandoffNoLiveTargetError only when the immediately preceding causal signal is an authenticated terminally rejected matching ENTER_LONG with provably zero downstream/current exposure. Implement exactly: authenticate current EXIT and prior envelopes through SignalEnvelopeAdapter; require the unique latest prior signal for exact strategy/symbol/timeframe to be ENTER_LONG and strictly earlier; a distinct intervening EXIT consumes that rejection while identical trigger replay remains idempotent; authenticate deterministic verdict id, strict canonical payload bytes/hash and duplicated columns, exact trigger/policy/symbol/reason/null admitted state; authenticate the linked attempt as same-trigger terminal COMMITTED/SUCCESS/FINAL_POLICY_REJECTED; prove no reservation/spec/CPA/OTO/order/fill/episode descendants; hard fail on any OPEN episode or nonterminal local order/reservation; take one coherent broker/handler snapshot before SQLite and hard fail on any broker position/open order or incoherence. Store access stays SELECT-only/idempotent; use durable prior EXIT evidence rather than new write state. Every bare, pending/failed, admitted-unfilled, ambiguous/intervening/tampered, wrong-timeframe, open-local, and broker/local-disagreement case remains hard. Catch no sibling StateError. Add exact RED tests before production edits and positive fixtures through the real admission path. Do not touch backtest/validation/report/holdout/strategy/risk/schema files. Stop after the two capital test files normal+optimized plus Ruff/Black/diff are green; return IMPLEMENTED/VERIFYING. No Gate A, broker credential, paper, or live action.",
+  "baseline_commit": "f50f1c73f322d6dc72160f16a60b1635f69c1813",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -58,31 +58,31 @@
     "src/tradebot/strategies/"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-b-unbounded-v6a/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-b-unbounded-v6a/final-result.json"
+    "reports/agent-loop/phase-9-packet-b-unbounded-v6b/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-b-unbounded-v6b/final-result.json"
   ],
   "gates": [
     {
-      "name": "scoring-cache-control-focused",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_runner.py", "tests/backtest/test_metrics.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
+      "name": "capital-exit-causality",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py::TestHasEntryNeverAdmittedForExit", "tests/test_admission_execution_gateway.py"],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
-      "name": "scoring-cache-control-optimized",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_runner.py", "tests/backtest/test_metrics.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
+      "name": "capital-exit-causality-optimized",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_protective_exit_handoff.py::TestHasEntryNeverAdmittedForExit", "tests/test_admission_execution_gateway.py"],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
       "name": "ruff",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/backtest/models.py", "src/tradebot/backtest/validation_models.py", "src/tradebot/backtest/validation_runner.py", "src/tradebot/backtest/artifacts.py", "src/tradebot/backtest/runner.py", "src/tradebot/backtest/metrics.py", "src/tradebot/backtest/artifact_reader.py", "scripts/run_backtest.py", "scripts/run_validation.py", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_runner.py", "tests/backtest/test_metrics.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/execution/admission_gateway.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "tests/test_admission_execution_gateway.py", "tests/test_protective_exit_handoff.py"],
       "timeout_seconds": 300,
       "expected_exit_code": 0
     },
     {
       "name": "black",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/backtest/models.py", "src/tradebot/backtest/validation_models.py", "src/tradebot/backtest/validation_runner.py", "src/tradebot/backtest/artifacts.py", "src/tradebot/backtest/runner.py", "src/tradebot/backtest/metrics.py", "src/tradebot/backtest/artifact_reader.py", "scripts/run_backtest.py", "scripts/run_validation.py", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_runner.py", "tests/backtest/test_metrics.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/execution/admission_gateway.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "tests/test_admission_execution_gateway.py", "tests/test_protective_exit_handoff.py"],
       "timeout_seconds": 300,
       "expected_exit_code": 0
     },
@@ -108,7 +108,7 @@
     "The all-five synthetic proof includes at least one park outcome and one insufficient_evidence outcome that traverse the real subprocess-isolated engine/risk/gateway/simulator path end to end (not only classify_strategy on hand-built evidence), in addition to the existing real SPY-eligible run; ValidationConfig.worker_count (min(5, max(1, logical_cpu_count // 2)) when null) must be read and applied by scripts/run_validation.py's ValidationRunner construction, never a separate hardcoded worker count.",
     "The closed allowed_paths list prevents writes to any report outside reports/phase9 and forbids all committed configuration mutation; the CLI is local-only and cannot acquire data, read credentials, import a broker SDK, accept paper/live flags, authorize Gate A, or advance to Phase 10.",
     "Existing Packet A DTO behavior remains unchanged except the explicitly authorized ValidationRunKey stage/replay/score identity extension and its bottom-up canonical reconstruction. The Phase-8 run-id and artifact schemas are explicitly authorized to bump only as necessary to bind score windows and the independent control_activations.jsonl evidence; old caches are invalidated rather than ambiguously reused, and risk evaluation policy itself is untouched.",
-    "The only authorized capital-path exception is an authenticated causal terminal-REJECTED ENTER_LONG with zero reservation/order/fill/episode state for the immediately relevant exit. A bare EXIT, pending/failed/admitted-unfilled ENTER, ambiguous/intervening/tampered history, broker/local disagreement, or any other ProtectiveExitHandoffStateError remains hard; a valid rejected ENTER may soft-reject even after an older completed episode. Store access is SELECT-only/idempotent, strategies/risk and every other execution file remain untouched, and the exact seven-case matrix passes normal and optimized tests before independent capital review."
+    "The only authorized capital-path exception is the exact authenticated causal terminal-REJECTED ENTER_LONG immediately preceding a matching strategy/symbol/timeframe EXIT, with canonical verdict/attempt linkage and zero reservation/spec/order/fill/episode/local/broker exposure. A distinct intervening EXIT consumes the rejection; identical trigger replay is idempotent. Bare, pending/failed/admitted-unfilled, ambiguous/intervening/tampered/wrong-timeframe, OPEN/nonterminal-local, broker position/open-order, incoherent snapshot, and every sibling ProtectiveExitHandoffStateError remain hard. Store access is SELECT-only/idempotent, strategies/risk/schema and every other execution file remain untouched, and focused normal and optimized tests pass before independent capital review."
   ],
   "adopted_changes": [],
   "preserved_changes": [],
@@ -123,7 +123,7 @@
     "Verify report generation rejects every receipt binding or coverage mismatch before mutation and emits canonical selection_trace plus aggregate configured-multiplier diagnostics without allowing diagnostics to affect selection/classification.",
     "Verify all-five synthetic outcomes -- including at least one park and one insufficient_evidence case through the real engine/risk/gateway/simulator path, not only classify_strategy on hand-built evidence -- directory/scheduling determinism proven at the CLI/e2e level across two different output directories, local-only CLI refusal behavior, and continued traversal through the shared engine/risk/gateway/simulator path in normal and optimized Python.",
     "Verify schema changes are limited to the explicitly authorized ValidationRunKey, Phase-8 run-id score identity, and independent control-event artifact; version bumps invalidate ambiguous old caches and all unrelated Packet A DTO behavior remains unchanged.",
-    "Verify the capital exception passes the exact seven-case causal matrix: bare, pending/failed, admitted-unfilled, ambiguous/intervening/tampered, and broker/local-disagreement cases hard-fail; only authenticated terminal-rejected/no-downstream-state softens, including after an older completed episode; store reads are idempotent and every other state-error sibling stays hard."
+    "Verify the capital exception authenticates envelopes, exact timeframe/causal predecessor, canonical verdict bytes/hash/id/columns and terminal attempt linkage; proves no downstream or current local/broker exposure; treats intervening EXIT as consumption while identical replay remains idempotent; and keeps every uncertainty or sibling state error hard with SELECT-only store reads."
   ],
   "cowork_required": false,
   "human_only_actions": [
