@@ -665,14 +665,21 @@ class ProjectSupervisor:
         intent_path = self._commit_intent_path(record)
         bound = self._load_bound_gates(record, revalidate_candidate=not intent_path.exists())
         message = f"feat: complete {self.manifest.slice_id}"
+        current_branch = self._git_guard.current_branch()
         if intent_path.exists():
             intent = self._load_model(intent_path, CommitIntent)
+            if intent.branch != current_branch:
+                raise EvidenceIngestError(
+                    "checked-out branch drifted since the commit intent was recorded: "
+                    f"expected {intent.branch!r}, found {current_branch!r}"
+                )
         else:
             self._git_guard.assert_commit_eligible(
                 self.manifest,
                 bound.gate_report,
                 review,
                 worktree=self._uses_worktree_candidate(record),
+                branch=current_branch,
             )
             snapshot = self._git_guard.snapshot(self.manifest)
             intent = CommitIntent(
@@ -688,7 +695,7 @@ class ProjectSupervisor:
                 candidate_digest=bound.candidate_digest,
                 message=message,
                 remote="origin",
-                branch="master",
+                branch=current_branch,
             )
             _write_runtime_once(intent_path, intent)
         expected_intent = intent.model_copy(
@@ -703,7 +710,7 @@ class ProjectSupervisor:
                 "candidate_digest": bound.candidate_digest,
                 "message": message,
                 "remote": "origin",
-                "branch": "master",
+                "branch": current_branch,
             }
         )
         if intent != expected_intent:
@@ -733,6 +740,7 @@ class ProjectSupervisor:
                 bound.gate_report,
                 review,
                 worktree=self._uses_worktree_candidate(record),
+                branch=intent.branch,
             )
             self._git_guard.stage_exact(intent.stage_paths)
             prepared = PreparedCommit(

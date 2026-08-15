@@ -141,6 +141,106 @@ def test_agent_instructions_support_context_packet_mode_and_delegation(path: str
     assert "live trading" in instructions
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+    ],
+)
+def test_active_governing_docs_pin_claude_primary_programmer_role_boundary(
+    path: str,
+) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    for clause in (
+        "Claude Sonnet High is the primary programmer for the remaining approved roadmap",
+        "Codex must not retain routine implementation merely to conserve Claude usage",
+        "the coordinator/workflow dispatches parallel Claude sessions/packets for "
+        "independent, disjoint tasks where safe",
+        "each remains separately hash-bound and reviewed",
+    ):
+        assert clause in text
+
+
+@pytest.mark.parametrize("path", ["CLAUDE.md", "AGENTS.md"])
+def test_agent_instructions_pin_claude_default_ownership_scope(path: str) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    assert (
+        "owns implementation, remediation, test authoring, routine debugging, and "
+        "documentation synchronization, plus first-pass self-review"
+    ) in text
+    assert (
+        "Codex owns orchestration, independent capital/safety review, deterministic "
+        "gates, Git integration, and the Cowork/Gate/human boundaries"
+    ) in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+    ],
+)
+def test_active_governing_docs_omit_superseded_single_packet_claude_scoping(
+    path: str,
+) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    for clause in (
+        "Use Sonnet High for the exact Phase 9 packet supplied by the supervisor",
+        "use Claude Sonnet High as the implementation/remediation worker",
+        "Codex builds: code, tests, architecture, deployment.",
+        "The supervisor runs parallel Claude work",
+        "The supervisor may run parallel Claude work",
+        "supervisor runs/may run parallel",
+    ):
+        assert clause not in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "PROJECT.md",
+    ],
+)
+def test_active_governing_docs_pin_precise_quota_resume_wording(path: str) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    assert (
+        "continues until a provider-reported quota stop and resumes at the reset "
+        "time reported by the provider"
+    ) in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "PROJECT.md",
+    ],
+)
+def test_active_governing_docs_reject_universal_weekly_reset_claim(path: str) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    for clause in (
+        "weekly cycle",
+        "resetting on Anthropic's weekly cycle",
+        "Anthropic's weekly cycle",
+        "weekly-reset",
+    ):
+        assert clause not in text
+
+
 def test_ignore_policy_tracks_structured_reports_only() -> None:
     ignore = Path(".gitignore").read_text(encoding="utf-8")
 

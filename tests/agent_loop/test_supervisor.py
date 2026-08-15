@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
@@ -12,7 +14,7 @@ from tradebot.automation.context import (
     build_context_packet,
     validate_context_packet,
 )
-from tradebot.automation.git_guard import WorktreeSnapshot
+from tradebot.automation.git_guard import CommitEligibilityError, GitGuard, WorktreeSnapshot
 from tradebot.automation.models import (
     ClaudeOutcome,
     ClaudeResult,
@@ -76,8 +78,10 @@ class _GitGuard:
         self.approvals = 0
         self.digest = HASH
 
-    def assert_commit_eligible(self, manifest, gate_report, review, *, worktree=False) -> None:
-        del manifest, gate_report, review, worktree
+    def assert_commit_eligible(
+        self, manifest, gate_report, review, *, worktree=False, branch=None
+    ) -> None:
+        del manifest, gate_report, review, worktree, branch
         self.approvals += 1
 
     def candidate_digest(self, manifest, *, worktree=False):
@@ -87,6 +91,9 @@ class _GitGuard:
     def assert_candidate_scope(self, manifest, *, baseline, candidate):
         del manifest, baseline, candidate
         return ("src/example.py",)
+
+    def current_branch(self) -> str:
+        return "master"
 
 
 def _usage(path: Path) -> UsageRecord:
@@ -836,6 +843,7 @@ class _CrashGitGuard(_GitGuard):
         self.remote_head = "1" * 40
         self.candidate = "2" * 40
         self.tree = "3" * 40
+        self.branch = "master"
 
     def candidate_digest(self, manifest, *, worktree=False):
         if worktree and self.head != self.baseline:
@@ -852,6 +860,9 @@ class _CrashGitGuard(_GitGuard):
 
     def current_head(self) -> str:
         return self.head
+
+    def current_branch(self) -> str:
+        return self.branch
 
     def stage_exact(self, paths) -> None:
         assert tuple(paths) == ("src/example.py",)
@@ -880,11 +891,11 @@ class _CrashGitGuard(_GitGuard):
         return self.tree
 
     def remote_branch_head(self, remote, branch):
-        assert (remote, branch) == ("origin", "master")
+        assert (remote, branch) == ("origin", self.branch)
         return self.remote_head
 
     def push_fast_forward(self, remote, branch, commit_sha) -> None:
-        assert (remote, branch, commit_sha) == ("origin", "master", self.candidate)
+        assert (remote, branch, commit_sha) == ("origin", self.branch, self.candidate)
         self.remote_head = commit_sha
         if self.crash_after == "push" and not self.crashed:
             self.crashed = True
@@ -1024,6 +1035,193 @@ def test_worktree_commit_builds_cowork_bundle_without_reusing_worktree_state(
 
     assert action.kind == ActionKind.COWORK_REQUIRED
     assert (tmp_path / "reports/agent-loop/phase-7b-slice-4/cowork-audit.json").is_file()
+
+
+def test_worktree_commit_targets_checked_out_feature_branch(tmp_path: Path) -> None:
+    manifest = _manifest(candidate=None, cowork=False)
+    guard = _CrashGitGuard("never")
+    guard.branch = "codex/phase-9"
+    supervisor = ProjectSupervisor(
+        tmp_path,
+        manifest,
+        now=_Clock(),
+        uuid_factory=lambda: UUID(int=22),
+        gate_runner=_GateRunner(passed=True),
+        git_guard=guard,
+        model_evidence_validator=_usage,
+    )
+    supervisor.initialize()
+    supervisor.advance_once()
+    _ingest_claude(supervisor, _claude_result())
+    supervisor.run_gates()
+    supervisor.ingest_codex(
+        _write(
+            tmp_path / "approve-feature.json",
+            ReviewVerdict(decision="APPROVE", candidate_digest=HASH, findings=()),
+        )
+    )
+
+    action = supervisor.advance_once()
+
+    assert action.kind == ActionKind.COMPLETE
+    intent = json.loads(next((tmp_path / ".agent-loop").rglob("commit-intent-1.json")).read_text())
+    assert intent["branch"] == "codex/phase-9"
+
+
+def test_commit_recovery_rejects_branch_drift_after_crash(tmp_path: Path) -> None:
+    # A commit intent binds the branch that was checked out when it was
+    # recorded. If the worktree's checked-out branch drifts before a crashed
+    # commit is retried -- e.g. someone switches branches concurrently -- the
+    # recovery path must fail closed rather than pushing the reviewed commit
+    # to whatever branch happens to be checked out now.
+    manifest = _manifest(candidate=None, cowork=False)
+    guard = _CrashGitGuard("commit")
+    supervisor = ProjectSupervisor(
+        tmp_path,
+        manifest,
+        now=_Clock(),
+        uuid_factory=lambda: UUID(int=24),
+        gate_runner=_GateRunner(passed=True),
+        git_guard=guard,
+        model_evidence_validator=_usage,
+    )
+    supervisor.initialize()
+    supervisor.advance_once()
+    _ingest_claude(supervisor, _claude_result())
+    supervisor.run_gates()
+    supervisor.ingest_codex(
+        _write(
+            tmp_path / "approve-branch-drift.json",
+            ReviewVerdict(decision="APPROVE", candidate_digest=HASH, findings=()),
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="crash"):
+        supervisor.advance_once()
+
+    guard.branch = "codex/other-branch"
+    restarted = ProjectSupervisor(
+        tmp_path,
+        manifest,
+        now=_Clock(),
+        uuid_factory=lambda: UUID(int=25),
+        gate_runner=_GateRunner(passed=True),
+        git_guard=guard,
+        model_evidence_validator=_usage,
+    )
+
+    with pytest.raises(EvidenceIngestError, match="branch drifted"):
+        restarted.advance_once()
+
+
+def _real_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+        check=False,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0, f"git {args} failed: {result.stderr}"
+    return result
+
+
+def test_real_git_guard_rejects_branch_drift_during_staging_and_blocks_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Adversarial reproduction of the exact TOCTOU an independent review
+    # flagged: ProjectSupervisor's own branch check only runs once, at the
+    # start of _commit_candidate. A concurrent `git checkout` to a different
+    # local branch pointing at the identical HEAD commit -- happening later,
+    # e.g. during stage_exact -- passes every SHA-based check (HEAD, tree,
+    # digest) untouched, since none of them observe branch identity. Only a
+    # fresh branch recheck immediately at the Git mutation boundary can catch
+    # it. This test drives the real GitGuard (not a scripted fake) against a
+    # real repository, injects the checkout exactly where the review said it
+    # could happen, and proves the run neither commits, nor pushes, nor
+    # writes a final result, nor reports COMPLETE.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _real_git(repo, "init", "-b", "codex/phase-9")
+    _real_git(repo, "config", "user.email", "test@example.com")
+    _real_git(repo, "config", "user.name", "Test")
+    # Mirrors the project's real .gitignore, which excludes the loop's own
+    # runtime state directory -- without it, the supervisor's own
+    # .agent-loop/<slice>/*.json bookkeeping would show up as unexpected
+    # worktree changes and the test would never reach the staging boundary
+    # this race targets.
+    (repo / ".gitignore").write_bytes(b"/.agent-loop/\n")
+    (repo / "PROJECT.md").write_bytes(b"baseline\n")
+    (repo / "src").mkdir()
+    (repo / "src" / "allowed.py").write_bytes(b"x = 1\n")
+    _real_git(repo, "add", "-A")
+    _real_git(repo, "commit", "-m", "baseline")
+    baseline = _real_git(repo, "rev-parse", "HEAD").stdout.strip()
+    # A second local branch, pointing at the exact same commit as the branch
+    # actually under review -- the same-HEAD condition the race depends on.
+    _real_git(repo, "branch", "drifted-branch")
+
+    (repo / "src" / "allowed.py").write_bytes(b"x = 2\n")
+
+    slice_id = "branch-drift-race"
+    payload = valid_manifest_dict()
+    payload.update(
+        {
+            "slice_id": slice_id,
+            "baseline_commit": baseline,
+            "candidate_commit": None,
+            "allowed_paths": ["src/allowed.py"],
+            "cowork_required": False,
+            "artifact_paths": [
+                f"reports/agent-loop/{slice_id}/cowork-audit.json",
+                f"reports/agent-loop/{slice_id}/final-result.json",
+            ],
+        }
+    )
+    manifest = SliceManifest.model_validate(payload)
+
+    guard = GitGuard(repo)
+    real_stage_exact = guard.stage_exact
+
+    def _checkout_drifted_branch_then_stage(paths: object) -> None:
+        _real_git(repo, "checkout", "drifted-branch")
+        real_stage_exact(paths)
+
+    monkeypatch.setattr(guard, "stage_exact", _checkout_drifted_branch_then_stage)
+
+    supervisor = ProjectSupervisor(
+        repo,
+        manifest,
+        now=_Clock(),
+        uuid_factory=lambda: UUID(int=26),
+        gate_runner=_GateRunner(passed=True),
+        git_guard=guard,
+        model_evidence_validator=_usage,
+    )
+    supervisor.initialize()
+    supervisor.advance_once()
+    _ingest_claude(supervisor, _claude_result())
+    supervisor.run_gates()
+    _, real_digest = guard.candidate_digest(manifest, worktree=True)
+    supervisor.ingest_codex(
+        _write(
+            tmp_path / "approve-real-drift.json",
+            ReviewVerdict(decision="APPROVE", candidate_digest=real_digest, findings=()),
+        )
+    )
+    assert supervisor.status().current_state == RunPhase.COMMITTING
+
+    with pytest.raises(CommitEligibilityError, match="branch drifted"):
+        supervisor.advance_once()
+
+    assert _real_git(repo, "rev-parse", "HEAD").stdout.strip() == baseline
+    assert supervisor.status().current_state == RunPhase.COMMITTING
+    run_dir = repo / ".agent-loop" / slice_id
+    assert not list(run_dir.glob("commit-result-*.json"))
+    result_path = repo / "reports" / "agent-loop" / slice_id / "final-result.json"
+    assert not result_path.exists()
 
 
 def test_cowork_revise_creates_a_new_pass_bound_commit_and_audit_bundle(

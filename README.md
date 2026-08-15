@@ -15,6 +15,11 @@ Gate A, paper trading, and live trading are **not authorized**. All committed st
 disabled. This repository is development software, not financial advice, and no command documented
 here places paper or live orders.
 
+Claude Sonnet High is the primary programmer for the remaining approved roadmap; Codex owns
+orchestration, independent capital/safety review, deterministic gates, and Git integration (see
+`CLAUDE.md` and `AGENTS.md`). This role-boundary policy does not authorize Gate A, paper trading, or
+live trading.
+
 ## Strategies and architecture
 
 - SPY and QQQ mean reversion on 15-minute bars.

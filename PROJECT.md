@@ -2461,3 +2461,27 @@ than hiding the environmental event. Scoped Ruff, Black, schema regeneration par
 generation, and `git diff --check` are clean. No old `.agent-loop` evidence was deleted. No `.env`,
 credential, network, broker, paper, live, Gate A, Gate B, or Phase 10 action occurred or is
 authorized.
+
+## 82. Claude primary-programmer role-boundary policy (2026-08-15)
+
+Mark made Claude Sonnet High the primary programmer for the remaining approved roadmap and updated
+`CLAUDE.md`, `AGENTS.md`, and `automation/AUTONOMOUS_PROJECT_LOOP.md` accordingly. By default Claude
+owns implementation, remediation, test authoring, routine debugging, and documentation
+synchronization, plus first-pass self-review. Codex owns orchestration, independent capital/safety
+review, deterministic gates, Git integration, and the Cowork/Gate/human boundaries, and must not
+retain routine implementation merely to conserve Claude usage — Claude usage remains
+provider-quota-only with no project turn, dollar, or call-count ceiling. The deterministic
+supervisor itself runs one slice at a time; the coordinator/workflow dispatches parallel Claude
+sessions/packets for independent, disjoint tasks where safe, with each remaining separately
+hash-bound and reviewed.
+
+The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion.
+
+This pass changed policy/docs plus their enforcement test
+(`tests/agent_loop/test_protocol_assets.py`): no trading production code, packet, manifest, state,
+strategy, broker/risk/execution, or `.env` file changed. TDD-first assertions were added pinning the
+new clauses and guarding against the superseded single-packet Claude scoping, the
+Codex-implements role language, and the untrue "supervisor runs parallel Claude work" claim.
+Compact hash-bound packets, closed scopes, deterministic gates, independent review, same-finding
+adjudication, Gate A (after Phase 9), Gate B (Phase 13), and explicit same-session live-trading
+authorization are unchanged; this entry authorizes none of them.

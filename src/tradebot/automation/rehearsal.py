@@ -55,12 +55,17 @@ class _Gates:
 
 
 class _Git:
-    def __init__(self, baseline: str, candidate: str) -> None:
+    def __init__(self, baseline: str, candidate: str, *, branch: str = "codex/phase-9") -> None:
         self.baseline = baseline
         self.head = baseline
         self.remote = baseline
         self.candidate = candidate
         self.tree = sha256_hex(candidate.encode("utf-8"))[:40]
+        # Models the checked-out feature branch this rehearsal always
+        # targets -- deliberately never "master", the branch this loop must
+        # never push unaudited work to. Kept fixed for the fake's lifetime
+        # since the rehearsal never simulates a concurrent checkout.
+        self.branch = branch
 
     def candidate_digest(self, manifest, *, worktree=False):
         del manifest, worktree
@@ -70,8 +75,15 @@ class _Git:
         del manifest, baseline, candidate
         return ("src/example.py",)
 
-    def assert_commit_eligible(self, manifest, gate_report, review, *, worktree=False) -> None:
+    def current_branch(self) -> str:
+        return self.branch
+
+    def assert_commit_eligible(
+        self, manifest, gate_report, review, *, worktree=False, branch=None
+    ) -> None:
         del manifest, gate_report, review, worktree
+        if branch is not None and branch != self.branch:
+            raise ValueError("rehearsal branch drifted")
 
     def snapshot(self, manifest) -> WorktreeSnapshot:
         del manifest
@@ -244,7 +256,7 @@ def run_token_free_rehearsal(repo: Path, fixture: dict[str, Any]) -> dict[str, A
             now=_Clock(),
             uuid_factory=lambda: UUID(int=index + 1),
             gate_runner=_Gates(outcomes),
-            git_guard=_Git(manifest.baseline_commit, candidate),
+            git_guard=_Git(manifest.baseline_commit, candidate, branch="codex/phase-9"),
             model_evidence_validator=_usage,
         )
         supervisor.initialize()

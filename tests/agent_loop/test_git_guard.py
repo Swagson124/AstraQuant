@@ -715,6 +715,19 @@ def test_commit_succeeds_and_returns_new_head(repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_current_branch_returns_checked_out_feature_branch(repo: Path) -> None:
+    _git(repo, "checkout", "-b", "codex/phase-9")
+
+    assert GitGuard(repo).current_branch() == "codex/phase-9"
+
+
+def test_current_branch_rejects_detached_head(repo: Path) -> None:
+    _git(repo, "checkout", "--detach", _head(repo))
+
+    with pytest.raises(GitOperationError, match="detached HEAD"):
+        GitGuard(repo).current_branch()
+
+
 def test_push_fast_forward_succeeds_for_descendant(tmp_path: Path) -> None:
     origin = tmp_path / "origin.git"
     origin.mkdir()
@@ -894,6 +907,49 @@ def test_assert_commit_eligible_accepts_matching_evidence_for_committed_candidat
 
 
 # ---------------------------------------------------------------------------
+# Branch binding: assert_commit_eligible() must reject a caller-expected
+# branch that no longer matches the checked-out branch (worktree mode only).
+# ---------------------------------------------------------------------------
+
+
+def test_assert_commit_eligible_rejects_expected_branch_mismatch(repo: Path) -> None:
+    _write(repo, "src/allowed.py", "x = 2\n")
+    guard = GitGuard(repo)
+    manifest = _manifest(allowed_paths=["src/allowed.py"], baseline_commit=_head(repo))
+    changed = guard.assert_candidate_scope(
+        manifest, baseline=manifest.baseline_commit, candidate=None
+    )
+    digest = guard._compute_candidate_digest(
+        baseline=manifest.baseline_commit, candidate=None, changed_paths=changed
+    )
+    gate_report = GateReport(
+        manifest_sha256=sha256_hex(canonical_json_bytes(manifest)), passed=True, commands=()
+    )
+    with pytest.raises(CommitEligibilityError, match="branch drifted"):
+        guard.assert_commit_eligible(
+            manifest, gate_report, _approved_review(digest), branch="some-other-branch"
+        )
+
+
+def test_assert_commit_eligible_accepts_matching_expected_branch(repo: Path) -> None:
+    _write(repo, "src/allowed.py", "x = 2\n")
+    guard = GitGuard(repo)
+    manifest = _manifest(allowed_paths=["src/allowed.py"], baseline_commit=_head(repo))
+    changed = guard.assert_candidate_scope(
+        manifest, baseline=manifest.baseline_commit, candidate=None
+    )
+    digest = guard._compute_candidate_digest(
+        baseline=manifest.baseline_commit, candidate=None, changed_paths=changed
+    )
+    gate_report = GateReport(
+        manifest_sha256=sha256_hex(canonical_json_bytes(manifest)), passed=True, commands=()
+    )
+    guard.assert_commit_eligible(
+        manifest, gate_report, _approved_review(digest), branch=guard.current_branch()
+    )
+
+
+# ---------------------------------------------------------------------------
 # F2: candidate digest must bind the exact candidate bytes
 # ---------------------------------------------------------------------------
 
@@ -1052,6 +1108,7 @@ def test_git_guard_public_api_is_narrow_and_has_no_dangerous_operations(tmp_path
         "push_fast_forward",
         "candidate_digest",
         "current_head",
+        "current_branch",
         "commit_parent",
         "commit_tree",
         "staged_tree",

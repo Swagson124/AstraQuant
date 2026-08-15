@@ -27,8 +27,7 @@ The local supervisor uses no model tokens. It builds compact packets with a
 64 KiB absolute ceiling and runs local tests, lint, formatting, diff, Git, and
 hash checks.
 
-- Claude Sonnet High is the default writer: one coherent hash-bound packet at
-  a time. No local turn, dollar, or call-count limit applies; provider quota is the sole Claude usage stop.
+- Claude Sonnet High is the primary programmer for the remaining approved roadmap and the default writer: one coherent hash-bound packet per independent task. The deterministic supervisor itself runs one slice at a time; the coordinator/workflow dispatches parallel Claude sessions/packets for independent, disjoint tasks where safe (non-overlapping allowed paths, no shared state), and each remains separately hash-bound and reviewed. No local turn, dollar, or call-count limit applies; provider quota is the sole Claude usage stop. The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion. Codex must not retain routine implementation merely to conserve Claude usage.
 - The same finding may recur only twice before independent Codex adjudication,
   escalation, or `NEEDS_HUMAN`; this is a safety dispute boundary, not a usage limit.
 - Codex Extra High handles routine coordination and independent review.

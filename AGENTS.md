@@ -15,7 +15,7 @@ structured output schema are authoritative for that call.
 
 ## Role boundary
 
-Codex builds: code, tests, architecture, deployment. Operations, monitoring, and report writing happen in Codex Cowork. Don't produce ad-hoc prose reports here — emit structured outputs (JSON logs, `reports/*.json`) that Cowork consumes.
+Claude Sonnet High is the primary programmer for the remaining approved roadmap. By default, Claude owns implementation, remediation, test authoring, routine debugging, and documentation synchronization, plus first-pass self-review. Codex owns orchestration, independent capital/safety review, deterministic gates, Git integration, and the Cowork/Gate/human boundaries. Codex must not retain routine implementation merely to conserve Claude usage — Claude usage is provider-quota-only with no project turn, dollar, or call-count ceiling, so there is no usage to conserve. The deterministic supervisor itself runs one slice at a time; the coordinator/workflow dispatches parallel Claude sessions/packets for independent, disjoint tasks where safe (non-overlapping allowed paths, no shared state), and each remains separately hash-bound and reviewed. Operations, monitoring, and report writing happen in Codex Cowork. Don't produce ad-hoc prose reports here — emit structured outputs (JSON logs, `reports/*.json`) that Cowork consumes.
 
 ## Non-negotiable architecture rules
 
@@ -54,14 +54,7 @@ Use Codex Extra High for routine coordination and independent review. Use
 Codex Ultra for architecture, risk policy, unresolved safety disputes, Gate A,
 and Gate B. Flag when a fresh task would materially reduce context usage.
 
-For the remaining approved roadmap, use Claude Sonnet High as the
-implementation/remediation worker. Claude runs provider-quota-only: no local
-turn, dollar, or call-count limit applies, and provider quota is the sole
-Claude usage stop. Compact hash-bound packets, closed paths, deterministic
-local gates, independent review, and same-finding safety adjudication remain
-mandatory. Phase 9 state lives in
-`automation/claude/phase9-state.json`; its pre-audit terminal state is
-`ready_for_cowork_audit`.
+Claude Sonnet High is the primary programmer for the remaining approved roadmap. Claude runs provider-quota-only: no local turn, dollar, or call-count limit applies, and provider quota is the sole Claude usage stop. The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion. Compact hash-bound packets, closed paths, deterministic local gates, independent review, and same-finding safety adjudication remain mandatory. Phase 9 state lives in `automation/claude/phase9-state.json`; its pre-audit terminal state is `ready_for_cowork_audit`.
 
 ## Phase discipline
 

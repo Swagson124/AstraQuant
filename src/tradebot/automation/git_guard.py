@@ -88,7 +88,13 @@ class _ApprovedEligibility:
 
     Only a record with ``mode == "worktree"`` may ever back a
     :meth:`GitGuard.stage_exact` call; a committed candidate is already
-    committed and has nothing to stage.
+    committed and has nothing to stage. ``branch`` is the checked-out branch
+    validated at approval time for a worktree-mode record (``None`` for a
+    committed candidate, which never stages or commits); :meth:`stage_exact`
+    and :meth:`commit` each re-read the checked-out branch fresh and compare
+    it against this value immediately before their Git mutation, closing the
+    window in which a concurrent checkout could retarget a same-HEAD commit
+    at a different local branch.
     """
 
     manifest: SliceManifest
@@ -99,6 +105,7 @@ class _ApprovedEligibility:
     preserved_paths: tuple[str, ...]
     head_commit: str
     digest: str
+    branch: str | None
 
 
 def _reject_unsafe_path_forms(raw: str) -> None:
@@ -217,6 +224,10 @@ class GitGuard:
         self._staged_ready: bool = False
 
     def _run_git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        # stdin is explicitly closed: no `git` invocation here ever reads
+        # input, and leaving stdin to the default (inherit from this
+        # process) makes every call pay for duplicating the parent's stdin
+        # handle for no benefit.
         return subprocess.run(
             ["git", *args],
             cwd=self._repo,
@@ -224,6 +235,7 @@ class GitGuard:
             capture_output=True,
             check=False,
             shell=False,
+            stdin=subprocess.DEVNULL,
         )
 
     def _rev_parse_head(self) -> str:
@@ -235,6 +247,26 @@ class GitGuard:
     def current_head(self) -> str:
         """Return the exact current ``HEAD`` commit SHA."""
         return self._rev_parse_head()
+
+    def current_branch(self) -> str:
+        """Return the exact checked-out branch name, or fail closed on detached HEAD.
+
+        Uses ``git symbolic-ref --short HEAD``, which fails with a non-zero
+        exit code whenever ``HEAD`` does not point at a branch ref -- this is
+        the only source of truth for "what branch is this candidate on", so a
+        detached ``HEAD`` must never silently resolve to an empty or guessed
+        branch name.
+        """
+        result = self._run_git("symbolic-ref", "--short", "HEAD")
+        if result.returncode != 0:
+            raise GitOperationError(
+                f"cannot determine current branch: repository is in a detached HEAD "
+                f"state: {result.stderr.strip()}"
+            )
+        branch = result.stdout.strip()
+        if not branch:
+            raise GitOperationError("cannot determine current branch: detached HEAD")
+        return branch
 
     def commit_parent(self, commit: str) -> str:
         """Return the sole first parent of ``commit`` for recovery checks."""
@@ -452,7 +484,12 @@ class GitGuard:
 
     def _run_git_bytes(self, *args: str) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
-            ["git", *args], cwd=self._repo, capture_output=True, check=False, shell=False
+            ["git", *args],
+            cwd=self._repo,
+            capture_output=True,
+            check=False,
+            shell=False,
+            stdin=subprocess.DEVNULL,
         )
 
     def _file_state_and_hash(self, path: str, *, candidate: str | None) -> tuple[bool, str | None]:
@@ -591,6 +628,7 @@ class GitGuard:
         review: ReviewVerdict,
         *,
         worktree: bool = False,
+        branch: str | None = None,
     ) -> None:
         """Raise unless gates, review, and the exact candidate digest all agree.
 
@@ -599,10 +637,17 @@ class GitGuard:
         ``APPROVE`` with no findings; and ``review.candidate_digest`` equals
         a freshly recomputed candidate digest (see
         :meth:`_compute_candidate_digest`), scoped to the verified candidate
-        changed-file set. On success, the manifest/review binding and
-        approved digest are recorded on this instance -- the only state
-        :meth:`stage_exact` is permitted to act on. Any call to this method,
-        successful or not, invalidates a previously recorded approval.
+        changed-file set. For a worktree-mode candidate, the checked-out
+        branch is freshly read here and, if the caller supplied an expected
+        ``branch``, must exactly equal it -- this is the caller's durable,
+        previously-recorded expectation (e.g. a persisted commit intent),
+        never a value read earlier in the same call, so a concurrent
+        checkout of a different branch at the same ``HEAD`` commit is
+        rejected rather than silently adopted as the new approval. On
+        success, the manifest/review/branch binding and approved digest are
+        recorded on this instance -- the only state :meth:`stage_exact` is
+        permitted to act on. Any call to this method, successful or not,
+        invalidates a previously recorded approval.
         """
         self._approved = None
         self._staged_ready = False
@@ -633,6 +678,17 @@ class GitGuard:
         scope = self._last_scope
         if scope is None:
             raise CommitEligibilityError("internal error: candidate scope was not recorded")
+
+        approved_branch: str | None = None
+        if scope.mode == "worktree":
+            current_branch = self.current_branch()
+            if branch is not None and branch != current_branch:
+                raise CommitEligibilityError(
+                    "checked-out branch drifted since the expected branch was recorded: "
+                    f"expected {branch!r}, found {current_branch!r}"
+                )
+            approved_branch = current_branch
+
         self._approved = _ApprovedEligibility(
             manifest=manifest,
             mode=scope.mode,
@@ -642,6 +698,7 @@ class GitGuard:
             preserved_paths=scope.preserved_paths,
             head_commit=scope.head_commit,
             digest=actual_digest,
+            branch=approved_branch,
         )
 
     def stage_exact(self, paths: Sequence[str]) -> None:
@@ -705,6 +762,16 @@ class GitGuard:
                 "(digest mismatch)"
             )
 
+        # Re-read the checked-out branch immediately before the mutating
+        # `git add` below -- a concurrent checkout to a different branch at
+        # this same HEAD commit would pass every SHA-based check above, so
+        # branch identity must be its own freshly-rechecked fact, not
+        # inferred from anything read earlier in this call.
+        if approved.branch is None or self.current_branch() != approved.branch:
+            raise CommitEligibilityError(
+                "checked-out branch drifted since the approved eligibility check"
+            )
+
         result = self._run_git("add", "--", *requested)
         if result.returncode != 0:
             raise GitOperationError(f"git add failed: {result.stderr.strip()}")
@@ -732,8 +799,11 @@ class GitGuard:
 
         Refuses unless a successful :meth:`stage_exact` call already
         validated this exact candidate on this instance. Immediately before
-        commit, ``HEAD``, the complete staged path set, and every staged blob
-        are rebound to the approved eligibility record.
+        commit, ``HEAD``, the complete staged path set, every staged blob,
+        and the checked-out branch are rebound to the approved eligibility
+        record -- ``git commit`` advances whatever branch is currently
+        checked out, so a concurrent checkout between :meth:`stage_exact`
+        and this call must be caught here even though it changes no SHA.
         """
         approved = self._approved
         if not self._staged_ready or approved is None:
@@ -757,6 +827,10 @@ class GitGuard:
         )
         if staged_digest != approved.digest:
             raise CommitEligibilityError("staged candidate digest drifted after approval")
+        if approved.branch is None or self.current_branch() != approved.branch:
+            raise CommitEligibilityError(
+                "checked-out branch drifted since the approved eligibility check"
+            )
         result = self._run_git("commit", "-m", message)
         if result.returncode != 0:
             raise GitOperationError(f"git commit failed: {result.stderr.strip()}")

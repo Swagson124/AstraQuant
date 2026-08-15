@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -96,6 +97,9 @@ def test_prepare_context_failure_is_one_compact_error(tmp_path: Path, capsys) ->
     _require(payload["error"] == "automation_failure", "wrong compact error category")
 
 
+_PACKET_A_SLICE_ID_PATTERN = re.compile(r"phase-9-packet-a-unbounded(?:-v\d+)?")
+
+
 @pytest.mark.parametrize("packet", ["a", "b"])
 def test_phase9_packet_manifests_are_provider_quota_only_and_bootstrappable(
     packet: str,
@@ -127,7 +131,29 @@ def test_phase9_packet_manifests_are_provider_quota_only_and_bootstrappable(
     failures = [name for name, passed in checks.items() if not passed]
     _require(not failures, f"manifest constraints failed: {failures}")
     if packet == "a":
-        assert manifest.slice_id == "phase-9-packet-a-unbounded"
+        # Packet A's slice_id carries a "-vN" run-generation suffix that
+        # advances each time the coordinator rebinds the packet, so pinning
+        # one exact historical value here is guaranteed to go stale on the
+        # next regeneration -- exactly what broke this test previously. The
+        # identity invariant that actually matters is the fixed
+        # "phase-9-packet-a-unbounded" base name (never a different packet,
+        # never silently renamed to something unrelated) plus every
+        # artifact path staying in lockstep with whichever exact slice_id is
+        # active right now.
+        _require(
+            _PACKET_A_SLICE_ID_PATTERN.fullmatch(manifest.slice_id) is not None,
+            f"packet a slice_id {manifest.slice_id!r} does not match the "
+            "phase-9-packet-a-unbounded[-vN] identity pattern",
+        )
+        expected_artifact_paths = [
+            f"reports/agent-loop/{manifest.slice_id}/cowork-audit.json",
+            f"reports/agent-loop/{manifest.slice_id}/final-result.json",
+        ]
+        _require(
+            list(manifest.artifact_paths) == expected_artifact_paths,
+            "packet a artifact_paths must exactly track the active slice_id: "
+            f"expected {expected_artifact_paths!r}, found {list(manifest.artifact_paths)!r}",
+        )
 
 
 def test_invalid_manifest_returns_schema_exit_code(tmp_path: Path, capsys) -> None:
@@ -201,6 +227,35 @@ def test_dry_run_fixture_is_token_free_and_deterministic(capsys) -> None:
     assert payload["project_phase"] == 8
     assert payload["gate_boundaries"] == ["HUMAN_REQUIRED", "HUMAN_REQUIRED"]
     assert len(payload["trace_sha256"]) == 64
+
+
+def test_dry_run_rehearsal_binds_every_commit_intent_to_the_feature_branch(
+    tmp_path: Path,
+) -> None:
+    # Regression for the rehearsal fake's GitGuard-shaped stub: it must model
+    # a real checked-out feature branch (never the "master" this loop must
+    # never push to) and accept assert_commit_eligible's branch= contract,
+    # so the token-free CLI path stays a faithful proof of the production
+    # branch-binding/recheck lifecycle, not just something that avoids
+    # crashing on a missing attribute.
+    from tradebot.automation.rehearsal import run_token_free_rehearsal
+
+    fixture = json.loads(
+        Path("tests/agent_loop/fixtures/two-slice-run.json").read_text(encoding="utf-8")
+    )
+
+    result = run_token_free_rehearsal(tmp_path, fixture)
+
+    assert result["passed"] is True
+    intent_paths = sorted((tmp_path / ".agent-loop").rglob("commit-intent-*.json"))
+    _require(len(intent_paths) == 2, "expected one commit intent per rehearsed slice")
+    for intent_path in intent_paths:
+        intent = json.loads(intent_path.read_text(encoding="utf-8"))
+        _require(
+            intent["branch"] == "codex/phase-9",
+            f"commit intent {intent_path} was not bound to the rehearsed feature branch",
+        )
+        _require(intent["branch"] != "master", f"commit intent {intent_path} targeted master")
 
 
 def test_failed_gate_returns_documented_exit_code(tmp_path: Path, capsys, monkeypatch) -> None:

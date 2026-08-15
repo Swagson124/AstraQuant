@@ -34,9 +34,7 @@ access Alpaca or `.env`, or run paper/live trading from a worker call.
 
 ## Role boundary
 
-Claude Code builds implementation/remediation packets. Codex owns integration and review;
-operations, monitoring, and report analysis happen in Codex Cowork. Do not produce ad-hoc prose
-reports here — emit structured outputs (JSON logs, `reports/*.json`) that Cowork consumes.
+Claude Sonnet High is the primary programmer for the remaining approved roadmap. By default, Claude owns implementation, remediation, test authoring, routine debugging, and documentation synchronization, plus first-pass self-review. Codex owns orchestration, independent capital/safety review, deterministic gates, Git integration, and the Cowork/Gate/human boundaries. Codex must not retain routine implementation merely to conserve Claude usage — Claude usage is provider-quota-only with no project turn, dollar, or call-count ceiling, so there is no usage to conserve. The deterministic supervisor itself runs one slice at a time; the coordinator/workflow dispatches parallel Claude sessions/packets for independent, disjoint tasks where safe (non-overlapping allowed paths, no shared state), and each remains separately hash-bound and reviewed. Operations, monitoring, and report analysis happen in Codex Cowork. Do not produce ad-hoc prose reports here — emit structured outputs (JSON logs, `reports/*.json`) that Cowork consumes.
 
 ## Non-negotiable architecture rules
 
@@ -71,11 +69,7 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-Use Sonnet High for the exact Phase 9 packet supplied by the supervisor. Claude
-runs provider-quota-only: no local turn, dollar, or call-count limit applies,
-and provider quota is the sole Claude usage stop. Repeated identical findings
-still require independent safety adjudication. Workers never commit or push.
-Cowork is reserved for the exact completed Phase 9 audit candidate and protected gates.
+Claude Sonnet High is the primary programmer for the remaining approved roadmap, not limited to a single packet at a time. Claude runs provider-quota-only: no local turn, dollar, or call-count limit applies, and provider quota is the sole Claude usage stop. The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion. Repeated identical findings still require independent safety adjudication. Workers never commit or push. Cowork is reserved for the exact completed Phase 9 audit candidate and protected gates.
 
 ## Phase discipline
 
