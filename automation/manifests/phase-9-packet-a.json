@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-a-unbounded",
+  "slice_id": "phase-9-packet-a-unbounded-v2",
   "objective": "Implement Phase 9 Tasks 2 through 4 under strict TDD: immutable validation policy and models, pessimistic asset-aware costs, frozen local dataset authority, and deterministic walk-forward folds. Do not implement scheduling, optimization, verdict reporting, the validation CLI, historical acquisition, or any paper/live behavior.",
-  "baseline_commit": "4f72e183265140f89abd8c5a2c9d1200996e8255",
+  "baseline_commit": "a8417cfdf8c03e5e33091e01c611ebdc7f86a91a",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -43,8 +43,8 @@
     "src/tradebot/risk/"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-a-unbounded/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-a-unbounded/final-result.json"
+    "reports/agent-loop/phase-9-packet-a-unbounded-v2/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-a-unbounded-v2/final-result.json"
   ],
   "gates": [
     {
