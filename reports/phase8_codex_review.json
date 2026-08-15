@@ -15,5 +15,6 @@
     "quality": "Ruff clean; Black unchanged; git diff checks clean",
     "binding": "HEAD and origin/codex/phase-8-5d-gateway both 2011bfef22c87b3be52819f50d0009544830440a with a clean tree"
   },
-  "cowork_audit_required": true
+  "cowork_audit_required": false,
+  "cowork_audit_decision": "APPROVE"
 }

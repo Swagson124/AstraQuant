@@ -62,6 +62,17 @@ def test_oto_protection_store_has_no_optimized_away_runtime_guards():
     assert assert_nodes == [], f"capital-sensitive asserts found at lines {assert_nodes}"
 
 
+def test_backtest_modules_have_no_optimized_away_runtime_guards():
+    """Backtest artifact and replay behavior must survive ``python -O``."""
+    offenders: dict[str, list[int]] = {}
+    for path in sorted((SRC_ROOT / "backtest").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        if lines:
+            offenders[str(path.relative_to(SRC_ROOT.parent))] = lines
+    assert offenders == {}, f"backtest runtime asserts found: {offenders}"
+
+
 def test_brokers_base_is_itself_broker_agnostic():
     """brokers/base.py defines the abstraction — it must not depend on any
     concrete broker itself; only brokers/alpaca/ (and future brokers/<x>/)

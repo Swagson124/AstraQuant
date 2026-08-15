@@ -75,6 +75,7 @@ def test_supervisor_rejects_repository_reported_as_symlink(tmp_path: Path, monke
         _supervisor(SimpleNamespace(repo=str(repo), manifest=str(manifest)))
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows reparse-point metadata is platform-specific")
 def test_supervisor_rejects_repository_reported_as_windows_reparse_point(
     tmp_path: Path, monkeypatch
 ) -> None:

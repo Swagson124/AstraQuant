@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "phase": 8,
-  "status": "audit_ready",
+  "status": "complete",
   "generated_at": "2026-08-13T03:17:41.2875348Z",
   "branch": "codex/phase-8-5d-gateway",
   "verified_implementation_commit": "2011bfef22c87b3be52819f50d0009544830440a",
@@ -28,6 +28,8 @@
     "mode": "important-only",
     "metrics": "off",
     "merged_findings": 0,
+    "coverage_status": "partial",
+    "coverage_caveat": "Zero findings applies only to the successfully scanned surfaces listed below. The p/yaml registry pack was unavailable, whole-repository third-party invocations failed on upstream non-rule or legacy YAML, and Semgrep Pro cross-file taint analysis was unavailable. Unscanned or failed surfaces are not represented by merged_findings.",
     "merged_sarif_sha256": "21CAEF373B79165A54E5A9A97E1F6EA7CFD7E362A1946D0A4E7D36D0BD6F2528",
     "successful_coverage": [
       {"rules": "p/secrets", "files": 264, "findings": 0},
@@ -54,5 +56,12 @@
     "phase9_started": false,
     "gate_a_granted": false
   },
-  "remaining_gate": "phase8-consolidated-cowork-audit"
+  "cowork_audit": {
+    "candidate_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
+    "decision": "APPROVE",
+    "critical_findings": 0,
+    "important_findings": 0,
+    "minor_findings": 3
+  },
+  "remaining_gate": null
 }

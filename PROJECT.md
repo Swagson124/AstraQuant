@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** 🧾 **Phase 8 Tasks 1–10 are implementation- and verification-complete at code candidate `2011bfef22c87b3be52819f50d0009544830440a`; the consolidated Cowork audit is the only remaining Phase 8 gate.** Phases 1–7 remain complete and Phase 7 remains sealed at `phase-7-complete`. Phase 9 and Gate A have not started.
-> **Last updated:** 2026-08-12 (Phase 8 Task 10 verified; consolidated Cowork audit is next, §77.)
+> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. Phase 9 planning is next; Gate A, paper, and live remain unauthorized.
+> **Last updated:** 2026-08-14 (Phase 8 Cowork audit approved and Minor housekeeping closed, §78.)
 
-> **Current checkpoint:** The one shared gateway/engine path, deterministic metrics/artifacts/runner, and all-five real-YAML proof are complete. Fresh full verification, optimized capital-sensitive verification, independent exact-candidate Codex review, and consolidated important-only Semgrep coverage are green. The repository is audit-ready; do not tag `phase-8-complete` or start Phase 9 until Cowork approves this exact candidate.
+> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. The one shared gateway/engine path, deterministic metrics/artifacts/runner, all-five real-YAML proof, full verification, independent Codex review, and Cowork audit are complete. The three audit Minors were remediated before Phase 9. Phase 9 planning is next; Gate A remains after Phase 9 validation.
 
 > **Latest green checkpoint:** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2353,3 +2353,19 @@ The Cowork audit report is intentionally absent until the external audit occurs.
 `audit_ready`, not complete: no `phase-8-complete` tag, Phase 9 work, Gate A approval, broker endpoint,
 paper trade, live trade, credential access, or `.env` access occurred. The consolidated Cowork audit
 of the exact final evidence commit is the sole remaining Phase 8 action.
+
+## 78. Phase 8 consolidated Cowork audit approved and phase closed (2026-08-14)
+
+Cowork audited exact commit `5d036f951f939801b6fdcce34221e776ccb16a92` across the full
+`phase-7-complete..candidate` range and returned **APPROVE — 0 Critical, 0 Important, 3 Minor**.
+It independently verified candidate/origin binding, all 384 tracked files, safety and import boundaries,
+proportional test evidence, Ruff, Black, diff checks, and the absence of paper/live paths. Tag
+`phase-8-complete` points to that exact audited commit.
+
+All three non-blocking findings were closed as post-audit housekeeping before Phase 9: the artifact
+retry loop now uses an explicit defensive `RuntimeError` rather than a bare assert and a backtest-wide
+AST guard prevents optimized-away runtime asserts; the Semgrep report explicitly labels coverage
+partial and names the unavailable registry/whole-repository/Pro surfaces; and the Windows reparse-point
+test has an explicit non-Windows skip. The structured audit verdict is tracked at
+`reports/phase8_cowork_audit.json`. Phase 9 planning is next. No Phase 9 implementation, Gate A,
+paper trading, live trading, credential access, broker endpoint, or `.env` access occurred.

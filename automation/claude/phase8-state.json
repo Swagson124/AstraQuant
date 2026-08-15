@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "status": "audit_ready",
+  "status": "complete",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-8-5d-gateway",
   "branch": "codex/phase-8-5d-gateway",
   "integration_branch": "codex/phase-8",
-  "last_completed_head": "2011bfef22c87b3be52819f50d0009544830440a",
-  "last_completed_head_subject": "fix(backtest): harden deterministic artifact boundaries",
+  "last_completed_head": "5d036f951f939801b6fdcce34221e776ccb16a92",
+  "last_completed_head_subject": "docs: bind phase 8 verification candidate",
   "integration_branch_head": "bedebd1",
   "completed_gates": [
     "phase8-task-1-through-4",
@@ -24,14 +24,15 @@
     "phase8-task-7-complete-metrics-and-comparison",
     "phase8-task-8-canonical-artifacts-and-cli",
     "phase8-task-9-all-five-e2e-and-determinism",
-    "phase8-task-10-exact-candidate-verification-and-closure"
-  ],
-  "next_task": "phase8-consolidated-cowork-audit",
-  "remaining_roadmap": [
+    "phase8-task-10-exact-candidate-verification-and-closure",
     "phase8-consolidated-cowork-audit"
+  ],
+  "next_task": "phase9-planning",
+  "remaining_roadmap": [
+    "phase9-planning"
   ],
   "open_findings": [],
   "human_decision": "Mark, 2026-08-10: protection remains episode-bound until flat; one bar is initial materialization/retry only; an elapsed materialization deadline cannot invalidate a later handoff; broker-confirmed equity DAY renewal required before Gate A; no paper/live authorization.",
   "terminal_states": ["audit_ready", "human_required", "complete"],
-  "notes": "Phase 8 Tasks 1-10 are implementation- and verification-complete at code candidate 2011bfef22c87b3be52819f50d0009544830440a. Fresh full normal: 5985 passed, 7 skipped. Selected optimized capital-sensitive: 2608 passed, 1 skipped. Independent exact-candidate Codex review: APPROVE, 0 Critical/0 Important/0 Minor. Important-only Semgrep OSS coverage completed with zero findings; upstream p/yaml and whole-repository third-party rule-definition failures are explicitly retained in evidence, and narrowed actual Python/YAML rule directories scanned clean. Consolidated Cowork audit is the sole remaining Phase 8 gate. Never Phase 9, Gate A, paper, or live before that audit and the roadmap's later human gates."
+  "notes": "Phase 8 is complete. Cowork approved exact candidate 5d036f951f939801b6fdcce34221e776ccb16a92 with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag phase-8-complete points to that exact audited commit. The three Minors were remediated as post-audit housekeeping before Phase 9: explicit artifact retry guard plus backtest-wide no-assert regression, explicit Semgrep partial-coverage caveat, and a non-Windows skip for the Windows reparse-point test. Phase 9 planning is next. Gate A, paper, and live remain unauthorized."
 }

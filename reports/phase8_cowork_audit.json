@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "phase": 8,
+  "audit_type": "consolidated_cowork",
+  "audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
+  "decision": "APPROVE",
+  "critical_findings": 0,
+  "important_findings": 0,
+  "minor_findings": 3,
+  "binding": {
+    "head_equals_origin": true,
+    "tracked_files_hash_matched": 384,
+    "tracked_file_differences": 0,
+    "implementation_delta_after_codex_review": "documentation_and_evidence_only"
+  },
+  "findings": [
+    {
+      "id": "MINOR-1",
+      "title": "Bare assert in backtest artifact retry",
+      "severity": "minor",
+      "blocking": false,
+      "disposition": "fixed_post_audit",
+      "remediation": "Replaced the optimized-away assert with an explicit RuntimeError guard and added a backtest-wide AST regression test."
+    },
+    {
+      "id": "MINOR-2",
+      "title": "Semgrep coverage wording understated partial coverage",
+      "severity": "minor",
+      "blocking": false,
+      "disposition": "fixed_post_audit",
+      "remediation": "Added explicit partial-coverage status and caveat naming unavailable and unscanned surfaces and the absence of Pro cross-file analysis."
+    },
+    {
+      "id": "MINOR-3",
+      "title": "Windows-only reparse-point test lacked platform guard",
+      "severity": "minor",
+      "blocking": false,
+      "disposition": "fixed_post_audit",
+      "remediation": "Added an explicit non-Windows skip while retaining the Windows assertion."
+    }
+  ],
+  "phase8_close_authorized": true,
+  "phase9_started": false,
+  "gate_a_granted": false,
+  "paper_trading_authorized": false,
+  "live_trading_authorized": false
+}

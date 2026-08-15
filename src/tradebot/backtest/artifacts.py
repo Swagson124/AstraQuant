@@ -265,7 +265,8 @@ def _replace_with_retry(tmp_path: Path, final_path: Path) -> None:
             last_error = exc
             if attempt + 1 < _REPLACE_MAX_ATTEMPTS:
                 time.sleep(_REPLACE_RETRY_DELAY_SECONDS)
-    assert last_error is not None  # pragma: no cover - loop always sets it before exhausting
+    if last_error is None:  # pragma: no cover - defensive against an invalid retry budget
+        raise RuntimeError("replace retry loop exhausted without recording an error")
     raise last_error
 
 
