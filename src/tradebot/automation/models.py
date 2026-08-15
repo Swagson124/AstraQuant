@@ -146,15 +146,15 @@ class ContextSource(StrictModel):
 
 
 class ModelBudget(StrictModel):
-    """The turn, cost, and context ceilings one bounded model call must respect.
+    """The optional usage limits and required context boundary for one model call.
 
-    ``max_turns`` is an explicit positive integer cap, or ``None`` for an
-    intentionally uncapped call. Cost and context-byte ceilings are always
-    mandatory, capped or not, and exact turn usage is always recorded.
+    ``None`` for both usage fields delegates stopping to the model provider's
+    quota. The context-byte boundary remains mandatory and exact usage is
+    always recorded.
     """
 
     max_turns: int | None = Field(gt=0)
-    max_budget_usd: Decimal = Field(gt=Decimal("0"))
+    max_budget_usd: Decimal | None = Field(gt=Decimal("0"))
     max_context_bytes: int = Field(gt=0)
 
 
@@ -292,7 +292,7 @@ class SliceManifest(StrictModel):
     context_sources: tuple[ContextSource, ...] = Field(min_length=1)
     implementation_budget: ModelBudget
     remediation_budget: ModelBudget
-    max_remediation_passes: int = Field(default=2, ge=1, le=10)
+    max_remediation_passes: int | None = Field(default=None, ge=1, le=10)
     same_finding_limit: int = Field(default=2, ge=1, le=6)
 
     @field_validator("requirement_sources", "allowed_paths", "forbidden_paths", "artifact_paths")

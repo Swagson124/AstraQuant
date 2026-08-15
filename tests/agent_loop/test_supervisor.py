@@ -668,6 +668,42 @@ def test_preapproved_candidate_allows_only_two_remediation_calls(
     assert action.kind == ActionKind.HUMAN_REQUIRED
 
 
+def test_provider_quota_only_manifest_allows_additional_distinct_remediation_calls(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest(candidate="fbee3da").model_copy(update={"max_remediation_passes": None})
+    _install_worker_context(tmp_path, manifest)
+    supervisor = _supervisor(tmp_path, manifest)
+    supervisor.initialize()
+    supervisor.advance_once()
+    supervisor.advance_once()
+    supervisor.run_gates()
+
+    for index in range(4):
+        finding = {
+            "fingerprint": f"{index + 1:064x}",
+            "severity": "important",
+            "requirement": "Fix candidate.",
+            "path": "src/example.py",
+            "line": 1,
+            "explanation": "Distinct candidate defect.",
+            "remediation_criteria": "Correct it.",
+        }
+        supervisor.ingest_codex(
+            _write(
+                tmp_path / f"unbounded-review-{index}.json",
+                ReviewVerdict(decision="REVISE", candidate_digest=HASH, findings=(finding,)),
+            )
+        )
+        spec = supervisor.prepare_claude_call()
+        assert spec.mode == "remediation"
+        _ingest_claude(supervisor, _claude_result(remediated=True))
+        supervisor.run_gates()
+
+    assert supervisor.status().current_state == RunPhase.REVIEWING
+    assert supervisor.status().claude_passes == 4
+
+
 def test_claude_call_is_derived_from_state_and_validated_context(tmp_path: Path) -> None:
     project = tmp_path / "PROJECT.md"
     project.write_text(

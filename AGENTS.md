@@ -10,7 +10,7 @@ Interactive sessions follow the onboarding rule above. When the deterministic
 supervisor sets `CONTEXT_PACKET_MODE=1`, use only its validated, hash-bound
 context packet and exact named sources. Do not reread all of `PROJECT.md` or
 `SPEC.md`; read a source only when the packet explicitly names its excerpt.
-The packet's allowed/forbidden paths, focused gates, model budgets, and
+The packet's allowed/forbidden paths, focused gates, model usage policy, and
 structured output schema are authoritative for that call.
 
 ## Role boundary
@@ -54,11 +54,12 @@ Use Codex Extra High for routine coordination and independent review. Use
 Codex Ultra for architecture, risk policy, unresolved safety disputes, Gate A,
 and Gate B. Flag when a fresh task would materially reduce context usage.
 
-For the remaining approved roadmap, use Claude Sonnet High as the bounded
-implementation/remediation worker. The normal ceilings are 32 turns / USD 4.00
-for one implementation call and 16 turns / USD 2.00 for each of at most two
-focused remediation calls. These are ceilings, not targets; compact hash-bound
-packets and local non-LLM gates remain mandatory. Phase 9 state lives in
+For the remaining approved roadmap, use Claude Sonnet High as the
+implementation/remediation worker. Claude runs provider-quota-only: no local
+turn, dollar, or call-count limit applies, and provider quota is the sole
+Claude usage stop. Compact hash-bound packets, closed paths, deterministic
+local gates, independent review, and same-finding safety adjudication remain
+mandatory. Phase 9 state lives in
 `automation/claude/phase9-state.json`; its pre-audit terminal state is
 `ready_for_cowork_audit`.
 

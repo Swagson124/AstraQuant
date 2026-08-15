@@ -34,15 +34,14 @@ def test_codex_review_prompt_pins_independence_and_verdicts() -> None:
     assert "Return APPROVE, REVISE, or NEEDS_HUMAN." in prompt
 
 
-def test_protocol_documents_state_machine_bounded_routing_and_human_boundary() -> None:
+def test_protocol_documents_state_machine_provider_quota_routing_and_human_boundary() -> None:
     protocol = Path("automation/AUTONOMOUS_PROJECT_LOOP.md").read_text(encoding="utf-8")
 
     for clause in (
         "WAITING_FOR_QUOTA",
         "NEEDS_HUMAN",
-        "32 turns / USD 4.00",
-        "16 turns / USD 2.00",
-        "At most 2 remediation calls",
+        "provider quota is the sole Claude usage stop",
+        "same finding may recur only twice",
         "Codex Extra High handles routine coordination and independent review",
         "Codex Ultra handles architecture, risk policy, unresolved safety disputes",
         "automatic phase transition",
@@ -113,11 +112,18 @@ def test_protocol_labels_completed_phase_7_policy_as_historical() -> None:
         "CLAUDE.md",
     ],
 )
-def test_active_governing_docs_pin_phase_9_budget_and_audit_boundary(path: str) -> None:
+def test_active_governing_docs_pin_provider_quota_only_and_audit_boundary(path: str) -> None:
     text = Path(path).read_text(encoding="utf-8")
 
-    assert "32 turns / USD 4.00" in text
-    assert "16 turns / USD 2.00" in text
+    assert "provider quota" in text.lower()
+    for obsolete_limit in (
+        "32 turns / USD 4.00",
+        "16 turns / USD 2.00",
+        "At most 2 remediation calls",
+        "implementation ceiling",
+        "Claude ceiling",
+    ):
+        assert obsolete_limit not in text
     assert "ready_for_cowork_audit" in text
     assert "Gate A" in text
     assert "Gate B" in text

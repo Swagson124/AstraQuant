@@ -287,6 +287,53 @@ def test_third_remediation_pass_becomes_needs_human(
             assert record.claude_passes == max_total_passes + 1
 
 
+def test_null_remediation_pass_limit_allows_provider_quota_only_continuation(
+    state_store: RunStateStore,
+    manifest: SliceManifest,
+    utc_now,
+) -> None:
+    unbounded = manifest.model_copy(update={"max_remediation_passes": None})
+    state_store.initialize(unbounded, now=utc_now, run_id=RUN_ID)
+    tick = 1
+    state_store.transition(
+        unbounded.slice_id,
+        manifest=unbounded,
+        expected=RunPhase.PREFLIGHT,
+        target=RunPhase.IMPLEMENTING,
+        reason="preflight passed",
+        now=utc_now + timedelta(seconds=tick),
+        event_id=uuid4(),
+    )
+    tick += 1
+
+    for pass_number in range(1, 13):
+        source = RunPhase.IMPLEMENTING if pass_number == 1 else RunPhase.REMEDIATING
+        record = state_store.transition(
+            unbounded.slice_id,
+            manifest=unbounded,
+            expected=source,
+            target=RunPhase.VERIFYING,
+            reason=f"pass {pass_number} complete",
+            now=utc_now + timedelta(seconds=tick),
+            event_id=uuid4(),
+            claude_pass_increment=1,
+        )
+        tick += 1
+        assert record.current_state == RunPhase.VERIFYING
+        assert record.claude_passes == pass_number
+        if pass_number < 12:
+            state_store.transition(
+                unbounded.slice_id,
+                manifest=unbounded,
+                expected=RunPhase.VERIFYING,
+                target=RunPhase.REMEDIATING,
+                reason="distinct findings remain",
+                now=utc_now + timedelta(seconds=tick),
+                event_id=uuid4(),
+            )
+            tick += 1
+
+
 def test_second_repeated_finding_becomes_needs_human(
     state_store: RunStateStore,
     manifest: SliceManifest,

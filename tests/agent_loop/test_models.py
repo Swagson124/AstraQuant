@@ -100,6 +100,12 @@ def test_model_budget_accepts_explicit_null_max_turns_as_uncapped() -> None:
     assert budget.max_turns is None
 
 
+def test_model_budget_accepts_explicit_null_usage_limits_as_provider_quota_only() -> None:
+    budget = ModelBudget(max_turns=None, max_budget_usd=None, max_context_bytes=65536)
+    assert budget.max_turns is None
+    assert budget.max_budget_usd is None
+
+
 def test_model_budget_rejects_negative_max_turns() -> None:
     with pytest.raises(ValidationError):
         ModelBudget(max_turns=-1, max_budget_usd="2.00", max_context_bytes=65536)
@@ -108,6 +114,35 @@ def test_model_budget_rejects_negative_max_turns() -> None:
 def test_model_budget_still_requires_max_turns_field() -> None:
     with pytest.raises(ValidationError):
         ModelBudget(max_budget_usd="2.00", max_context_bytes=65536)
+
+
+def test_model_budget_still_requires_max_budget_field() -> None:
+    with pytest.raises(ValidationError):
+        ModelBudget(max_turns=None, max_context_bytes=65536)
+
+
+def test_model_budget_null_usage_limits_round_trip_through_canonical_json() -> None:
+    budget = ModelBudget(max_turns=None, max_budget_usd=None, max_context_bytes=65536)
+    payload = canonical_json_bytes(budget)
+    assert b'"max_turns":null' in payload
+    assert b'"max_budget_usd":null' in payload
+    restored = ModelBudget.model_validate_json(payload)
+    assert restored.max_turns is None
+    assert restored.max_budget_usd is None
+
+
+def test_manifest_accepts_explicit_null_remediation_pass_limit() -> None:
+    raw = valid_manifest_dict()
+    raw["max_remediation_passes"] = None
+    manifest = SliceManifest.model_validate(raw)
+    assert manifest.max_remediation_passes is None
+
+
+def test_manifest_defaults_to_provider_quota_only_remediation_calls() -> None:
+    raw = valid_manifest_dict()
+    raw.pop("max_remediation_passes")
+    manifest = SliceManifest.model_validate(raw)
+    assert manifest.max_remediation_passes is None
 
 
 def test_model_budget_null_max_turns_round_trips_through_canonical_json() -> None:

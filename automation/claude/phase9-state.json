@@ -14,9 +14,9 @@
     "phase9-task1-context-packet-bootstrap-approved",
     "phase9-documentation-control-sync"
   ],
-  "next_task": "phase-9-packet-a-tasks-2-through-4",
+  "next_task": "phase-9-packet-a-unbounded-tasks-2-through-4",
   "remaining_roadmap": [
-    "phase-9-packet-a-tasks-2-through-4",
+    "phase-9-packet-a-unbounded-tasks-2-through-4",
     "phase-9-packet-b-tasks-5-through-7",
     "phase-9-task-8-historical-evidence",
     "phase-9-task-9-documentation-and-audit-ready-closure"
@@ -29,5 +29,5 @@
     "Paper trading and live trading are unauthorized; live also requires explicit in-session confirmation."
   ],
   "terminal_states": ["ready_for_cowork_audit", "human_required", "complete"],
-  "notes": "Phase 9 is implementation-only and uses baseline-first falsification. Packet A is bounded to Tasks 2-4 and Packet B to Tasks 5-7. Their baseline_commit values must be rebound by the deterministic coordinator to the exact clean predecessor commit before each packet is initialized; the worker never edits that binding. No Gate A, paper, live, broker, credential, or Phase 10 action is authorized."
+  "notes": "Phase 9 is implementation-only and uses baseline-first falsification. Mark approved provider-quota-only Claude use on 2026-08-15: no local turn, dollar, or call-count limits. The prior initialized phase-9-packet-a raw evidence remains preserved under .agent-loop and is superseded without deletion by phase-9-packet-a-unbounded. Its temporary baseline is ab7e673093c22be7b5a1d0fc2982b0950ea687fb; after the policy commit the deterministic coordinator must narrow-rebind it to the exact clean predecessor before initialization. Packet B is rebound only after Packet A. Closed paths, deterministic gates, independent review, same-finding adjudication, Cowork, and Gate A/B protections remain unchanged. No Gate A, paper, live, broker, credential, or Phase 10 action is authorized."
 }

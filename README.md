@@ -86,7 +86,7 @@ reports/        Machine-readable generated artifacts for downstream review
 - [`PROJECT.md`](PROJECT.md) — read first; authoritative status, architecture, risk policy, and
   roadmap.
 - [`AGENTS.md`](AGENTS.md) — standing repository and automation instructions.
-- [`CLAUDE.md`](CLAUDE.md) — bounded implementation-worker guidance.
+- [`CLAUDE.md`](CLAUDE.md) — provider-quota-only implementation-worker guidance.
 - [`SPEC.md`](SPEC.md) — original requirements and strategy hypotheses.
 - [`config/`](config/) — configuration files; secrets belong only in `.env`.
 - [`src/tradebot/`](src/tradebot/) — application source.

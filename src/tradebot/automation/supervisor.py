@@ -800,6 +800,7 @@ class ProjectSupervisor:
         )
         if (
             mode == "remediation"
+            and self.manifest.max_remediation_passes is not None
             and self._remediation_calls(record) >= self.manifest.max_remediation_passes
         ):
             raise EvidenceIngestError("Claude remediation ceiling has already been reached")
@@ -917,8 +918,10 @@ class ProjectSupervisor:
                 target=RunPhase.VERIFYING,
                 reason="pre-existing candidate accepted for verification",
             )
-        elif state == RunPhase.REMEDIATING and self._remediation_calls(record) >= (
-            self.manifest.max_remediation_passes
+        elif (
+            state == RunPhase.REMEDIATING
+            and self.manifest.max_remediation_passes is not None
+            and self._remediation_calls(record) >= self.manifest.max_remediation_passes
         ):
             evidence = self._human_evidence("Claude remediation ceiling reached.")
             self._transition(
@@ -1011,6 +1014,7 @@ class ProjectSupervisor:
             raise EvidenceIngestError("Claude result is stale")
         if (
             record.current_state == RunPhase.REMEDIATING
+            and self.manifest.max_remediation_passes is not None
             and self._remediation_calls(record) >= self.manifest.max_remediation_passes
         ):
             raise EvidenceIngestError("Claude remediation ceiling has already been reached")
@@ -1059,7 +1063,10 @@ class ProjectSupervisor:
                 usage=usage,
             )
         evidence = None
-        if record.claude_passes + 1 > 1 + self.manifest.max_remediation_passes:
+        if (
+            self.manifest.max_remediation_passes is not None
+            and record.claude_passes + 1 > 1 + self.manifest.max_remediation_passes
+        ):
             evidence = self._human_evidence("Claude remediation ceiling reached.")
         return self._transition(
             target=RunPhase.VERIFYING,

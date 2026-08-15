@@ -2,7 +2,7 @@
 
 This is the durable operating contract for the local, deterministic TradingBot
 supervisor. The supervisor owns state, scope, verification, Git actions,
-budgets, retries, and automatic progression. Model workers propose or edit;
+usage evidence, retries, and automatic progression. Model workers propose or edit;
 they do not control the loop.
 
 ## State machine
@@ -21,25 +21,22 @@ supervisor records the UTC reset time and resumes the exact prior state without
 human involvement. `NEEDS_HUMAN` and `BLOCKED` are fail-closed terminal
 handoffs. Every transition is append-only, hash-bound, and idempotent.
 
-## Model routing and budgets
+## Model routing and usage policy
 
 The local supervisor uses no model tokens. It builds compact packets with a
 64 KiB absolute ceiling and runs local tests, lint, formatting, diff, Git, and
 hash checks.
 
 - Claude Sonnet High is the default writer: one coherent hash-bound packet at
-  a time. Phase 9's normal ceiling is 32 turns / USD 4.00 for implementation
-  and 16 turns / USD 2.00 for each focused remediation call.
-- At most 2 remediation calls are allowed, and the same finding may recur only
-  twice before independent Codex adjudication, escalation, or `NEEDS_HUMAN`.
+  a time. No local turn, dollar, or call-count limit applies; provider quota is the sole Claude usage stop.
+- The same finding may recur only twice before independent Codex adjudication,
+  escalation, or `NEEDS_HUMAN`; this is a safety dispute boundary, not a usage limit.
 - Codex Extra High handles routine coordination and independent review.
 - Codex Ultra handles architecture, risk policy, unresolved safety disputes,
   Gate A, and Gate B.
-- A manifest may raise a Claude ceiling only when a prior bounded attempt shows
-  the objective cannot be split safely; the reason is recorded in evidence.
 - Cowork Opus audits only the boundaries listed below.
 
-Raw model streams and bounded usage are stored locally with SHA-256 evidence.
+Raw model streams and exact usage are stored locally with SHA-256 evidence.
 Workers use customization-free, empty-MCP, no-session invocations and never
 receive Alpaca credentials.
 
@@ -70,7 +67,7 @@ automatic phase transition occurs without a routine confirmation when:
 Phase 7's consolidated milestone audit is complete historical policy. Phase 9
 implementation packets use `cowork_required=false`; the exact completed Phase 9
 candidate stops at `ready_for_cowork_audit` for one Cowork audit. A rejection
-reopens affected work for bounded remediation. Cowork remains required for
+reopens affected work for focused remediation. Cowork remains required for
 Gate A, Gate B, and unresolved consequential safety disputes.
 
 Gate A still controls validation-to-paper progression after Phase 9. Gate B
@@ -101,7 +98,7 @@ written to `.agent-loop/<slice-id>/human-request.json`.
 ## Structured artifacts
 
 - `.agent-loop/<slice-id>/context/<manifest-sha256>/`: immutable compact context.
-- `.agent-loop/<slice-id>/usage.jsonl`: bounded participant usage.
+- `.agent-loop/<slice-id>/usage.jsonl`: exact participant usage.
 - `.agent-loop/<slice-id>/human-request.json`: the sole human request.
 - `reports/agent-loop/<slice-id>/cowork-audit.json`: Cowork audit bundle.
 - `reports/agent-loop/<slice-id>/final-result.json`: terminal result.

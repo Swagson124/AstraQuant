@@ -97,18 +97,21 @@ def test_prepare_context_failure_is_one_compact_error(tmp_path: Path, capsys) ->
 
 
 @pytest.mark.parametrize("packet", ["a", "b"])
-def test_phase9_packet_manifests_are_bounded_and_bootstrappable(packet: str) -> None:
+def test_phase9_packet_manifests_are_provider_quota_only_and_bootstrappable(
+    packet: str,
+) -> None:
     path = Path(f"automation/manifests/phase-9-packet-{packet}.json")
     manifest = SliceManifest.model_validate_json(path.read_text(encoding="utf-8"))
 
     checks = {
         "full baseline binding": len(manifest.baseline_commit) == 40,
         "uncommitted candidate": manifest.candidate_commit is None,
-        "implementation turns": manifest.implementation_budget.max_turns == 32,
-        "implementation cost": str(manifest.implementation_budget.max_budget_usd) == "4.00",
-        "remediation turns": manifest.remediation_budget.max_turns == 16,
-        "remediation cost": str(manifest.remediation_budget.max_budget_usd) == "2.00",
-        "remediation calls": manifest.max_remediation_passes == 2,
+        "implementation turns": manifest.implementation_budget.max_turns is None,
+        "implementation cost": manifest.implementation_budget.max_budget_usd is None,
+        "remediation turns": manifest.remediation_budget.max_turns is None,
+        "remediation cost": manifest.remediation_budget.max_budget_usd is None,
+        "remediation calls": manifest.max_remediation_passes is None,
+        "finding recurrence safety": manifest.same_finding_limit == 2,
         "own manifest allowed": path.as_posix() in manifest.allowed_paths,
         "phase state allowed": "automation/claude/phase9-state.json" in manifest.allowed_paths,
         "strategy config closed": not any(
@@ -123,6 +126,8 @@ def test_phase9_packet_manifests_are_bounded_and_bootstrappable(packet: str) -> 
     }
     failures = [name for name, passed in checks.items() if not passed]
     _require(not failures, f"manifest constraints failed: {failures}")
+    if packet == "a":
+        assert manifest.slice_id == "phase-9-packet-a-unbounded"
 
 
 def test_invalid_manifest_returns_schema_exit_code(tmp_path: Path, capsys) -> None:

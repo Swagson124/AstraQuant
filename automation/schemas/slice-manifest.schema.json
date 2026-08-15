@@ -91,7 +91,7 @@
     },
     "ModelBudget": {
       "additionalProperties": false,
-      "description": "The turn, cost, and context ceilings one bounded model call must respect.\n\n``max_turns`` is an explicit positive integer cap, or ``None`` for an\nintentionally uncapped call. Cost and context-byte ceilings are always\nmandatory, capped or not, and exact turn usage is always recorded.",
+      "description": "The optional usage limits and required context boundary for one model call.\n\n``None`` for both usage fields delegates stopping to the model provider's\nquota. The context-byte boundary remains mandatory and exact usage is\nalways recorded.",
       "properties": {
         "max_budget_usd": {
           "anyOf": [
@@ -102,6 +102,9 @@
             {
               "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
               "type": "string"
+            },
+            {
+              "type": "null"
             }
           ],
           "title": "Max Budget Usd"
@@ -280,11 +283,18 @@
       "type": "array"
     },
     "max_remediation_passes": {
-      "default": 2,
-      "maximum": 10,
-      "minimum": 1,
-      "title": "Max Remediation Passes",
-      "type": "integer"
+      "anyOf": [
+        {
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Max Remediation Passes"
     },
     "model_routing": {
       "$ref": "#/$defs/ModelRouting"

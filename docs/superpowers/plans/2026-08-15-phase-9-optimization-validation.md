@@ -107,8 +107,9 @@ Do not add network, broker, or credential access.
 
 Packet A allows only Tasks 2–4 files and focused tests. Packet B allows only Tasks 5–7 files and
 focused tests. Both forbid .env, broker SDK modules, paper/live scripts, committed strategy YAML
-mutation, and reports outside reports/phase9. Use Claude Sonnet High, 32 turns/USD 4 implementation,
-16 turns/USD 2 remediation, at most two remediation calls.
+mutation, and reports outside reports/phase9. Use Claude Sonnet High with no local turn, dollar, or
+call-count limit; provider quota is the sole Claude usage stop. Preserve hash-bound evidence,
+deterministic gates, independent review, and repeated-identical-finding safety adjudication.
 
 - [x] **Step 5: Verify and commit**
 

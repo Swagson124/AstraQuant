@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-a",
+  "slice_id": "phase-9-packet-a-unbounded",
   "objective": "Implement Phase 9 Tasks 2 through 4 under strict TDD: immutable validation policy and models, pessimistic asset-aware costs, frozen local dataset authority, and deterministic walk-forward folds. Do not implement scheduling, optimization, verdict reporting, the validation CLI, historical acquisition, or any paper/live behavior.",
-  "baseline_commit": "55a26cd4295c2d6e817333bd6e3032ab637582b4",
+  "baseline_commit": "ab7e673093c22be7b5a1d0fc2982b0950ea687fb",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -43,8 +43,8 @@
     "src/tradebot/risk/"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-a/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-a/final-result.json"
+    "reports/agent-loop/phase-9-packet-a-unbounded/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-a-unbounded/final-result.json"
   ],
   "gates": [
     {
@@ -85,6 +85,7 @@
     }
   ],
   "invariants": [
+    "Claude usage is provider-quota-only: no local turn, dollar, or call-count limit applies; the worker continues until a structured result or provider-reported account quota, while exact usage evidence and repeated-identical-finding safety adjudication remain mandatory.",
     "All validation configuration and evidence models are frozen, extra-forbid, strictly typed, deterministic, hash-bound, UTC internally, and reconstructed through ordinary validation at public boundaries.",
     "Every authoritative Phase 9 run continues to use the existing shared event-driven backtest engine; this packet adds no alternate strategy, risk, execution, broker, paper, or live path.",
     "Cost multipliers never reduce a configured cost; BTC/USD includes 25 basis points commission per side at one-times costs, while a zero commission_bps default preserves every Phase 8 caller and artifact contract.",
@@ -135,8 +136,8 @@
       "max_bytes": 10000
     }
   ],
-  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 65536},
-  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 65536},
-  "max_remediation_passes": 2,
+  "implementation_budget": {"max_turns": null, "max_budget_usd": null, "max_context_bytes": 65536},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": null, "max_context_bytes": 65536},
+  "max_remediation_passes": null,
   "same_finding_limit": 2
 }

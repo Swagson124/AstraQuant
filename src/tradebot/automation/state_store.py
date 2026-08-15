@@ -372,11 +372,10 @@ class RunStateStore:
         Replaying the same ``event_id`` with identical transition content
         returns the current record without appending a duplicate event;
         reusing an ``event_id`` with different content is rejected. The
-        initial implementation plus ``manifest.max_remediation_passes`` is
-        the maximum Claude pass count; exceeding it records an actual
-        transition to ``NEEDS_HUMAN``. A finding reaching
-        ``manifest.same_finding_limit`` does the same. Every actual
-        ``NEEDS_HUMAN`` result, whether requested or ceiling-derived, requires
+        A numeric ``manifest.max_remediation_passes`` retains the historical
+        bounded-call behavior; ``None`` delegates stopping to provider quota.
+        A finding reaching ``manifest.same_finding_limit`` records an actual
+        transition to ``NEEDS_HUMAN``. Every actual ``NEEDS_HUMAN`` result requires
         the canonical schema-valid human-request artifact. A transition into
         ``WAITING_FOR_QUOTA`` requires
         ``retry_at`` and records ``expected`` as ``resume_state``; the
@@ -499,8 +498,14 @@ class RunStateStore:
             new_finding_counts[fingerprint] = new_finding_counts.get(fingerprint, 0) + 1
 
         actual_target = target
-        max_total_claude_passes = 1 + manifest.max_remediation_passes
-        if claude_pass_increment == 1 and new_claude_passes > max_total_claude_passes:
+        max_total_claude_passes = (
+            None if manifest.max_remediation_passes is None else 1 + manifest.max_remediation_passes
+        )
+        if (
+            claude_pass_increment == 1
+            and max_total_claude_passes is not None
+            and new_claude_passes > max_total_claude_passes
+        ):
             actual_target = RunPhase.NEEDS_HUMAN
         if finding_fingerprints and any(
             new_finding_counts[fingerprint] >= manifest.same_finding_limit

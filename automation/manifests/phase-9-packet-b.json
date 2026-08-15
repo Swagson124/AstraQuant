@@ -88,6 +88,7 @@
     }
   ],
   "invariants": [
+    "Claude usage is provider-quota-only: no local turn, dollar, or call-count limit applies; the worker continues until a structured result or provider-reported account quota, while exact usage evidence and repeated-identical-finding safety adjudication remain mandatory.",
     "Artifact reuse requires the exact closed Phase 8 manifest/payload schema, content hashes, canonical validated models, and contained non-symlink paths; corruption or identity drift always fails closed before reuse.",
     "Every validation request invokes scripts/run_backtest.py in a fresh child process with an explicit scrubbed environment and the shared Phase 8 engine/risk/gateway/simulator path; worker completion order cannot affect receipts, selection, or report bytes.",
     "Cache keys bind validation policy, dataset manifest, fold, candidate config, backtest config, cost multiplier, and engine provenance; only fully verified matching results resume and semantic failures are never retried automatically.",
@@ -138,8 +139,8 @@
       "max_bytes": 10000
     }
   ],
-  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 65536},
-  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 65536},
-  "max_remediation_passes": 2,
+  "implementation_budget": {"max_turns": null, "max_budget_usd": null, "max_context_bytes": 65536},
+  "remediation_budget": {"max_turns": null, "max_budget_usd": null, "max_context_bytes": 65536},
+  "max_remediation_passes": null,
   "same_finding_limit": 2
 }

@@ -299,9 +299,9 @@ class ClaudeRunner:
                 "--json-schema",
                 json.dumps(schema, sort_keys=True, separators=(",", ":")),
                 "--no-session-persistence",
-                "--max-budget-usd",
-                str(budget.max_budget_usd),
             ]
+            if budget.max_budget_usd is not None:
+                argv.extend(("--max-budget-usd", str(budget.max_budget_usd)))
             started_at = datetime.now(UTC)
             completed_at = started_at
             final_event: dict[str, Any] | None = None
@@ -427,7 +427,11 @@ class ClaudeRunner:
                     if final_event.get("total_cost_usd") is not None
                     else None
                 )
-                if reported_cost is not None and reported_cost > budget.max_budget_usd:
+                if (
+                    reported_cost is not None
+                    and budget.max_budget_usd is not None
+                    and reported_cost > budget.max_budget_usd
+                ):
                     raise ModelResultError("reported Claude cost exceeds the authorized budget")
                 usage_record = UsageRecord(
                     participant="claude",

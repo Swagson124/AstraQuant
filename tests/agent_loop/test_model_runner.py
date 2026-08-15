@@ -178,10 +178,13 @@ def _paths(tmp_path: Path) -> tuple[Path, Path, Path]:
     return prompt, schema, tmp_path / "result.json"
 
 
-def _budget(turns: int | None = 20) -> ModelBudget:
+def _budget(
+    turns: int | None = 20,
+    max_budget_usd: str | None = "2.00",
+) -> ModelBudget:
     return ModelBudget(
         max_turns=turns,
-        max_budget_usd="2.00",
+        max_budget_usd=max_budget_usd,
         max_context_bytes=65_536,
     )
 
@@ -342,6 +345,56 @@ def test_uncapped_budget_accepts_more_turns_than_any_historical_numeric_cap(
     )
 
     assert usage.turns == 25
+
+
+def test_provider_quota_only_budget_omits_cli_cost_flag_and_accepts_reported_cost(
+    tmp_path: Path,
+) -> None:
+    prompt, schema, output = _paths(tmp_path)
+    lines = [_assistant(f"msg-{index}") for index in range(25)] + [_success()]
+    factory = _PopenFactory(lines)
+    runner = ClaudeRunner(popen_factory=factory)
+
+    _, usage = runner.run(
+        prompt_path=prompt,
+        schema_path=schema,
+        output_path=output,
+        model="sonnet",
+        effort="high",
+        budget=_budget(None, None),
+    )
+
+    assert usage.turns == 25
+    assert str(usage.cost_usd) == "0.42"
+    assert factory.argv is not None
+    assert "--max-budget-usd" not in factory.argv
+
+
+def test_provider_quota_only_budget_still_maps_provider_quota(tmp_path: Path) -> None:
+    prompt, schema, output = _paths(tmp_path)
+    retry_at = "2026-07-27T03:00:00Z"
+    event = json.dumps(
+        {
+            "type": "result",
+            "subtype": "error",
+            "is_error": True,
+            "result": "rate limit reached",
+            "retry_at": retry_at,
+        }
+    )
+    runner = ClaudeRunner(popen_factory=_PopenFactory([event], return_code=1))
+
+    with pytest.raises(ModelQuotaError) as raised:
+        runner.run(
+            prompt_path=prompt,
+            schema_path=schema,
+            output_path=output,
+            model="sonnet",
+            effort="high",
+            budget=_budget(None, None),
+        )
+
+    assert raised.value.retry_at == datetime(2026, 7, 27, 3, tzinfo=UTC)
 
 
 def test_repeated_stream_events_for_one_message_count_once(tmp_path: Path) -> None:

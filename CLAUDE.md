@@ -4,7 +4,7 @@ Project: autonomous multi-strategy trading platform (Python, Alpaca; SPY, QQQ, B
 
 **Before any work: read `PROJECT.md`** (current phase, architecture decisions, risk policy, roadmap). Full original requirements are in `SPEC.md`. Update PROJECT.md (status, roadmap checkmarks, log) after every milestone.
 
-## Claude continuity (bounded Phase 9 packets)
+## Claude continuity (Phase 9 packets)
 
 The active worktree is `C:\Projects\TradingBot\.worktrees\phase-9` on
 `codex/phase-9`. Current authority is `PROJECT.md` §§79–80,
@@ -27,13 +27,14 @@ Interactive sessions follow the onboarding rule above. When the deterministic
 supervisor sets `CONTEXT_PACKET_MODE=1`, use only its validated, hash-bound
 context packet and exact named sources. Do not reread all of `PROJECT.md` or
 `SPEC.md`; read a source only when the packet explicitly names its excerpt.
-The packet's allowed/forbidden paths, focused gates, cost/context limits, and
+The packet's allowed/forbidden paths, focused gates, usage policy/context
+boundary, and
 structured output schema are authoritative for that call. Do not commit, push,
 access Alpaca or `.env`, or run paper/live trading from a worker call.
 
 ## Role boundary
 
-Claude Code builds bounded implementation/remediation packets. Codex owns integration and review;
+Claude Code builds implementation/remediation packets. Codex owns integration and review;
 operations, monitoring, and report analysis happen in Codex Cowork. Do not produce ad-hoc prose
 reports here — emit structured outputs (JSON logs, `reports/*.json`) that Cowork consumes.
 
@@ -70,10 +71,11 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-Use Sonnet High for the exact Phase 9 packet supplied by the supervisor. The
-implementation ceiling is 32 turns / USD 4.00; at most two focused remediation
-calls may use 16 turns / USD 2.00 each. Workers never commit or push. Cowork is
-reserved for the exact completed Phase 9 audit candidate and protected gates.
+Use Sonnet High for the exact Phase 9 packet supplied by the supervisor. Claude
+runs provider-quota-only: no local turn, dollar, or call-count limit applies,
+and provider quota is the sole Claude usage stop. Repeated identical findings
+still require independent safety adjudication. Workers never commit or push.
+Cowork is reserved for the exact completed Phase 9 audit candidate and protected gates.
 
 ## Phase discipline
 
