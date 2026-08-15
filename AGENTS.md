@@ -50,48 +50,17 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-Use the cheapest Codex effort that preserves integrity. Default to Medium for
-routine coordination, scoped planning, documentation, and verification. Use
-High for independent review of risk, execution, broker, reconciliation, or
-other capital-sensitive changes. Escalate to Extra High only when High cannot
-resolve a consequential technical issue, and use Ultra only for unresolved
-capital-safety or architecture disputes, Gate A, and Gate B. Flag when a fresh
-task would materially reduce context usage.
+Use Codex Extra High for routine coordination and independent review. Use
+Codex Ultra for architecture, risk policy, unresolved safety disputes, Gate A,
+and Gate B. Flag when a fresh task would materially reduce context usage.
 
-For the remaining approved roadmap, use Claude Sonnet High as the
-implementation/remediation worker. Split work before launch so each packet has
-one coherent objective and the minimum named sources. No per-call turn ceiling
-applies during the remaining Phase 7 continuation. Record this truthfully as
-`max_turns: null`; the supervisor still records the exact turn count used.
-Cost and context-byte ceilings remain mandatory in every manifest. Compact
-packets and local non-LLM gates remain mandatory.
-
-## Claude-first persistent operating model
-
-Superseding the short-call split above for ordinary continuation work:
-Claude Sonnet High is the persistent primary owner for routine architecture,
-strict TDD, implementation, remediation, focused gates, meaningful green
-commits/pushes, and PROJECT.md milestone updates, run via
-`automation/claude/run-phase8-supervisor.ps1` (one resumed `--print` session,
-`--session-id` on first call, exact `--resume <id>` after). No per-call turn
-ceiling applies to this workflow. While Codex's remaining weekly quota
-percentage is more than 10 points below Claude's, Codex performs no routine
-repository work; Claude owns routine architecture, strict TDD, implementation,
-remediation, tests, commits, pushes, and PROJECT.md updates. Codex is reserved
-only for genuine capital-sensitive disputes, one combined integration review,
-and final audit orchestration.
-Minimize redundancy: one focused normal/`-O` pass per slice, one meaningful
-integration boundary, one full suite run, one combined independent review
-plus targeted finding rechecks, one consolidated Cowork phase audit. On a
-genuine session/usage limit, retry every 20 minutes until refreshed; stop
-only on `audit_ready`, `human_required`, or `complete`
-(`automation/claude/phase8-state.json`). This does not add any API-spending
-mechanism, credential, or bypass of Gate A/Gate B/live-trading authorization.
-
-(No literal per-print-call dollar ceiling text existed in this file to
-remove; the prior constraint here was a turn ceiling, already lifted for the
-remaining Phase 7 continuation per "Working with Mark" above. Continuing that
-same no-turn-ceiling policy into the Claude-first model above.)
+For the remaining approved roadmap, use Claude Sonnet High as the bounded
+implementation/remediation worker. The normal ceilings are 32 turns / USD 4.00
+for one implementation call and 16 turns / USD 2.00 for each of at most two
+focused remediation calls. These are ceilings, not targets; compact hash-bound
+packets and local non-LLM gates remain mandatory. Phase 9 state lives in
+`automation/claude/phase9-state.json`; its pre-audit terminal state is
+`ready_for_cowork_audit`.
 
 ## Phase discipline
 
@@ -99,12 +68,9 @@ Build strictly in the 13-phase roadmap in PROJECT.md. In interactive work,
 obtain Mark's direction before expanding scope. In `CONTEXT_PACKET_MODE=1`,
 the supervisor may perform an automatic phase transition only after its
 required tests, independent Codex review, required milestone Cowork audits,
-project-state update, and roadmap gates pass. During Phase 7, every
-intermediate slice across 7B, 7C, and 7D progresses without Cowork after
-deterministic gates and exact-candidate Codex approval, with
-`cowork_required=false`; one consolidated Cowork Opus Max audit is required
-exactly once, at the completed head of all of Phase 7 (7B + 7C + 7D
-together) -- never at an individual subphase boundary. Never skip Gate A
+project-state update, and roadmap gates pass. Phase 7's consolidated audit is
+complete historical policy. Phase 9 stops at `ready_for_cowork_audit` for one
+exact-candidate Cowork audit. Never skip Gate A
 (validation-to-paper, after Phase 9) or Gate B (paper-to-live, in Phase 13).
 Live trading always requires Mark's
 explicit confirmation in that session. Do not assume any strategy is

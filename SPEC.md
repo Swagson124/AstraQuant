@@ -1,5 +1,9 @@
 # SPEC.md — Original System Specification (Baseline)
 
+> **Original-requirements record.** Current execution authority, delegation, phase status, and
+> protected human boundaries live in `AGENTS.md` and `PROJECT.md`; where governance differs, those
+> current documents supersede this historical kickoff specification.
+
 > This file preserves the original successful trading bot concept that inspired this project. It is the **initial target system**: the architecture stays flexible, but these strategy specifications are the baseline to implement first.
 >
 > **Every parameter below is an initial target carried over from the original bot. They are hypotheses, not verified edges. All must be validated — and likely re-tuned — through backtesting and walk-forward analysis (Phases 8–9) before real money is at stake. Do not assume they are optimal.**

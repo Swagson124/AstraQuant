@@ -110,7 +110,7 @@
   ],
   "model_routing": {
     "codex_coordinator": "gpt-5.6-sol",
-    "codex_effort": "high",
+    "codex_effort": "xhigh",
     "claude_implementer": "sonnet",
     "claude_effort": "high",
     "cowork_auditor": "opus",

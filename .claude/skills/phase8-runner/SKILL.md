@@ -1,9 +1,13 @@
 ---
 name: phase8-runner
-description: Autonomous Phase 8 continuity workflow for this worktree. Use when resuming Phase 8 implementation/remediation work as the persistent Claude-first supervisor.
+description: Use only when reproducing or auditing the completed historical Phase 8 supervisor workflow.
 ---
 
 # Phase 8 runner
+
+> **Superseded for current work.** Phase 8 is complete. Phase 9 is governed by `PROJECT.md`
+> §§79–80, `automation/claude/phase9-state.json`, and the exact Packet A/B manifest under
+> `automation/manifests/`. The workflow below is retained only for historical reproduction.
 
 Read `automation/claude/phase8-handoff.md` and
 `automation/claude/phase8-state.json` first — they are the current state.

@@ -1,5 +1,9 @@
 # Phase 8 Claude continuity handoff
 
+> **Archived Phase 8 record.** Current work is governed by `PROJECT.md` §§79–80,
+> `automation/claude/phase9-state.json`, and the exact Phase 9 Packet A/B manifest. The historical
+> content below is retained for auditability and is not current operating guidance.
+
 Machine-readable mirror: `automation/claude/phase8-state.json`. This file is
 the narrative companion; the JSON file is authoritative for the supervisor.
 Do not restate this content in CLAUDE.md, AGENTS.md, or the skill file —

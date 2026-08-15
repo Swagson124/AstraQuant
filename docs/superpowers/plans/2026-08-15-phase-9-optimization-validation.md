@@ -44,7 +44,7 @@ subprocess, pytest, Ruff, Black, Semgrep, canonical JSON/JSONL.
 - src/tradebot/backtest/optimizer.py — baseline-first elimination and bounded selection.
 - src/tradebot/backtest/validation_report.py — canonical Phase 9 evidence and verdicts.
 - scripts/run_validation.py — local-only CLI.
-- automation/manifests/phase-9-packet-a.json — Claude packet for Tasks 1–4.
+- automation/manifests/phase-9-packet-a.json — created by Task 1; Claude worker packet for Tasks 2–4.
 - automation/manifests/phase-9-packet-b.json — Claude packet for Tasks 5–7.
 - automation/claude/phase9-state.json — durable Phase 9 progress.
 - tests/backtest/test_validation_*.py — focused unit and integration coverage.
@@ -71,18 +71,20 @@ subprocess, pytest, Ruff, Black, Semgrep, canonical JSON/JSONL.
 - Produces: CLI prepare-context command and supervisor-owned immutable context packet before
   prepare_claude_call; ClaudeRunner environment always includes CONTEXT_PACKET_MODE=1.
 
-- [ ] **Step 1: Write failing CLI and runner tests**
+- [x] **Step 1: Write failing CLI and runner tests**
 
     def test_prepare_context_writes_hash_bound_packet(tmp_path: Path) -> None:
         result = run_cli(tmp_path, "prepare-context", "--manifest", str(MANIFEST))
         assert result.exit_code == 0
-        assert (tmp_path / ".agent-loop" / SLICE / "context" / "context.json").is_file()
+        assert (
+            tmp_path / ".agent-loop" / SLICE / "context" / MANIFEST_SHA256 / "context.json"
+        ).is_file()
 
     def test_claude_runner_forces_context_packet_mode() -> None:
         env = captured_runner_environment()
         assert env["CONTEXT_PACKET_MODE"] == "1"
 
-- [ ] **Step 2: Run the focused tests and confirm they fail**
+- [x] **Step 2: Run the focused tests and confirm they fail**
 
 Run:
 
@@ -90,7 +92,7 @@ Run:
 
 Expected: failure because prepare-context and injected packet mode do not exist.
 
-- [ ] **Step 3: Wire packet preparation and environment injection**
+- [x] **Step 3: Wire packet preparation and environment injection**
 
 Add prepare-context to the CLI using the existing manifest loader and build_context_packet. Make
 supervisor preparation call the same function when the packet is absent and revalidate its manifest
@@ -101,14 +103,14 @@ and source hashes immediately before launch. Add exactly:
 
 Do not add network, broker, or credential access.
 
-- [ ] **Step 4: Define the two Phase 9 manifests**
+- [x] **Step 4: Define the two Phase 9 manifests**
 
 Packet A allows only Tasks 2–4 files and focused tests. Packet B allows only Tasks 5–7 files and
 focused tests. Both forbid .env, broker SDK modules, paper/live scripts, committed strategy YAML
 mutation, and reports outside reports/phase9. Use Claude Sonnet High, 32 turns/USD 4 implementation,
 16 turns/USD 2 remediation, at most two remediation calls.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 Run focused normal and optimized tests, Ruff, Black, and git diff check. Commit and push:
 

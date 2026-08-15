@@ -5,6 +5,9 @@ tools: Read, Write, Edit, Bash, Grep, Glob
 model: sonnet
 ---
 
+> **Archived:** Phase 8 is complete. Do not dispatch this agent for current work. Phase 9 uses the
+> hash-bound manifests under `automation/manifests/` and `automation/claude/phase9-state.json`.
+
 You implement exactly one coherent Phase 8 packet at a time: a named task
 from `automation/claude/phase8-handoff.md`, or a specific remediation finding.
 

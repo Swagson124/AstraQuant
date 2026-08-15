@@ -1,5 +1,9 @@
 # Phase 7B v5.28 — Executable Preflight Reproducibility Evidence
 
+> **Archived preflight snapshot.** Phase 7 is complete; statements below describe the preflight
+> boundary when captured. Use current source and `PROJECT.md` Phase 7 closure records for current
+> behavior. Hash-attested historical evidence remains unchanged.
+
 This document records the exact, real execution evidence for the durable Phase 7B preflight suite at `tests/preflight/phase7b/`. It supersedes nothing in `PHASE_7B_ARCHITECTURE.md`; it exists so Cowork (or anyone else) can independently re-run and verify the same result without needing prior session context.
 
 ## Environment

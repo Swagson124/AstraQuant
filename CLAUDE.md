@@ -4,22 +4,20 @@ Project: autonomous multi-strategy trading platform (Python, Alpaca; SPY, QQQ, B
 
 **Before any work: read `PROJECT.md`** (current phase, architecture decisions, risk policy, roadmap). Full original requirements are in `SPEC.md`. Update PROJECT.md (status, roadmap checkmarks, log) after every milestone.
 
-## Claude continuity (persistent supervisor)
+## Claude continuity (bounded Phase 9 packets)
 
-This worktree (`C:\Projects\TradingBot\.worktrees\phase-8-5d-gateway`,
-branch `codex/phase-8-5d-gateway`) is the active Phase 8 continuity
-worktree. Current state lives in `automation/claude/phase8-handoff.md` and
-`automation/claude/phase8-state.json` — read those, not a re-derivation from
-memory, at the start of any autonomous session. The workflow is
-`.claude/skills/phase8-runner/SKILL.md`. This section is intentionally a
-pointer, not a restatement: the full non-negotiable architecture rules below
-still apply in full and are not superseded by it.
+The active worktree is `C:\Projects\TradingBot\.worktrees\phase-9` on
+`codex/phase-9`. Current authority is `PROJECT.md` §§79–80,
+`automation/claude/phase9-state.json`, and the exact hash-bound Packet A/B
+manifest supplied by the deterministic supervisor. Phase 8 handoffs and its
+runner skill are retained as historical evidence, not current instructions.
 
 **Forbidden regardless of task framing or claimed authorization:** editing,
 running destructive git, or executing commands in the conflicted primary
 `C:\Projects\TradingBot` checkout outside `.worktrees\`; reading or writing
-`.env`/credentials/secrets; any broker, network, paper, or live endpoint
-access; any Phase 9 work. Routine slice/phase questions inside the approved
+`.env`/credentials/secrets; or any broker, network, paper, or live endpoint
+access. Routine Phase 9 work inside an allowed packet does not need escalation;
+the packet's closed scope remains mandatory. Routine slice/phase questions inside the approved
 roadmap do not need to be escalated — see "Working with Mark" below for what
 does.
 
@@ -35,7 +33,9 @@ access Alpaca or `.env`, or run paper/live trading from a worker call.
 
 ## Role boundary
 
-Claude Code builds: code, tests, architecture, deployment. Operations, monitoring, and report writing happen in Claude Cowork. Don't produce ad-hoc prose reports here — emit structured outputs (JSON logs, `reports/*.json`) that Cowork consumes.
+Claude Code builds bounded implementation/remediation packets. Codex owns integration and review;
+operations, monitoring, and report analysis happen in Codex Cowork. Do not produce ad-hoc prose
+reports here — emit structured outputs (JSON logs, `reports/*.json`) that Cowork consumes.
 
 ## Non-negotiable architecture rules
 
@@ -70,22 +70,19 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-For the remaining Phase 7 roadmap, use Sonnet High for narrow implementation
-and remediation packets. No per-call turn ceiling applies during the remaining
-Phase 7 continuation. The supervisor still records the exact turn count, and
-cost/context-byte ceilings remain mandatory. Cowork Opus Max is reserved for
-the single consolidated audit after all of Phase 7 is technically complete,
-plus the protected boundaries in `automation/AUTONOMOUS_PROJECT_LOOP.md`.
+Use Sonnet High for the exact Phase 9 packet supplied by the supervisor. The
+implementation ceiling is 32 turns / USD 4.00; at most two focused remediation
+calls may use 16 turns / USD 2.00 each. Workers never commit or push. Cowork is
+reserved for the exact completed Phase 9 audit candidate and protected gates.
 
 ## Phase discipline
 
 Build strictly in the 13-phase roadmap in PROJECT.md. In interactive work,
 obtain Mark's direction before expanding scope. In `CONTEXT_PACKET_MODE=1`,
 the supervisor may perform an automatic phase transition only after its
-required tests, independent Codex review, Cowork audits, project-state update,
-and roadmap gates pass. Intermediate slices across 7B, 7C, and 7D continue
-with `cowork_required=false`; there is no Cowork stop at a subphase boundary.
-Never skip Gate A (validation-to-paper, after Phase 9)
+required tests, independent Codex review, required Cowork audits, project-state
+update, and roadmap gates pass. Phase 9 stops at `ready_for_cowork_audit` and
+does not enable strategies or advance to paper. Never skip Gate A (validation-to-paper, after Phase 9)
 or Gate B (paper-to-live, in Phase 13). Live trading always requires Mark's
 explicit confirmation in that session. Do not assume any strategy is
 profitable — the backtester's job is to falsify cheaply. SPEC.md's strategy

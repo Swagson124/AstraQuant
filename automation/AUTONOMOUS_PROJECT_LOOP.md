@@ -27,19 +27,14 @@ The local supervisor uses no model tokens. It builds compact packets with a
 64 KiB absolute ceiling and runs local tests, lint, formatting, diff, Git, and
 hash checks.
 
-- Claude Sonnet High is the default writer: one coherent packet at a time. No
-  per-call turn ceiling applies during the remaining Phase 7 continuation.
-  Manifests record `max_turns: null`, while the supervisor still records the
-  exact turn count used. Cost and context-byte ceilings remain mandatory.
+- Claude Sonnet High is the default writer: one coherent hash-bound packet at
+  a time. Phase 9's normal ceiling is 32 turns / USD 4.00 for implementation
+  and 16 turns / USD 2.00 for each focused remediation call.
 - At most 2 remediation calls are allowed, and the same finding may recur only
-  twice before Codex High adjudication, escalation, or `NEEDS_HUMAN`.
-- Codex Medium handles routine coordination, scoped planning, documentation,
-  and verification.
-- Codex High handles independent review of risk, execution, broker,
-  reconciliation, and other capital-sensitive changes.
-- Codex Extra High is an escalation only when High cannot resolve a
-  consequential issue. Codex Ultra is reserved for unresolved capital-safety
-  or architecture disputes, Gate A, and Gate B.
+  twice before independent Codex adjudication, escalation, or `NEEDS_HUMAN`.
+- Codex Extra High handles routine coordination and independent review.
+- Codex Ultra handles architecture, risk policy, unresolved safety disputes,
+  Gate A, and Gate B.
 - A manifest may raise a Claude ceiling only when a prior bounded attempt shows
   the objective cannot be split safely; the reason is recorded in evidence.
 - Cowork Opus audits only the boundaries listed below.
@@ -72,24 +67,17 @@ automatic phase transition occurs without a routine confirmation when:
 4. PROJECT.md and the project record agree on the next roadmap position; and
 5. no Gate A, Gate B, live authorization, or human-only action is pending.
 
-Phase 7 uses one consolidated milestone audit. Every intermediate Phase 7
-slice -- across 7B, 7C, and 7D -- proceeds after deterministic gates and
-exact-candidate Codex approval, even when it touches risk, execution,
-brokers, reconciliation, or live controls, and every intermediate slice's
-manifest marks `cowork_required=false`. Cowork Opus Max is required exactly
-once, at the completed head of all of Phase 7 (7B + 7C + 7D together). No
-audit stop at 7B, 7C, or 7D. The single bundle covers the full accumulated
-commit range since the prior Cowork-approved boundary and includes every
-constituent slice's manifest, gate report, exact-candidate review, and
-carry-forward decision. A rejection reopens every affected slice for bounded
-remediation. Cowork remains required for Gate A, Gate B, and unresolved
-consequential safety disputes. Other routine slices do not consume Cowork
-calls.
+Phase 7's consolidated milestone audit is complete historical policy. Phase 9
+implementation packets use `cowork_required=false`; the exact completed Phase 9
+candidate stops at `ready_for_cowork_audit` for one Cowork audit. A rejection
+reopens affected work for bounded remediation. Cowork remains required for
+Gate A, Gate B, and unresolved consequential safety disputes.
 
 Gate A still controls validation-to-paper progression after Phase 9. Gate B
 still controls paper-to-live progression in Phase 13. Live trading always
 requires explicit live-trading authorization from Mark in that same session;
 standing delegation never supplies it.
+Phase 9 work does not authorize Gate A, paper trading, or live trading.
 
 ## Human boundary and mobile notification
 
@@ -112,7 +100,7 @@ written to `.agent-loop/<slice-id>/human-request.json`.
 
 ## Structured artifacts
 
-- `.agent-loop/<slice-id>/context/`: immutable compact context.
+- `.agent-loop/<slice-id>/context/<manifest-sha256>/`: immutable compact context.
 - `.agent-loop/<slice-id>/usage.jsonl`: bounded participant usage.
 - `.agent-loop/<slice-id>/human-request.json`: the sole human request.
 - `reports/agent-loop/<slice-id>/cowork-audit.json`: Cowork audit bundle.

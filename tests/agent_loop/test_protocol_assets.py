@@ -40,17 +40,18 @@ def test_protocol_documents_state_machine_bounded_routing_and_human_boundary() -
     for clause in (
         "WAITING_FOR_QUOTA",
         "NEEDS_HUMAN",
-        "2 remediation",
-        "Codex Medium",
-        "Codex High",
-        "Extra High",
-        "Codex Ultra is reserved",
+        "32 turns / USD 4.00",
+        "16 turns / USD 2.00",
+        "At most 2 remediation calls",
+        "Codex Extra High handles routine coordination and independent review",
+        "Codex Ultra handles architecture, risk policy, unresolved safety disputes",
         "automatic phase transition",
         "Cowork",
-        "completed head of all of Phase 7",
+        "ready_for_cowork_audit",
         "Gate A",
         "Gate B",
         "explicit live-trading authorization",
+        "Phase 9 work does not authorize Gate A, paper trading, or live trading.",
         "blocker, recommendation, alternative",
     ):
         assert clause in protocol
@@ -60,19 +61,16 @@ def test_protocol_documents_state_machine_bounded_routing_and_human_boundary() -
     "path",
     [
         "automation/AUTONOMOUS_PROJECT_LOOP.md",
-        "docs/superpowers/specs/2026-07-26-autonomous-slice-loop-design.md",
         "AGENTS.md",
         "CLAUDE.md",
-        "docs/superpowers/plans/2026-08-01-phase7b-slice10-exposure-ledger-evidence.md",
     ],
 )
-def test_governing_docs_omit_obsolete_subphase_stop_and_turn_ceiling_wording(
+def test_active_governing_docs_omit_obsolete_phase_7_routing(
     path: str,
 ) -> None:
     text = Path(path).read_text(encoding="utf-8")
 
     for clause in (
-        "16 turns",
         "8 turns",
         "maximum turns:",
         "end of each subphase",
@@ -87,14 +85,11 @@ def test_governing_docs_omit_obsolete_subphase_stop_and_turn_ceiling_wording(
 @pytest.mark.parametrize(
     "path",
     [
-        "automation/AUTONOMOUS_PROJECT_LOOP.md",
         "docs/superpowers/specs/2026-07-26-autonomous-slice-loop-design.md",
-        "AGENTS.md",
-        "CLAUDE.md",
         "docs/superpowers/plans/2026-08-01-phase7b-slice10-exposure-ledger-evidence.md",
     ],
 )
-def test_governing_docs_explicitly_remove_phase_7_turn_ceiling(path: str) -> None:
+def test_historical_phase_7_docs_record_uncapped_continuation(path: str) -> None:
     text = Path(path).read_text(encoding="utf-8")
     normalized = " ".join(text.split())
     assert (
@@ -102,14 +97,31 @@ def test_governing_docs_explicitly_remove_phase_7_turn_ceiling(path: str) -> Non
     )
 
 
-def test_protocol_states_exactly_one_end_of_phase_7_cowork_boundary() -> None:
+def test_protocol_labels_completed_phase_7_policy_as_historical() -> None:
     protocol = Path("automation/AUTONOMOUS_PROJECT_LOOP.md").read_text(encoding="utf-8")
     normalized = " ".join(protocol.split())
 
-    assert "Every intermediate Phase 7 slice" in normalized
-    assert "cowork_required=false" in normalized
-    assert "exactly once, at the completed head of all of Phase 7" in normalized
-    assert "No audit stop at 7B, 7C, or 7D." in normalized
+    assert "Phase 7's consolidated milestone audit is complete historical policy." in normalized
+    assert "Phase 9 implementation packets use `cowork_required=false`" in normalized
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+    ],
+)
+def test_active_governing_docs_pin_phase_9_budget_and_audit_boundary(path: str) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    assert "32 turns / USD 4.00" in text
+    assert "16 turns / USD 2.00" in text
+    assert "ready_for_cowork_audit" in text
+    assert "Gate A" in text
+    assert "Gate B" in text
+    assert "live trading" in text or "live-trading" in text
 
 
 @pytest.mark.parametrize("path", ["CLAUDE.md", "AGENTS.md"])

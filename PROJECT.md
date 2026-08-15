@@ -1,11 +1,11 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 planning is approved; Task 1 implementation is next** on `codex/phase-9` from post-audit head `469031ae2328eaf77cc0351dbf91196b6ccc4228`; Gate A, paper, and live remain unauthorized.
-> **Last updated:** 2026-08-15 (Phase 9 plan, clean baseline, and repository synchronization, §79.)
+> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 Task 1 is complete; Packet A is next** on `codex/phase-9` at `cd6e2ed123ee4e27a060abf0333cfacf3f0e65cd`; Gate A, paper, and live remain unauthorized.
+> **Last updated:** 2026-08-15 (Phase 9 Task 1 packet bootstrap approved and pushed, §80.)
 
-> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Phase 9 uses baseline-first falsification, nested walk-forward validation, an untouched final holdout, asset-aware pessimistic costs, process-isolated parallel execution, and hash-bound Cowork evidence. The approved design and executable plan are under `docs/superpowers/`; Task 1 is next. Gate A remains a human boundary after Phase 9 validation and Cowork audit.
+> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Phase 9 uses baseline-first falsification, nested walk-forward validation, an untouched final holdout, asset-aware pessimistic costs, process-isolated parallel execution, and hash-bound Cowork evidence. Task 1's deterministic packet bootstrap is complete; bind and run Packet A for Tasks 2–4 next. Gate A remains a human boundary after Phase 9 validation and Cowork audit.
 
-> **Latest green checkpoint (2026-08-15):** The clean Phase 9 worktree at post-audit Phase 8 head `469031ae2328eaf77cc0351dbf91196b6ccc4228` passes the full repository baseline: **5,986 passed, 7 skipped** in 1,031.57 seconds. The run used the worktree's own `src` via `PYTHONPATH`; no credential, broker, paper, or live endpoint was accessed.
+> **Latest green checkpoint (2026-08-15):** Phase 9 Task 1 is independently approved at `cd6e2ed123ee4e27a060abf0333cfacf3f0e65cd`. The automation suite passes **283 tests with 6 intentional skips** under normal and optimized Python; Ruff, Black, packet generation, and diff checks pass. One first-pass optimized run hit a pre-existing transient Windows `WinError 32` atomic-replace lock; the exact test and a fresh full optimized rerun passed, and the event remains recorded rather than hidden. No credential, broker, paper, or live endpoint was accessed.
 
 > **Historical checkpoint (2026-08-02, Phase 7B Slice 15):** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2405,3 +2405,29 @@ summaries, and automation pointers must match the confirmed Phase 8 and complete
 intentional historical plans and handoffs remain retained with explicit supersession pointers. The
 confirmed Phase 8 history may fast-forward GitHub's stable branch after ancestry and green-baseline
 proof, while unaudited Phase 9 work remains isolated on `codex/phase-9` until Cowork approval.
+
+## 80. Phase 9 Task 1 — deterministic Claude packet bootstrap (2026-08-15)
+
+Task 1 is complete and pushed at `cd6e2ed123ee4e27a060abf0333cfacf3f0e65cd` on
+`origin/codex/phase-9`. `ContextPacket` schema v2 embeds the complete canonical `SliceManifest`
+worker contract, binds it into the packet digest, and renders the objective, closed path scope,
+gates, budgets, invariants, and human-only boundaries into the Claude prompt. Packet files are
+sealed under a manifest-hash namespace, so an authorized baseline rebind before initialization
+cannot collide with an older packet; the durable state store still rejects a manifest change after
+initialization. Declared sources and every output namespace component fail closed on symlinks and
+Windows reparse points. The child environment is broker-scrubbed and then forces
+`CONTEXT_PACKET_MODE=1`.
+
+Strict TDD captured the missing CLI, environment flag, supervisor build, worker contract, rebind,
+optimized-mode, and Windows containment failures before their implementations. Final automation
+gates pass 283 tests with 6 intentional skips under normal Python and again under `python -O`;
+Ruff, Black, real Packet A/B generation, and `git diff --check` pass. One initial optimized run
+encountered a pre-existing transient Windows `WinError 32` atomic-replace lock; the exact test and a
+fresh full optimized rerun passed. Independent spec review returned PASS and independent quality
+review returned APPROVE after all consequential findings were remediated. GitHub push was verified.
+
+Packet A and Packet B use Claude Sonnet High with ceilings of 32 turns / USD 4.00 for implementation
+and at most two 16-turn / USD 2.00 remediation calls. Before Packet A initialization, its manifest
+must be rebound in a narrow commit to the exact clean predecessor; Packet B is rebound only after
+Packet A's reviewed, green candidate. No `.env`, credential, broker endpoint, strategy enablement,
+paper trade, live trade, Gate A action, or Phase 10 transition occurred or is authorized.
