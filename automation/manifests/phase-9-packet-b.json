@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-b-unbounded-v3",
-  "objective": "Remediate the preserved dirty Packet B v2 candidate against every live independent-review Critical/Important finding. Mandatory closure: (1) protected outer-OOS and final-holdout runs replay canonical_anchor through fold end and carry a separate scoring interval so indicators, positions, marks, and controls warm through the boundary while metrics count only round trips whose entry and exit are both inside that interval; (2) hidden daily-loss/drawdown control activation comes from genuine persisted shared RiskContextService decisions/events for each authoritative run, never a max-drawdown/recovery proxy; (3) replace the unsafe no-position-episode-ever ENTRY_NEVER_ADMITTED draft with an exact causal proof that the immediately relevant authenticated ENTER_LONG reached a terminal REJECTED admission verdict and created zero reservation, order, fill, or episode -- bare first EXIT, pending/failed/admitted-unfilled ENTER, ambiguous/intervening/tampered history, broker/local disagreement, and every other state-error sibling remain hard failures, while a valid rejected ENTER after an older completed episode soft-rejects idempotently; (4) select independently inside every outer fold using canonical InnerValidationEvidence and the full PF/drawdown/numeric-distance/hash ordering, then score that fold's selected policy OOS without nested-training double weighting or protected-data leakage; freeze the final policy only after the outer selection process is complete; (5) make engine_version injective over (canonical source identity, bytes) for the complete authoritative transitive closure including strategies, risk, execution/control adapters, core identity/models/scaled-decimal, metrics, and scripts/run_backtest.py; (6) replace the early path-bypassable holdout lock with one content-addressed durable seal that binds dataset, validation policy, complete fold plan, selected candidates/policy, generated strategy/risk/runtime configs, backtest/cost assumptions, engine version, and requested holdout run keys before the first holdout request; exact resume may reuse/finish only the sealed run keys, changed content or a relocated identical manifest cannot reopen the holdout, failed pre-holdout work leaves no seal, and the same holdout is never independently rerun; (7) validate every receipt against policy/dataset/fold/candidate/strategy/cost/run-key membership and exact required coverage before report mutation, reject missing/duplicate/unrelated receipts, and emit canonical selection_trace plus aggregate diagnostic evidence; (8) execute every configured diagnostic multiplier only for selected candidates, persist it canonically, and keep it out of selection/classification (no hardcoded multiplier 3 lookup); (9) prove genuine real-engine PARK and INSUFFICIENT outcomes with exact reasons and non-vacuous signal/risk/gateway traversal, without falsely marking valid history unavailable; (10) PARK retains the selected failed candidate; (11) keep the already-fixed worker_count, artifact containment, canonical reconstruction, and cross-directory determinism behavior. Run strict RED/GREEN tests for every finding before the full normal/optimized Packet B gates. Does not acquire historical data, run Task 8 evidence, authorize Gate A, enable strategy YAML, or access paper/live endpoints.",
-  "baseline_commit": "97f7a8661d7d2fa8ba9ab067c361bec4a5c77ffb",
+  "slice_id": "phase-9-packet-b-unbounded-v4",
+  "objective": "Focused Critical remediation only; preserve every existing dirty Packet B and completed v3 capital-path byte unless a directly related test import requires formatting. Implement exactly two blockers before returning: (A) protected outer-OOS/final-holdout requests must replay canonical_anchor through fold end and pass a separate score_start/score_end into the authoritative run_backtest/runner/metrics path so indicators, boundary positions, marks, and controls warm normally while scored trades require both entry and exit inside the scoring interval; add RED/GREEN warmup, boundary-position, and excluded-cross-boundary-trade tests. (B) remove the aggregate max-drawdown/recovery proxy and persist genuine daily-loss/drawdown control decisions produced by the existing shared RiskContextService during each authoritative backtest before temporary SQLite cleanup; the closed artifact set may gain strictly additive canonical activation evidence without changing ARTIFACT_SCHEMA_VERSION, and validation must derive has_hidden_control_activation only from verified observed events. Add RED/GREEN false-positive multi-session drawdown, false-negative real activation without peak recovery, artifact corruption, path/determinism, normal, and optimized tests. Do not work on holdout sealing, receipt binding, selection, engine-version, real-path outcome, report, diagnostic, or PARK provenance findings in this worker; those are the next successor packet. Do not run the broad Packet B/backtest gates. Stop after the focused scoring/control normal+optimized tests, capital regression selector, Ruff/Black/diff are green and return a structured result. No Task 8 data, Gate A, strategy enablement, broker credential, paper, or live action.",
+  "baseline_commit": "4a9efea4b6ed4772470fd419147baeab68735d10",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -56,8 +56,8 @@
     "src/tradebot/strategies/"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-b-unbounded-v3/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-b-unbounded-v3/final-result.json"
+    "reports/agent-loop/phase-9-packet-b-unbounded-v4/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-b-unbounded-v4/final-result.json"
   ],
   "gates": [
     {
@@ -73,9 +73,9 @@
       "expected_exit_code": 0
     },
     {
-      "name": "packet-b-backtest-integration",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest"],
-      "timeout_seconds": 2400,
+      "name": "scoring-control-capital-regression",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_runner.py", "tests/backtest/test_metrics.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_validation_runner.py", "tests/test_admission_execution_gateway.py", "tests/test_protective_exit_handoff.py"],
+      "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
