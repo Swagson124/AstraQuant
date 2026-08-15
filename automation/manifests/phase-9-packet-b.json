@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-b-unbounded-v4",
-  "objective": "Focused Critical remediation only; preserve every existing dirty Packet B and completed v3 capital-path byte unless a directly related test import requires formatting. Implement exactly two blockers before returning: (A) protected outer-OOS/final-holdout requests must replay canonical_anchor through fold end and pass a separate score_start/score_end into the authoritative run_backtest/runner/metrics path so indicators, boundary positions, marks, and controls warm normally while scored trades require both entry and exit inside the scoring interval; add RED/GREEN warmup, boundary-position, and excluded-cross-boundary-trade tests. (B) remove the aggregate max-drawdown/recovery proxy and persist genuine daily-loss/drawdown control decisions produced by the existing shared RiskContextService during each authoritative backtest before temporary SQLite cleanup; the closed artifact set may gain strictly additive canonical activation evidence without changing ARTIFACT_SCHEMA_VERSION, and validation must derive has_hidden_control_activation only from verified observed events. Add RED/GREEN false-positive multi-session drawdown, false-negative real activation without peak recovery, artifact corruption, path/determinism, normal, and optimized tests. Do not work on holdout sealing, receipt binding, selection, engine-version, real-path outcome, report, diagnostic, or PARK provenance findings in this worker; those are the next successor packet. Do not run the broad Packet B/backtest gates. Stop after the focused scoring/control normal+optimized tests, capital regression selector, Ruff/Black/diff are green and return a structured result. No Task 8 data, Gate A, strategy enablement, broker credential, paper, or live action.",
-  "baseline_commit": "4a9efea4b6ed4772470fd419147baeab68735d10",
+  "slice_id": "phase-9-packet-b-unbounded-v5",
+  "objective": "Focused selection/cache/provenance remediation only; preserve every existing dirty Packet B, completed capital-path change, and completed v4 scoring/control byte except directly necessary call-site adaptation. Implement exactly: (A) production performs independent typed InnerValidationEvidence selection inside every outer fold's own training window; each fold's winner drives only its corresponding OOS request, nested expanding histories are not summed as independent samples, protected OOS/holdout evidence is unavailable by type, ranking uses net profit then PF then drawdown then exact numeric distance to committed baseline then candidate hash, and profitable-neighborhood means actual adjacent parameter values rather than any two profitable candidates; (B) engine_version is an injective canonical hash over ordered (source identity, bytes) for the complete authoritative transitive closure, including scripts/run_backtest.py, all strategy modules, imported risk evaluators, execution/control adapters/stores, core identity/models/scaled-decimal/timeframe, engine, metrics, artifacts, runner and gateway -- transitive control-adapter mutation and swapping two source payloads must each change the version; (C) PARK verdicts retain the selected failed candidate and reports preserve it; (D) a valid-history low-trade result does not add required_history_unavailable. Add strict targeted RED/GREEN tests for each behavior. Do not work on holdout sealing, receipt coverage binding, selection_trace, generic diagnostic persistence, or full real-path outcome matrix in this worker; those are the next successor. Do not run tests/backtest or the broad Packet B/E2E gates. Stop after optimizer/validation-runner/report/models targeted normal+optimized tests, the v4 scoring/control and capital regression selectors, Ruff/Black/diff are green; return outcome IMPLEMENTED and requested_next_state VERIFYING. No Task 8 data, Gate A, strategy enablement, broker credential, paper, or live action.",
+  "baseline_commit": "623f1bea48a82b9ccd89b0f0ed212cff08660a79",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -56,19 +56,19 @@
     "src/tradebot/strategies/"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-b-unbounded-v4/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-b-unbounded-v4/final-result.json"
+    "reports/agent-loop/phase-9-packet-b-unbounded-v5/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-b-unbounded-v5/final-result.json"
   ],
   "gates": [
     {
       "name": "packet-b-focused",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_validation_models.py", "tests/test_architecture_boundaries.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_validation_models.py"],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
       "name": "packet-b-optimized",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_validation_models.py", "tests/test_architecture_boundaries.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_validation_models.py"],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
