@@ -1,27 +1,94 @@
-# Trading Platform
+# AstraQuant Trading Platform
 
-Autonomous, modular, multi-strategy quantitative trading platform. Python + Alpaca Markets.
+AstraQuant (TradingBot) is a Python 3.11+ autonomous, multi-strategy trading platform using Alpaca
+through a broker abstraction. It covers SPY, QQQ, BTC/USD, GLD, and USO.
 
-**Status:** Phase 1 complete — architecture approved 2026-07-17. Next: Phase 2 (environment setup & project foundation). 13-phase roadmap in PROJECT.md.
+## Status and safety boundary
 
-**WARNING:** Trading involves real financial risk. This system runs in paper-trading mode until strategies pass explicit backtest and paper-trading gates, and live trading requires a documented go decision. Nothing in this repository is financial advice.
+Phase 8, the deterministic backtesting framework, is complete. The audited tag
+`phase-8-complete` points to `5d036f951f939801b6fdcce34221e776ccb16a92`; the post-audit head is
+`469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9 optimization and validation planning is
+approved, and implementation is beginning on `codex/phase-9`.
 
-## What it does (when complete)
+Gate A, paper trading, and live trading are **not authorized**. All committed strategies remain
+disabled. This repository is development software, not financial advice, and no command documented
+here places paper or live orders.
 
-- Trades 5 instruments with 3 strategy types: mean reversion (SPY, QQQ · 15m), momentum breakout (BTC/USD · 1h), trend following (GLD, USO · 4h)
-- Centralized risk engine: ATR position sizing, 1% risk per trade, exposure/correlation limits, daily loss limits, drawdown kill switch
-- Event-driven engine with one code path for backtesting, paper, and live
-- Runs 24/7 on a VPS with auto-restart, broker reconciliation, health monitoring
-- Emits daily machine-readable reports consumed by Claude Cowork for morning/evening briefings
+## Strategies and architecture
 
-## Documentation
+- SPY and QQQ mean reversion on 15-minute bars.
+- BTC/USD momentum breakout on 1-hour bars.
+- GLD and USO trend following on session-anchored 4-hour bars.
+- One event-driven path serves backtest, paper, and live modes; only the data feed and execution
+  handler implementations change.
+- Strategies emit signals only. Every order passes the mandatory risk gate, and broker access is
+  available only through `BrokerInterface`.
+- The system reconciles broker positions at startup, uses deterministic backtests and artifacts,
+  and keeps configuration in YAML with secrets isolated in `.env`.
 
-- `PROJECT.md` — permanent project memory: decisions, risk policy, roadmap, status. Read this first.
-- `CLAUDE.md` — standing instructions for Claude Code (the AI developer).
-- `SPEC.md` — full original requirements.
+The initial strategy parameters are hypotheses to validate, not claims of profitability. Phase 9
+will add historical optimization and validation tooling; it does not authorize Gate A or enable a
+strategy.
 
-## Stack
+## Local setup (Windows PowerShell)
 
-Python 3.11+ · Alpaca API (paper first) · SQLite state · pytest · YAML config · systemd deployment (Ubuntu VPS)
+From the repository root, create and activate a virtual environment, then install runtime,
+development, and editable-package dependencies:
 
-Quick start arrives in Phase 2.
+```powershell
+git clone https://github.com/Swagson124/AstraQuant.git
+Set-Location AstraQuant
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m pip install -e .
+```
+
+These local checks and backtests do not require broker credentials. Never commit `.env`, API keys,
+generated data, or logs.
+
+## Safe verification
+
+Run the non-trading verification gates from the repository root:
+
+```powershell
+python -m pytest -q
+ruff check .
+black --check .
+```
+
+## Local deterministic backtest
+
+The backtest runner consumes local JSONL bar files and writes deterministic artifacts to a local
+directory. It must not contact Alpaca or any broker. The validation CLI will land in Phase 9;
+`scripts/run_validation.py` does not exist yet.
+
+```text
+python scripts/run_backtest.py --config <backtest.yaml> --data <bars.jsonl> [more-bars.jsonl ...] --output <artifact-directory> [--runtime-config-dir <config-directory>]
+```
+
+Use only local paths for `--config`, `--data`, `--output`, and the optional
+`--runtime-config-dir`. Paper and live command invocation is intentionally not documented because
+neither mode is authorized.
+
+## Repository map and docs index
+
+```text
+config/         YAML settings, risk policy, strategy, and backtest configuration
+src/tradebot/   Event-driven engine, feeds, strategies, risk, execution, and reporting
+tests/          Pytest suite
+scripts/        Local command-line runners, including run_backtest.py
+reports/        Machine-readable generated artifacts for downstream review
+```
+
+- [`PROJECT.md`](PROJECT.md) — read first; authoritative status, architecture, risk policy, and
+  roadmap.
+- [`AGENTS.md`](AGENTS.md) — standing repository and automation instructions.
+- [`CLAUDE.md`](CLAUDE.md) — bounded implementation-worker guidance.
+- [`SPEC.md`](SPEC.md) — original requirements and strategy hypotheses.
+- [`config/`](config/) — configuration files; secrets belong only in `.env`.
+- [`src/tradebot/`](src/tradebot/) — application source.
+- [`tests/`](tests/) — automated tests.
+- [`scripts/`](scripts/) — local utilities and runners.
+- [`reports/`](reports/) — generated, machine-readable reports and artifacts.
