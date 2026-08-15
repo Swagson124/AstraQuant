@@ -5,14 +5,15 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "55a26cd4295c2d6e817333bd6e3032ab637582b4",
-  "last_completed_head_subject": "docs: synchronize phase 9 controls and status",
+  "last_completed_head": "4f72e183265140f89abd8c5a2c9d1200996e8255",
+  "last_completed_head_subject": "feat(automation): use provider-quota-only Claude workers",
   "completed_gates": [
     "phase8-consolidated-cowork-audit",
     "phase9-planning",
     "phase9-clean-baseline-5986-passed-7-skipped",
     "phase9-task1-context-packet-bootstrap-approved",
-    "phase9-documentation-control-sync"
+    "phase9-documentation-control-sync",
+    "phase9-provider-quota-only-claude-policy"
   ],
   "next_task": "phase-9-packet-a-unbounded-tasks-2-through-4",
   "remaining_roadmap": [
@@ -29,5 +30,5 @@
     "Paper trading and live trading are unauthorized; live also requires explicit in-session confirmation."
   ],
   "terminal_states": ["ready_for_cowork_audit", "human_required", "complete"],
-  "notes": "Phase 9 is implementation-only and uses baseline-first falsification. Mark approved provider-quota-only Claude use on 2026-08-15: no local turn, dollar, or call-count limits. The prior initialized phase-9-packet-a raw evidence remains preserved under .agent-loop and is superseded without deletion by phase-9-packet-a-unbounded. Its temporary baseline is ab7e673093c22be7b5a1d0fc2982b0950ea687fb; after the policy commit the deterministic coordinator must narrow-rebind it to the exact clean predecessor before initialization. Packet B is rebound only after Packet A. Closed paths, deterministic gates, independent review, same-finding adjudication, Cowork, and Gate A/B protections remain unchanged. No Gate A, paper, live, broker, credential, or Phase 10 action is authorized."
+  "notes": "Phase 9 is implementation-only and uses baseline-first falsification. Mark approved provider-quota-only Claude use on 2026-08-15: no local turn, dollar, or call-count limits. The prior initialized phase-9-packet-a raw evidence remains preserved under .agent-loop and is superseded without deletion by phase-9-packet-a-unbounded. The replacement packet is bound to the exact provider-quota policy commit and must be initialized only after the narrow baseline-binding commit. Packet B is rebound only after Packet A. Closed paths, deterministic gates, independent review, same-finding adjudication, Cowork, and Gate A/B protections remain unchanged. No Gate A, paper, live, broker, credential, or Phase 10 action is authorized."
 }
