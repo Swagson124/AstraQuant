@@ -1865,3 +1865,56 @@ def test_phase7b_close_reservation_store_supersession_seam_is_underscore_private
     assert (
         "prepare_strategy_exit_supersession_on_connection" not in top_level_function_names
     ), "the exact-candidate's non-underscored supersession seam name must not reappear"
+
+
+# --- Phase 9 Task 2/4 purity: validation_models.py/dataset.py/folds.py/
+# validation_costs.py must never gain a broker, credential, environment, or
+# network dependency -- config/validation.yaml, explicit in-memory inputs,
+# and dataset.py's explicitly named contained local files are their entire
+# input surface. ---
+
+_PHASE9_FORBIDDEN_IMPORT_ROOTS = {
+    "alpaca",
+    "httpx",
+    "os",
+    "requests",
+    "socket",
+    "sqlite3",
+    "subprocess",
+    "urllib",
+    "tradebot.brokers",
+    "tradebot.execution",
+    "tradebot.risk",
+}
+
+
+def _assert_phase9_module_has_no_forbidden_import_surface(relative_path: str) -> None:
+    path = SRC_ROOT / relative_path
+    imported_modules, forbidden_calls = _pure_module_import_surface(path)
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(
+            module == root or module.startswith(f"{root}.")
+            for root in _PHASE9_FORBIDDEN_IMPORT_ROOTS
+        )
+    ]
+    assert offenders == [], f"{relative_path} imports forbidden surface: {offenders}"
+    assert forbidden_calls == [], f"{relative_path} makes forbidden calls: {forbidden_calls}"
+
+
+def test_validation_models_has_no_forbidden_import_surface():
+    _assert_phase9_module_has_no_forbidden_import_surface("backtest/validation_models.py")
+
+
+def test_dataset_has_no_forbidden_import_surface():
+    _assert_phase9_module_has_no_forbidden_import_surface("backtest/dataset.py")
+
+
+def test_folds_has_no_forbidden_import_surface():
+    _assert_phase9_module_has_no_forbidden_import_surface("backtest/folds.py")
+
+
+def test_validation_costs_has_no_forbidden_import_surface():
+    _assert_phase9_module_has_no_forbidden_import_surface("backtest/validation_costs.py")

@@ -1,0 +1,890 @@
+"""Phase 9 Task 4: frozen local historical-dataset authority.
+
+`build_dataset_manifest` reads explicitly named local UTF-8 JSONL bar files
+into a `DatasetManifest` (validation_models.DatasetManifest): each file's
+authoritative provenance (source, feed/venue, adjustment, symbol, timeframe,
+aggregation policy) is caller-supplied `DatasetFileMetadata`, since it can
+never be inferred from raw OHLCV numbers alone -- only structural properties
+(row count, first/last bar, content hash) are recomputed directly from file
+bytes, through ordinary `Bar` validation (never a bespoke parser that could
+silently diverge from what the rest of the codebase treats as a valid bar).
+
+`verify_dataset_manifest` re-reads every file from disk and fails closed
+(`DatasetIntegrityError`) on any drift from what the manifest records:
+checksum mismatch, row-count drift, bad ordering, duplicate timestamps, a
+non-UTC timestamp, or a declared symbol that no longer matches the file's
+rows -- so a manifest can never be trusted from its recorded fields alone;
+every check re-derives the truth from the file's current bytes.
+
+Pure module: no broker SDK, no `os.environ`/`os.getenv`, no network, no
+SQLite -- its only I/O is one byte snapshot plus local containment/type
+checks on caller-supplied paths.
+
+Equity files are checked against explicitly supplied, frozen, production-
+schema exchange-calendar cache files. Those cache bytes, years, and session
+bounds are hash-bound into canonical manifest evidence; no backend or
+network fallback exists. BTC/USD remains calendar-independent.
+
+Only after every source snapshot passes in-memory validation, the complete
+set is written beneath a contained staging directory and atomically promoted
+as one immutable ``phase9-dataset`` directory. Its canonical
+``series/<identity>.jsonl`` and ``calendar/<year>.json`` children become the
+manifest's local root. Consequently canonical manifest JSON can be reloaded,
+rebound to that promoted root, and verified without retaining source
+filenames. Late validation/publish failures never expose a partial canonical
+set, while an identical pre-existing complete set is safely reused.
+Session-final short GLD/USO bars remain in those snapshots with
+``is_partial=True``: ``exclude_partial`` is the downstream strategy-
+indicator policy, not permission to delete bars needed by marks/gateways.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import stat
+import tempfile
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path, PosixPath, WindowsPath
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from tradebot.backtest.validation_models import (
+    ALPACA_CRYPTO_LOCS,
+    CalendarFileEvidence,
+    DatasetFileEvidence,
+    DatasetManifest,
+    _canonical_calendar_file_path,
+    _canonical_dataset_file_path,
+    _revalidate_dataset_manifest,
+)
+from tradebot.core.models import Bar
+from tradebot.core.timeframe import AnchorMode, Timeframe
+
+__all__ = [
+    "DatasetFileMetadata",
+    "DatasetIntegrityError",
+    "DatasetMetadata",
+    "build_dataset_manifest",
+    "verify_dataset_manifest",
+]
+
+
+class DatasetIntegrityError(Exception):
+    """Raised when a dataset file's current, freshly re-read bytes violate
+    a structural requirement (valid JSON/Bar, UTC timestamps, canonical
+    ascending order, no duplicate bar starts, declared-symbol match) or no
+    longer match what a DatasetManifest previously recorded (checksum, row
+    count, first/last bar) -- always before any candidate execution ever
+    reads this file."""
+
+
+class DatasetFileMetadata(BaseModel):
+    """Caller-declared, not-recomputable provenance for one dataset file
+    (design doc, "Historical-data authority") -- paired with its `Path` by
+    position in `build_dataset_manifest`'s `paths`/`metadata.files` tuples.
+    For BTC/USD, ``feed_or_venue`` is the exact Alpaca ``loc`` observed by
+    acquisition; this layer validates but never selects it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source: str
+    feed_or_venue: str
+    adjustment: str
+    symbol: str
+    timeframe: Timeframe
+    aggregation_policy: str
+
+    @model_validator(mode="after")
+    def _validate(self) -> DatasetFileMetadata:
+        expected = _PRIMARY_POLICY.get(self.symbol)
+        if expected is None:
+            raise ValueError(f"unsupported Phase 9 primary symbol {self.symbol!r}")
+        expected_feed, expected_adjustment, expected_timeframe = expected
+        if self.source != "alpaca":
+            raise ValueError(f"{self.symbol}: source must be 'alpaca', got {self.source!r}")
+        if self.symbol == "BTC/USD" and self.feed_or_venue not in ALPACA_CRYPTO_LOCS:
+            raise ValueError(
+                "BTC/USD: feed_or_venue must be one exact allowed Alpaca loc "
+                f"{tuple(sorted(ALPACA_CRYPTO_LOCS))!r}, got {self.feed_or_venue!r}"
+            )
+        if self.symbol != "BTC/USD" and self.feed_or_venue != expected_feed:
+            raise ValueError(
+                f"{self.symbol}: feed_or_venue must be {expected_feed!r}, "
+                f"got {self.feed_or_venue!r}"
+            )
+        if self.adjustment != expected_adjustment:
+            raise ValueError(
+                f"{self.symbol}: adjustment must be {expected_adjustment!r}, "
+                f"got {self.adjustment!r}"
+            )
+        if self.timeframe != expected_timeframe:
+            raise ValueError(
+                f"{self.symbol}: timeframe must be {expected_timeframe!r}, got {self.timeframe!r}"
+            )
+        if self.aggregation_policy != "exclude_partial":
+            raise ValueError(
+                f"{self.symbol}: aggregation_policy must be 'exclude_partial', "
+                f"got {self.aggregation_policy!r}"
+            )
+        return self
+
+
+class DatasetMetadata(BaseModel):
+    """`files[i]` describes `paths[i]` in a `build_dataset_manifest` call."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    local_root: Path
+    calendar_paths: tuple[Path, ...] = ()
+    files: tuple[DatasetFileMetadata, ...]
+
+
+_PRIMARY_POLICY = {
+    "SPY": ("sip", "all", Timeframe.from_config("15min", "equity")),
+    "QQQ": ("sip", "all", Timeframe.from_config("15min", "equity")),
+    "BTC/USD": (None, "none", Timeframe.from_config("1hour", "crypto")),
+    "GLD": ("sip", "all", Timeframe.from_config("4hour", "equity")),
+    "USO": ("sip", "all", Timeframe.from_config("4hour", "equity")),
+}
+_EASTERN = ZoneInfo("America/New_York")
+_CONCRETE_PATH_TYPES = (PosixPath, WindowsPath)
+_USO_EARLIEST = datetime(2021, 1, 4, tzinfo=UTC)
+_CANONICAL_ANCHOR = _USO_EARLIEST
+_PRIMARY_SYMBOLS = ("BTC/USD", "GLD", "QQQ", "SPY", "USO")
+_CANONICAL_DATASET_DIR_NAME = "phase9-dataset"
+
+
+def _exact_model_fields(value: object, expected_type: type[BaseModel]) -> dict[str, object]:
+    if type(value) is not expected_type:
+        raise ValueError(f"expected exact {expected_type.__name__}, got {type(value).__name__}")
+    fields = vars(value)
+    if set(fields) != set(expected_type.model_fields):
+        raise ValueError(f"{expected_type.__name__} has an invalid field shape")
+    return {name: getattr(value, name) for name in expected_type.model_fields}
+
+
+def _revalidate_metadata(value: object) -> DatasetMetadata:
+    fields = _exact_model_fields(value, DatasetMetadata)
+    calendar_paths = fields["calendar_paths"]
+    if type(calendar_paths) is not tuple or any(
+        type(path) not in _CONCRETE_PATH_TYPES for path in calendar_paths
+    ):
+        raise ValueError("DatasetMetadata.calendar_paths must be an exact tuple of concrete Paths")
+    files = fields["files"]
+    if type(files) is not tuple:
+        raise ValueError(
+            f"DatasetMetadata.files must be an exact tuple, got {type(files).__name__}"
+        )
+    rebuilt_files = []
+    for item in files:
+        item_fields = _exact_model_fields(item, DatasetFileMetadata)
+        timeframe = item_fields["timeframe"]
+        item_fields["timeframe"] = _exact_model_fields(timeframe, Timeframe)
+        rebuilt_files.append(DatasetFileMetadata.model_validate(item_fields))
+    fields["files"] = tuple(rebuilt_files)
+    return DatasetMetadata.model_validate(fields)
+
+
+def _is_reparse_point(path: Path) -> bool:
+    attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _is_unc_path(path: Path) -> bool:
+    return str(path).startswith("\\\\")
+
+
+def _reject_unsafe_ancestor_chain(path: Path, *, stop: Path | None = None) -> None:
+    current = path
+    while True:
+        if _is_unc_path(current) or current.is_symlink() or _is_reparse_point(current):
+            raise DatasetIntegrityError(
+                f"local path ancestor must be non-UNC and non-reparse, got {current}"
+            )
+        if current == stop or current.parent == current:
+            return
+        current = current.parent
+
+
+def _checked_root(root: Path) -> Path:
+    if type(root) not in _CONCRETE_PATH_TYPES:
+        raise DatasetIntegrityError(f"local_root must be a concrete Path, got {root!r}")
+    absolute = root.absolute()
+    if _is_unc_path(absolute):
+        raise DatasetIntegrityError(f"local_root must be local, got {root}")
+    _reject_unsafe_ancestor_chain(absolute)
+    resolved = absolute.resolve(strict=True)
+    if _is_unc_path(resolved):
+        raise DatasetIntegrityError(f"local_root resolved to UNC path {resolved}")
+    _reject_unsafe_ancestor_chain(resolved)
+    if not resolved.is_dir():
+        raise DatasetIntegrityError(f"local_root is not a directory: {root}")
+    return resolved
+
+
+def _checked_file(root: Path, path: Path) -> tuple[Path, str]:
+    if type(path) not in _CONCRETE_PATH_TYPES or _is_unc_path(path):
+        raise DatasetIntegrityError(f"dataset path must be a local concrete Path, got {path!r}")
+    candidate = path if path.is_absolute() else root / path
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError as exc:
+        raise DatasetIntegrityError(f"dataset path escapes local_root: {path}") from exc
+    _reject_unsafe_ancestor_chain(candidate, stop=root)
+    resolved = candidate.resolve(strict=True)
+    if _is_unc_path(resolved):
+        raise DatasetIntegrityError(f"dataset path resolved to UNC path: {path}")
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise DatasetIntegrityError(f"dataset path resolves outside local_root: {path}") from exc
+    _reject_unsafe_ancestor_chain(resolved, stop=root)
+    if not stat.S_ISREG(resolved.stat().st_mode):
+        raise DatasetIntegrityError(f"dataset path is not a regular file: {path}")
+    return resolved, relative.as_posix()
+
+
+def _validate_canonical_relative_path(relative_path: str) -> Path:
+    relative = Path(relative_path)
+    if (
+        relative.is_absolute()
+        or len(relative.parts) != 2
+        or relative.parts[0] not in {"series", "calendar"}
+        or relative.name in {"", ".", ".."}
+    ):
+        raise DatasetIntegrityError(f"invalid canonical evidence path {relative_path!r}")
+    return relative
+
+
+def _cleanup_staging_directory(stage: Path, relative_paths: tuple[str, ...]) -> None:
+    """Remove only the exact staging files/directories this module created."""
+    for relative_path in relative_paths:
+        path = stage / _validate_canonical_relative_path(relative_path)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    for directory_name in ("series", "calendar"):
+        directory = stage / directory_name
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            pass
+    try:
+        stage.rmdir()
+    except FileNotFoundError:
+        pass
+
+
+def _stage_canonical_evidence_set(root: Path, payloads: dict[str, bytes]) -> Path:
+    relative_paths = tuple(sorted(payloads))
+    for relative_path in relative_paths:
+        _validate_canonical_relative_path(relative_path)
+    stage = Path(tempfile.mkdtemp(prefix=".phase9-stage-", dir=root))
+    checked_stage = _checked_root(stage)
+    complete = False
+    try:
+        for directory_name in sorted({Path(path).parts[0] for path in relative_paths}):
+            directory = checked_stage / directory_name
+            directory.mkdir()
+            _checked_root(directory)
+        for relative_path in relative_paths:
+            target = checked_stage / _validate_canonical_relative_path(relative_path)
+            with target.open("xb") as handle:
+                written = handle.write(payloads[relative_path])
+                if written != len(payloads[relative_path]):
+                    raise DatasetIntegrityError(
+                        f"short staging write for canonical evidence {relative_path}"
+                    )
+            checked_target, _relative = _checked_file(checked_stage, target)
+            if checked_target.read_bytes() != payloads[relative_path]:
+                raise DatasetIntegrityError(
+                    f"staged canonical evidence bytes drifted for {relative_path}"
+                )
+        complete = True
+        return checked_stage
+    finally:
+        if not complete:
+            _cleanup_staging_directory(checked_stage, relative_paths)
+
+
+def _existing_canonical_set_matches(published_root: Path, payloads: dict[str, bytes]) -> bool:
+    checked_root = _checked_root(published_root)
+    expected_paths = tuple(sorted(payloads))
+    expected_directories = {Path(path).parts[0] for path in expected_paths}
+    actual_directories = {path.name for path in checked_root.iterdir()}
+    if actual_directories != expected_directories:
+        return False
+    actual_paths: list[str] = []
+    for directory_name in sorted(expected_directories):
+        directory = _checked_root(checked_root / directory_name)
+        if directory.parent != checked_root:
+            raise DatasetIntegrityError("canonical evidence directory escaped published root")
+        for path in directory.iterdir():
+            checked_path, relative_path = _checked_file(checked_root, path)
+            actual_paths.append(relative_path)
+            expected = payloads.get(relative_path)
+            if expected is None or checked_path.read_bytes() != expected:
+                return False
+    return tuple(sorted(actual_paths)) == expected_paths
+
+
+def _publish_canonical_evidence_set(root: Path, payloads: dict[str, bytes]) -> Path:
+    """Stage a complete evidence set, then atomically promote one directory."""
+    if not payloads:
+        raise DatasetIntegrityError("canonical evidence set must not be empty")
+    relative_paths = tuple(sorted(payloads))
+    stage = _stage_canonical_evidence_set(root, payloads)
+    published_root = root / _CANONICAL_DATASET_DIR_NAME
+    try:
+        try:
+            stage.rename(published_root)
+        except OSError as exc:
+            if not published_root.exists():
+                raise DatasetIntegrityError(
+                    "atomic canonical evidence directory promotion failed"
+                ) from exc
+            if not _existing_canonical_set_matches(published_root, payloads):
+                raise DatasetIntegrityError(
+                    "canonical evidence set is immutable and already has different content"
+                ) from exc
+        return _checked_root(published_root)
+    finally:
+        if stage.exists():
+            _cleanup_staging_directory(stage, relative_paths)
+
+
+def _parse_frozen_calendar(
+    data: bytes, path: Path
+) -> tuple[int, dict[date, tuple[datetime, datetime]]]:
+    try:
+        decoded = data.decode("utf-8")
+        payload = json.loads(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DatasetIntegrityError(f"{path}: invalid frozen calendar JSON: {exc}") from exc
+    if not isinstance(payload, dict) or not payload:
+        raise DatasetIntegrityError(f"{path}: frozen calendar must be a non-empty JSON object")
+    sessions: dict[date, tuple[datetime, datetime]] = {}
+    years: set[int] = set()
+    for raw_date, raw_session in payload.items():
+        if type(raw_date) is not str or not isinstance(raw_session, dict):
+            raise DatasetIntegrityError(f"{path}: invalid frozen calendar entry {raw_date!r}")
+        if set(raw_session) != {"open", "close"}:
+            raise DatasetIntegrityError(
+                f"{path}: calendar session {raw_date!r} must contain exactly open/close"
+            )
+        try:
+            session_date = date.fromisoformat(raw_date)
+            session_open = datetime.fromisoformat(raw_session["open"])
+            session_close = datetime.fromisoformat(raw_session["close"])
+        except (TypeError, ValueError) as exc:
+            raise DatasetIntegrityError(
+                f"{path}: invalid calendar session {raw_date!r}: {exc}"
+            ) from exc
+        for name, moment in (("open", session_open), ("close", session_close)):
+            if moment.tzinfo is None or moment.utcoffset() != timedelta(0):
+                raise DatasetIntegrityError(
+                    f"{path}: session {raw_date} {name} must be timezone-aware UTC"
+                )
+        if session_open.date() != session_date or session_close <= session_open:
+            raise DatasetIntegrityError(f"{path}: incoherent calendar session {raw_date!r}")
+        sessions[session_date] = (session_open, session_close)
+        years.add(session_date.year)
+    if len(years) != 1:
+        raise DatasetIntegrityError(
+            f"{path}: each frozen calendar file must contain exactly one year, got {years!r}"
+        )
+    return next(iter(years)), dict(sorted(sessions.items()))
+
+
+def _load_frozen_calendars(
+    root: Path, paths: tuple[Path, ...], *, require_canonical_paths: bool
+) -> tuple[
+    tuple[CalendarFileEvidence, ...],
+    dict[date, tuple[datetime, datetime]],
+    tuple[tuple[str, bytes], ...],
+]:
+    evidences: list[CalendarFileEvidence] = []
+    all_sessions: dict[date, tuple[datetime, datetime]] = {}
+    payloads: list[tuple[str, bytes]] = []
+    for calendar_path in paths:
+        checked_path, relative_path = _checked_file(root, calendar_path)
+        data = checked_path.read_bytes()
+        year, sessions = _parse_frozen_calendar(data, checked_path)
+        if any(session_date in all_sessions for session_date in sessions):
+            raise DatasetIntegrityError(f"duplicate calendar year/session in {checked_path}")
+        all_sessions.update(sessions)
+        dates = tuple(sessions)
+        evidence = CalendarFileEvidence(
+            path=relative_path,
+            year=year,
+            content_sha256=hashlib.sha256(data).hexdigest(),
+            session_count=len(sessions),
+            first_session_date=dates[0],
+            last_session_date=dates[-1],
+        )
+        canonical_path = _canonical_calendar_file_path(year)
+        if require_canonical_paths and relative_path != canonical_path:
+            raise DatasetIntegrityError(
+                f"calendar evidence must use canonical local path {canonical_path!r}, "
+                f"got {relative_path!r}"
+            )
+        evidences.append(
+            CalendarFileEvidence.model_validate(
+                evidence.model_dump(mode="python") | {"path": canonical_path}
+            )
+        )
+        payloads.append((canonical_path, data))
+    ordered = tuple(sorted(evidences, key=lambda item: item.year))
+    if len({item.year for item in ordered}) != len(ordered):
+        raise DatasetIntegrityError("frozen calendar paths must contain unique years")
+    return ordered, dict(sorted(all_sessions.items())), tuple(sorted(payloads))
+
+
+def _parse_bars(data: bytes, path: Path, symbol: str, timeframe: Timeframe) -> tuple[Bar, ...]:
+    """Read `path` as UTF-8 JSONL, one flat OHLCV row per non-blank line,
+    into canonically ordered, duplicate-free `Bar`s for `symbol`/
+    `timeframe` -- through ordinary `Bar` validation, which itself rejects
+    a non-UTC or otherwise malformed timestamp. Raises
+    `DatasetIntegrityError` (never a bare parser exception) for any
+    malformed line, a row whose own declared symbol disagrees with
+    `symbol`, an out-of-order bar, a duplicate bar start, or an empty
+    file."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DatasetIntegrityError(f"{path}: invalid UTF-8: {exc}") from exc
+    bars: list[Bar] = []
+    previous_start: datetime | None = None
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise DatasetIntegrityError(f"{path}:{line_number}: invalid JSON: {exc}") from exc
+        if not isinstance(row, dict):
+            raise DatasetIntegrityError(
+                f"{path}:{line_number}: expected a JSON object, got {row!r}"
+            )
+        if "symbol" not in row or "timeframe" not in row:
+            raise DatasetIntegrityError(
+                f"{path}:{line_number}: bar must explicitly contain symbol and timeframe"
+            )
+        row_symbol = row["symbol"]
+        if row_symbol != symbol:
+            raise DatasetIntegrityError(
+                f"{path}:{line_number}: bar symbol {row_symbol!r} does not match declared "
+                f"symbol {symbol!r}"
+            )
+        try:
+            bar = Bar.model_validate(row)
+        except Exception as exc:
+            raise DatasetIntegrityError(f"{path}:{line_number}: invalid bar: {exc}") from exc
+        if bar.timeframe != timeframe:
+            raise DatasetIntegrityError(
+                f"{path}:{line_number}: bar timeframe {bar.timeframe!r} does not match "
+                f"declared timeframe {timeframe!r}"
+            )
+        duration = bar.end - bar.start
+        if bar.is_partial and not (
+            timeframe.anchor is AnchorMode.SESSION_OPEN
+            and timedelta(0) < duration < timeframe.nominal_duration
+        ):
+            raise DatasetIntegrityError(
+                f"{path}:{line_number}: partial bar must be a shorter positive "
+                "session-anchored equity interval"
+            )
+        if not bar.is_partial and duration != timeframe.nominal_duration:
+            raise DatasetIntegrityError(
+                f"{path}:{line_number}: bar interval does not equal {timeframe.nominal_duration}"
+            )
+        _validate_anchor(path, line_number, bar)
+        if previous_start is not None:
+            if bar.start == previous_start:
+                raise DatasetIntegrityError(
+                    f"{path}:{line_number}: duplicate bar start {bar.start!r}"
+                )
+            if bar.start < previous_start:
+                raise DatasetIntegrityError(
+                    f"{path}:{line_number}: bars must be sorted ascending by start, got "
+                    f"{bar.start!r} after {previous_start!r}"
+                )
+        previous_start = bar.start
+        if bars:
+            previous = bars[-1]
+            if bar.start < previous.end:
+                raise DatasetIntegrityError(
+                    f"{path}:{line_number}: bar overlaps previous interval ending {previous.end!r}"
+                )
+            if timeframe.anchor is AnchorMode.CALENDAR and bar.start != previous.end:
+                raise DatasetIntegrityError(
+                    f"{path}:{line_number}: gap between {previous.end!r} and {bar.start!r}"
+                )
+            if (
+                timeframe.anchor is AnchorMode.SESSION_OPEN
+                and bar.start.astimezone(_EASTERN).date()
+                == previous.start.astimezone(_EASTERN).date()
+                and bar.start != previous.end
+            ):
+                raise DatasetIntegrityError(
+                    f"{path}:{line_number}: intraday gap between {previous.end!r} and {bar.start!r}"
+                )
+        bars.append(bar)
+    if not bars:
+        raise DatasetIntegrityError(f"{path}: contains no bars")
+    return tuple(bars)
+
+
+def _validate_anchor(path: Path, line_number: int, bar: Bar) -> None:
+    if bar.timeframe.anchor is AnchorMode.CALENDAR:
+        midnight = bar.start.replace(hour=0, minute=0, second=0, microsecond=0)
+        if (bar.start - midnight) % bar.timeframe.nominal_duration:
+            raise DatasetIntegrityError(
+                f"{path}:{line_number}: calendar bar is not UTC-midnight anchored"
+            )
+        return
+    local_start = bar.start.astimezone(_EASTERN)
+    local_end = bar.end.astimezone(_EASTERN)
+    session_open = datetime.combine(local_start.date(), time(9, 30), tzinfo=_EASTERN)
+    session_close = datetime.combine(local_start.date(), time(16, 0), tzinfo=_EASTERN)
+    offset = local_start - session_open
+    if offset < timedelta(0) or offset % bar.timeframe.nominal_duration:
+        raise DatasetIntegrityError(
+            f"{path}:{line_number}: equity bar is not session-open anchored"
+        )
+    if local_end > session_close:
+        raise DatasetIntegrityError(f"{path}:{line_number}: equity bar extends past session close")
+
+
+def _build_file_evidence(
+    path: Path, relative_path: str, data: bytes, file_metadata: DatasetFileMetadata
+) -> tuple[DatasetFileEvidence, tuple[Bar, ...]]:
+    bars = _parse_bars(data, path, file_metadata.symbol, file_metadata.timeframe)
+    if file_metadata.symbol == "USO" and bars[0].start < _USO_EARLIEST:
+        raise DatasetIntegrityError(
+            f"{path}: USO history must begin no earlier than {_USO_EARLIEST.isoformat()}"
+        )
+    return (
+        DatasetFileEvidence(
+            path=relative_path,
+            source=file_metadata.source,
+            feed_or_venue=file_metadata.feed_or_venue,
+            adjustment=file_metadata.adjustment,
+            symbol=file_metadata.symbol,
+            timeframe=file_metadata.timeframe,
+            first_bar=bars[0].start,
+            last_bar=bars[-1].end,
+            row_count=len(bars),
+            content_sha256=hashlib.sha256(data).hexdigest(),
+            gap_summary=(),
+            aggregation_policy=file_metadata.aggregation_policy,
+        ),
+        bars,
+    )
+
+
+def _is_equity_symbol(symbol: str) -> bool:
+    return symbol != "BTC/USD"
+
+
+def _is_utc_month_boundary(moment: datetime) -> bool:
+    return (
+        moment.day == 1
+        and moment.hour == 0
+        and moment.minute == 0
+        and moment.second == 0
+        and moment.microsecond == 0
+    )
+
+
+def _required_calendar_years(cutoff: datetime) -> tuple[int, ...]:
+    last_included = cutoff - timedelta(microseconds=1)
+    return tuple(range(_CANONICAL_ANCHOR.year, last_included.year + 1))
+
+
+def _require_complete_calendar_evidence(
+    calendar_files: tuple[CalendarFileEvidence, ...], cutoff: datetime
+) -> None:
+    expected_years = _required_calendar_years(cutoff)
+    actual_years = tuple(item.year for item in calendar_files)
+    if actual_years != expected_years:
+        raise DatasetIntegrityError(
+            f"frozen calendar years must be exactly {expected_years!r}, got {actual_years!r}"
+        )
+    for evidence in calendar_files:
+        if evidence.first_session_date.month != 1 or evidence.last_session_date.month != 12:
+            raise DatasetIntegrityError(
+                f"frozen calendar {evidence.year} must cover the full calendar year"
+            )
+
+
+def _expected_session_bars(
+    timeframe: Timeframe,
+    sessions: dict[date, tuple[datetime, datetime]],
+    *,
+    start: datetime,
+    cutoff: datetime,
+) -> tuple[tuple[datetime, datetime, bool], ...]:
+    expected: list[tuple[datetime, datetime, bool]] = []
+    for session_open, session_close in sessions.values():
+        if session_open < start or session_open >= cutoff:
+            continue
+        bar_start = session_open
+        while bar_start + timeframe.nominal_duration <= session_close:
+            expected.append((bar_start, bar_start + timeframe.nominal_duration, False))
+            bar_start += timeframe.nominal_duration
+        if bar_start < session_close:
+            expected.append((bar_start, session_close, True))
+    return tuple(expected)
+
+
+def _validate_equity_bars_against_calendar(
+    symbol: str,
+    timeframe: Timeframe,
+    bars: tuple[Bar, ...],
+    sessions: dict[date, tuple[datetime, datetime]],
+    *,
+    complete_cutoff: datetime | None,
+) -> None:
+    actual = tuple((bar.start, bar.end, bar.is_partial) for bar in bars)
+    if complete_cutoff is None:
+        expected = _expected_session_bars(
+            timeframe,
+            sessions,
+            start=bars[0].start.replace(hour=0, minute=0, second=0, microsecond=0),
+            cutoff=(bars[-1].start + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ),
+        )
+    else:
+        expected = _expected_session_bars(
+            timeframe,
+            sessions,
+            start=_CANONICAL_ANCHOR,
+            cutoff=complete_cutoff,
+        )
+    if actual != expected:
+        raise DatasetIntegrityError(
+            f"{symbol}: bars do not exactly match frozen exchange sessions and "
+            "the canonical session aggregation"
+        )
+
+
+def _require_primary_evidence_policy(evidence: DatasetFileEvidence) -> None:
+    expected = _PRIMARY_POLICY.get(evidence.symbol)
+    if expected is None:
+        raise DatasetIntegrityError(f"unsupported Phase 9 primary symbol {evidence.symbol!r}")
+    feed, adjustment, timeframe = expected
+    if (
+        evidence.source != "alpaca"
+        or evidence.adjustment != adjustment
+        or evidence.timeframe != timeframe
+        or evidence.aggregation_policy != "exclude_partial"
+    ):
+        raise DatasetIntegrityError(
+            f"{evidence.symbol}: manifest provenance does not match the primary data policy"
+        )
+    if evidence.symbol == "BTC/USD":
+        if evidence.feed_or_venue not in ALPACA_CRYPTO_LOCS:
+            raise DatasetIntegrityError(
+                "BTC/USD manifest provenance must bind one exact allowed Alpaca loc"
+            )
+    elif evidence.feed_or_venue != feed:
+        raise DatasetIntegrityError(
+            f"{evidence.symbol}: manifest provenance does not match the primary data policy"
+        )
+    if evidence.symbol == "USO" and evidence.first_bar < _USO_EARLIEST:
+        raise DatasetIntegrityError(
+            f"USO history must begin no earlier than {_USO_EARLIEST.isoformat()}"
+        )
+
+
+def build_dataset_manifest(paths: tuple[Path, ...], metadata: DatasetMetadata) -> DatasetManifest:
+    """Build a frozen `DatasetManifest` from `paths`, one file per
+    `metadata.files` entry at the same index. `creation_boundary` is
+    derived, never caller-supplied. For the authoritative all-five dataset,
+    it is BTC/USD's exact UTC month-boundary `last_bar`; partial structural
+    builds use the latest recorded `last_bar`. Output file order is
+    the canonical `(symbol, first_bar)` order regardless of `paths`'
+    order, matching `DatasetManifest`'s own sort invariant."""
+    canonical_metadata = _revalidate_metadata(metadata)
+    root = _checked_root(canonical_metadata.local_root)
+    if len(paths) != len(canonical_metadata.files):
+        raise ValueError(
+            f"paths ({len(paths)}) and metadata.files "
+            f"({len(canonical_metadata.files)}) must have the same length"
+        )
+    has_equity = any(_is_equity_symbol(item.symbol) for item in canonical_metadata.files)
+    if has_equity and not canonical_metadata.calendar_paths:
+        raise DatasetIntegrityError("equity datasets require frozen local calendar-cache files")
+    calendar_files, sessions, calendar_payloads = _load_frozen_calendars(
+        root,
+        canonical_metadata.calendar_paths,
+        require_canonical_paths=False,
+    )
+    canonical_payloads = dict(calendar_payloads)
+    file_evidences: list[DatasetFileEvidence] = []
+    bars_by_symbol: dict[str, tuple[Bar, ...]] = {}
+    for path, file_metadata in zip(paths, canonical_metadata.files, strict=True):
+        checked_path, relative_path = _checked_file(root, path)
+        data = checked_path.read_bytes()
+        evidence, bars = _build_file_evidence(checked_path, relative_path, data, file_metadata)
+        canonical_path = _canonical_dataset_file_path(
+            evidence.symbol, evidence.timeframe, evidence.feed_or_venue
+        )
+        canonical_evidence = DatasetFileEvidence.model_validate(
+            evidence.model_dump(mode="python") | {"path": canonical_path}
+        )
+        if canonical_path in canonical_payloads:
+            raise DatasetIntegrityError(f"duplicate canonical evidence path {canonical_path!r}")
+        canonical_payloads[canonical_path] = data
+        file_evidences.append(canonical_evidence)
+        bars_by_symbol[file_metadata.symbol] = bars
+    ordered = tuple(
+        sorted(
+            file_evidences,
+            key=lambda evidence: (
+                evidence.symbol,
+                evidence.timeframe.amount,
+                evidence.timeframe.unit.value,
+                evidence.timeframe.anchor.value,
+                evidence.first_bar,
+            ),
+        )
+    )
+    symbols = tuple(evidence.symbol for evidence in ordered)
+    complete_cutoff: datetime | None = None
+    if symbols == _PRIMARY_SYMBOLS:
+        btc_evidence = next(item for item in ordered if item.symbol == "BTC/USD")
+        creation_boundary = btc_evidence.last_bar
+        if not _is_utc_month_boundary(creation_boundary):
+            raise DatasetIntegrityError(
+                "all-five BTC history must end at an exact UTC calendar-month boundary"
+            )
+        _require_complete_calendar_evidence(calendar_files, creation_boundary)
+        complete_cutoff = creation_boundary
+        if bars_by_symbol["BTC/USD"][0].start != _CANONICAL_ANCHOR:
+            raise DatasetIntegrityError(
+                "BTC/USD history must begin at the canonical 2021-01-04 UTC anchor"
+            )
+    else:
+        creation_boundary = max(evidence.last_bar for evidence in ordered)
+
+    for evidence in ordered:
+        _require_primary_evidence_policy(evidence)
+        if _is_equity_symbol(evidence.symbol):
+            _validate_equity_bars_against_calendar(
+                evidence.symbol,
+                evidence.timeframe,
+                bars_by_symbol[evidence.symbol],
+                sessions,
+                complete_cutoff=complete_cutoff,
+            )
+    validated_manifest = DatasetManifest(
+        schema_version=1,
+        creation_boundary=creation_boundary,
+        local_root=root,
+        calendar_files=calendar_files,
+        files=ordered,
+    )
+    published_root = _publish_canonical_evidence_set(root, canonical_payloads)
+    return validated_manifest.model_copy(update={"local_root": published_root})
+
+
+def verify_dataset_manifest(manifest: DatasetManifest) -> None:
+    """Re-read every file `manifest` records and fail closed
+    (`DatasetIntegrityError`) the first time its current bytes disagree
+    with what the manifest recorded -- checksum, row count, first bar, or
+    last bar -- or the current content itself violates a structural
+    requirement (re-checked via `_parse_bars`). Raises `FileNotFoundError`
+    if a recorded file no longer exists."""
+    canonical_manifest = _revalidate_dataset_manifest(manifest)
+    symbols = tuple(file.symbol for file in canonical_manifest.files)
+    if symbols != _PRIMARY_SYMBOLS:
+        raise DatasetIntegrityError(
+            f"manifest must contain exactly the five primary symbols {_PRIMARY_SYMBOLS!r}, "
+            f"got {symbols!r}"
+        )
+    if not _is_utc_month_boundary(canonical_manifest.creation_boundary):
+        raise DatasetIntegrityError(
+            "DatasetManifest.creation_boundary must be an exact UTC calendar-month boundary"
+        )
+    for file_evidence in canonical_manifest.files:
+        _require_primary_evidence_policy(file_evidence)
+        canonical_path = _canonical_dataset_file_path(
+            file_evidence.symbol,
+            file_evidence.timeframe,
+            file_evidence.feed_or_venue,
+        )
+        if file_evidence.path != canonical_path:
+            raise DatasetIntegrityError(
+                f"{file_evidence.symbol}: evidence must use canonical local path "
+                f"{canonical_path!r}, got {file_evidence.path!r}"
+            )
+    _require_complete_calendar_evidence(
+        canonical_manifest.calendar_files, canonical_manifest.creation_boundary
+    )
+    for calendar_evidence in canonical_manifest.calendar_files:
+        canonical_calendar_path = _canonical_calendar_file_path(calendar_evidence.year)
+        if calendar_evidence.path != canonical_calendar_path:
+            raise DatasetIntegrityError(
+                "calendar evidence must use canonical local path "
+                f"{canonical_calendar_path!r}, got {calendar_evidence.path!r}"
+            )
+    root = _checked_root(canonical_manifest.local_root)
+    calendar_paths = tuple(Path(item.path) for item in canonical_manifest.calendar_files)
+    current_calendar_files, sessions, _calendar_payloads = _load_frozen_calendars(
+        root, calendar_paths, require_canonical_paths=True
+    )
+    if current_calendar_files != canonical_manifest.calendar_files:
+        raise DatasetIntegrityError("frozen calendar evidence drift")
+    bars_by_symbol: dict[str, tuple[Bar, ...]] = {}
+    for file_evidence in canonical_manifest.files:
+        path, _relative = _checked_file(root, Path(file_evidence.path))
+        data = path.read_bytes()
+        recomputed_hash = hashlib.sha256(data).hexdigest()
+        if recomputed_hash != file_evidence.content_sha256:
+            raise DatasetIntegrityError(
+                f"{file_evidence.path}: checksum drift, manifest recorded "
+                f"{file_evidence.content_sha256}, file now hashes to {recomputed_hash}"
+            )
+        bars = _parse_bars(data, path, file_evidence.symbol, file_evidence.timeframe)
+        if len(bars) != file_evidence.row_count:
+            raise DatasetIntegrityError(
+                f"{file_evidence.path}: row_count drift, manifest recorded "
+                f"{file_evidence.row_count}, file now has {len(bars)}"
+            )
+        if bars[0].start != file_evidence.first_bar:
+            raise DatasetIntegrityError(
+                f"{file_evidence.path}: first_bar drift, manifest recorded "
+                f"{file_evidence.first_bar!r}, file now starts at {bars[0].start!r}"
+            )
+        if bars[-1].end != file_evidence.last_bar:
+            raise DatasetIntegrityError(
+                f"{file_evidence.path}: last_bar drift, manifest recorded "
+                f"{file_evidence.last_bar!r}, file now ends at {bars[-1].end!r}"
+            )
+        bars_by_symbol[file_evidence.symbol] = bars
+
+    btc_evidence = next(item for item in canonical_manifest.files if item.symbol == "BTC/USD")
+    if btc_evidence.first_bar != _CANONICAL_ANCHOR:
+        raise DatasetIntegrityError(
+            "BTC/USD history must begin at the canonical 2021-01-04 UTC anchor"
+        )
+    if btc_evidence.last_bar != canonical_manifest.creation_boundary:
+        raise DatasetIntegrityError(
+            "BTC/USD history must end exactly at DatasetManifest.creation_boundary"
+        )
+    for evidence in canonical_manifest.files:
+        if _is_equity_symbol(evidence.symbol):
+            _validate_equity_bars_against_calendar(
+                evidence.symbol,
+                evidence.timeframe,
+                bars_by_symbol[evidence.symbol],
+                sessions,
+                complete_cutoff=canonical_manifest.creation_boundary,
+            )

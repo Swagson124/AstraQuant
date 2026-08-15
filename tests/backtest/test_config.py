@@ -252,7 +252,10 @@ _COST_FIELDS = (
     "commission_per_order",
     "commission_per_unit",
     "commission_minimum",
+    "commission_bps",
 )
+
+_BASIS_POINT_FIELDS = ("half_spread_bps", "slippage_bps", "commission_bps")
 
 
 def test_cost_config_defaults():
@@ -262,6 +265,15 @@ def test_cost_config_defaults():
     assert costs.commission_per_order == Decimal("0")
     assert costs.commission_per_unit == Decimal("0")
     assert costs.commission_minimum == Decimal("0")
+    assert costs.commission_bps == Decimal("0")
+
+
+def test_load_backtest_config_matches_committed_defaults_commission_bps():
+    """Phase 9 Task 3's new field must default to zero for the committed
+    config/backtest.yaml, which never sets it -- every Phase 8 caller and
+    artifact is preserved exactly."""
+    config = load_backtest_config()
+    assert config.costs.commission_bps == Decimal("0")
 
 
 def test_cost_config_frozen_rejects_mutation():
@@ -288,19 +300,19 @@ def test_cost_config_rejects_non_finite_value(field_name, bad_value):
         CostConfig(**{field_name: bad_value})
 
 
-@pytest.mark.parametrize("field_name", ("half_spread_bps", "slippage_bps"))
+@pytest.mark.parametrize("field_name", _BASIS_POINT_FIELDS)
 def test_cost_config_rejects_basis_points_above_bound(field_name):
     with pytest.raises(ValidationError):
         CostConfig(**{field_name: MAX_BASIS_POINTS + Decimal("0.01")})
 
 
-@pytest.mark.parametrize("field_name", ("half_spread_bps", "slippage_bps"))
+@pytest.mark.parametrize("field_name", _BASIS_POINT_FIELDS)
 def test_cost_config_accepts_basis_points_at_exact_bound(field_name):
     costs = CostConfig(**{field_name: MAX_BASIS_POINTS})
     assert getattr(costs, field_name) == MAX_BASIS_POINTS
 
 
-@pytest.mark.parametrize("field_name", ("half_spread_bps", "slippage_bps"))
+@pytest.mark.parametrize("field_name", _BASIS_POINT_FIELDS)
 def test_cost_config_rejects_exactly_ten_thousand_basis_points(field_name):
     """10000 bps = 100% of the reference price: a positive-price API must
     never accept a cost stage capable of reducing a positive price to
@@ -309,7 +321,7 @@ def test_cost_config_rejects_exactly_ten_thousand_basis_points(field_name):
         CostConfig(**{field_name: Decimal("10000")})
 
 
-@pytest.mark.parametrize("field_name", ("half_spread_bps", "slippage_bps"))
+@pytest.mark.parametrize("field_name", _BASIS_POINT_FIELDS)
 def test_cost_config_rejects_one_scaled_unit_above_max_basis_points(field_name):
     """MAX_BASIS_POINTS=1000 is a hard ceiling: one scaled unit (10^-8)
     above it must be rejected, not just values approaching 10000."""

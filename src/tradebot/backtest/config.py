@@ -176,6 +176,12 @@ class CostConfig(BaseModel):
     commission_per_order: CanonicalDecimal = Decimal("0")
     commission_per_unit: CanonicalDecimal = Decimal("0")
     commission_minimum: CanonicalDecimal = Decimal("0")
+    commission_bps: CanonicalDecimal = Decimal("0")
+    """Pessimistic commission charged on executed notional (Phase 9 Task 3),
+    in addition to `commission_per_order`/`commission_per_unit`/
+    `commission_minimum` -- e.g. BTC/USD's 25 bps-per-side lowest-volume
+    Alpaca taker tier. Defaults to exact Decimal zero, preserving every
+    Phase 8 caller/artifact that never set this field."""
 
     @model_validator(mode="after")
     def _validate(self) -> CostConfig:
@@ -183,6 +189,9 @@ class CostConfig(BaseModel):
             "CostConfig.half_spread_bps", self.half_spread_bps, MAX_BASIS_POINTS
         )
         _require_bounded_nonnegative("CostConfig.slippage_bps", self.slippage_bps, MAX_BASIS_POINTS)
+        _require_bounded_nonnegative(
+            "CostConfig.commission_bps", self.commission_bps, MAX_BASIS_POINTS
+        )
         _require_bounded_nonnegative(
             "CostConfig.commission_per_order", self.commission_per_order, MAX_COMMISSION_USD
         )

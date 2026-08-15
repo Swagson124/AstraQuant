@@ -33,7 +33,13 @@ _HOSTILE_HUGE_EXPONENT = Decimal("1E+999999999")
 
 
 def _composite(
-    *, half_spread_bps="1", slippage_bps="2", per_order="0", per_unit="0", minimum="0"
+    *,
+    half_spread_bps="1",
+    slippage_bps="2",
+    per_order="0",
+    per_unit="0",
+    minimum="0",
+    commission_bps="0",
 ) -> CompositeCostModel:
     return CompositeCostModel(
         cost_models=(
@@ -41,7 +47,10 @@ def _composite(
             BasisPointSlippage(Decimal(slippage_bps)),
         ),
         commission_schedule=CommissionSchedule(
-            per_order=Decimal(per_order), per_unit=Decimal(per_unit), minimum=Decimal(minimum)
+            per_order=Decimal(per_order),
+            per_unit=Decimal(per_unit),
+            minimum=Decimal(minimum),
+            commission_bps=Decimal(commission_bps),
         ),
     )
 
@@ -130,6 +139,75 @@ def test_commission_schedule_combines_per_order_and_per_unit():
 def test_composite_commission_applies_configured_minimum():
     model = _composite(per_order="0", per_unit="0.005", minimum="1.00")
     assert model.commission(Decimal("10"), Decimal("100.00")) == Decimal("1.00")
+
+
+# --- commission_bps: pessimistic notional-basis-point commission (Phase 9 Task 3) ---
+
+
+def test_crypto_low_volume_taker_fee_is_charged_per_side():
+    config = CostConfig(commission_bps=Decimal("25"))
+    model = CompositeCostModel.from_cost_config(config)
+    assert model.commission(quantity=Decimal("0.01"), execution_price=Decimal("10000")) >= Decimal(
+        "0.25"
+    )
+
+
+def test_commission_bps_exact_on_notional():
+    schedule = CommissionSchedule(
+        per_order=Decimal("0"),
+        per_unit=Decimal("0"),
+        minimum=Decimal("0"),
+        commission_bps=Decimal("25"),
+    )
+    # notional = 0.01 * 10000 = 100; 25bps of 100 = 0.25 exactly
+    assert schedule.commission(Decimal("0.01"), Decimal("10000")) == Decimal("0.25")
+
+
+def test_commission_bps_composes_with_per_order_and_per_unit():
+    schedule = CommissionSchedule(
+        per_order=Decimal("1.00"),
+        per_unit=Decimal("0.01"),
+        minimum=Decimal("0"),
+        commission_bps=Decimal("10"),
+    )
+    # per_order 1.00 + per_unit 0.01*50=0.50 + bps 10bps of (50*10.00=500)=0.50 -> 2.00
+    assert schedule.commission(Decimal("50"), Decimal("10.00")) == Decimal("2.00")
+
+
+def test_commission_bps_defaults_to_zero_and_preserves_phase8_behavior():
+    schedule = CommissionSchedule(
+        per_order=Decimal("0"), per_unit=Decimal("0"), minimum=Decimal("0")
+    )
+    assert schedule.commission_bps == Decimal("0")
+    assert schedule.commission(Decimal("10"), Decimal("100.00")) == Decimal("0")
+
+
+def test_commission_bps_never_reduces_commission():
+    schedule_zero = CommissionSchedule(Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"))
+    schedule_positive = CommissionSchedule(Decimal("0"), Decimal("0"), Decimal("0"), Decimal("5"))
+    zero_commission = schedule_zero.commission(Decimal("1"), Decimal("100.00"))
+    positive_commission = schedule_positive.commission(Decimal("1"), Decimal("100.00"))
+    assert positive_commission >= zero_commission
+
+
+def test_commission_schedule_rejects_commission_bps_above_ceiling():
+    with pytest.raises(ValueError):
+        CommissionSchedule(
+            per_order=Decimal("0"),
+            per_unit=Decimal("0"),
+            minimum=Decimal("0"),
+            commission_bps=MAX_BASIS_POINTS + 1,
+        )
+
+
+def test_commission_schedule_rejects_negative_commission_bps():
+    with pytest.raises(ValueError):
+        CommissionSchedule(
+            per_order=Decimal("0"),
+            per_unit=Decimal("0"),
+            minimum=Decimal("0"),
+            commission_bps=Decimal("-1"),
+        )
 
 
 # --- composition: spread + slippage stack, commission wraps both cost models ---

@@ -292,14 +292,18 @@ class BasisPointSlippage:
 
 @dataclass(frozen=True)
 class CommissionSchedule:
-    """Flat per-order plus per-unit commission with a floor:
-    ``max(per_order + per_unit * quantity, minimum)`` -- exact,
-    unquantized (CompositeCostModel.commission quantizes once,
-    pessimistically, see module docstring)."""
+    """Flat per-order plus per-unit plus notional-basis-point commission
+    with a floor: ``max(per_order + per_unit * quantity + commission_bps/
+    10_000 * quantity * execution_price, minimum)`` -- exact, unquantized
+    (CompositeCostModel.commission quantizes once, pessimistically, see
+    module docstring). ``commission_bps`` (Phase 9 Task 3) defaults to
+    exact Decimal zero, preserving every Phase 8 caller that only ever
+    supplied three positional arguments."""
 
     per_order: Decimal
     per_unit: Decimal
     minimum: Decimal
+    commission_bps: Decimal = Decimal("0")
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -323,12 +327,23 @@ class CommissionSchedule:
                 "CommissionSchedule.minimum", self.minimum, MAX_COMMISSION_USD
             ),
         )
+        object.__setattr__(
+            self,
+            "commission_bps",
+            _require_bounded_nonnegative_decimal(
+                "CommissionSchedule.commission_bps", self.commission_bps, MAX_BASIS_POINTS
+            ),
+        )
 
     def commission(self, quantity: Decimal, execution_price: Decimal) -> Decimal:
         canonical_quantity = _require_positive_bounded_decimal("quantity", quantity)
-        _require_positive_bounded_decimal("execution_price", execution_price)
+        canonical_execution_price = _require_positive_bounded_decimal(
+            "execution_price", execution_price
+        )
         per_unit_total = _exact_product(self.per_unit, canonical_quantity)
-        computed = _exact_sum((self.per_order, per_unit_total))
+        notional = _exact_product(canonical_quantity, canonical_execution_price)
+        bps_total = _bps_fraction_of(notional, self.commission_bps)
+        computed = _exact_sum((self.per_order, per_unit_total, bps_total))
         return computed if computed > self.minimum else self.minimum
 
 
@@ -370,6 +385,7 @@ class CompositeCostModel:
                 per_order=config.commission_per_order,
                 per_unit=config.commission_per_unit,
                 minimum=config.commission_minimum,
+                commission_bps=config.commission_bps,
             ),
         )
 

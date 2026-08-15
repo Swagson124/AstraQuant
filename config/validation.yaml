@@ -1,0 +1,41 @@
+# Phase 9 validation policy (config/validation.yaml). Source: docs/superpowers/
+# specs/2026-08-15-phase-9-optimization-validation-design.md, "Validation
+# configuration" / "Parameter spaces". This is the sole committed Phase 9
+# policy file: strict, frozen, extra-forbid through ValidationConfig
+# (src/tradebot/backtest/validation_models.py). Every numeric threshold that
+# is not a plain count is a quoted string so it loads as an exact Decimal,
+# never a binary-float-imprecise YAML number (same discipline as
+# config/backtest.yaml).
+
+schema_version: 1
+canonical_anchor: "2021-01-04T00:00:00Z"
+minimum_training_months: 24
+fold_months: 6
+final_holdout_months: 12
+minimum_oos_round_trips: 100
+minimum_oos_profit_factor: "1.2"
+maximum_drawdown_pct: "10.0"
+required_cost_multipliers: [1, 2]
+diagnostic_cost_multipliers: [3]
+maximum_interaction_candidates_per_strategy: 32
+worker_count: null # min(5, max(1, logical_cpu_count // 2)) when null
+risk_per_trade_pct_candidates: ["0.25", "0.5", "1.0"] # never above the committed 1.0% ceiling
+
+parameter_spaces:
+  mean_reversion:
+    moving_average_period: [10, 15, 20, 30, 40]
+    entry_threshold_sigma: ["1.0", "1.25", "1.5", "1.75", "1.8", "2.0", "2.25"]
+    stop_atr_multiple: ["1.5", "2.0", "2.5", "3.0"]
+    stop_atr_period: [10, 14, 20]
+    exit_target: mean
+  momentum_breakout:
+    breakout_period: [10, 15, 20, 30, 40, 60]
+    volume_multiple: ["1.0", "1.25", "1.5", "1.75", "2.0"]
+    volume_period: [10, 20, 30, 40]
+    atr_trail_multiple: ["1.5", "2.0", "2.5", "3.0", "4.0"]
+    atr_period: [10, 14, 20]
+  trend_following:
+    fast_ema_period: [20, 35, 50, 75]
+    slow_ema_period: [100, 150, 200, 250]
+    atr_trail_multiple: ["2.0", "2.5", "3.0", "4.0"]
+    atr_period: [10, 14, 20]
