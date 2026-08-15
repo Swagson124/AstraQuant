@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-b",
-  "objective": "Implement Phase 9 Tasks 5 through 7 under strict TDD: closed artifact verification, resumable process-isolated validation scheduling, baseline-first bounded optimization, exact technical verdicts, canonical reports, and a thin all-five local validation CLI. Do not acquire historical data, run Task 8 evidence, authorize Gate A, or access paper/live endpoints.",
-  "baseline_commit": "ccbef1c3d44be4fdcf41126a514ff95768cd3c29",
+  "slice_id": "phase-9-packet-b-unbounded",
+  "objective": "Implement Phase 9 Tasks 5 through 7 under strict TDD: closed artifact verification, resumable process-isolated validation scheduling, baseline-first bounded optimization, exact technical verdicts, canonical reports, and a thin all-five local validation CLI. Task 6's required InnerValidationEvidence/StrategyValidationEvidence-family evidence DTOs may be added to src/tradebot/backtest/validation_models.py, but only as strictly additive new models; no existing Packet A model, field, or validator in that file may be modified, removed, or changed in behavior. Do not acquire historical data, run Task 8 evidence, authorize Gate A, or access paper/live endpoints.",
+  "baseline_commit": "234dc6b378af4b02fcc638f7232a2f7670148746",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -17,12 +17,14 @@
     "src/tradebot/backtest/validation_runner.py",
     "src/tradebot/backtest/optimizer.py",
     "src/tradebot/backtest/validation_report.py",
+    "src/tradebot/backtest/validation_models.py",
     "scripts/run_validation.py",
     "tests/backtest/test_artifact_reader.py",
     "tests/backtest/test_validation_runner.py",
     "tests/backtest/test_optimizer.py",
     "tests/backtest/test_validation_report.py",
     "tests/backtest/test_phase9_e2e.py",
+    "tests/backtest/test_validation_models.py",
     "tests/test_architecture_boundaries.py"
   ],
   "forbidden_paths": [
@@ -40,19 +42,19 @@
     "src/tradebot/risk/"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-b/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-b/final-result.json"
+    "reports/agent-loop/phase-9-packet-b-unbounded/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-b-unbounded/final-result.json"
   ],
   "gates": [
     {
       "name": "packet-b-focused",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/test_architecture_boundaries.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_validation_models.py", "tests/test_architecture_boundaries.py"],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
       "name": "packet-b-optimized",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/test_architecture_boundaries.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_validation_models.py", "tests/test_architecture_boundaries.py"],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
@@ -89,19 +91,23 @@
   ],
   "invariants": [
     "Claude usage is provider-quota-only: no local turn, dollar, or call-count limit applies; the worker continues until a structured result or provider-reported account quota, while exact usage evidence and repeated-identical-finding safety adjudication remain mandatory.",
-    "Artifact reuse requires the exact closed Phase 8 manifest/payload schema, content hashes, canonical validated models, and contained non-symlink paths; corruption or identity drift always fails closed before reuse.",
+    "Artifact reuse requires the exact closed Phase 8 manifest/payload schema, content hashes, canonical validated models, and contained non-symlink paths; corruption or identity drift always fails closed before reuse. artifact_reader.py's local-root/UNC/symlink/reparse-point/regular-file/canonical-locator containment logic must match dataset.py's already-reviewed behavior (src/tradebot/backtest/dataset.py's _checked_root/_checked_file/_reject_unsafe_ancestor_chain/_is_reparse_point/_is_unc_path family) line-for-line in intent, proven by adversarial Windows tests covering a symlinked path, a reparse-point/junction ancestor, a UNC escape, and a path that resolves outside the run directory.",
     "Every validation request invokes scripts/run_backtest.py in a fresh child process with an explicit scrubbed environment and the shared Phase 8 engine/risk/gateway/simulator path; worker completion order cannot affect receipts, selection, or report bytes.",
-    "Cache keys bind validation policy, dataset manifest, fold, candidate config, backtest config, cost multiplier, and engine provenance; only fully verified matching results resume and semantic failures are never retried automatically.",
+    "Cache keys bind validation policy, dataset manifest, fold, candidate config, backtest config, cost multiplier, and engine provenance; only fully verified matching results resume and semantic failures are never retried automatically. ValidationRunKey.engine_version and provenance_version must derive from tradebot.backtest.artifacts's existing content-hash/provenance discipline (BacktestRunProvenance/build_run_id), never an arbitrary or hand-picked literal constant, so a genuine engine or strategy-code change always changes the cache key.",
     "Inner-validation evidence is a separate type without outer-OOS or holdout fields, so candidate selection and early elimination cannot inspect either protected scoring surface.",
     "Eligibility requires every predicate in the approved design, including positive outer OOS and holdout at one-times and two-times costs, defined profit factor at least 1.2, at least 100 aggregate OOS completed round trips, drawdown strictly below 10 percent, visible control activations, and a stable profitable neighborhood.",
-    "The closed allowed_paths list prevents writes to any report outside reports/phase9 and forbids all committed configuration mutation; the CLI is local-only and cannot acquire data, read credentials, import a broker SDK, accept paper/live flags, authorize Gate A, or advance to Phase 10."
+    "The closed allowed_paths list prevents writes to any report outside reports/phase9 and forbids all committed configuration mutation; the CLI is local-only and cannot acquire data, read credentials, import a broker SDK, accept paper/live flags, authorize Gate A, or advance to Phase 10.",
+    "Any src/tradebot/backtest/validation_models.py change in this packet is strictly additive: only new frozen, extra-forbid InnerValidationEvidence/StrategyValidationEvidence-family evidence DTOs required by Task 6. Every existing Packet A model, field, and validator in that file (ValidationConfig, DatasetManifest, DatasetFileEvidence, CalendarFileEvidence, ValidationFold, ParameterCandidate, ValidationRunKey, ValidationRunReceipt, StrategyTechnicalClassification, StrategyValidationVerdict, and the parameter-space models) must remain byte-for-byte unchanged in shape and behavior."
   ],
   "adopted_changes": [],
   "preserved_changes": [],
   "reviewer_criteria": [
     "Verify artifact closure, reparse/symlink containment, subprocess environment scrubbing, cache identity, crash resume, bounded process isolation, and canonical receipt order.",
+    "Verify artifact_reader.py's path containment (local-root/UNC/symlink/reparse-point/regular-file/canonical-locator checks) matches dataset.py's already-reviewed behavior, with adversarial Windows tests proving fail-closed rejection of a symlinked path, a reparse-point/junction ancestor, a UNC escape, and a path resolving outside the run directory.",
+    "Verify ValidationRunKey.engine_version and provenance_version are derived from tradebot.backtest.artifacts's existing BacktestRunProvenance/build_run_id content-hash discipline, never a hardcoded or arbitrary literal, so a genuine engine or strategy-code change always invalidates the cache.",
     "Verify by type and adversarial tests that outer OOS and final holdout cannot influence research selection, and that every technical classification/reason code exactly matches the approved policy.",
-    "Verify all-five synthetic outcomes, directory/scheduling determinism, local-only CLI refusal behavior, and continued traversal through the shared engine/risk/gateway/simulator path in normal and optimized Python."
+    "Verify all-five synthetic outcomes, directory/scheduling determinism, local-only CLI refusal behavior, and continued traversal through the shared engine/risk/gateway/simulator path in normal and optimized Python.",
+    "Verify every diff to src/tradebot/backtest/validation_models.py is strictly additive: only new Task 6 evidence DTOs are introduced, and no existing Packet A model, field, or validator changes shape, type, or behavior."
   ],
   "cowork_required": false,
   "human_only_actions": [
