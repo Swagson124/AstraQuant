@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from tradebot.automation.context import ContextPacketError
 from tradebot.automation.git_guard import GitGuardError
 from tradebot.automation.model_runner import ClaudeRunner, ModelQuotaError, ModelRunnerError
 from tradebot.automation.models import ProjectRecord, SliceManifest
@@ -74,7 +75,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tradebot-agent-loop")
     parser.add_argument("--repo", default=".")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("init", "step", "run-gates", "status"):
+    for name in ("init", "step", "run-gates", "status", "prepare-context"):
         command = commands.add_parser(name)
         _add_manifest(command)
     for name, option in (
@@ -118,6 +119,8 @@ def _run(args: argparse.Namespace) -> tuple[Any, int]:
         updated = ingest_project_plan(Path(args.repo), project, Path(args.plan))
         return updated, 0
     supervisor = _supervisor(args)
+    if args.command == "prepare-context":
+        return supervisor.prepare_context(), 0
     if args.command == "init":
         return supervisor.initialize(), 0
     if args.command == "status":
@@ -175,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     except (EvidenceIngestError, ModelRunnerError) as exc:
         _print({"error": "invalid_evidence", "message": str(exc)})
         return 3
-    except SupervisorError as exc:
+    except (ContextPacketError, SupervisorError) as exc:
         _print({"error": "automation_failure", "message": str(exc)})
         return 14
 

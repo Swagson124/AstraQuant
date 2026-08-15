@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "status": "in_progress",
+  "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
+  "branch": "codex/phase-9",
+  "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
+  "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
+  "last_completed_head": "ccbef1c3d44be4fdcf41126a514ff95768cd3c29",
+  "last_completed_head_subject": "docs: approve phase 9 validation plan",
+  "completed_gates": [
+    "phase8-consolidated-cowork-audit",
+    "phase9-planning",
+    "phase9-clean-baseline-5986-passed-7-skipped"
+  ],
+  "next_task": "phase-9-task-1-packet-bootstrap",
+  "remaining_roadmap": [
+    "phase-9-task-1-packet-bootstrap",
+    "phase-9-packet-a-tasks-2-through-4",
+    "phase-9-packet-b-tasks-5-through-7",
+    "phase-9-task-8-historical-evidence",
+    "phase-9-task-9-documentation-and-audit-ready-closure"
+  ],
+  "open_findings": [],
+  "human_boundaries": [
+    "Read-only historical-data credential access, if required, needs Mark's explicit authorization.",
+    "Cowork must audit the exact completed Phase 9 candidate.",
+    "Gate A remains Mark's explicit decision after validation and Cowork approval.",
+    "Paper trading and live trading are unauthorized; live also requires explicit in-session confirmation."
+  ],
+  "terminal_states": ["ready_for_cowork_audit", "human_required", "complete"],
+  "notes": "Phase 9 is implementation-only and uses baseline-first falsification. Packet A is bounded to Tasks 2-4 and Packet B to Tasks 5-7. Their baseline_commit values must be rebound by the deterministic coordinator to the exact clean predecessor commit before each packet is initialized; the worker never edits that binding. No Gate A, paper, live, broker, credential, or Phase 10 action is authorized."
+}

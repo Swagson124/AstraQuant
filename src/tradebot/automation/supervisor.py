@@ -22,6 +22,7 @@ from tradebot.automation.artifacts import (
 from tradebot.automation.context import (
     ContextPacket,
     ContextPacketError,
+    build_context_packet,
     validate_context_packet,
 )
 from tradebot.automation.git_guard import GitGuard
@@ -454,6 +455,14 @@ class ProjectSupervisor:
             self.manifest, now=self._timestamp(), run_id=self._uuid_factory()
         )
 
+    def prepare_context(self) -> ContextPacket:
+        """Build or idempotently verify this slice's immutable context packet."""
+        return build_context_packet(
+            self.repo,
+            self.manifest,
+            output_root=self._run_dir,
+        )
+
     def status(self) -> RunRecord:
         return self._store.load(self.manifest.slice_id, manifest=self.manifest)
 
@@ -484,6 +493,9 @@ class ProjectSupervisor:
 
     def _manifest_hash(self) -> str:
         return sha256_hex(canonical_json_bytes(self.manifest))
+
+    def _context_path(self, filename: str) -> Path:
+        return self._run_dir / "context" / self._manifest_hash() / filename
 
     def _uses_worktree_candidate(self, record: RunRecord) -> bool:
         return self.manifest.candidate_commit is None or record.claude_passes > 0
@@ -770,8 +782,10 @@ class ProjectSupervisor:
             raise EvidenceIngestError("Claude may run only for the current worker action")
         if self.next_action().kind != ActionKind.RUN_CLAUDE:
             raise EvidenceIngestError("current state does not authorize a Claude call")
-        packet_path = self._run_dir / "context/context.json"
-        packet = self._load_model(packet_path, ContextPacket)
+        try:
+            packet = self.prepare_context()
+        except ContextPacketError as exc:
+            raise EvidenceIngestError("context packet preparation failed") from exc
         try:
             validate_context_packet(self.repo, packet)
         except ContextPacketError as exc:
@@ -836,7 +850,7 @@ class ProjectSupervisor:
             return SupervisorAction(
                 kind=ActionKind.CODEX_PLAN_REQUIRED,
                 slice_id=self.manifest.slice_id,
-                input_path=self._relative(self._run_dir / "context/context.json"),
+                input_path=self._relative(self._context_path("context.json")),
                 output_path=self._relative(self._run_dir / "planned-manifest.json"),
             )
         if state in (RunPhase.PREFLIGHT, RunPhase.IMPLEMENTING, RunPhase.REMEDIATING):
@@ -850,7 +864,7 @@ class ProjectSupervisor:
             return SupervisorAction(
                 kind=ActionKind.RUN_CLAUDE,
                 slice_id=self.manifest.slice_id,
-                input_path=self._relative(self._run_dir / "context/context.md"),
+                input_path=self._relative(self._context_path("context.md")),
                 output_path=self._relative(self._run_dir / f"claude-pass-{number}.json"),
             )
         if state == RunPhase.VERIFYING:

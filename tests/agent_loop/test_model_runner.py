@@ -20,6 +20,11 @@ from tradebot.automation.model_runner import (
 from tradebot.automation.models import ModelBudget
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        pytest.fail(message)
+
+
 def _valid_result() -> dict[str, Any]:
     return {
         "outcome": "IMPLEMENTED",
@@ -228,6 +233,10 @@ def test_success_uses_locked_down_cli_and_returns_usage(tmp_path: Path) -> None:
     assert factory.kwargs["cwd"] == tmp_path
     environment = factory.kwargs["env"]
     assert not any(key.startswith("ALPACA_") for key in environment)
+    _require(
+        environment.get("CONTEXT_PACKET_MODE") == "1",
+        "Claude child did not receive forced context packet mode",
+    )
     submitted_prompt = factory.process.stdin.value
     assert "Do not run Git commands" in submitted_prompt
     assert "Do not access brokers or trading APIs" in submitted_prompt

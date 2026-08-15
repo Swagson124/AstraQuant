@@ -7,7 +7,11 @@ from uuid import UUID
 import pytest
 
 from tests.agent_loop.factories import valid_manifest_dict
-from tradebot.automation.context import build_context_packet
+from tradebot.automation.context import (
+    ContextPacket,
+    build_context_packet,
+    validate_context_packet,
+)
 from tradebot.automation.git_guard import WorktreeSnapshot
 from tradebot.automation.models import (
     ClaudeOutcome,
@@ -24,6 +28,7 @@ from tradebot.automation.models import (
     canonical_json_bytes,
     sha256_hex,
 )
+from tradebot.automation.state_store import InvalidRunTransitionError
 from tradebot.automation.supervisor import (
     ActionKind,
     EvidenceIngestError,
@@ -34,6 +39,11 @@ from tradebot.automation.supervisor import (
 )
 
 HASH = "a" * 64
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        pytest.fail(message)
 
 
 class _Clock:
@@ -695,6 +705,89 @@ def test_claude_call_is_derived_from_state_and_validated_context(tmp_path: Path)
     assert spec.prompt_sha256 == __import__(
         "tradebot.automation.models", fromlist=["sha256_hex"]
     ).sha256_hex(spec.prompt_path.read_bytes())
+
+
+def test_claude_call_builds_missing_context_before_launch(tmp_path: Path) -> None:
+    project = tmp_path / "PROJECT.md"
+    project.write_text(
+        "# Project\n\n## 8. Roadmap (13 phases)\n\nOnly this section is authorized.\n",
+        encoding="utf-8",
+    )
+    prompt_dir = tmp_path / "automation/prompts"
+    schema_dir = tmp_path / "automation/schemas"
+    prompt_dir.mkdir(parents=True)
+    schema_dir.mkdir(parents=True)
+    (prompt_dir / "claude-implement.md").write_text(
+        Path("automation/prompts/claude-implement.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (schema_dir / "claude-result.schema.json").write_text(
+        Path("automation/schemas/claude-result.schema.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    manifest = _manifest(candidate=None)
+    supervisor = _supervisor(tmp_path, manifest)
+    supervisor.initialize()
+    supervisor.advance_once()
+
+    spec = supervisor.prepare_claude_call()
+
+    manifest_sha256 = sha256_hex(canonical_json_bytes(manifest))
+    context_dir = tmp_path / ".agent-loop" / manifest.slice_id / "context" / manifest_sha256
+    packet = ContextPacket.model_validate_json(
+        (context_dir / "context.json").read_text(encoding="utf-8")
+    )
+    validate_context_packet(tmp_path, packet)
+    prompt = spec.prompt_path.read_text(encoding="utf-8")
+    _require(packet.markdown in prompt, "launch prompt omitted sealed packet Markdown")
+    _require(manifest.objective in prompt, "launch prompt omitted worker objective")
+    _require('"allowed_paths"' in prompt, "launch prompt omitted allowed paths")
+    _require('"forbidden_paths"' in prompt, "launch prompt omitted forbidden paths")
+    _require('"human_only_actions"' in prompt, "launch prompt omitted human boundaries")
+
+
+def test_manifest_can_rebind_before_init_but_freezes_after_init(tmp_path: Path) -> None:
+    (tmp_path / "PROJECT.md").write_text(
+        "# Project\n\n## 8. Roadmap (13 phases)\n\nRebind context.\n",
+        encoding="utf-8",
+    )
+    first = _manifest(candidate=None)
+    changed_payload = first.model_dump(mode="python")
+    changed_payload["baseline_commit"] = "b" * 40
+    rebound = SliceManifest.model_validate(changed_payload)
+
+    ProjectSupervisor(tmp_path, first).prepare_context()
+    rebound_supervisor = ProjectSupervisor(tmp_path, rebound)
+    rebound_packet = rebound_supervisor.prepare_context()
+
+    first_hash = sha256_hex(canonical_json_bytes(first))
+    rebound_hash = sha256_hex(canonical_json_bytes(rebound))
+    run_root = tmp_path / ".agent-loop" / first.slice_id / "context"
+    _require(
+        (run_root / first_hash / "context.json").is_file(),
+        "pre-rebind packet was not preserved",
+    )
+    _require(
+        (run_root / rebound_hash / "context.json").is_file(),
+        "rebound packet was not sealed",
+    )
+    _require(
+        rebound_packet.manifest_sha256 == rebound_hash,
+        "rebound packet has wrong manifest binding",
+    )
+
+    rebound_supervisor.initialize()
+    action = rebound_supervisor.next_action()
+    _require(action.kind == ActionKind.RUN_CLAUDE, "rebound preflight chose the wrong action")
+    _require(
+        action.input_path == f".agent-loop/{first.slice_id}/context/{rebound_hash}/context.md",
+        "next_action did not expose the hash-namespaced context path",
+    )
+    after_init_payload = rebound.model_dump(mode="python")
+    after_init_payload["baseline_commit"] = "c" * 40
+    after_init = SliceManifest.model_validate(after_init_payload)
+    with pytest.raises(InvalidRunTransitionError, match="different manifest"):
+        ProjectSupervisor(tmp_path, after_init).initialize()
 
 
 class _CrashGitGuard(_GitGuard):

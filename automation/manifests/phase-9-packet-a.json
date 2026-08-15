@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-9-packet-a",
+  "objective": "Implement Phase 9 Tasks 2 through 4 under strict TDD: immutable validation policy and models, pessimistic asset-aware costs, frozen local dataset authority, and deterministic walk-forward folds. Do not implement scheduling, optimization, verdict reporting, the validation CLI, historical acquisition, or any paper/live behavior.",
+  "baseline_commit": "ccbef1c3d44be4fdcf41126a514ff95768cd3c29",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "AGENTS.md",
+    "PROJECT.md",
+    "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
+    "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md"
+  ],
+  "allowed_paths": [
+    "automation/manifests/phase-9-packet-a.json",
+    "automation/claude/phase9-state.json",
+    "config/validation.yaml",
+    "src/tradebot/backtest/validation_models.py",
+    "src/tradebot/backtest/config.py",
+    "src/tradebot/backtest/costs.py",
+    "src/tradebot/backtest/validation_costs.py",
+    "src/tradebot/backtest/dataset.py",
+    "src/tradebot/backtest/folds.py",
+    "tests/backtest/test_validation_models.py",
+    "tests/backtest/test_config.py",
+    "tests/backtest/test_costs.py",
+    "tests/backtest/test_validation_costs.py",
+    "tests/backtest/test_dataset.py",
+    "tests/backtest/test_folds.py",
+    "tests/test_architecture_boundaries.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "data/",
+    "logs/",
+    "reports/",
+    "config/strategies/",
+    "scripts/run_paper.py",
+    "scripts/run_live.py",
+    "scripts/smoke_test_broker.py",
+    "scripts/verify_alpaca.py",
+    "src/tradebot/brokers/",
+    "src/tradebot/execution/",
+    "src/tradebot/risk/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-9-packet-a/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-a/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "packet-a-focused",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_models.py", "tests/backtest/test_config.py", "tests/backtest/test_costs.py", "tests/backtest/test_validation_costs.py", "tests/backtest/test_dataset.py", "tests/backtest/test_folds.py", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 1200,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-a-optimized",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_models.py", "tests/backtest/test_config.py", "tests/backtest/test_costs.py", "tests/backtest/test_validation_costs.py", "tests/backtest/test_dataset.py", "tests/backtest/test_folds.py", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 1200,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-a-backtest-neighbors",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest"],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/backtest", "tests/backtest", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/backtest", "tests/backtest", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "All validation configuration and evidence models are frozen, extra-forbid, strictly typed, deterministic, hash-bound, UTC internally, and reconstructed through ordinary validation at public boundaries.",
+    "Every authoritative Phase 9 run continues to use the existing shared event-driven backtest engine; this packet adds no alternate strategy, risk, execution, broker, paper, or live path.",
+    "Cost multipliers never reduce a configured cost; BTC/USD includes 25 basis points commission per side at one-times costs, while a zero commission_bps default preserves every Phase 8 caller and artifact contract.",
+    "Dataset verification consumes only explicitly named local UTF-8 JSONL files, imports no broker SDK, reads no environment or credentials, and rejects checksum drift, bad ordering, duplicates, non-UTC bars, wrong authority metadata, incomplete months, or insufficient history before fold planning.",
+    "Walk-forward folds use expanding training from 2021-01-04, require at least 24 complete training months, use consecutive six-month outer OOS intervals, and reserve the latest twelve complete months as one untouched final holdout.",
+    "The closed allowed_paths list prevents writes to any report outside reports/phase9 and keeps committed strategy YAML unchanged and disabled; Gate A, paper trading, live trading, and Phase 10 remain unauthorized."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify strict validation, canonical hashes/order, hostile Decimal-context behavior, UTC/calendar boundaries, source authority, and deterministic folds in normal and optimized Python.",
+    "Verify commission basis points compose pessimistically with existing costs without changing zero-default Phase 8 behavior or bypassing the shared simulator/accounting path.",
+    "Verify the diff is limited to Tasks 2 through 4 plus the immutable packet contract and phase state, and contains no credential, broker, paper, live, Gate A, report-generation, optimizer, or scheduler behavior."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Authorize any read-only historical-data credential access required by Phase 9 Task 8.",
+    "Perform the consolidated Cowork audit only after the exact Phase 9 candidate is ready.",
+    "Evaluate Gate A after Cowork approval; authorize paper or live trading only at their explicit roadmap boundaries."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md",
+      "headings": ["## Global Constraints", "### Task 2: Validation policy and immutable models", "### Task 3: Asset-aware costs", "### Task 4: Dataset authority and fold planner"],
+      "max_bytes": 22000
+    },
+    {
+      "path": "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
+      "headings": ["## Objective", "## Non-negotiable architecture", "## Fast-track execution strategy", "## Validation configuration", "## Parameter spaces", "## Historical-data authority", "## Asset-aware costs", "## Walk-forward scoring"],
+      "max_bytes": 26000
+    },
+    {
+      "path": "AGENTS.md",
+      "headings": ["## Automation packet mode", "## Non-negotiable architecture rules", "## Phase discipline"],
+      "max_bytes": 12000
+    },
+    {
+      "path": "PROJECT.md",
+      "headings": ["## 79. Phase 9 maximum-safe-throughput plan approved (2026-08-15)"],
+      "max_bytes": 10000
+    }
+  ],
+  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 65536},
+  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 65536},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}

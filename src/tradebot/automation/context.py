@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from tradebot.automation.models import (
     SliceManifest,
@@ -47,9 +47,10 @@ class ContextExcerpt(StrictModel):
 class ContextPacket(StrictModel):
     """Canonical compact context supplied to a bounded model call."""
 
-    schema_version: int = Field(default=1, ge=1, le=1)
+    schema_version: int = Field(default=2, ge=2, le=2)
     slice_id: str
     manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    worker_contract: SliceManifest
     excerpts: tuple[ContextExcerpt, ...] = Field(min_length=1)
     markdown: str = Field(min_length=1)
     byte_count: int = Field(ge=1)
@@ -64,6 +65,10 @@ def _safe_source(repo: Path, relative_path: str) -> Path:
         candidate = candidate / part
         if candidate.is_symlink():
             raise ContextPacketError(f"context source is a symlink: {relative_path}")
+        if _is_reparse_point(candidate):
+            raise ContextPacketError(
+                f"context source path contains a reparse point: {relative_path}"
+            )
     try:
         resolved = candidate.resolve(strict=True)
     except OSError as exc:
@@ -138,12 +143,19 @@ def _render_markdown(
     *,
     slice_id: str,
     manifest_sha256: str,
+    worker_contract: SliceManifest,
     excerpts: tuple[ContextExcerpt, ...],
 ) -> str:
+    contract_json = canonical_json_bytes(worker_contract).decode("utf-8").rstrip("\n")
     parts = [
         "# Autonomous slice context\n",
         f"Slice: {slice_id}\n",
         f"Manifest SHA-256: {manifest_sha256}\n",
+        "\n## Authoritative worker contract\n\n",
+        "The following canonical manifest is the complete worker authority boundary.\n\n",
+        "```json\n",
+        contract_json,
+        "\n```\n",
     ]
     for excerpt in excerpts:
         parts.extend(
@@ -163,10 +175,26 @@ def _packet_digest(packet: ContextPacket) -> str:
     return sha256_hex(canonical_json_bytes(payload))
 
 
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        attributes = path.lstat().st_file_attributes
+    except (AttributeError, OSError):
+        return False
+    return bool(attributes & 0x400)
+
+
+def _reject_unsafe_output_component(path: Path) -> None:
+    if path.is_symlink():
+        raise ContextPacketError(f"context output path contains a symlink: {path}")
+    if _is_reparse_point(path):
+        raise ContextPacketError(f"context output path contains a reparse point: {path}")
+
+
 def _validate_output_root(
     repo: Path,
     *,
     slice_id: str,
+    manifest_sha256: str,
     output_root: Path,
 ) -> Path:
     repo_root = repo.resolve(strict=True)
@@ -177,18 +205,16 @@ def _validate_output_root(
             f"context output root must be .agent-loop/{slice_id} inside the repository"
         )
     current = repo_root
-    for part in (".agent-loop", slice_id, "context"):
+    for part in (".agent-loop", slice_id, "context", manifest_sha256):
         current /= part
-        if current.is_symlink():
-            raise ContextPacketError(f"context output path contains a symlink: {current}")
+        _reject_unsafe_output_component(current)
     if expected.exists() and expected.resolve(strict=True) != expected:
         raise ContextPacketError("context output root resolves outside its canonical path")
-    return expected
+    return expected / "context" / manifest_sha256
 
 
 def _preflight_output(path: Path, content: bytes) -> None:
-    if path.is_symlink():
-        raise ContextPacketError(f"context output file is a symlink: {path}")
+    _reject_unsafe_output_component(path)
     if path.exists():
         if not path.is_file() or path.read_bytes() != content:
             raise ContextPacketError(f"refusing to overwrite different context output: {path}")
@@ -228,12 +254,13 @@ def build_context_packet(
     output_root: Path,
 ) -> ContextPacket:
     """Extract, validate, and persist one immutable compact context packet."""
-    canonical_output_root = _validate_output_root(
+    manifest_sha256 = sha256_hex(canonical_json_bytes(manifest))
+    context_dir = _validate_output_root(
         repo,
         slice_id=manifest.slice_id,
+        manifest_sha256=manifest_sha256,
         output_root=output_root,
     )
-    manifest_sha256 = sha256_hex(canonical_json_bytes(manifest))
     excerpts: list[ContextExcerpt] = []
     for source in manifest.context_sources:
         text, source_sha256 = _read_source(repo, source.path)
@@ -262,6 +289,7 @@ def build_context_packet(
     markdown = _render_markdown(
         slice_id=manifest.slice_id,
         manifest_sha256=manifest_sha256,
+        worker_contract=manifest,
         excerpts=frozen_excerpts,
     )
     byte_count = len(markdown.encode("utf-8"))
@@ -275,6 +303,7 @@ def build_context_packet(
     packet = ContextPacket(
         slice_id=manifest.slice_id,
         manifest_sha256=manifest_sha256,
+        worker_contract=manifest,
         excerpts=frozen_excerpts,
         markdown=markdown,
         byte_count=byte_count,
@@ -284,7 +313,6 @@ def build_context_packet(
     packet = packet.model_copy(update={"packet_sha256": _packet_digest(packet)})
     validate_context_packet(repo, packet)
 
-    context_dir = canonical_output_root / "context"
     markdown_path = context_dir / "context.md"
     json_path = context_dir / "context.json"
     markdown_bytes = markdown.encode("utf-8")
@@ -300,11 +328,27 @@ def validate_context_packet(repo: Path, packet: ContextPacket) -> None:
     """Fail closed unless packet structure and every authoritative source are current."""
     if _packet_digest(packet) != packet.packet_sha256:
         raise ContextPacketError("context packet hash is invalid")
+    try:
+        worker_contract = SliceManifest.model_validate(
+            packet.worker_contract.model_dump(mode="python")
+        )
+    except (ValidationError, ValueError) as exc:
+        raise ContextPacketError("context worker contract is invalid") from exc
+    if worker_contract != packet.worker_contract:
+        raise ContextPacketError("context worker contract is not canonical")
+    manifest_sha256 = sha256_hex(canonical_json_bytes(worker_contract))
+    if manifest_sha256 != packet.manifest_sha256:
+        raise ContextPacketError("context worker contract hash is invalid")
+    if worker_contract.slice_id != packet.slice_id:
+        raise ContextPacketError("context worker contract targets a different slice")
     markdown_bytes = packet.markdown.encode("utf-8")
-    if len(markdown_bytes) > ABSOLUTE_PACKET_LIMIT_BYTES:
+    packet_limit = min(
+        ABSOLUTE_PACKET_LIMIT_BYTES,
+        worker_contract.implementation_budget.max_context_bytes,
+    )
+    if len(markdown_bytes) > packet_limit:
         raise ContextLimitError(
-            f"context packet is {len(markdown_bytes)} bytes; "
-            f"absolute limit is {ABSOLUTE_PACKET_LIMIT_BYTES}"
+            f"context packet is {len(markdown_bytes)} bytes; limit is {packet_limit}"
         )
     if len(markdown_bytes) != packet.byte_count:
         raise ContextPacketError("context packet byte count is invalid")
@@ -324,6 +368,7 @@ def validate_context_packet(repo: Path, packet: ContextPacket) -> None:
     rendered = _render_markdown(
         slice_id=packet.slice_id,
         manifest_sha256=packet.manifest_sha256,
+        worker_contract=worker_contract,
         excerpts=packet.excerpts,
     )
     if rendered != packet.markdown:

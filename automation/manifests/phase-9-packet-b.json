@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-9-packet-b",
+  "objective": "Implement Phase 9 Tasks 5 through 7 under strict TDD: closed artifact verification, resumable process-isolated validation scheduling, baseline-first bounded optimization, exact technical verdicts, canonical reports, and a thin all-five local validation CLI. Do not acquire historical data, run Task 8 evidence, authorize Gate A, or access paper/live endpoints.",
+  "baseline_commit": "ccbef1c3d44be4fdcf41126a514ff95768cd3c29",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "AGENTS.md",
+    "PROJECT.md",
+    "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
+    "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md"
+  ],
+  "allowed_paths": [
+    "automation/manifests/phase-9-packet-b.json",
+    "automation/claude/phase9-state.json",
+    "src/tradebot/backtest/artifact_reader.py",
+    "src/tradebot/backtest/validation_runner.py",
+    "src/tradebot/backtest/optimizer.py",
+    "src/tradebot/backtest/validation_report.py",
+    "scripts/run_validation.py",
+    "tests/backtest/test_artifact_reader.py",
+    "tests/backtest/test_validation_runner.py",
+    "tests/backtest/test_optimizer.py",
+    "tests/backtest/test_validation_report.py",
+    "tests/backtest/test_phase9_e2e.py",
+    "tests/test_architecture_boundaries.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "reports/",
+    "scripts/run_paper.py",
+    "scripts/run_live.py",
+    "scripts/smoke_test_broker.py",
+    "scripts/verify_alpaca.py",
+    "src/tradebot/brokers/",
+    "src/tradebot/execution/",
+    "src/tradebot/risk/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-9-packet-b/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-b/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "packet-b-focused",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-b-optimized",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_artifact_reader.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_phase9_e2e.py", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-b-backtest-integration",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest"],
+      "timeout_seconds": 2400,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-b-capital-path-neighbors",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_integration.py", "tests/test_phase7e_admission_gateway.py", "tests/test_risk_context_service.py"],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/backtest", "scripts/run_validation.py", "tests/backtest", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/backtest", "scripts/run_validation.py", "tests/backtest", "tests/test_architecture_boundaries.py"],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": ["git", "diff", "--check"],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "Artifact reuse requires the exact closed Phase 8 manifest/payload schema, content hashes, canonical validated models, and contained non-symlink paths; corruption or identity drift always fails closed before reuse.",
+    "Every validation request invokes scripts/run_backtest.py in a fresh child process with an explicit scrubbed environment and the shared Phase 8 engine/risk/gateway/simulator path; worker completion order cannot affect receipts, selection, or report bytes.",
+    "Cache keys bind validation policy, dataset manifest, fold, candidate config, backtest config, cost multiplier, and engine provenance; only fully verified matching results resume and semantic failures are never retried automatically.",
+    "Inner-validation evidence is a separate type without outer-OOS or holdout fields, so candidate selection and early elimination cannot inspect either protected scoring surface.",
+    "Eligibility requires every predicate in the approved design, including positive outer OOS and holdout at one-times and two-times costs, defined profit factor at least 1.2, at least 100 aggregate OOS completed round trips, drawdown strictly below 10 percent, visible control activations, and a stable profitable neighborhood.",
+    "The closed allowed_paths list prevents writes to any report outside reports/phase9 and forbids all committed configuration mutation; the CLI is local-only and cannot acquire data, read credentials, import a broker SDK, accept paper/live flags, authorize Gate A, or advance to Phase 10."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Verify artifact closure, reparse/symlink containment, subprocess environment scrubbing, cache identity, crash resume, bounded process isolation, and canonical receipt order.",
+    "Verify by type and adversarial tests that outer OOS and final holdout cannot influence research selection, and that every technical classification/reason code exactly matches the approved policy.",
+    "Verify all-five synthetic outcomes, directory/scheduling determinism, local-only CLI refusal behavior, and continued traversal through the shared engine/risk/gateway/simulator path in normal and optimized Python."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Authorize any read-only historical-data credential access required by Phase 9 Task 8.",
+    "Perform the consolidated Cowork audit only after the exact Phase 9 candidate is ready.",
+    "Evaluate Gate A after Cowork approval; authorize paper or live trading only at their explicit roadmap boundaries."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md",
+      "headings": ["## Global Constraints", "### Task 5: Artifact verification and resumable subprocess scheduler", "### Task 6: Baseline-first optimizer and technical verdicts", "### Task 7: CLI and all-five synthetic proof"],
+      "max_bytes": 22000
+    },
+    {
+      "path": "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
+      "headings": ["## Objective", "## Non-negotiable architecture", "## Fast-track execution strategy", "## Asset-aware costs", "## Walk-forward scoring", "## Deterministic scheduling and cache", "## Canonical outputs", "## Review and completion"],
+      "max_bytes": 26000
+    },
+    {
+      "path": "AGENTS.md",
+      "headings": ["## Automation packet mode", "## Non-negotiable architecture rules", "## Phase discipline"],
+      "max_bytes": 12000
+    },
+    {
+      "path": "PROJECT.md",
+      "headings": ["## 79. Phase 9 maximum-safe-throughput plan approved (2026-08-15)"],
+      "max_bytes": 10000
+    }
+  ],
+  "implementation_budget": {"max_turns": 32, "max_budget_usd": "4.00", "max_context_bytes": 65536},
+  "remediation_budget": {"max_turns": 16, "max_budget_usd": "2.00", "max_context_bytes": 65536},
+  "max_remediation_passes": 2,
+  "same_finding_limit": 2
+}

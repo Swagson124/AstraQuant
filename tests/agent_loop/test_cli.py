@@ -13,6 +13,7 @@ from tests.agent_loop.factories import valid_manifest_dict
 from tradebot.automation.cli import _supervisor, main
 from tradebot.automation.git_guard import GitGuard
 from tradebot.automation.model_runner import ClaudeRunner
+from tradebot.automation.models import SliceManifest
 from tradebot.automation.supervisor import ProjectSupervisor
 
 
@@ -20,6 +21,11 @@ def _manifest_file(tmp_path: Path) -> Path:
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps(valid_manifest_dict()), encoding="utf-8")
     return path
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        pytest.fail(message)
 
 
 def test_init_and_status_print_one_compact_json_object(
@@ -35,6 +41,88 @@ def test_init_and_status_print_one_compact_json_object(
     assert main(["--repo", str(tmp_path), "status", "--manifest", str(manifest)]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["current_state"] == "PREFLIGHT"
+
+
+def test_prepare_context_writes_hash_bound_packet(tmp_path: Path, capsys) -> None:
+    project = tmp_path / "PROJECT.md"
+    project.write_text(
+        "# Project\n\n## 8. Roadmap (13 phases)\n\nAuthorized context.\n",
+        encoding="utf-8",
+    )
+    manifest = _manifest_file(tmp_path)
+
+    exit_code = main(
+        [
+            "--repo",
+            str(tmp_path),
+            "prepare-context",
+            "--manifest",
+            str(manifest),
+        ]
+    )
+    _require(exit_code == 0, f"prepare-context returned {exit_code}")
+
+    payload = json.loads(capsys.readouterr().out)
+    context_dir = (
+        tmp_path / ".agent-loop" / payload["slice_id"] / "context" / payload["manifest_sha256"]
+    )
+    packet = json.loads((context_dir / "context.json").read_text(encoding="utf-8"))
+    _require((context_dir / "context.md").is_file(), "context Markdown was not created")
+    _require(
+        packet["packet_sha256"] == payload["packet_sha256"],
+        "CLI packet digest differs from sealed packet",
+    )
+    _require(
+        packet["worker_contract"]["objective"] == valid_manifest_dict()["objective"],
+        "CLI packet omitted the worker objective",
+    )
+
+
+def test_prepare_context_failure_is_one_compact_error(tmp_path: Path, capsys) -> None:
+    manifest = _manifest_file(tmp_path)
+
+    exit_code = main(
+        [
+            "--repo",
+            str(tmp_path),
+            "prepare-context",
+            "--manifest",
+            str(manifest),
+        ]
+    )
+    _require(exit_code == 14, f"invalid context returned {exit_code}")
+
+    payload = json.loads(capsys.readouterr().out)
+    _require(payload["error"] == "automation_failure", "wrong compact error category")
+
+
+@pytest.mark.parametrize("packet", ["a", "b"])
+def test_phase9_packet_manifests_are_bounded_and_bootstrappable(packet: str) -> None:
+    path = Path(f"automation/manifests/phase-9-packet-{packet}.json")
+    manifest = SliceManifest.model_validate_json(path.read_text(encoding="utf-8"))
+
+    checks = {
+        "full baseline binding": len(manifest.baseline_commit) == 40,
+        "uncommitted candidate": manifest.candidate_commit is None,
+        "implementation turns": manifest.implementation_budget.max_turns == 32,
+        "implementation cost": str(manifest.implementation_budget.max_budget_usd) == "4.00",
+        "remediation turns": manifest.remediation_budget.max_turns == 16,
+        "remediation cost": str(manifest.remediation_budget.max_budget_usd) == "2.00",
+        "remediation calls": manifest.max_remediation_passes == 2,
+        "own manifest allowed": path.as_posix() in manifest.allowed_paths,
+        "phase state allowed": "automation/claude/phase9-state.json" in manifest.allowed_paths,
+        "strategy config closed": not any(
+            item.startswith("config/strategies/") for item in manifest.allowed_paths
+        ),
+        "tracked reports closed": not any(
+            item.startswith("reports/") for item in manifest.allowed_paths
+        ),
+        "environment forbidden": ".env" in manifest.forbidden_paths,
+        "paper forbidden": "scripts/run_paper.py" in manifest.forbidden_paths,
+        "live forbidden": "scripts/run_live.py" in manifest.forbidden_paths,
+    }
+    failures = [name for name, passed in checks.items() if not passed]
+    _require(not failures, f"manifest constraints failed: {failures}")
 
 
 def test_invalid_manifest_returns_schema_exit_code(tmp_path: Path, capsys) -> None:

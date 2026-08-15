@@ -312,6 +312,8 @@ class ClaudeRunner:
             invocation_error: ModelRunnerError | None = None
 
             try:
+                child_env = scrub_broker_environment(os.environ)
+                child_env["CONTEXT_PACKET_MODE"] = "1"
                 with (
                     raw_stdout_path.open("x", encoding="utf-8", newline="\n") as raw_stdout,
                     raw_stderr_path.open("x", encoding="utf-8", newline="\n") as raw_stderr,
@@ -326,7 +328,7 @@ class ClaudeRunner:
                             stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE,
                             stderr=raw_stderr,
-                            env=scrub_broker_environment(os.environ),
+                            env=child_env,
                             bufsize=1,
                         )
                         if process.stdin is None or process.stdout is None:
