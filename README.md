@@ -7,9 +7,9 @@ through a broker abstraction. It covers SPY, QQQ, BTC/USD, GLD, and USO.
 
 Phase 8, the deterministic backtesting framework, is complete. The audited tag
 `phase-8-complete` points to `5d036f951f939801b6fdcce34221e776ccb16a92`; the post-audit head is
-`469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9's deterministic Claude packet bootstrap is
-complete at `cd6e2ed123ee4e27a060abf0333cfacf3f0e65cd` on `codex/phase-9`; Packet A validation-policy,
-cost, dataset-authority, and fold work is next.
+`469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9's Packet A (Tasks 2–4) — validation-policy,
+cost, dataset-authority, and fold work — is complete on `codex/phase-9`; Packet B (Tasks 5–7) is
+next. Phase 9 has not been Cowork-audited.
 
 Gate A, paper trading, and live trading are **not authorized**. All committed strategies remain
 disabled. This repository is development software, not financial advice, and no command documented

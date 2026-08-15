@@ -5,8 +5,8 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "8fce811f68d71891ec3483dafc3b5c387a57794f",
-  "last_completed_head_subject": "fix(automation): bind commits to checked-out branch",
+  "last_completed_head": "1125708a6fabeb711f1b2f7a806f1a6edfb739ad",
+  "last_completed_head_subject": "feat: complete phase-9-packet-a-unbounded-v3",
   "completed_gates": [
     "phase8-consolidated-cowork-audit",
     "phase9-planning",
@@ -16,11 +16,11 @@
     "phase9-provider-quota-only-claude-policy",
     "phase9-canonical-stage-path-ordering",
     "phase9-claude-primary-programmer-policy",
-    "phase9-feature-branch-commit-binding"
+    "phase9-feature-branch-commit-binding",
+    "phase9-packet-a-unbounded-v3-tasks-2-through-4-complete"
   ],
-  "next_task": "phase-9-packet-a-unbounded-v3-tasks-2-through-4",
+  "next_task": "phase-9-packet-b-tasks-5-through-7",
   "remaining_roadmap": [
-    "phase-9-packet-a-unbounded-v3-tasks-2-through-4",
     "phase-9-packet-b-tasks-5-through-7",
     "phase-9-task-8-historical-evidence",
     "phase-9-task-9-documentation-and-audit-ready-closure"
@@ -33,5 +33,5 @@
     "Paper trading and live trading are unauthorized; live also requires explicit in-session confirmation."
   ],
   "terminal_states": ["ready_for_cowork_audit", "human_required", "complete"],
-  "notes": "Phase 9 is implementation-only and uses baseline-first falsification. Mark made Claude Sonnet High the primary programmer for the remaining approved roadmap with provider-quota-only usage: no local turn, dollar, or call-count limits. Prior initialized Packet A evidence remains preserved under .agent-loop. The v3 replacement is bound to the exact feature-branch commit-safety and standing-policy commit and must be initialized only after this narrow baseline-binding commit. Packet B is rebound only after Packet A. Closed paths, deterministic gates, independent review, same-finding adjudication, Cowork, and Gate A/B protections remain unchanged. No Gate A, paper, live, broker, credential, or Phase 10 action is authorized."
+  "notes": "Phase 9 is implementation-only and uses baseline-first falsification. Packet A v3 (Tasks 2-4) is complete, approved, committed, and pushed on codex/phase-9 at 1125708a6fabeb711f1b2f7a806f1a6edfb739ad. Focused gates passed 450 tests with 1 intentional skip under normal Python and again under python -O; the full tests/backtest suite passed 1,072 tests with 1 intentional skip. Ruff, Black, and git diff --check were clean. Two independent exact-digest reviews approved the candidate with zero Important findings. Packet B (Tasks 5-7) is rebound and initialized only after this reviewed, green Packet A candidate. Mark made Claude Sonnet High the primary programmer for the remaining approved roadmap with provider-quota-only usage: no local turn, dollar, or call-count limits. Prior initialized Packet A evidence remains preserved under .agent-loop. Closed paths, deterministic gates, independent review, same-finding adjudication, Cowork, and Gate A/B protections remain unchanged. No Gate A, paper, live, broker, credential, or Phase 10 action is authorized."
 }
