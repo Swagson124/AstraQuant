@@ -5,15 +5,16 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "cd6e2ed123ee4e27a060abf0333cfacf3f0e65cd",
-  "last_completed_head_subject": "feat(automation): prepare phase 9 context packets",
+  "last_completed_head": "55a26cd4295c2d6e817333bd6e3032ab637582b4",
+  "last_completed_head_subject": "docs: synchronize phase 9 controls and status",
   "completed_gates": [
     "phase8-consolidated-cowork-audit",
     "phase9-planning",
     "phase9-clean-baseline-5986-passed-7-skipped",
-    "phase9-task1-context-packet-bootstrap-approved"
+    "phase9-task1-context-packet-bootstrap-approved",
+    "phase9-documentation-control-sync"
   ],
-  "next_task": "phase-9-packet-a-baseline-binding",
+  "next_task": "phase-9-packet-a-tasks-2-through-4",
   "remaining_roadmap": [
     "phase-9-packet-a-tasks-2-through-4",
     "phase-9-packet-b-tasks-5-through-7",

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "slice_id": "phase-9-packet-a",
   "objective": "Implement Phase 9 Tasks 2 through 4 under strict TDD: immutable validation policy and models, pessimistic asset-aware costs, frozen local dataset authority, and deterministic walk-forward folds. Do not implement scheduling, optimization, verdict reporting, the validation CLI, historical acquisition, or any paper/live behavior.",
-  "baseline_commit": "ccbef1c3d44be4fdcf41126a514ff95768cd3c29",
+  "baseline_commit": "55a26cd4295c2d6e817333bd6e3032ab637582b4",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
