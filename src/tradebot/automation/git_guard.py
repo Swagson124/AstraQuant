@@ -378,8 +378,8 @@ class GitGuard:
 
         return WorktreeSnapshot(
             head_commit=self._rev_parse_head(),
-            candidate_paths=tuple(candidate_paths),
-            preserved_paths=tuple(preserved_paths),
+            candidate_paths=tuple(sorted(candidate_paths)),
+            preserved_paths=tuple(sorted(preserved_paths)),
         )
 
     def _diff_name_only(self, baseline: str, candidate: str) -> tuple[str, ...]:

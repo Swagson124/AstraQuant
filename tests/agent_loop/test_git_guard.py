@@ -618,6 +618,22 @@ def test_stage_exact_succeeds_after_valid_eligibility_check(repo: Path) -> None:
     assert staged == {"src/allowed.py"}
 
 
+def test_stage_exact_canonicalizes_mixed_tracked_and_untracked_paths(repo: Path) -> None:
+    _write(repo, "src/allowed.py", "x = 2\n")
+    _write(repo, "aaa/new.py", "value = 1\n")
+    manifest = _manifest(
+        allowed_paths=["aaa/new.py", "src/allowed.py"], baseline_commit=_head(repo)
+    )
+    guard = _eligible_guard(repo, manifest, ("aaa/new.py", "src/allowed.py"))
+
+    guard.stage_exact(["src/allowed.py", "aaa/new.py"])
+
+    assert _git(repo, "diff", "--cached", "--name-only").stdout.splitlines() == [
+        "aaa/new.py",
+        "src/allowed.py",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # commit()
 # ---------------------------------------------------------------------------
