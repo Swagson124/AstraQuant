@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-b-unbounded",
-  "objective": "Implement Phase 9 Tasks 5 through 7 under strict TDD: closed artifact verification, resumable process-isolated validation scheduling, baseline-first bounded optimization, exact technical verdicts, canonical reports, and a thin all-five local validation CLI. Task 6's required InnerValidationEvidence/StrategyValidationEvidence-family evidence DTOs may be added to src/tradebot/backtest/validation_models.py, but only as strictly additive new models; no existing Packet A model, field, or validator in that file may be modified, removed, or changed in behavior. Do not acquire historical data, run Task 8 evidence, authorize Gate A, or access paper/live endpoints.",
-  "baseline_commit": "234dc6b378af4b02fcc638f7232a2f7670148746",
+  "slice_id": "phase-9-packet-b-unbounded-v2",
+  "objective": "Remediate the dirty Packet B v1 candidate (Tasks 5-7: artifact_reader.py, validation_runner.py, optimizer.py, validation_report.py, scripts/run_validation.py, plus validation_models.py's additive Task 6 evidence DTOs) against every Critical/Important finding from the independent v1 audit, starting fresh from clean baseline_commit c0e374815b36ef81ba1a55b3c1fce73b5debd764. Close: (1) no durable one-open-holdout lock/refusal; (2) engine_version cache identity omits strategy and transitive risk/shared-path source; (3) has_hidden_control_activation hardcoded False feeding a real eligibility gate; (4) select_interaction_candidates/InnerValidationEvidence unused by the production selection path, which instead does untyped ad hoc scoring over only the first outer fold's training window; (5) no *_3x diagnostic evidence fields/run; (6) artifact_reader.py's reparse-point/junction-ancestor and UNC-escape adversarial tests are absent and its symlink tests silently skip without host privilege; (7) select_interaction_candidates only type-checks InnerValidationEvidence instead of canonically reconstructing it; (8) only SPY-eligible traverses the real engine/risk/gateway/simulator path in the all-five proof; (9) worker_count policy is ignored; (10) no CLI/e2e byte-identical cross-directory/completion-order proof. Also fix the manifest's own stale packet-b-capital-path-neighbors gate file list, and, as a narrowly-scoped exception, remediate the real capital-path crash the v1 audit surfaced: execution/admission_gateway.py's _route_exit_long raises ProtectiveExitHandoffNoLiveTargetError (a hard failure) for an orphan EXIT_LONG whose own ENTER_LONG was rejected by risk/admission and therefore never created any episode -- only that exact zero-episode-ever-created case may soft-reject; every other resolver failure (malformed trigger/envelope, multiple candidates, an existing-but-different episode state) remains a hard failure exactly as today. Does not acquire historical data, run Task 8 evidence, authorize Gate A, or access paper/live endpoints; strategy files (tradebot/strategies/*.py) remain forbidden and untouched by this packet even though their source bytes must now be hashed into engine_version.",
+  "baseline_commit": "c0e374815b36ef81ba1a55b3c1fce73b5debd764",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -18,6 +18,7 @@
     "src/tradebot/backtest/optimizer.py",
     "src/tradebot/backtest/validation_report.py",
     "src/tradebot/backtest/validation_models.py",
+    "src/tradebot/backtest/artifacts.py",
     "scripts/run_validation.py",
     "tests/backtest/test_artifact_reader.py",
     "tests/backtest/test_validation_runner.py",
@@ -25,7 +26,13 @@
     "tests/backtest/test_validation_report.py",
     "tests/backtest/test_phase9_e2e.py",
     "tests/backtest/test_validation_models.py",
-    "tests/test_architecture_boundaries.py"
+    "tests/backtest/test_artifacts.py",
+    "tests/test_architecture_boundaries.py",
+    "src/tradebot/execution/admission_gateway.py",
+    "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+    "src/tradebot/execution/admission/protective_exit_handoff_models.py",
+    "tests/test_admission_execution_gateway.py",
+    "tests/test_protective_exit_handoff.py"
   ],
   "forbidden_paths": [
     ".env",
@@ -38,12 +45,12 @@
     "scripts/smoke_test_broker.py",
     "scripts/verify_alpaca.py",
     "src/tradebot/brokers/",
-    "src/tradebot/execution/",
-    "src/tradebot/risk/"
+    "src/tradebot/risk/",
+    "src/tradebot/strategies/"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-b-unbounded/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-b-unbounded/final-result.json"
+    "reports/agent-loop/phase-9-packet-b-unbounded-v2/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-b-unbounded-v2/final-result.json"
   ],
   "gates": [
     {
@@ -66,19 +73,25 @@
     },
     {
       "name": "packet-b-capital-path-neighbors",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_integration.py", "tests/test_phase7e_admission_gateway.py", "tests/test_risk_context_service.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py", "tests/test_phase7e_admission_verdict_schema.py", "tests/test_risk_context_service.py", "tests/test_admission_execution_gateway.py", "tests/test_protective_exit_handoff.py", "tests/backtest/test_phase9_e2e.py"],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-b-capital-path-neighbors-optimized",
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/test_phase8_execution_schema.py", "tests/test_phase7e_admission_verdict_schema.py", "tests/test_risk_context_service.py", "tests/test_admission_execution_gateway.py", "tests/test_protective_exit_handoff.py", "tests/backtest/test_phase9_e2e.py"],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
       "name": "ruff",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/backtest", "scripts/run_validation.py", "tests/backtest", "tests/test_architecture_boundaries.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/backtest", "scripts/run_validation.py", "tests/backtest", "tests/test_architecture_boundaries.py", "src/tradebot/execution/admission_gateway.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "tests/test_admission_execution_gateway.py", "tests/test_protective_exit_handoff.py"],
       "timeout_seconds": 300,
       "expected_exit_code": 0
     },
     {
       "name": "black",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/backtest", "scripts/run_validation.py", "tests/backtest", "tests/test_architecture_boundaries.py"],
+      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/backtest", "scripts/run_validation.py", "tests/backtest", "tests/test_architecture_boundaries.py", "src/tradebot/execution/admission_gateway.py", "src/tradebot/execution/admission/protective_exit_handoff_store.py", "src/tradebot/execution/admission/protective_exit_handoff_models.py", "tests/test_admission_execution_gateway.py", "tests/test_protective_exit_handoff.py"],
       "timeout_seconds": 300,
       "expected_exit_code": 0
     },
@@ -91,23 +104,29 @@
   ],
   "invariants": [
     "Claude usage is provider-quota-only: no local turn, dollar, or call-count limit applies; the worker continues until a structured result or provider-reported account quota, while exact usage evidence and repeated-identical-finding safety adjudication remain mandatory.",
-    "Artifact reuse requires the exact closed Phase 8 manifest/payload schema, content hashes, canonical validated models, and contained non-symlink paths; corruption or identity drift always fails closed before reuse. artifact_reader.py's local-root/UNC/symlink/reparse-point/regular-file/canonical-locator containment logic must match dataset.py's already-reviewed behavior (src/tradebot/backtest/dataset.py's _checked_root/_checked_file/_reject_unsafe_ancestor_chain/_is_reparse_point/_is_unc_path family) line-for-line in intent, proven by adversarial Windows tests covering a symlinked path, a reparse-point/junction ancestor, a UNC escape, and a path that resolves outside the run directory.",
-    "Every validation request invokes scripts/run_backtest.py in a fresh child process with an explicit scrubbed environment and the shared Phase 8 engine/risk/gateway/simulator path; worker completion order cannot affect receipts, selection, or report bytes.",
-    "Cache keys bind validation policy, dataset manifest, fold, candidate config, backtest config, cost multiplier, and engine provenance; only fully verified matching results resume and semantic failures are never retried automatically. ValidationRunKey.engine_version and provenance_version must derive from tradebot.backtest.artifacts's existing content-hash/provenance discipline (BacktestRunProvenance/build_run_id), never an arbitrary or hand-picked literal constant, so a genuine engine or strategy-code change always changes the cache key.",
-    "Inner-validation evidence is a separate type without outer-OOS or holdout fields, so candidate selection and early elimination cannot inspect either protected scoring surface.",
-    "Eligibility requires every predicate in the approved design, including positive outer OOS and holdout at one-times and two-times costs, defined profit factor at least 1.2, at least 100 aggregate OOS completed round trips, drawdown strictly below 10 percent, visible control activations, and a stable profitable neighborhood.",
+    "Artifact reuse requires the exact closed Phase 8 manifest/payload schema, content hashes, canonical validated models, and contained non-symlink paths; corruption or identity drift always fails closed before reuse, proven with reparse-point/junction-ancestor and UNC-escape tests that use the same deterministic monkeypatch pattern tests/backtest/test_dataset.py already established (mocking dataset._is_reparse_point/Path.resolve), never a real symlink() call gated behind host privilege that can silently skip.",
+    "Every validation request invokes scripts/run_backtest.py in a fresh child process with an explicit scrubbed environment and the shared Phase 8 engine/risk/gateway/simulator path; worker completion order cannot affect receipts, selection, or report bytes, proven at the CLI/e2e level (not only the ValidationRunner-receipt level) by running identical inputs into two different --output directories and asserting byte-identical evidence.",
+    "ValidationRunKey.engine_version must hash the full transitive shared-path source, not only each wrapper module's own file: every tradebot/strategies/*.py file plus every tradebot/risk/*.py submodule tradebot.execution.admission.risk_context_service actually imports (daily_loss_guard, drawdown_guard, control_state, atr_stop_sizing, position_limits, spy_qqq_open_risk_guard, account_exclusivity, atr_evidence_authority, broker_snapshot_authority), never an arbitrary or hand-picked literal, so a genuine engine, risk-submodule, or strategy-code change always changes the cache key -- proven by tests that edit/monkeypatch a strategy file and a risk submodule and assert engine_version changes for each, not only for a schema-version constant.",
+    "Inner-validation evidence is a separate type without outer-OOS or holdout fields, so candidate selection and early elimination cannot inspect either protected scoring surface -- this barrier must be exercised by the real production selection path in scripts/run_validation.py (select_interaction_candidates/InnerValidationEvidence or an equivalent type-safe replacement), never bypassed by untyped ad hoc dict scoring; inner-validation scoring must use each outer fold's own training window, not only the first outer fold's, and select_interaction_candidates must canonically reconstruct every InnerValidationEvidence value via model_validate(_exact_model_fields(...)) exactly like artifacts.py's _reconstruct_canonical_provenance, never a bare type() check, proven by a model_construct bypass test.",
+    "Eligibility requires every predicate in the approved design, including positive outer OOS and holdout at one-times and two-times costs, defined profit factor at least 1.2, at least 100 aggregate OOS completed round trips, drawdown strictly below 10 percent, real (never hardcoded) visible control activations, and a stable profitable neighborhood; has_hidden_control_activation must be derived from genuine per-run risk-control-activation evidence (a daily-loss/drawdown control firing followed by same-fold recovery), proven by a test where a real masked drawdown breach classifies park, not eligible.",
+    "The final holdout is opened at most once per (dataset_manifest_sha256, validation_policy_sha256): a durable local lock records the policy hash that first opened it for a dataset, and any later run against the same dataset under a different policy hash is refused before any final_holdout-kind request is built, proven by a RED-then-GREEN refusal test.",
+    "StrategyValidationEvidence gains strictly-additive *_3x diagnostic fields (mirroring the existing _1x/_2x fields), computed only for the selected candidate and never inspected by classify_strategy's eligibility predicates -- purely informational per the design doc's diagnostic-cost-multiplier policy.",
+    "The all-five synthetic proof includes at least one park outcome and one insufficient_evidence outcome that traverse the real subprocess-isolated engine/risk/gateway/simulator path end to end (not only classify_strategy on hand-built evidence), in addition to the existing real SPY-eligible run; ValidationConfig.worker_count (min(5, max(1, logical_cpu_count // 2)) when null) must be read and applied by scripts/run_validation.py's ValidationRunner construction, never a separate hardcoded worker count.",
     "The closed allowed_paths list prevents writes to any report outside reports/phase9 and forbids all committed configuration mutation; the CLI is local-only and cannot acquire data, read credentials, import a broker SDK, accept paper/live flags, authorize Gate A, or advance to Phase 10.",
-    "Any src/tradebot/backtest/validation_models.py change in this packet is strictly additive: only new frozen, extra-forbid InnerValidationEvidence/StrategyValidationEvidence-family evidence DTOs required by Task 6. Every existing Packet A model, field, and validator in that file (ValidationConfig, DatasetManifest, DatasetFileEvidence, CalendarFileEvidence, ValidationFold, ParameterCandidate, ValidationRunKey, ValidationRunReceipt, StrategyTechnicalClassification, StrategyValidationVerdict, and the parameter-space models) must remain byte-for-byte unchanged in shape and behavior."
+    "Any src/tradebot/backtest/validation_models.py change in this packet is strictly additive: only the existing Task 6 evidence DTOs plus any new *_3x diagnostic fields on StrategyValidationEvidence. Every existing Packet A model, field, and validator in that file (ValidationConfig, DatasetManifest, DatasetFileEvidence, CalendarFileEvidence, ValidationFold, ParameterCandidate, ValidationRunKey, ValidationRunReceipt, StrategyTechnicalClassification, StrategyValidationVerdict, and the parameter-space models) must remain byte-for-byte unchanged in shape and behavior; any src/tradebot/backtest/artifacts.py change is strictly additive to the closed Phase 8 artifact schema (no ARTIFACT_SCHEMA_VERSION bump without separate explicit Codex sign-off) and never touches risk-evaluation logic itself.",
+    "The only authorized capital-path exception: execution/admission_gateway.py's _route_exit_long may treat exactly one additional resolver outcome as a soft, non-error reject -- proof that the triggering ENTER_LONG was itself rejected by risk/admission so zero episode was ever created for that trigger_key. Every other ProtectiveExitHandoffStateError sibling (malformed trigger/envelope, multiple candidate graphs, any existing-but-different episode state) remains a hard failure exactly as today. Any protective_exit_handoff_store.py change reads existing durable state only (pure SELECT, no schema/DML change) and is idempotent under retry. tradebot/strategies/*.py, tradebot/risk/*.py, and every other tradebot/execution/*.py file remain forbidden and untouched; this exception carries same-commit tests exactly like a risk/ change (non-negotiable rule 3) and independent Codex High capital-safety review before merge -- if closing this or the control-activation invariant above genuinely requires touching src/tradebot/risk/ or any tradebot/execution file beyond the three named in allowed_paths, implementation must stop and report HUMAN_REQUIRED rather than expand scope unilaterally."
   ],
   "adopted_changes": [],
   "preserved_changes": [],
   "reviewer_criteria": [
-    "Verify artifact closure, reparse/symlink containment, subprocess environment scrubbing, cache identity, crash resume, bounded process isolation, and canonical receipt order.",
-    "Verify artifact_reader.py's path containment (local-root/UNC/symlink/reparse-point/regular-file/canonical-locator checks) matches dataset.py's already-reviewed behavior, with adversarial Windows tests proving fail-closed rejection of a symlinked path, a reparse-point/junction ancestor, a UNC escape, and a path resolving outside the run directory.",
-    "Verify ValidationRunKey.engine_version and provenance_version are derived from tradebot.backtest.artifacts's existing BacktestRunProvenance/build_run_id content-hash discipline, never a hardcoded or arbitrary literal, so a genuine engine or strategy-code change always invalidates the cache.",
-    "Verify by type and adversarial tests that outer OOS and final holdout cannot influence research selection, and that every technical classification/reason code exactly matches the approved policy.",
-    "Verify all-five synthetic outcomes, directory/scheduling determinism, local-only CLI refusal behavior, and continued traversal through the shared engine/risk/gateway/simulator path in normal and optimized Python.",
-    "Verify every diff to src/tradebot/backtest/validation_models.py is strictly additive: only new Task 6 evidence DTOs are introduced, and no existing Packet A model, field, or validator changes shape, type, or behavior."
+    "Verify artifact closure, reparse/symlink/UNC containment (via non-skipping monkeypatch tests, not privilege-gated real symlinks), subprocess environment scrubbing, cache identity, crash resume, bounded process isolation, and canonical receipt order.",
+    "Verify ValidationRunKey.engine_version's hashed module set is the full transitive shared-path closure (every tradebot/strategies/*.py file and every tradebot/risk/*.py submodule risk_context_service actually imports), never a hardcoded literal, with a test proving a strategy-file edit and a risk-submodule edit each change the digest independently of any schema-version constant.",
+    "Verify by type and by production call graph that outer OOS and final holdout cannot influence research selection: select_interaction_candidates/InnerValidationEvidence (or an equivalent type-safe replacement) must be the code path scripts/run_validation.py actually calls, with canonical model_validate reconstruction (not a bare type() check) of every evidence value, and inner-validation training must use each outer fold's own window.",
+    "Verify has_hidden_control_activation reflects real per-run risk-control-activation introspection (never a hardcoded False), that every technical classification/reason code exactly matches the approved policy, and that a genuine masked drawdown breach classifies park.",
+    "Verify a durable one-open-holdout lock keyed by (dataset_manifest_sha256, validation_policy_sha256) exists and a policy-hash-mismatched re-run against the same dataset is refused before the holdout is touched.",
+    "Verify all-five synthetic outcomes -- including at least one park and one insufficient_evidence case through the real engine/risk/gateway/simulator path, not only classify_strategy on hand-built evidence -- directory/scheduling determinism proven at the CLI/e2e level across two different output directories, local-only CLI refusal behavior, and continued traversal through the shared engine/risk/gateway/simulator path in normal and optimized Python.",
+    "Verify every diff to src/tradebot/backtest/validation_models.py is strictly additive (existing Task 6 DTOs plus any new *_3x fields only) and every diff to src/tradebot/backtest/artifacts.py is strictly additive to the closed Phase 8 schema with no unauthorized ARTIFACT_SCHEMA_VERSION bump.",
+    "Verify the admission_gateway.py exception is exactly as narrow as authorized: only a zero-episode-ever-created resolver failure soft-rejects; every other ProtectiveExitHandoffStateError sibling still raises; protective_exit_handoff_store.py changes are read-only/idempotent; tests/test_admission_execution_gateway.py and tests/test_protective_exit_handoff.py pass normal and -O; independent capital-safety review is documented for this change specifically."
   ],
   "cowork_required": false,
   "human_only_actions": [
