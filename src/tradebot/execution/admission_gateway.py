@@ -90,10 +90,13 @@ from tradebot.execution.admission.execution_lifecycle_models import ExecutionLif
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.models import T2bIngestionOutcome
 from tradebot.execution.admission.protective_exit_handoff_models import (
+    ProtectiveExitHandoffIncoherentBrokerEvidenceError,
     ProtectiveExitHandoffNoLiveTargetError,
+    ProtectiveExitHandoffStateError,
 )
 from tradebot.execution.admission.protective_exit_handoff_store import ProtectiveExitHandoffStore
 from tradebot.execution.admission.risk_context_service import RiskContextService
+from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter
 from tradebot.execution.handler import ExecutionHandler
 from tradebot.execution.oto_submitter import OtoSubmitter
 from tradebot.execution.replacement_models import ReplacementOutcome
@@ -364,14 +367,89 @@ class AdmissionExecutionGateway:
                     store.find_protective_fill_closed_episode(
                         trigger_key=trigger_key, source_bar=source_bar
                     )
-                    is None
+                    is not None
                 ):
-                    raise
-                return AdmissionRouteReceipt(
-                    signal_action=signal.action,
-                    trigger_key=trigger_key,
-                    outcome="ALREADY_RESOLVED",
-                )
+                    # Independent-review remediation (Critical 3): local
+                    # SQLite evidence alone is never sufficient to trust
+                    # ALREADY_RESOLVED -- it is a journal, never the source
+                    # of truth (AGENTS.md rule 5). One fresh coherent
+                    # broker/handler snapshot, acquired only now, must
+                    # independently confirm zero *current* broker exposure
+                    # for this exact symbol before the local proof of a
+                    # genuine protective-fill closure is ever trusted.
+                    broker_evidence = BrokerEvidenceAdapter(self._handler).acquire()
+                    if not broker_evidence.is_coherent:
+                        raise ProtectiveExitHandoffIncoherentBrokerEvidenceError(
+                            f"trigger_key {trigger_key!r}: broker evidence did not stabilize "
+                            f"after {broker_evidence.retry_count} attempt(s) -- refusing to "
+                            "trust ALREADY_RESOLVED against unconfirmed broker evidence"
+                        )
+                    if any(
+                        position.symbol == signal.symbol for position in broker_evidence.positions
+                    ) or any(
+                        order.symbol == signal.symbol
+                        for order in broker_evidence.broker_open_orders
+                    ):
+                        raise ProtectiveExitHandoffStateError(
+                            f"trigger_key {trigger_key!r}: local evidence proves a genuine "
+                            f"protective-fill closure for {signal.symbol!r}, but the broker "
+                            "currently reports a live position or open order for this symbol -- "
+                            "refusing to trust local evidence over broker-grounded truth"
+                        )
+                    return AdmissionRouteReceipt(
+                        signal_action=signal.action,
+                        trigger_key=trigger_key,
+                        outcome="ALREADY_RESOLVED",
+                    )
+                # Phase 9 Packet B remediation (the one other narrowly-
+                # scoped, explicitly authorized soft reject): a strategy
+                # tracks "I hold a position" as its own local flag,
+                # independent of whether its own ENTER_LONG was ever
+                # actually admitted (tracked upstream of this gateway).
+                # `has_entry_never_admitted_for_exit` is an exact causal
+                # proof, not an aggregate absence check: it authenticates
+                # that the immediately relevant ENTER_LONG for this exact
+                # strategy/symbol/timeframe reached a terminal REJECTED
+                # admission verdict with zero downstream reservation/order
+                # state, and only then returns `True`. A bare EXIT with no
+                # candidate at all, a pending/still-admitted candidate, a
+                # distinct intervening EXIT that already consumed the
+                # rejection, or any other genuine anomaly all fall through
+                # to the hard failure below unchanged.
+                if store.has_entry_never_admitted_for_exit(trigger_key=trigger_key):
+                    # Local SQLite evidence alone is never sufficient to
+                    # soften a hard failure: it is a journal, never the
+                    # source of truth (AGENTS.md rule 5). One coherent
+                    # broker/handler snapshot -- acquired only now, never
+                    # trusted from an earlier point in this call -- must
+                    # independently confirm zero *current* broker exposure
+                    # for this exact symbol before the local proof of zero
+                    # *local* downstream exposure is ever trusted.
+                    broker_evidence = BrokerEvidenceAdapter(self._handler).acquire()
+                    if not broker_evidence.is_coherent:
+                        raise ProtectiveExitHandoffIncoherentBrokerEvidenceError(
+                            f"trigger_key {trigger_key!r}: broker evidence did not stabilize "
+                            f"after {broker_evidence.retry_count} attempt(s) -- refusing to "
+                            "trust ENTRY_NEVER_ADMITTED against unconfirmed broker evidence"
+                        )
+                    if any(
+                        position.symbol == signal.symbol for position in broker_evidence.positions
+                    ) or any(
+                        order.symbol == signal.symbol
+                        for order in broker_evidence.broker_open_orders
+                    ):
+                        raise ProtectiveExitHandoffStateError(
+                            f"trigger_key {trigger_key!r}: local evidence proves the immediately "
+                            f"relevant ENTER_LONG for {signal.symbol!r} was never admitted, but "
+                            "the broker currently reports a live position or open order for this "
+                            "symbol -- refusing to trust local evidence over broker-grounded truth"
+                        )
+                    return AdmissionRouteReceipt(
+                        signal_action=signal.action,
+                        trigger_key=trigger_key,
+                        outcome="ENTRY_NEVER_ADMITTED",
+                    )
+                raise
             if resolved.target is None:
                 existing = resolved.existing_handoff
                 outcome = (

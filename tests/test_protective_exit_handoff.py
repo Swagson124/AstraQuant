@@ -34,7 +34,16 @@ from pydantic import ValidationError
 
 from tradebot.brokers.base import BrokerInterface, HealthCheckResult
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config
-from tradebot.core.identity import build_bar_identity, build_trigger_key_for_signal
+from tradebot.core.identity import (
+    build_admission_verdict_id,
+    build_bar_identity,
+    build_control_epoch_id,
+    build_entry_reservation_id,
+    build_expected_child_spec_id,
+    build_liquidation_batch_id,
+    build_trigger_key_for_protective_stop_breach,
+    build_trigger_key_for_signal,
+)
 from tradebot.core.models import (
     AccountInfo,
     Bar,
@@ -61,6 +70,7 @@ from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
 )
 from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.phase8_execution_schema import (
     Phase8ExecutionSchemaDriftError,
     migrate_phase8_execution_schema,
@@ -73,8 +83,14 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema_v8,
     migrate_phase8_execution_schema_v9,
 )
+from tradebot.execution.admission.risk_context_service import (
+    AdmissionVerdictRowIntegrityError,
+    reconstruct_and_authenticate_admission_verdict_row,
+)
 from tradebot.execution.admission.schema import init_schema
+from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter
+from tradebot.execution.idempotency import generate_client_order_id
 from tradebot.execution.replacement_models import (
     AmbiguityReconciliationResult,
     ReplacementOutcome,
@@ -353,6 +369,14 @@ def _seed_baseline(
     # TestFindProtectiveFillClosedEpisode's own positives set it True to
     # seed a genuinely canonical exit trigger/envelope.
     canonical_exit_envelope: bool = False,
+    # Phase 9 Packet B independent-review remediation: find_protective_
+    # fill_closed_episode now also authenticates the opening ENTER's own
+    # envelope through the real production SignalEnvelopeAdapter, which
+    # requires trigger_key/payload/hash/source_bar_identity to all be
+    # genuinely canonical -- opt-in, like canonical_exit_envelope above, so
+    # every other existing caller of this shared fixture keeps its exact
+    # prior (non-canonical) entry-envelope shape untouched.
+    canonical_entry_envelope: bool = False,
     exit_timeframe_text: str = "15minute:calendar",
 ) -> dict[str, object]:
     tables = (
@@ -384,8 +408,7 @@ def _seed_baseline(
     protective_stop_id = f"ps-{suffix}"
     target_client_order_id = f"tb-target-{suffix}"
     target_broker_order_id = f"broker-target-{suffix}"
-    entry_trigger_key = f"trg-entry-{suffix}"
-    stop_trigger_key = f"trg-stop-{suffix}"
+    stop_trigger_key = build_trigger_key_for_protective_stop_breach(symbol, strategy_id, episode_id)
     exit_trigger_key = (
         build_trigger_key_for_signal(
             strategy_id, symbol, envelope_action, datetime.fromisoformat(decision_time_iso)
@@ -399,6 +422,13 @@ def _seed_baseline(
     now_iso = decision_time_iso
     parent_entry_identity_time = (
         now_iso if parent_entry_decision_time_iso is None else parent_entry_decision_time_iso
+    )
+    entry_trigger_key = (
+        build_trigger_key_for_signal(
+            strategy_id, symbol, "enter_long", datetime.fromisoformat(parent_entry_identity_time)
+        )
+        if canonical_entry_envelope
+        else f"trg-entry-{suffix}"
     )
     parent_entry_filled_avg = (
         25.0 if parent_entry_filled_avg_price is None else parent_entry_filled_avg_price
@@ -427,12 +457,28 @@ def _seed_baseline(
         conn.execute("PRAGMA foreign_keys = OFF")
         conn.execute("PRAGMA ignore_check_constraints = ON")
 
-        for trigger_key in (entry_trigger_key, stop_trigger_key, exit_trigger_key):
+        for trigger_key in (entry_trigger_key, exit_trigger_key):
             conn.execute(
                 "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
                 "VALUES (?, ?, 'strategy_signal', ?)",
                 (f"trg-id-{trigger_key}", trigger_key, now_iso),
             )
+        # stop_trigger_key is this fixture's own protective-stop identity,
+        # never a genuine strategy-signal trigger -- Phase9 Packet B
+        # independent-review remediation (Important, orphan-classification
+        # finding): find_protective_fill_closed_episode now exactly
+        # reconstructs any envelope-less `triggers` row's family through
+        # `core.identity.build_trigger_key_for_protective_stop_breach` for
+        # `protective_stop_breach` specifically -- `source_signal_key`
+        # must genuinely be this episode's own `position_episode_id`
+        # (recomputing the identity from that episode's own symbol/
+        # strategy_id must reproduce `stop_trigger_key` exactly), never a
+        # placeholder value that merely happens to be non-NULL.
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, source_signal_key, "
+            "created_at) VALUES (?, ?, 'protective_stop_breach', ?, ?)",
+            (f"trg-id-{stop_trigger_key}", stop_trigger_key, episode_id, now_iso),
+        )
 
         policy_hash = _BASELINE_CANONICAL_POLICY.policy_hash
         conn.execute(
@@ -500,16 +546,52 @@ def _seed_baseline(
         # own trigger_key -- the sole durable, authoritative source for the
         # parent entry order's canonical-identity decision time (never its
         # own created_at, and never reconstructible from it alone).
+        # canonical_entry_envelope opt-in mirrors canonical_exit_envelope:
+        # find_protective_fill_closed_episode now also authenticates this
+        # opening ENTER's envelope through the real production
+        # SignalEnvelopeAdapter, which requires genuinely canonical
+        # trigger_key/payload/hash/source_bar_identity.
+        if canonical_entry_envelope:
+            entry_timeframe_match = re.fullmatch(r"(\d+)([a-z]+):([a-z_]+)", exit_timeframe_text)
+            if entry_timeframe_match is None:
+                raise ValueError(f"malformed exit_timeframe_text {exit_timeframe_text!r}")
+            entry_amount_text, entry_unit_text, entry_anchor_text = entry_timeframe_match.groups()
+            entry_payload_obj = {
+                "schema_version": 1,
+                "strategy_id": strategy_id,
+                "symbol": symbol,
+                "timeframe": {
+                    "amount": int(entry_amount_text),
+                    "unit": entry_unit_text,
+                    "anchor": entry_anchor_text,
+                },
+                "action": "enter_long",
+                "decision_time": datetime.fromisoformat(parent_entry_identity_time).isoformat(),
+                "reason": f"canonical-entry-envelope-{suffix}",
+            }
+            entry_payload_json = json.dumps(
+                entry_payload_obj, sort_keys=True, separators=(",", ":")
+            )
+            entry_payload_hash = hashlib.sha256(entry_payload_json.encode("utf-8")).hexdigest()
+            entry_source_bar_identity = "bar-" + "0" * 64
+        else:
+            entry_payload_json = "{}"
+            entry_payload_hash = "hash"
+            entry_source_bar_identity = "bar-0"
         conn.execute(
             "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
             "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
             "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
-            "VALUES (?, 1, ?, ?, 'enter_long', ?, '15Min', 'bar-0', '{}', 'hash', ?, ?, ?)",
+            "VALUES (?, 1, ?, ?, 'enter_long', ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 entry_trigger_key,
                 strategy_id,
                 symbol,
                 parent_entry_identity_time,
+                exit_timeframe_text,
+                entry_source_bar_identity,
+                entry_payload_json,
+                entry_payload_hash,
                 policy_hash,
                 economic_expiry_iso,
                 now_iso,
@@ -780,6 +862,7 @@ def _seed_baseline(
         "target_client_order_id": target_client_order_id,
         "target_broker_order_id": target_broker_order_id,
         "exit_trigger_key": exit_trigger_key,
+        "entry_trigger_key": entry_trigger_key,
         "contingent_authorization_id": contingent_authorization_id,
         "strategy_id": strategy_id,
         "symbol": symbol,
@@ -8362,8 +8445,14 @@ def _close_episode_via_ingest(conn, evidence: dict, *, bar: Bar) -> None:
         broker_order_id=evidence["target_broker_order_id"],
         filled_quantity=quantity_units,
         filled_avg_price=price,
-        submitted_at=bar.start,
-        updated_at=bar.start,
+        # Independent-review remediation (Important 4): the closing fill
+        # must fall at or after the episode's own opened_at/opening-fill
+        # time (`_seed_baseline` sets both to this exact bar's own
+        # decision_time/`bar.end`) -- `bar.start` would predate the
+        # episode's own claimed opening, an artifact of this fixture's
+        # simplified single-bar timeline, never a real production shape.
+        submitted_at=bar.end,
+        updated_at=bar.end,
     )
     fill = Fill(
         fill_id=f"fill-protective-{evidence['target_client_order_id']}",
@@ -8372,7 +8461,7 @@ def _close_episode_via_ingest(conn, evidence: dict, *, bar: Bar) -> None:
         side=OrderSide.SELL,
         quantity=quantity_units,
         price=price,
-        filled_at=bar.start,
+        filled_at=bar.end,
     )
     ExecutionLifecycleStore(conn).ingest_execution_batch(
         orders=(order,),
@@ -8398,6 +8487,7 @@ def _seed_and_close_via_ingest(conn, *, suffix: str, **seed_overrides) -> tuple[
         decision_time_iso=decision_time_iso,
         exit_source_bar_identity=build_bar_identity(bar),
         canonical_exit_envelope=True,
+        canonical_entry_envelope=True,
         **seed_overrides,
     )
     _close_episode_via_ingest(conn, evidence, bar=bar)
@@ -8574,45 +8664,221 @@ class TestFindProtectiveFillClosedEpisode:
         finally:
             conn.close()
 
-    def test_thirty_day_stale_closure_returns_none(self, tmp_path):
-        """CRITICAL finding: a genuine protective fill that closed a
-        *different, much older* episode for the same strategy/symbol must
-        never authorize an unrelated, later EXIT_LONG trigger's own
-        ALREADY_RESOLVED outcome -- only a batch/bar-bound exact-chronology
-        closure qualifies."""
+    def test_many_days_later_closure_with_no_intervening_signal_is_returned(self, tmp_path):
+        """Independent-review remediation (Critical 1): the arbitrary
+        one-bar `protection_expires_at` causality window is removed --
+        causality is instead proven through the signal-series chain itself.
+        A genuine first EXIT_LONG dispatched against its own real opening
+        ENTER's protective-fill closure, with no intervening ENTER/EXIT
+        signal of any kind in between, must still resolve no matter how many
+        bars later it is dispatched (here, 30 days) -- never only the
+        one-bar case `test_one_bar_later_closure_is_returned` already
+        proves. The caller's own fresh `BrokerEvidenceAdapter` snapshot
+        (`AdmissionExecutionGateway._route_exit_long`) is the actual
+        remaining backstop against genuine staleness, not a local time
+        window."""
         conn = _fully_migrated_connection(tmp_path)
         try:
-            stale_decision_time_iso = "2026-07-10T15:00:00+00:00"
-            _stale_evidence, _stale_bar = _seed_and_close_via_ingest(
-                conn, suffix="ffc-stale", decision_time_iso=stale_decision_time_iso
+            closed_decision_time_iso = "2026-07-10T15:00:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn, suffix="ffc-many-days-later", decision_time_iso=closed_decision_time_iso
             )
-            # A fresh, unrelated EXIT_LONG trigger for the identical
-            # strategy/symbol, 30 days later -- its own envelope
-            # decision_time/source_bar disagree with the stale episode's
-            # own closure.
-            fresh_decision_time = datetime.fromisoformat(DECISION_TIME_ISO)
-            fresh_bar = _exit_bar(symbol="SPY", decision_time=fresh_decision_time)
-            fresh_trigger_key = "trg-exit-ffc-stale-fresh"
-            conn.execute(
-                "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
-                "VALUES (?, ?, 'strategy_signal', ?)",
-                (f"trgid-{fresh_trigger_key}", fresh_trigger_key, DECISION_TIME_ISO),
+            later_decision_time = closed_bar.end + timedelta(days=30)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
             )
-            conn.execute(
-                "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
-                "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
-                "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
-                "VALUES (?, 1, ?, ?, 'exit_long', ?, '15Min', ?, '{}', 'hash', "
-                "(SELECT policy_hash FROM risk_policy_snapshots LIMIT 1), ?, ?)",
-                (
-                    fresh_trigger_key,
-                    "spy_mean_reversion",
-                    "SPY",
-                    DECISION_TIME_ISO,
-                    build_bar_identity(fresh_bar),
-                    ECONOMIC_EXPIRY_ISO,
-                    DECISION_TIME_ISO,
-                ),
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            found = store.find_protective_fill_closed_episode(
+                trigger_key=later_trigger_key, source_bar=later_bar
+            )
+
+            assert found == closed_evidence["position_episode_id"]
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # Phase 9 Packet B follow-up remediation: a genuinely closed episode
+    # whose own strategy-signal EXIT_LONG dispatches one further bar later
+    # (never only the identical bar) must still be recognized -- bounded
+    # by the closing batch's own durable protection_expires_at window, the
+    # same evidence-backed bound test_thirty_day_stale_closure_returns_none
+    # above proves an unrelated historical closure never satisfies.
+    # -----------------------------------------------------------------
+
+    @staticmethod
+    def _insert_canonical_exit_envelope(
+        conn,
+        *,
+        trigger_key: str,
+        strategy_id: str,
+        symbol: str,
+        decision_time: datetime,
+        bar: Bar,
+        action: str = "exit_long",
+    ) -> None:
+        """A standalone, genuinely canonical `triggers`/
+        `trigger_signal_envelopes` pair -- the same payload construction
+        `_seed_baseline`'s own `canonical_exit_envelope=True` path uses
+        (required for `SignalEnvelopeAdapter` to accept it), without that
+        fixture's own bundled OPEN episode/entry/protection graph this
+        module's own later-bar tests have no evidence for. `action`
+        defaults to `exit_long`; a caller needing a genuinely canonical
+        intervening `enter_long` envelope passes it explicitly."""
+        conn.execute(
+            "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+            "VALUES (?, ?, 'strategy_signal', ?)",
+            (f"trg-id-{trigger_key}", trigger_key, decision_time.isoformat()),
+        )
+        payload_obj = {
+            "schema_version": 1,
+            "strategy_id": strategy_id,
+            "symbol": symbol,
+            "timeframe": {"amount": 15, "unit": "minute", "anchor": "calendar"},
+            "action": action,
+            "decision_time": decision_time.isoformat(),
+            "reason": f"canonical-envelope-{trigger_key}",
+        }
+        payload_json = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"))
+        payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+        conn.execute(
+            "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
+            "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
+            "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
+            "VALUES (?, 1, ?, ?, ?, ?, '15minute:calendar', ?, ?, ?, "
+            "(SELECT policy_hash FROM risk_policy_snapshots LIMIT 1), ?, ?)",
+            (
+                trigger_key,
+                strategy_id,
+                symbol,
+                action,
+                decision_time.isoformat(),
+                build_bar_identity(bar),
+                payload_json,
+                payload_hash,
+                (decision_time + timedelta(days=1)).isoformat(),
+                decision_time.isoformat(),
+            ),
+        )
+
+    def test_one_bar_later_closure_is_returned(self, tmp_path):
+        """The exact production defect an independent read-only
+        investigator reproduced: the protective stop closes the episode on
+        bar N: the strategy's own stale local state does not notice and
+        dispatch its own EXIT_LONG until bar N+1. This must still resolve
+        to the genuine closure -- never the None a caller would otherwise
+        (incorrectly) treat as an unresolvable hard failure."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn, suffix="ffc-one-bar-later", decision_time_iso=closed_decision_time_iso
+            )
+            later_decision_time = closed_bar.end + timedelta(minutes=15)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            found = store.find_protective_fill_closed_episode(
+                trigger_key=later_trigger_key, source_bar=later_bar
+            )
+
+            assert found == closed_evidence["position_episode_id"]
+        finally:
+            conn.close()
+
+    def test_closure_after_decision_time_returns_none(self, tmp_path):
+        """A closure that happened *after* the EXIT_LONG's own decision_time
+        can never resolve it -- a forward-dated closure is never sanctioned
+        evidence, regardless of how close in time it is."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            exit_decision_time = datetime.fromisoformat("2026-08-09T14:45:00+00:00")
+            exit_bar = _exit_bar(symbol="SPY", decision_time=exit_decision_time)
+            evidence = _seed_baseline(
+                conn,
+                suffix="ffc-future-closure",
+                decision_time_iso=exit_decision_time.isoformat(),
+                exit_source_bar_identity=build_bar_identity(exit_bar),
+                canonical_exit_envelope=True,
+            )
+            later_closure_bar = _exit_bar(
+                symbol="SPY", decision_time=exit_decision_time + timedelta(minutes=15)
+            )
+            _close_episode_via_ingest(conn, evidence, bar=later_closure_bar)
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            found = store.find_protective_fill_closed_episode(
+                trigger_key=evidence["exit_trigger_key"], source_bar=exit_bar
+            )
+
+            assert found is None
+        finally:
+            conn.close()
+
+    def test_two_closed_episodes_selects_most_recent_and_resolves(self, tmp_path):
+        """Two distinct genuine protective-fill closures for the identical
+        strategy/symbol: only the more recent one can possibly be causally
+        connected to a fresh EXIT_LONG (an older one always has the newer
+        one's own opening ENTER as an intervening signal, see
+        `test_intervening_entry_reservation_between_closure_and_decision_
+        time_raises` and the dedicated intervening-signal tests below) --
+        candidate discovery must select that newer episode outright rather
+        than raising merely because an older, unrelated closure also
+        exists for this strategy/symbol."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence_a, bar_a = _seed_and_close_via_ingest(
+                conn, suffix="ffc-multi-a", decision_time_iso="2026-08-09T14:30:00+00:00"
+            )
+            evidence_b, bar_b = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-multi-b",
+                strategy_id=evidence_a["strategy_id"],
+                symbol=evidence_a["symbol"],
+                decision_time_iso="2026-08-09T14:45:00+00:00",
+            )
+            assert bar_a.end < bar_b.end
+
+            fresh_decision_time = bar_b.end + timedelta(days=30)
+            fresh_bar = _exit_bar(symbol=evidence_a["symbol"], decision_time=fresh_decision_time)
+            fresh_trigger_key = build_trigger_key_for_signal(
+                evidence_a["strategy_id"], evidence_a["symbol"], "exit_long", fresh_decision_time
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=fresh_trigger_key,
+                strategy_id=evidence_a["strategy_id"],
+                symbol=evidence_a["symbol"],
+                decision_time=fresh_decision_time,
+                bar=fresh_bar,
             )
             conn.commit()
             store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
@@ -8621,7 +8887,1214 @@ class TestFindProtectiveFillClosedEpisode:
                 trigger_key=fresh_trigger_key, source_bar=fresh_bar
             )
 
-            assert found is None
+            assert found == evidence_b["position_episode_id"]
+        finally:
+            conn.close()
+
+    def test_intervening_entry_reservation_between_closure_and_decision_time_raises(self, tmp_path):
+        """A genuinely new `entry_reservations` row admitted for the
+        identical strategy/symbol strictly after the protective-fill
+        closure and at or before the current EXIT_LONG's own decision_time
+        is real ambiguity: the strategy's own confused EXIT_LONG could
+        equally be reacting to that newer attempt. Once a candidate closure
+        has already been uniquely identified, this must raise -- never be
+        silently treated as `None`."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-intervening-entry",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            later_decision_time = closed_bar.end + timedelta(minutes=15)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            # A genuinely new entry admission for the identical strategy/
+            # symbol, reserved strictly between the protective-fill closure
+            # and the later EXIT_LONG's own decision_time -- a minimal,
+            # schema-valid `RESERVED` entry_reservations row (the same
+            # unclaimed shape `_seed_stray_entry_reservation` uses
+            # elsewhere), never a full episode/protection graph this
+            # scenario has no evidence for. Its own trigger is genuinely
+            # canonical (deterministic trigger_key plus a real envelope) --
+            # the orphan-trigger remediation's own candidate-universe scan
+            # now classifies any envelope-less `strategy_signal` trigger as
+            # a hard failure in its own right, so this stray reservation's
+            # trigger must carry real evidence to isolate the
+            # entry_reservations-specific check this test targets.
+            intervening_created_at = closed_bar.end + timedelta(minutes=1)
+            intervening_bar = _exit_bar(symbol="SPY", decision_time=intervening_created_at)
+            intervening_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "enter_long",
+                intervening_created_at,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=intervening_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=intervening_created_at,
+                bar=intervening_bar,
+                action="enter_long",
+            )
+            _seed_stray_entry_reservation(
+                conn,
+                trigger_key=intervening_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                created_at_iso=intervening_created_at.isoformat(),
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=later_trigger_key, source_bar=later_bar
+                )
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # Independent-review remediation (Critical 1): the current EXIT must be
+    # the first same-series EXIT after the opening ENTER/protective
+    # closure -- no intervening ENTER or EXIT strategy-signal envelope of
+    # any kind (including one whose own admission was later REJECTED,
+    # since the envelope itself is durably recorded at signal-intake time
+    # regardless of the eventual admission verdict), and no cross-
+    # timeframe or corrupted opening-ENTER envelope evidence.
+    # -----------------------------------------------------------------
+
+    def test_intervening_rejected_enter_long_signal_raises(self, tmp_path):
+        """An ENTER_LONG strategy-signal envelope recorded strictly between
+        the opening ENTER and the current EXIT_LONG's own decision_time --
+        even one whose own admission was later REJECTED, leaving no
+        downstream reservation/order -- is still real intervening evidence:
+        the strategy's own confused EXIT_LONG could equally be reacting to
+        that later attempt. Once a candidate closure has already been
+        uniquely identified, this must raise -- never be silently treated
+        as `None`."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-intervening-enter-signal",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            later_decision_time = closed_bar.end + timedelta(days=1)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            # A rejected ENTER_LONG's own durable envelope, recorded at
+            # signal-intake time strictly between the opening ENTER and the
+            # later EXIT_LONG's own decision_time -- zero downstream
+            # reservation/order (the REJECTED shape), but the envelope
+            # itself is still intervening evidence this check must catch.
+            # Genuinely canonical (not a hand-rolled '{}' payload): the
+            # candidate-universe scan now authenticates every candidate
+            # through SignalEnvelopeAdapter before ever reaching the
+            # interval comparison this test targets.
+            intervening_decision_time = closed_bar.end + timedelta(hours=1)
+            intervening_bar = _exit_bar(symbol="SPY", decision_time=intervening_decision_time)
+            intervening_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "enter_long",
+                intervening_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=intervening_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=intervening_decision_time,
+                bar=intervening_bar,
+                action="enter_long",
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=later_trigger_key, source_bar=later_bar
+                )
+        finally:
+            conn.close()
+
+    def test_second_distinct_exit_after_genuine_closure_raises(self, tmp_path):
+        """A distinct EXIT_LONG strategy-signal envelope already recorded
+        strictly between the opening ENTER and the current EXIT_LONG's own
+        decision_time has already consumed this closure's own evidence --
+        the current trigger is a second, distinct EXIT for the identical
+        series and must hard-fail, never silently resolve against
+        already-consumed evidence."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-second-exit",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
+                )
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "table, column, tampered_value",
+        [
+            ("trigger_signal_envelopes", "timeframe", "60minute:calendar"),
+            ("trigger_signal_envelopes", "strategy_id", "unrelated_strategy"),
+            ("trigger_signal_envelopes", "symbol", "QQQ"),
+            ("trigger_signal_envelopes", "action", "exit_short"),
+            ("triggers", "trigger_type", "kill_switch"),
+        ],
+    )
+    def test_intervening_exit_with_tampered_raw_discriminator_still_hard_fails(
+        self, tmp_path, table, column, tampered_value
+    ):
+        """Independent-review remediation (Important 1): the intervening
+        strategy-signal scan must never prefilter candidates by their own
+        raw strategy_id/symbol/timeframe/action (`trigger_signal_
+        envelopes`) or trigger_type (`triggers`) columns -- every one of
+        these is exactly a causal discriminator a tampered intervening
+        envelope could evade a raw SQL WHERE clause through while its own
+        canonical payload_json/payload_hash stay genuinely valid for the
+        *original*, untampered identity (schema-invalid once its own raw
+        column disagrees with its own payload). A first EXIT recorded at
+        +1h whose own raw column disagrees with its own still-canonical
+        15-minute payload must still be discovered and authenticated --
+        and, since authentication of a self-inconsistent row can never
+        succeed, must hard-fail -- rather than being silently excluded so
+        a second, distinct EXIT dispatched +1d later can reuse the
+        closure."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix=f"ffc-evade-{column}",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+            # Tamper exactly one raw discriminator column -- payload_json/
+            # payload_hash are left untouched, still genuinely canonical
+            # for the *original* strategy_id/symbol/timeframe/action, so
+            # this row is now internally self-inconsistent (raw column
+            # disagrees with its own payload) rather than a genuine,
+            # differently-identified signal.
+            conn.execute(
+                f"UPDATE {table} SET {column} = ? WHERE trigger_key = ?",  # noqa: S608
+                (tampered_value, first_exit_trigger_key),
+            )
+            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
+                )
+        finally:
+            conn.close()
+
+    def test_orphaned_intervening_strategy_signal_trigger_cannot_hide_from_causal_chain(
+        self, tmp_path
+    ):
+        """Independent-review remediation (Important, orphan-trigger
+        finding): the candidate universe must never be limited to rows
+        still present in `trigger_signal_envelopes` alone -- a genuine
+        `triggers` row survives deleting its own envelope row (permitted;
+        no cascade or trigger prevents it), which previously hid a first
+        EXIT entirely from the intervening scan. A canonical first EXIT
+        recorded at +1h whose own `trigger_signal_envelopes` row is later
+        deleted -- its own `triggers` row, still genuinely
+        `trigger_type='strategy_signal'`, survives untouched -- must still
+        be discovered and, since it can no longer be authenticated at all,
+        must hard-fail rather than silently vanish so a second, distinct
+        EXIT dispatched +1d later can reuse the closure."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-orphaned-trigger",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+            # Delete only the envelope row -- the triggers row (still
+            # genuinely trigger_type='strategy_signal') survives, exactly
+            # the orphan this fallback must never treat as absent.
+            conn.execute(
+                "DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (first_exit_trigger_key,),
+            )
+            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
+                )
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "trigger_type, column",
+        [
+            ("protective_stop_breach", "source_signal_key"),
+            ("daily_loss_breach", "control_epoch_id"),
+            ("drawdown_breach", "control_epoch_id"),
+            ("kill_switch", "control_epoch_id"),
+            ("kill_switch", "source_signal_key"),
+            ("startup_protection_sweep", "source_signal_key"),
+        ],
+    )
+    def test_orphaned_intervening_trigger_disguised_as_non_strategy_family_still_hard_fails(
+        self, tmp_path, trigger_type, column
+    ):
+        """Independent-review remediation (Important, orphan-
+        classification finding): a coarse "trigger_type != 'strategy_
+        signal' and any one of source_signal_key/control_epoch_id/
+        liquidation_batch_id is non-NULL" classifier is itself evadable --
+        an orphaned strategy-signal trigger (its own envelope deleted) can
+        be relabeled with any non-strategy trigger_type and have a
+        plausible-looking identity value planted in one of those columns
+        (here, a genuine, already-existing trigger_key reused from
+        elsewhere in this exact graph -- the opening ENTER's own) without
+        that value ever resolving to real evidence in the table its own
+        family actually owns (`position_episodes` for
+        `protective_stop_breach`; `control_epochs`/`control_epoch_
+        causation_evidence` for the control families; nothing at all for
+        `startup_protection_sweep`, which has no writer or identity
+        scheme anywhere in this repository). Candidate classification
+        must instead exactly reconstruct each family's own authoritative
+        identity and reject anything that does not reproduce it, never
+        merely check that *a* value is present."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix=f"ffc-disguise-{trigger_type}-{column}",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+            conn.execute(
+                "DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (first_exit_trigger_key,),
+            )
+            conn.commit()
+            # Disguise: relabel the surviving orphaned trigger as a non-
+            # strategy family and plant a real, already-existing
+            # trigger_key (the genuine opening ENTER's own) in one
+            # identity column -- a value that will never resolve against
+            # that family's own real evidence table. control_epoch_id is
+            # itself a real foreign key into control_epochs, so it must be
+            # toggled off (only between commits -- SQLite ignores the
+            # pragma mid-transaction) to plant a value with no genuine
+            # control_epochs row behind it at all.
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute(
+                f"UPDATE triggers SET trigger_type = ?, {column} = ? "  # noqa: S608
+                "WHERE trigger_key = ?",
+                (trigger_type, closed_evidence["entry_trigger_key"], first_exit_trigger_key),
+            )
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON")
+            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
+                )
+        finally:
+            conn.close()
+
+    def test_genuine_kill_switch_trigger_via_real_writer_still_hard_fails(self, tmp_path):
+        """Decisive final remediation contract: a genuine `risk_decisions`
+        row is not, after all, sufficient proof that an envelope-less
+        `triggers` row's own `trigger_type` is authentic, because
+        `AdmissionStore.t1_decision_and_initial_reservation` is *also*
+        the one real production seam that records a `risk_decisions` row
+        for a genuine `strategy_signal` trigger (`risk_context_service.py`
+        calls this exact primitive with `trigger_type='strategy_signal'`
+        for every real admission decision) -- and `risk_decisions` itself
+        carries no independent, immutable record of which `trigger_type`
+        it was originally decided for; it is keyed by `trigger_key` alone
+        and says nothing about the mutable `triggers.trigger_type`
+        column sitting beside it. A once-genuine `strategy_signal`
+        trigger's own envelope can be deleted and its `trigger_type`
+        column silently relabeled to `kill_switch` while its own
+        already-durable `risk_decisions` row survives untouched --
+        `risk_decisions` existence can never distinguish that from a
+        genuinely-intended `kill_switch` activation. There is no
+        immutable trigger-type binding anywhere in this schema for any
+        of `daily_loss_breach`/`drawdown_breach`/`kill_switch`/
+        `startup_protection_sweep` -- every envelope-less candidate of
+        those families is now an unconditional hard failure, even one
+        driven through this exact real writer, exactly as this test's own
+        prior (now-superseded) name once asserted the opposite."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn, suffix="ffc-genuine-kill-switch"
+            )
+            conn.commit()
+
+            admission_store = AdmissionStore(db_path=tmp_path / "handoff.sqlite3")
+            admission_store.t1_decision_and_initial_reservation(
+                trigger_key="trg-genuine-kill-switch-example",
+                trigger_type="kill_switch",
+                decision_state="FINAL_IGNORED",
+            )
+
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=closed_evidence["exit_trigger_key"], source_bar=closed_bar
+                )
+        finally:
+            conn.close()
+
+    def test_relabeled_strategy_signal_decision_disguised_as_kill_switch_still_hard_fails(
+        self, tmp_path
+    ):
+        """Decisive final remediation contract -- exact repro: a canonical
+        first EXIT's own envelope is genuine, and its own `risk_decisions`
+        row is *also* genuine, created through the identical real public
+        `AdmissionStore.t1_decision_and_initial_reservation` primitive
+        used with `trigger_type='strategy_signal'` (exactly how every
+        real admission decision's own `risk_decisions` row gets written
+        in production). Deleting only the envelope and relabeling the
+        surviving `triggers` row's `trigger_type` to `kill_switch` (its
+        three identity columns already NULL, needing no further change)
+        leaves a candidate that satisfies the now-removed "all-NULL plus
+        a genuine risk_decisions row" shape perfectly -- proving that
+        shape was never sufficient: nothing immutably binds a
+        `risk_decisions` row to the specific `trigger_type` it was first
+        decided for. A second, distinct EXIT dispatched a day later must
+        never be allowed to reuse the original closure through this
+        alias."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-relabeled-strategy-decision",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+            conn.commit()
+
+            # A genuine risk_decisions row for this exact trigger_key,
+            # created through the real public T1 primitive with the
+            # authentic trigger_type it was actually decided under.
+            admission_store = AdmissionStore(db_path=tmp_path / "handoff.sqlite3")
+            admission_store.t1_decision_and_initial_reservation(
+                trigger_key=first_exit_trigger_key,
+                trigger_type="strategy_signal",
+                decision_state="FINAL_IGNORED",
+            )
+
+            # Delete only the envelope, then relabel the surviving
+            # triggers row -- its own source_signal_key/control_epoch_id/
+            # liquidation_batch_id are already NULL (T1 never sets them).
+            conn.execute(
+                "DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (first_exit_trigger_key,),
+            )
+            conn.execute(
+                "UPDATE triggers SET trigger_type = 'kill_switch' WHERE trigger_key = ?",
+                (first_exit_trigger_key,),
+            )
+            conn.commit()
+
+            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
+                )
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "trigger_type", ["kill_switch", "daily_loss_breach", "drawdown_breach"]
+    )
+    def test_orphaned_intervening_trigger_disguised_with_bare_control_epoch_alias_still_hard_fails(
+        self, tmp_path, trigger_type
+    ):
+        """Independent-review remediation (Important, bare-control-epoch-
+        alias finding): a `control_epoch_id` alone -- even one that
+        genuinely, authentically resolves to a real `control_epochs` row
+        with real causation evidence -- is not reconstructible on its own,
+        because nothing in `control_epochs`/`control_epoch_causation_
+        evidence` ties a specific trigger_key back to a specific epoch
+        (only `liquidation_batch_members`, keyed by
+        `(liquidation_batch_id, trigger_key)`, does that anywhere in this
+        schema). An orphaned strategy-signal trigger (its own envelope
+        deleted) relabeled with a non-strategy trigger_type and repointed
+        at a genuinely real, unrelated control epoch for that exact
+        family -- for `kill_switch`, minted through the real
+        `Phase7DCapitalControlStore.activate_kill_switch` writer, exactly
+        as production would -- but with no `liquidation_batch_id`, must
+        still hard-fail: nothing reciprocally binds this exact
+        trigger_key to that epoch, however authentic the epoch itself
+        is."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix=f"ffc-bare-epoch-{trigger_type}",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+            conn.execute(
+                "DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (first_exit_trigger_key,),
+            )
+            conn.commit()
+
+            # A genuinely real, fully authentic control epoch for
+            # `trigger_type` -- for kill_switch, minted through the real
+            # production writer exactly as the independent review's own
+            # repro specifies -- but never linked to any liquidation
+            # batch/member, so no trigger_key is ever reciprocally bound
+            # to it.
+            activated_at = closed_bar.end - timedelta(days=1)
+            if trigger_type == "kill_switch":
+                Phase7DCapitalControlStore(conn).activate_kill_switch(
+                    activated_at=activated_at,
+                    activated_by="test-operator",
+                    reason="bare-control-epoch-alias-red-test",
+                )
+            else:
+                control_epoch_id = build_control_epoch_id(trigger_type, activated_at)
+                conn.execute(
+                    "INSERT INTO control_epochs (control_epoch_id, control_type, "
+                    "activated_at, activated_by) VALUES (?, ?, ?, ?)",
+                    (control_epoch_id, trigger_type, activated_at.isoformat(), "test-operator"),
+                )
+                evidence_obj = {
+                    "schema_version": 1,
+                    "cause_type": trigger_type,
+                    "reason": "bare-control-epoch-alias-red-test",
+                }
+                evidence_json = json.dumps(evidence_obj, sort_keys=True, separators=(",", ":"))
+                evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
+                conn.execute(
+                    "INSERT INTO control_epoch_causation_evidence (control_epoch_id, "
+                    "cause_type, evidence_json, evidence_hash, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        control_epoch_id,
+                        trigger_type,
+                        evidence_json,
+                        evidence_hash,
+                        activated_at.isoformat(),
+                    ),
+                )
+            conn.commit()
+
+            genuine_control_epoch_id = conn.execute(
+                "SELECT control_epoch_id FROM control_epochs WHERE control_type = ? "
+                "ORDER BY activated_at DESC LIMIT 1",
+                (trigger_type,),
+            ).fetchone()["control_epoch_id"]
+
+            # Disguise: relabel the surviving orphaned trigger with the
+            # genuine epoch's own real id -- no liquidation_batch_id.
+            conn.execute(
+                "UPDATE triggers SET trigger_type = ?, control_epoch_id = ? "
+                "WHERE trigger_key = ?",
+                (trigger_type, genuine_control_epoch_id, first_exit_trigger_key),
+            )
+            conn.commit()
+
+            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
+                )
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "trigger_type", ["kill_switch", "daily_loss_breach", "drawdown_breach"]
+    )
+    def test_id_bearing_control_family_candidate_with_full_liquidation_chain_still_hard_fails(
+        self, tmp_path, trigger_type
+    ):
+        """Decisive final remediation contract: this repository has no
+        production writer or identity contract for an ID-bearing control-
+        family trigger at all -- `kill_switch` liquidation is explicitly
+        forbidden (`_CONTROL_TYPES_REQUIRING_LIQUIDATION` in `phase7d_
+        capital_control_store.py` names only `daily_loss_breach`/
+        `drawdown_breach`), and no production code anywhere ever writes a
+        `liquidation_batch_members` row binding a specific trigger_key to
+        anything. Even a fully self-consistent, reciprocally-bound
+        control_epoch_id/liquidation_batch_id/liquidation_batch_members
+        graph -- exactly the shape a prior remediation round mistakenly
+        accepted -- must hard-fail for every control-family type: the
+        only accepted shape is the real, documented public T1 one (all
+        three identity columns NULL plus a genuine `risk_decisions` row),
+        never a speculative reconstruction of an unproven identity
+        contract."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix=f"ffc-full-chain-{trigger_type}",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+            conn.execute(
+                "DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (first_exit_trigger_key,),
+            )
+            conn.commit()
+
+            activated_at = closed_bar.end - timedelta(days=1)
+            if trigger_type == "kill_switch":
+                Phase7DCapitalControlStore(conn).activate_kill_switch(
+                    activated_at=activated_at,
+                    activated_by="test-operator",
+                    reason="full-liquidation-chain-red-test",
+                )
+            else:
+                control_epoch_id = build_control_epoch_id(trigger_type, activated_at)
+                conn.execute(
+                    "INSERT INTO control_epochs (control_epoch_id, control_type, "
+                    "activated_at, activated_by) VALUES (?, ?, ?, ?)",
+                    (control_epoch_id, trigger_type, activated_at.isoformat(), "test-operator"),
+                )
+                evidence_obj = {
+                    "schema_version": 1,
+                    "cause_type": trigger_type,
+                    "reason": "full-liquidation-chain-red-test",
+                }
+                evidence_json = json.dumps(evidence_obj, sort_keys=True, separators=(",", ":"))
+                evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
+                conn.execute(
+                    "INSERT INTO control_epoch_causation_evidence (control_epoch_id, "
+                    "cause_type, evidence_json, evidence_hash, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        control_epoch_id,
+                        trigger_type,
+                        evidence_json,
+                        evidence_hash,
+                        activated_at.isoformat(),
+                    ),
+                )
+            conn.commit()
+
+            genuine_control_epoch_id = conn.execute(
+                "SELECT control_epoch_id FROM control_epochs WHERE control_type = ? "
+                "ORDER BY activated_at DESC LIMIT 1",
+                (trigger_type,),
+            ).fetchone()["control_epoch_id"]
+
+            # A fully self-consistent, reciprocally-bound liquidation
+            # batch/member graph -- exactly what would previously satisfy
+            # every check the prior classifier round applied. No
+            # production writer anywhere ever creates this shape for
+            # `kill_switch` at all (liquidation is structurally forbidden
+            # for it); for daily_loss_breach/drawdown_breach it also has
+            # no real writer today. Still constructed here to prove the
+            # classifier no longer accepts it regardless of internal
+            # self-consistency.
+            liquidation_batch_id = build_liquidation_batch_id(genuine_control_epoch_id)
+            conn.execute(
+                "INSERT INTO liquidation_batches (liquidation_batch_id, control_epoch_id, "
+                "created_at, state) VALUES (?, ?, ?, 'OPEN')",
+                (liquidation_batch_id, genuine_control_epoch_id, activated_at.isoformat()),
+            )
+            conn.execute(
+                "INSERT INTO liquidation_batch_members (liquidation_batch_id, trigger_key, "
+                "symbol, strategy_id) VALUES (?, ?, ?, ?)",
+                (
+                    liquidation_batch_id,
+                    first_exit_trigger_key,
+                    closed_evidence["symbol"],
+                    closed_evidence["strategy_id"],
+                ),
+            )
+            conn.commit()
+
+            # Disguise: relabel the surviving orphaned trigger with the
+            # genuine epoch/batch identity, now fully reciprocally bound.
+            conn.execute(
+                "UPDATE triggers SET trigger_type = ?, control_epoch_id = ?, "
+                "liquidation_batch_id = ? WHERE trigger_key = ?",
+                (
+                    trigger_type,
+                    genuine_control_epoch_id,
+                    liquidation_batch_id,
+                    first_exit_trigger_key,
+                ),
+            )
+            conn.commit()
+
+            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
+                )
+        finally:
+            conn.close()
+
+    def test_cross_timeframe_opening_entry_raises(self, tmp_path):
+        """The opening ENTER's own persisted timeframe must agree exactly
+        with the current EXIT_LONG's own timeframe -- a closure whose
+        opening ENTER was recorded on a different timeframe series must
+        never be treated as the same causal chain."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-cross-timeframe",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            # Rebuild the opening ENTER's own envelope as a fully
+            # self-consistent (still SignalEnvelopeAdapter-valid) 60-minute
+            # payload/hash -- a legitimately different, internally coherent
+            # timeframe series, never a torn raw-column-vs-payload
+            # mismatch (which would instead surface as a payload integrity
+            # failure, not the cross-timeframe relationship this test
+            # targets).
+            entry_row = conn.execute(
+                "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (closed_evidence["entry_trigger_key"],),
+            ).fetchone()
+            mismatched_payload_obj = {
+                "schema_version": 1,
+                "strategy_id": closed_evidence["strategy_id"],
+                "symbol": closed_evidence["symbol"],
+                "timeframe": {"amount": 60, "unit": "minute", "anchor": "calendar"},
+                "action": "enter_long",
+                "decision_time": entry_row["decision_time"],
+                "reason": "cross-timeframe-opening-entry",
+            }
+            mismatched_payload_json = json.dumps(
+                mismatched_payload_obj, sort_keys=True, separators=(",", ":")
+            )
+            mismatched_payload_hash = hashlib.sha256(
+                mismatched_payload_json.encode("utf-8")
+            ).hexdigest()
+            conn.execute(
+                "UPDATE trigger_signal_envelopes SET timeframe = '60minute:calendar', "
+                "payload_json = ?, payload_hash = ? WHERE trigger_key = ?",
+                (
+                    mismatched_payload_json,
+                    mismatched_payload_hash,
+                    closed_evidence["entry_trigger_key"],
+                ),
+            )
+            conn.commit()
+            later_decision_time = closed_bar.end + timedelta(hours=1)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=later_trigger_key, source_bar=later_bar
+                )
+        finally:
+            conn.close()
+
+    def test_corrupted_opening_entry_envelope_payload_hash_raises(self, tmp_path):
+        """The opening ENTER's own envelope is authenticated through the
+        same authoritative `SignalEnvelopeAdapter` production admission
+        already trusts -- a tampered `payload_hash` that no longer agrees
+        with the recomputed SHA-256 over `payload_json` must raise, never
+        be silently accepted because the surrounding row shape still looks
+        plausible."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-corrupt-entry-hash",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            conn.execute(
+                "UPDATE trigger_signal_envelopes SET payload_hash = 'deadbeef' "
+                "WHERE trigger_key = ?",
+                (closed_evidence["entry_trigger_key"],),
+            )
+            conn.commit()
+            later_decision_time = closed_bar.end + timedelta(hours=1)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=later_trigger_key, source_bar=later_bar
+                )
+        finally:
+            conn.close()
+
+    def test_corrupted_opening_entry_risk_policy_snapshot_raises(self, tmp_path):
+        """Independent-review remediation (Important 2): the opening
+        ENTER's own risk-policy evidence must be independently
+        authenticated through the same `RiskPolicyAdapter` production
+        admission already trusts for the EXIT -- entry and exit may
+        legitimately reference different policy snapshots, so the EXIT's
+        own (untouched, still-valid) policy check can never stand in for
+        the ENTER's own. Repointing the ENTER's own envelope `policy_hash`
+        at a new risk_policy_snapshots row whose hash column looks
+        genuinely shaped but whose own `canonical_policy_json` content
+        does not reproduce it (the identical corruption shape
+        `test_policy_snapshot_content_corrupted_with_unchanged_hash_
+        raises` already proves for the EXIT) must raise, never be
+        silently accepted because `SignalEnvelopeAdapter`'s own envelope-
+        shape check already passed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn, suffix="ffc-corrupt-entry-policy"
+            )
+            malformed_policy_hash = hashlib.sha256(b"malformed-entry-policy").hexdigest()
+            conn.execute(
+                "INSERT INTO risk_policy_snapshots (policy_hash, schema_version, "
+                "canonical_policy_json, evaluator_version, first_recorded_at) "
+                "VALUES (?, 1, '{}', 1, ?)",
+                (malformed_policy_hash, DECISION_TIME_ISO),
+            )
+            conn.execute(
+                "UPDATE trigger_signal_envelopes SET policy_hash = ? WHERE trigger_key = ?",
+                (malformed_policy_hash, closed_evidence["entry_trigger_key"]),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=closed_evidence["exit_trigger_key"], source_bar=closed_bar
+                )
+        finally:
+            conn.close()
+
+    def test_same_timestamp_intervening_entry_reservation_at_closure_boundary_raises(
+        self, tmp_path
+    ):
+        """Independent-review remediation (Critical 2): a genuinely new
+        `entry_reservations` row created at exactly the protective-fill
+        closure's own `event_at` -- not merely strictly after it -- is
+        still real ambiguity this fallback must never ignore on an
+        equality technicality. Only the already-authenticated parent
+        opening-ENTER reservation itself is ever excused by identity."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-same-ts-intervening-entry",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            later_decision_time = closed_bar.end + timedelta(hours=1)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            # The stray reservation itself is created at exactly the
+            # closure's own event_at (closed_bar.end) -- the boundary
+            # itself, never strictly after it. Its own backing trigger
+            # needs a genuinely canonical envelope (the orphan-trigger
+            # remediation's own candidate-universe scan now hard-fails any
+            # envelope-less `strategy_signal` trigger in its own right,
+            # regardless of timing) at a decision_time one minute later,
+            # to avoid colliding with this graph's own real opening ENTER
+            # or its placeholder EXIT envelope -- both already occupy the
+            # deterministic identity for decision_time == closed_bar.end
+            # exactly.
+            intervening_created_at = closed_bar.end + timedelta(minutes=1)
+            intervening_bar = _exit_bar(symbol="SPY", decision_time=intervening_created_at)
+            intervening_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "enter_long",
+                intervening_created_at,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=intervening_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=intervening_created_at,
+                bar=intervening_bar,
+                action="enter_long",
+            )
+            _seed_stray_entry_reservation(
+                conn,
+                trigger_key=intervening_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                created_at_iso=closed_bar.end.isoformat(),
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=later_trigger_key, source_bar=later_bar
+                )
+        finally:
+            conn.close()
+
+    def test_pre_opening_protective_fill_raises(self, tmp_path):
+        """Independent-review remediation (Important 4): every closing
+        protective fill must be at or after the episode's own `opened_at`
+        (equivalently, the opening fill's own `filled_at`) -- a fill dated
+        before the position was ever opened is a chronology violation that
+        must raise, never be silently accepted merely because it is
+        otherwise well-formed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="ffc-pre-opening-fill")
+            pre_opening_at = (
+                datetime.fromisoformat(DECISION_TIME_ISO) - timedelta(days=1)
+            ).isoformat()
+            conn.execute(
+                "UPDATE fills SET filled_at = ? WHERE client_order_id = ?",
+                (pre_opening_at, evidence["target_client_order_id"]),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=evidence["exit_trigger_key"], source_bar=bar
+                )
+        finally:
+            conn.close()
+
+    def test_pre_target_submission_protective_fill_raises(self, tmp_path):
+        """Independent-review remediation (Important 4): every closing
+        protective fill must be at or after its own target order's
+        `submitted_at` -- a fill dated before the protective target order
+        was ever submitted is a chronology violation that must raise."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="ffc-pre-submission-fill")
+            # The genuine closing fill is dated `bar.end`
+            # (`_close_episode_via_ingest`'s own fixture default) -- moving
+            # the target order's own `submitted_at` strictly later than that
+            # fill puts the fill before its own order was ever submitted.
+            after_fill_submission_at = (bar.end + timedelta(minutes=5)).isoformat()
+            conn.execute(
+                "UPDATE orders SET submitted_at = ? WHERE client_order_id = ?",
+                (after_fill_submission_at, evidence["target_client_order_id"]),
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=evidence["exit_trigger_key"], source_bar=bar
+                )
         finally:
             conn.close()
 
@@ -8958,6 +10431,7 @@ class TestFindProtectiveFillClosedEpisode:
                 decision_time_iso=decision_time_iso,
                 exit_source_bar_identity=build_bar_identity(bar),
                 canonical_exit_envelope=True,
+                canonical_entry_envelope=True,
             )
             price = evidence["stop_price_scaled"] / (10 ** evidence["price_scale"])
             old_filled_at = decision_time - timedelta(days=100)
@@ -9053,6 +10527,7 @@ class TestFindProtectiveFillClosedEpisode:
                 decision_time_iso=decision_time_iso,
                 exit_source_bar_identity=build_bar_identity(bar),
                 canonical_exit_envelope=True,
+                canonical_entry_envelope=True,
             )
             price = evidence["stop_price_scaled"] / (10 ** evidence["price_scale"])
             old_filled_at = decision_time - timedelta(days=100)
@@ -9562,5 +11037,1893 @@ class TestFindProtectiveFillClosedEpisode:
                 store.find_protective_fill_closed_episode(
                     trigger_key=evidence["exit_trigger_key"], source_bar=bar
                 )
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Phase 9 Packet B remediation: has_entry_never_admitted_for_exit -- the one
+# other sanctioned zero-candidate profile. Among every strategy-signal
+# trigger sharing this EXIT_LONG's exact strategy/symbol/timeframe with a
+# strictly earlier decision_time, the single latest one must be an
+# ENTER_LONG whose own persisted admission_verdicts row is fully
+# authenticated REJECTED with zero downstream state. Every fixture below is
+# genuinely canonical (trigger_key/payload_json/payload_hash/verdict_id all
+# reproduce their own real production identity) so SignalEnvelopeAdapter and
+# every other production authority this method now delegates to accepts it.
+# ---------------------------------------------------------------------------
+
+
+def _seed_signal_trigger(
+    conn,
+    *,
+    suffix: str,
+    strategy_id: str = "spy_mean_reversion",
+    symbol: str = "SPY",
+    action: str,
+    decision_time_iso: str,
+    timeframe_text: str = "15minute:calendar",
+) -> str:
+    """Seeds one genuinely canonical `triggers`/`trigger_signal_envelopes`
+    row -- trigger_key, payload_json, and payload_hash all reproduce their
+    own real production identity, so `SignalEnvelopeAdapter` accepts it. No
+    entry order, reservation, or position episode of any kind -- models a
+    bare dispatched signal only."""
+    decision_time = datetime.fromisoformat(decision_time_iso)
+    trigger_key = build_trigger_key_for_signal(strategy_id, symbol, action, decision_time)
+    conn.execute(
+        "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, created_at) "
+        "VALUES (?, ?, 'strategy_signal', ?)",
+        (f"trg-id-{trigger_key}", trigger_key, decision_time_iso),
+    )
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots (policy_hash, schema_version, "
+        "canonical_policy_json, evaluator_version, first_recorded_at) "
+        "SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS "
+        "(SELECT 1 FROM risk_policy_snapshots WHERE policy_hash = ?)",
+        (
+            _BASELINE_CANONICAL_POLICY.policy_hash,
+            _BASELINE_CANONICAL_POLICY.schema_version,
+            _BASELINE_CANONICAL_POLICY.canonical_policy_json,
+            1,
+            decision_time_iso,
+            _BASELINE_CANONICAL_POLICY.policy_hash,
+        ),
+    )
+    timeframe_match = re.fullmatch(r"(\d+)([a-z]+):([a-z_]+)", timeframe_text)
+    if timeframe_match is None:
+        raise ValueError(f"malformed timeframe_text {timeframe_text!r}")
+    amount_text, unit_text, anchor_text = timeframe_match.groups()
+    payload_obj = {
+        "schema_version": 1,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "timeframe": {"amount": int(amount_text), "unit": unit_text, "anchor": anchor_text},
+        "action": action,
+        "decision_time": decision_time.isoformat(),
+        "reason": f"seed-{suffix}",
+    }
+    payload_json = json.dumps(payload_obj, sort_keys=True, separators=(",", ":"))
+    payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+    source_bar_identity = "bar-" + hashlib.sha256(f"seed-bar-{trigger_key}".encode()).hexdigest()
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
+        "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
+        "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            trigger_key,
+            strategy_id,
+            symbol,
+            action,
+            decision_time_iso,
+            timeframe_text,
+            source_bar_identity,
+            payload_json,
+            payload_hash,
+            _BASELINE_CANONICAL_POLICY.policy_hash,
+            ECONOMIC_EXPIRY_ISO,
+            decision_time_iso,
+        ),
+    )
+    conn.commit()
+    return trigger_key
+
+
+_UNSET_FINALIZATION_DETAIL_JSON = object()
+_UNSET_EXTERNAL_EVIDENCE_HASH = object()
+_UNSET_FINALIZED_AT_US = object()
+_UNSET_EVIDENCE_COMPLETED_AT_US = object()
+
+
+def _seed_admission_verdict(
+    conn,
+    *,
+    trigger_key: str,
+    strategy_id: str,
+    symbol: str,
+    outcome: str,
+    evaluated_at_iso: str,
+    rejection_reason: str | None = "account_exclusivity_violation",
+    advance_attempt_to_committed: bool = True,
+    attempt_outcome: str = "FINAL_POLICY_REJECTED",
+    verdict_id: str | None = None,
+    guard_findings: list[dict] | None = None,
+    canonical_json: str | None = None,
+    verdict_hash: str | None = None,
+    policy_hash: str | None = None,
+    candidate_symbol: str | None = None,
+    finalization_detail_json: object = _UNSET_FINALIZATION_DETAIL_JSON,
+    external_evidence_hash: object = _UNSET_EXTERNAL_EVIDENCE_HASH,
+    finalized_at_us: object = _UNSET_FINALIZED_AT_US,
+    evidence_schema_version: int = 1,
+    broker_evidence_json: str | None = None,
+    market_context_json: str | None = None,
+    nested_order_evidence_json: str | None = None,
+    protection_request_plan_json: str | None = None,
+    protection_request_plan_hash: str | None = None,
+    error_detail_json: str | None = None,
+    evidence_completed_at_us: object = _UNSET_EVIDENCE_COMPLETED_AT_US,
+    attempt_failure_reason: str | None = None,
+    observed_terminal_evaluation_id: str | None = None,
+    provenance_verified: int | None = None,
+) -> None:
+    """Schema-valid `admission_verdicts` row (plus its required
+    `risk_evaluation_attempts`/`risk_evaluation_evidence` rows) for
+    `trigger_key`. Every keyword defaults to the exact genuinely-canonical
+    shape the real `RiskContextService` itself would have produced --
+    Phase 9 Packet B remediation (Critical): a real 2-entry guard_findings
+    sequence (`broker_snapshot_authority` passed, then `account_exclusivity`
+    failed -- the only guard sequence prefix representable without also
+    fabricating ATR/capital-control evidence), canonical_json that is the
+    exact recomputation of every one of this row's own other duplicated
+    columns (never a self-hashed-but-incomplete stand-in), a deterministic
+    verdict_id, and a genuinely finalized attempt: real finalized_at, a
+    canonical finalization_detail_json binding this exact evaluated_at, and
+    a `risk_evaluation_evidence` row whose own external_evidence_hash/
+    policy_hash bind exactly to this verdict -- exactly what
+    `has_entry_never_admitted_for_exit` now authenticates through
+    `reconstruct_and_authenticate_admission_verdict_row` and its own
+    attempt/evidence binding checks, and what the real `RiskContextService`
+    authority independently accepts too (see
+    `test_valid_rejected_entry_verdict_is_accepted_by_both_authorities`).
+    Every keyword can be overridden independently so a negative test can
+    forge exactly one dimension at a time and prove each check fails
+    closed on its own. Only `outcome='REJECTED'` is representable this way
+    (the DB's own CHECK constraint requires a REJECTED verdict's
+    entry_reservation_id/contingent_authorization_id to be NULL, which
+    never needs a real, FK-satisfying reservation row)."""
+    assert outcome == "REJECTED", "use a real gateway admission for a non-REJECTED verdict"
+    attempt_id = f"attempt-{trigger_key}"
+    evaluated_at_us = _epoch_us(datetime.fromisoformat(evaluated_at_iso))
+    # risk_evaluation_attempts is append-only with an enforced state
+    # machine (CLAIMED -> EXTERNAL_EVIDENCE_COMPLETE -> COMMITTED): must be
+    # inserted CLAIMED, then advanced through each legal transition in turn.
+    conn.execute(
+        "INSERT INTO risk_evaluation_attempts (attempt_id, trigger_key, attempt_number, "
+        "ownership_token, state, claimed_at, lease_expires_at, counts_toward_evidence_limit) "
+        "VALUES (?, ?, 1, 'owner', 'CLAIMED', ?, ?, 0)",
+        (attempt_id, trigger_key, evaluated_at_us, evaluated_at_us + 60_000_000),
+    )
+
+    resolved_verdict_id = (
+        build_admission_verdict_id(trigger_key) if verdict_id is None else verdict_id
+    )
+    resolved_policy_hash = (
+        _BASELINE_CANONICAL_POLICY.policy_hash if policy_hash is None else policy_hash
+    )
+    # risk_evaluation_evidence.policy_hash carries a real FOREIGN KEY to
+    # risk_policy_snapshots(policy_hash) -- a forged `policy_hash` override
+    # (e.g. test_policy_hash_mismatch_raises) still needs a real snapshot
+    # row to reference so the evidence row itself can exist and genuinely
+    # bind to this verdict; only RiskPolicyAdapter's own lookup of the
+    # *trigger's* persisted policy_hash (never this ad hoc snapshot) is
+    # what the mismatch test is actually proving.
+    conn.execute(
+        "INSERT INTO risk_policy_snapshots (policy_hash, schema_version, "
+        "canonical_policy_json, evaluator_version, first_recorded_at) "
+        "SELECT ?, 1, '{}', 1, ? WHERE NOT EXISTS "
+        "(SELECT 1 FROM risk_policy_snapshots WHERE policy_hash = ?)",
+        (resolved_policy_hash, evaluated_at_iso, resolved_policy_hash),
+    )
+    resolved_candidate_symbol = symbol if candidate_symbol is None else candidate_symbol
+    resolved_guard_findings = (
+        [
+            {"guard": "broker_snapshot_authority", "passed": True, "detail": "ok"},
+            {"guard": "account_exclusivity", "passed": False, "detail": rejection_reason},
+        ]
+        if guard_findings is None
+        else guard_findings
+    )
+    guard_findings_json = json.dumps(resolved_guard_findings, sort_keys=True, separators=(",", ":"))
+
+    if canonical_json is None:
+        payload = {
+            "trigger_key": trigger_key,
+            "policy_hash": resolved_policy_hash,
+            "policy_schema_version": 1,
+            "evaluator_version": 1,
+            "account_snapshot_identity": "acct-snap",
+            "exposure_ledger_snapshot_identity": "ledger-snap",
+            "market_context_bar_identity": "bar-snap",
+            "candidate_symbol": resolved_candidate_symbol,
+            "candidate_quantity_scaled": 100,
+            "candidate_notional_scaled": 10000,
+            "candidate_risk_amount_scaled": 100,
+            "quantity_scale": 2,
+            "price_scale": 2,
+            "money_scale": 2,
+            "guard_findings": resolved_guard_findings,
+            "outcome": outcome,
+            "rejection_reason": rejection_reason,
+            "entry_reservation_id": None,
+            "contingent_authorization_id": None,
+            "control_epoch_id": None,
+            "liquidation_batch_id": None,
+            "atr_evidence_identity": None,
+            "atr_evidence_acquired_at": None,
+            "atr_stable_evidence_identity": None,
+            "evaluated_at": evaluated_at_iso,
+        }
+        resolved_canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    else:
+        resolved_canonical_json = canonical_json
+    resolved_verdict_hash = (
+        hashlib.sha256(resolved_canonical_json.encode("utf-8")).hexdigest()
+        if verdict_hash is None
+        else verdict_hash
+    )
+    resolved_external_evidence_hash = (
+        resolved_verdict_hash
+        if external_evidence_hash is _UNSET_EXTERNAL_EVIDENCE_HASH
+        else external_evidence_hash
+    )
+    resolved_finalization_detail_json = (
+        json.dumps({"evaluated_at": evaluated_at_iso}, sort_keys=True, separators=(",", ":"))
+        if finalization_detail_json is _UNSET_FINALIZATION_DETAIL_JSON
+        else finalization_detail_json
+    )
+    resolved_finalized_at_us = (
+        evaluated_at_us if finalized_at_us is _UNSET_FINALIZED_AT_US else finalized_at_us
+    )
+    resolved_evidence_completed_at_us = (
+        evaluated_at_us
+        if evidence_completed_at_us is _UNSET_EVIDENCE_COMPLETED_AT_US
+        else evidence_completed_at_us
+    )
+
+    conn.execute(
+        "INSERT INTO risk_evaluation_evidence (attempt_id, evidence_schema_version, "
+        "acquisition_result, broker_evidence_json, market_context_json, "
+        "nested_order_evidence_json, protection_request_plan_json, "
+        "protection_request_plan_hash, error_detail_json, retrieval_started_at, "
+        "retrieval_completed_at, external_evidence_hash, policy_hash, evidence_completed_at) "
+        "VALUES (?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            attempt_id,
+            evidence_schema_version,
+            broker_evidence_json,
+            market_context_json,
+            nested_order_evidence_json,
+            protection_request_plan_json,
+            protection_request_plan_hash,
+            error_detail_json,
+            evaluated_at_us,
+            evaluated_at_us,
+            resolved_external_evidence_hash,
+            resolved_policy_hash,
+            resolved_evidence_completed_at_us,
+        ),
+    )
+    conn.execute(
+        "UPDATE risk_evaluation_attempts SET state = 'EXTERNAL_EVIDENCE_COMPLETE', "
+        "acquisition_result = 'SUCCESS', counts_toward_evidence_limit = 1 WHERE attempt_id = ?",
+        (attempt_id,),
+    )
+    if advance_attempt_to_committed:
+        conn.execute(
+            "UPDATE risk_evaluation_attempts SET state = 'COMMITTED', finalized_at = ?, "
+            "outcome = ?, finalization_detail_json = ?, failure_reason = ?, "
+            "observed_terminal_evaluation_id = ?, provenance_verified = ? WHERE attempt_id = ?",
+            (
+                resolved_finalized_at_us,
+                attempt_outcome,
+                resolved_finalization_detail_json,
+                attempt_failure_reason,
+                observed_terminal_evaluation_id,
+                provenance_verified,
+                attempt_id,
+            ),
+        )
+
+    conn.execute(
+        "INSERT INTO admission_verdicts (verdict_id, trigger_key, attempt_id, policy_hash, "
+        "policy_schema_version, evaluator_version, account_snapshot_identity, "
+        "exposure_ledger_snapshot_identity, market_context_bar_identity, candidate_symbol, "
+        "candidate_quantity_scaled, candidate_notional_scaled, candidate_risk_amount_scaled, "
+        "quantity_scale, price_scale, money_scale, guard_findings_json, outcome, "
+        "rejection_reason, canonical_json, verdict_hash, evaluated_at) "
+        "VALUES (?, ?, ?, ?, 1, 1, 'acct-snap', 'ledger-snap', 'bar-snap', ?, 100, 10000, 100, "
+        "2, 2, 2, ?, 'REJECTED', ?, ?, ?, ?)",
+        (
+            resolved_verdict_id,
+            trigger_key,
+            attempt_id,
+            resolved_policy_hash,
+            resolved_candidate_symbol,
+            guard_findings_json,
+            rejection_reason,
+            resolved_canonical_json,
+            resolved_verdict_hash,
+            evaluated_at_iso,
+        ),
+    )
+    conn.commit()
+
+
+def _seed_stray_entry_reservation(
+    conn, *, trigger_key: str, strategy_id: str, symbol: str, created_at_iso: str
+) -> None:
+    """A minimal, schema-valid `RESERVED` `entry_reservations` row for
+    `trigger_key` -- models tampering/corruption where a REJECTED
+    `admission_verdicts` row's own claim of "zero downstream reservation
+    state" is contradicted by a durable reservation existing anyway."""
+    conn.execute(
+        "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, strategy_id, "
+        "symbol, quantity_scale, price_scale, money_scale, original_quantity, "
+        "remaining_quantity, max_limit_price, original_notional, original_risk_amount, "
+        "state, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, 2, 2, 2, 100, 100, 2500, 250000, 20000, 'RESERVED', ?, ?)",
+        (
+            f"stray-reservation-{trigger_key}",
+            trigger_key,
+            strategy_id,
+            symbol,
+            created_at_iso,
+            ECONOMIC_EXPIRY_ISO,
+        ),
+    )
+    conn.commit()
+
+
+def _seed_open_episode(conn, *, strategy_id: str, symbol: str, opened_at_iso: str) -> None:
+    """A minimal, schema-valid OPEN `position_episodes` row -- models a
+    genuinely live position for this exact strategy/symbol that must
+    never coexist with an ENTRY_NEVER_ADMITTED soft reject."""
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+        "state, quantity_scale) VALUES (?, ?, ?, ?, 'OPEN', 0)",
+        (
+            f"open-episode-{strategy_id}-{symbol}-{opened_at_iso}",
+            symbol,
+            strategy_id,
+            opened_at_iso,
+        ),
+    )
+    conn.commit()
+
+
+def _seed_open_episode_for_symbol(
+    conn, *, position_episode_id: str, strategy_id: str, symbol: str, opened_at_iso: str
+) -> None:
+    """Like `_seed_open_episode` but with a caller-chosen `position_episode_id`
+    so a test can seed more than one OPEN episode for the same symbol across
+    distinct strategies without a primary-key collision."""
+    conn.execute(
+        "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, opened_at, "
+        "state, quantity_scale) VALUES (?, ?, ?, ?, 'OPEN', 0)",
+        (position_episode_id, symbol, strategy_id, opened_at_iso),
+    )
+    conn.commit()
+
+
+def _seed_live_local_order(
+    conn,
+    *,
+    client_order_id: str,
+    strategy_id: str,
+    symbol: str,
+    created_at_iso: str,
+    status: str = "submitted",
+) -> None:
+    """A minimal, schema-valid non-terminal `orders` row for `symbol` under
+    `strategy_id` -- models a live local order for a *different* strategy
+    than the one whose ENTER_LONG is being authenticated as never-admitted,
+    proving broker exposure is net by symbol regardless of strategy."""
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
+        "quantity, order_type, time_in_force, status, filled_quantity, created_at) "
+        "VALUES (?, ?, ?, ?, 'buy', 10, 'limit', 'day', ?, 0.0, ?)",
+        (
+            client_order_id,
+            f"live-local-order|{client_order_id}",
+            strategy_id,
+            symbol,
+            status,
+            created_at_iso,
+        ),
+    )
+    conn.commit()
+
+
+def _seed_orphan_fill(conn, *, client_order_id: str, symbol: str, filled_at_iso: str) -> None:
+    """A `fills` row at `client_order_id` with no matching durable `orders`
+    row -- `fills.client_order_id` carries no FOREIGN KEY to `orders`
+    (execution/journal.py's own schema), so this is a genuinely
+    representable corruption/tampering profile, not merely hypothetical."""
+    conn.execute(
+        "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+        "filled_at) VALUES (?, ?, ?, 'buy', 10, 25.0, ?)",
+        (f"orphan-fill-{client_order_id}", client_order_id, symbol, filled_at_iso),
+    )
+    conn.commit()
+
+
+def _seed_stray_order_at_client_order_id(
+    conn, *, client_order_id: str, strategy_id: str, symbol: str, created_at_iso: str
+) -> None:
+    """An `orders` row whose `client_order_id` is the exact deterministic
+    identity `generate_client_order_id` would derive for the candidate
+    entry, but whose `canonical_identity` column has been tampered to a
+    different string -- proves the store authenticates by the same
+    deterministic `client_order_id` a real OTO parent/child or fill would
+    key against, never merely `canonical_identity` string-matching alone."""
+    conn.execute(
+        "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, side, "
+        "quantity, order_type, time_in_force, status, filled_quantity, created_at) "
+        "VALUES (?, 'tampered-canonical-identity', ?, ?, 'buy', 10, 'limit', 'day', "
+        "'filled', 10.0, ?)",
+        (client_order_id, strategy_id, symbol, created_at_iso),
+    )
+    conn.commit()
+
+
+def _seed_stray_contingent_protective_authorization(
+    conn, *, entry_reservation_id: str, strategy_id: str, symbol: str, created_at_iso: str
+) -> None:
+    """A `contingent_protective_authorizations` row at the exact deterministic
+    `entry_reservation_id` `build_entry_reservation_id` would derive for the
+    candidate entry, with no matching durable `entry_reservations` row --
+    only representable with `PRAGMA foreign_keys=OFF` (production always runs
+    with it ON), modeling corruption/backup-restore/migration-bug profiles
+    the store's own defense-in-depth check must still catch."""
+    original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute(
+            "INSERT INTO contingent_protective_authorizations (contingent_authorization_id, "
+            "entry_reservation_id, symbol, strategy_id, quantity_scale, authorized_quantity, "
+            "state, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 10, 'CLAIMED', ?, ?)",
+            (
+                f"stray-cpa-{entry_reservation_id}",
+                entry_reservation_id,
+                symbol,
+                strategy_id,
+                created_at_iso,
+                created_at_iso,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
+
+
+def _seed_stray_oto_expected_child(
+    conn, *, parent_client_order_id: str, symbol: str, created_at_iso: str
+) -> None:
+    """An `oto_expected_children` row at the exact deterministic
+    `parent_client_order_id` `generate_client_order_id` would derive for the
+    candidate entry, with no matching durable `orders` row -- only
+    representable with `PRAGMA foreign_keys=OFF` (see
+    `_seed_stray_contingent_protective_authorization`)."""
+    original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute(
+            "INSERT INTO oto_expected_children (expected_child_spec_id, "
+            "parent_client_order_id, contingent_authorization_id, symbol, side, "
+            "max_quantity, quantity_scale, stop_price, price_scale, order_type, "
+            "time_in_force, created_at) "
+            "VALUES (?, ?, ?, ?, 'sell', 10, 0, 2000, 2, 'stop', 'day', ?)",
+            (
+                f"stray-oec-{parent_client_order_id}",
+                parent_client_order_id,
+                f"stray-cpa-for-{parent_client_order_id}",
+                symbol,
+                created_at_iso,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
+
+
+def _seed_stray_oto_child(conn, *, parent_client_order_id: str, created_at_iso: str) -> None:
+    """An `oto_children` row at the exact deterministic
+    `expected_child_spec_id` (`build_expected_child_spec_id(parent_client_
+    order_id, 'stop_child')`) for the candidate entry, with no matching
+    `oto_expected_children`/`orders` row -- `oto_children` is a distinct
+    table from `oto_expected_children` (T2b's own resolution evidence, not
+    T2a's specification), only representable via a `PRAGMA foreign_keys=OFF`
+    corruption/restore profile (see
+    `_seed_stray_contingent_protective_authorization`)."""
+    expected_child_spec_id = build_expected_child_spec_id(parent_client_order_id, "stop_child")
+    original_foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute(
+            "INSERT INTO oto_children (expected_child_spec_id, child_client_order_id, "
+            "resolved_at) VALUES (?, ?, ?)",
+            (
+                expected_child_spec_id,
+                f"stray-oto-child-{parent_client_order_id}",
+                created_at_iso,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if original_foreign_keys else 'OFF'}")
+
+
+def _seed_stray_execution_plan(conn, *, trigger_key: str, created_at_iso: str) -> None:
+    """An `execution_plans` row at `trigger_key` -- `execution_plans.
+    trigger_key` carries no dependency on `entry_reservations` existing, so
+    this is representable without any FK bypass."""
+    conn.execute(
+        "INSERT INTO execution_plans (plan_id, trigger_key, created_at, state) "
+        "VALUES (?, ?, ?, 'ACTIVE')",
+        (f"stray-plan-{trigger_key}", trigger_key, created_at_iso),
+    )
+    conn.commit()
+
+
+def _seed_contradicting_risk_decision(conn, *, trigger_key: str, updated_at_iso: str) -> None:
+    """A `risk_decisions` row at `trigger_key` claiming `ADMITTED` with a
+    live `reservation_id` -- `risk_decisions.reservation_id` is deliberately
+    not a FOREIGN KEY (schema.py's own documented omission), so this
+    directly contradicts a REJECTED `admission_verdicts` row without any FK
+    bypass."""
+    conn.execute(
+        "INSERT INTO risk_decisions (trigger_key, state, latest_evaluation_id, "
+        "reservation_id, reservation_kind, updated_at) "
+        "VALUES (?, 'ADMITTED', ?, ?, 'entry', ?)",
+        (trigger_key, f"eval-{trigger_key}", f"phantom-reservation-{trigger_key}", updated_at_iso),
+    )
+    conn.commit()
+
+
+class TestHasEntryNeverAdmittedForExit:
+    # -----------------------------------------------------------------
+    # Structural validation.
+    # -----------------------------------------------------------------
+
+    def test_rejects_blank_trigger_key(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffValidationError):
+                store.has_entry_never_admitted_for_exit(trigger_key="   ")
+        finally:
+            conn.close()
+
+    def test_unknown_trigger_key_raises_not_found(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffNotFoundError):
+                store.has_entry_never_admitted_for_exit(trigger_key="does-not-exist")
+        finally:
+            conn.close()
+
+    def test_rejects_a_non_exit_long_envelope_action(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="wrong-action",
+                action="enter_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # "Insufficient evidence to prove an orphan" profiles: return False,
+    # never raise -- the caller's own fallthrough `raise` (re-raising the
+    # original ProtectiveExitHandoffNoLiveTargetError) is what hard-fails.
+    # -----------------------------------------------------------------
+
+    def test_bare_exit_with_no_enter_long_candidate_returns_false(self, tmp_path):
+        """A bare EXIT_LONG with no prior signal at all for its
+        strategy/symbol/timeframe has nothing to authenticate an orphan
+        claim against -- this must remain a hard failure at the caller,
+        never a silent soft reject."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="bare-no-entry",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is False
+        finally:
+            conn.close()
+
+    def test_wrong_timeframe_candidate_is_excluded_returns_false(self, tmp_path):
+        """A REJECTED ENTER_LONG for the exact strategy/symbol but a
+        *different* timeframe is never the immediately relevant candidate
+        -- it is excluded entirely, leaving no candidate at all."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="wrong-timeframe-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+                timeframe_text="60minute:calendar",
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="wrong-timeframe-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+                timeframe_text="15minute:calendar",
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is False
+        finally:
+            conn.close()
+
+    def test_pending_entry_with_no_verdict_yet_returns_false(self, tmp_path):
+        """The immediately relevant ENTER_LONG trigger exists but has no
+        persisted admission_verdicts row yet -- admission never reached a
+        terminal decision, so this must hard-fail, not soft-reject."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            _seed_signal_trigger(
+                conn,
+                suffix="pending-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn, suffix="pending-exit", action="exit_long", decision_time_iso=DECISION_TIME_ISO
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is False
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # Genuine anomalies: raise, never silently soft reject or hard-fail
+    # indistinguishably from the "insufficient evidence" profiles above.
+    # -----------------------------------------------------------------
+
+    def test_ambiguous_tied_candidates_raises(self, tmp_path):
+        """Since trigger_key is deterministic over
+        (strategy_id, symbol, action, decision_time), two genuine
+        authenticated ENTER_LONG candidates can never tie on the exact
+        same decision_time -- the only representable tie is two *different*
+        actions (a corrupted/tampered timeline) sharing one decision_time."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            _seed_signal_trigger(
+                conn,
+                suffix="tied-enter",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_signal_trigger(
+                conn,
+                suffix="tied-exit",
+                action="exit_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="ambiguous-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_distinct_intervening_exit_consumes_rejection_returns_false(self, tmp_path):
+        """A distinct EXIT_LONG dispatched after the rejected entry (and
+        before this exit) has already consumed that rejection -- this exit
+        can never reuse it, so this returns False rather than raising."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T13:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="intervening-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_signal_trigger(
+                conn,
+                suffix="intervening-exit",
+                action="exit_long",
+                decision_time_iso="2026-08-09T14:00:00+00:00",
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="final-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is False
+        finally:
+            conn.close()
+
+    def test_open_episode_for_strategy_symbol_raises(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="open-episode-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_open_episode(
+                conn,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                opened_at_iso="2026-08-05T14:00:00+00:00",
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="open-episode-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_open_episode_for_different_strategy_same_symbol_raises(self, tmp_path):
+        """Phase 9 Packet B remediation (Important): broker exposure is net
+        by symbol, not by strategy -- an OPEN position_episode for a
+        *different* strategy on this exact symbol must still hard-fail, even
+        though it would never match a strategy-scoped query."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="cross-strategy-episode-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_open_episode_for_symbol(
+                conn,
+                position_episode_id="pe-other-strategy-spy",
+                strategy_id="spy_momentum",
+                symbol="SPY",
+                opened_at_iso="2026-08-05T14:00:00+00:00",
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="cross-strategy-episode-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_live_local_order_for_different_strategy_same_symbol_raises(self, tmp_path):
+        """A live (non-terminal) local `orders` row for a *different*
+        strategy on this exact symbol must hard-fail for the same
+        net-by-symbol reason -- no OPEN episode needs to exist yet for a
+        pending/working order to represent real exposure."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="cross-strategy-order-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_live_local_order(
+                conn,
+                client_order_id="tb-live-order-other-strategy",
+                strategy_id="spy_momentum",
+                symbol="SPY",
+                created_at_iso="2026-08-05T14:00:00+00:00",
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="cross-strategy-order-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffStateError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_orphan_fill_at_deterministic_client_order_id_raises(self, tmp_path):
+        """A `fills` row keyed by the exact deterministic client_order_id the
+        candidate REJECTED entry would have used, with no matching `orders`
+        row -- `fills.client_order_id` carries no FOREIGN KEY, so this is a
+        genuinely representable orphan-fill corruption profile the store
+        must still catch."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="orphan-fill-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            expected_client_order_id = generate_client_order_id(
+                "spy_mean_reversion",
+                "SPY",
+                OrderSide.BUY,
+                datetime.fromisoformat(entry_decision_iso),
+            )
+            _seed_orphan_fill(
+                conn,
+                client_order_id=expected_client_order_id,
+                symbol="SPY",
+                filled_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="orphan-fill-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_stray_order_at_deterministic_client_order_id_raises(self, tmp_path):
+        """An `orders` row exists at the exact deterministic client_order_id
+        for the candidate entry, but its `canonical_identity` column was
+        tampered to a different string -- the store must authenticate by
+        the same deterministic client_order_id downstream OTO/fills evidence
+        would key against, never canonical_identity string-matching alone."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-order-cid-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            expected_client_order_id = generate_client_order_id(
+                "spy_mean_reversion",
+                "SPY",
+                OrderSide.BUY,
+                datetime.fromisoformat(entry_decision_iso),
+            )
+            _seed_stray_order_at_client_order_id(
+                conn,
+                client_order_id=expected_client_order_id,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                created_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-order-cid-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_stray_contingent_protective_authorization_raises(self, tmp_path):
+        """A `contingent_protective_authorizations` row exists at the exact
+        deterministic `entry_reservation_id` for the candidate entry, with
+        no matching `entry_reservations` row -- only representable via a
+        `PRAGMA foreign_keys=OFF` corruption/restore profile, which the
+        store's own defense-in-depth check must still catch."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-cpa-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_stray_contingent_protective_authorization(
+                conn,
+                entry_reservation_id=build_entry_reservation_id(entry_trigger_key),
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                created_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-cpa-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_stray_oto_expected_child_raises(self, tmp_path):
+        """An `oto_expected_children` row exists at the exact deterministic
+        `parent_client_order_id` for the candidate entry, with no matching
+        `orders` row -- only representable via a `PRAGMA foreign_keys=OFF`
+        corruption/restore profile."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-oec-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            expected_client_order_id = generate_client_order_id(
+                "spy_mean_reversion",
+                "SPY",
+                OrderSide.BUY,
+                datetime.fromisoformat(entry_decision_iso),
+            )
+            _seed_stray_oto_expected_child(
+                conn,
+                parent_client_order_id=expected_client_order_id,
+                symbol="SPY",
+                created_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-oec-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_stray_oto_child_raises(self, tmp_path):
+        """Phase 9 Packet B remediation (Important): `oto_children` is a
+        distinct table from `oto_expected_children` -- a corruption profile
+        that drops the `oto_expected_children` row but leaves an orphan
+        `oto_children` row at the same deterministic `expected_child_
+        spec_id` is not caught by `test_stray_oto_expected_child_raises`
+        alone and must be checked directly."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-oto-child-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            expected_client_order_id = generate_client_order_id(
+                "spy_mean_reversion",
+                "SPY",
+                OrderSide.BUY,
+                datetime.fromisoformat(entry_decision_iso),
+            )
+            _seed_stray_oto_child(
+                conn,
+                parent_client_order_id=expected_client_order_id,
+                created_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-oto-child-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_stray_execution_plan_raises(self, tmp_path):
+        """An `execution_plans` row exists at the candidate entry's own
+        trigger_key -- `execution_plans.trigger_key` carries no dependency
+        on `entry_reservations` existing, so this must be checked directly,
+        not merely inferred from the entry_reservations check."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-plan-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_stray_execution_plan(
+                conn, trigger_key=entry_trigger_key, created_at_iso=entry_decision_iso
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="stray-plan-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_contradicting_risk_decision_raises(self, tmp_path):
+        """A `risk_decisions` row exists at the candidate entry's own
+        trigger_key claiming ADMITTED with a live reservation_id -- directly
+        contradicting the REJECTED admission_verdicts row this method
+        otherwise trusts."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="contradicting-decision-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_contradicting_risk_decision(
+                conn, trigger_key=entry_trigger_key, updated_at_iso=entry_decision_iso
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="contradicting-decision-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_tampered_rejected_verdict_with_stray_reservation_raises(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="tampered-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            _seed_stray_entry_reservation(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                created_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="tampered-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_verdict_id_mismatch_raises(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="bad-verdict-id-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                verdict_id="vrd-not-deterministic",
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="bad-verdict-id-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_verdict_hash_mismatch_raises(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="bad-hash-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                verdict_hash="0" * 64,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="bad-hash-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_policy_hash_mismatch_raises(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="bad-policy-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                policy_hash="a" * 64,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="bad-policy-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_non_terminal_attempt_raises(self, tmp_path):
+        """A REJECTED verdict whose linked attempt never actually reached
+        COMMITTED must hard-fail -- this is a corrupted graph, never
+        representable evidence for admission ever having reached a
+        terminal decision."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="non-terminal-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                advance_attempt_to_committed=False,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="non-terminal-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # Phase 9 Packet B remediation (Critical): a self-hashed canonical_json/
+    # verdict_hash pair is only internally self-consistent -- it never
+    # proves canonical_json reproduces this row's own other duplicated
+    # columns. Independent review found the prior fixture's canonical_json
+    # carried only trigger_key/outcome/rejection_reason, guard_findings_json
+    # was '[]', and the linked attempt's finalization_detail_json was NULL
+    # -- none of which the authoritative `RiskContextService` itself would
+    # ever accept -- yet the old helper returned True. Each forged
+    # dimension below is isolated so it fails closed independently, through
+    # the exact authoritative RiskContextService reconstruction/binding
+    # this method now applies, never a second, weaker parser.
+    # -----------------------------------------------------------------
+
+    def test_forged_incomplete_canonical_json_raises(self, tmp_path):
+        """canonical_json is forged down to the old three-field shape
+        (trigger_key/outcome/rejection_reason only) while every other
+        duplicated column (guard_findings_json, candidate_symbol, scales,
+        ...) stays genuine -- verdict_hash is left to auto-recompute from
+        this same forged text, so the row is exactly as internally
+        self-consistent as the prior helper's own default fixture used to
+        be. `reconstruct_and_authenticate_admission_verdict_row` must still
+        reject it: canonical_json disagrees with the content freshly
+        recomputed from this row's own real other columns."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-incomplete-canonical-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            forged_canonical_json = json.dumps(
+                {
+                    "trigger_key": entry_trigger_key,
+                    "outcome": "REJECTED",
+                    "rejection_reason": "account_exclusivity_violation",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                canonical_json=forged_canonical_json,
+            )
+
+            verdict_row = conn.execute(
+                "SELECT av.*, ave.atr_evidence_identity AS atr_evidence_identity, "
+                "asi.atr_evidence_acquired_at AS atr_evidence_acquired_at, "
+                "asi.atr_stable_evidence_identity AS atr_stable_evidence_identity "
+                "FROM admission_verdicts av "
+                "LEFT JOIN admission_verdict_atr_evidence ave ON ave.verdict_id = av.verdict_id "
+                "LEFT JOIN admission_verdict_atr_stable_identity asi "
+                "ON asi.verdict_id = av.verdict_id "
+                "WHERE av.trigger_key = ?",
+                (entry_trigger_key,),
+            ).fetchone()
+            with pytest.raises(AdmissionVerdictRowIntegrityError):
+                reconstruct_and_authenticate_admission_verdict_row(verdict_row)
+
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-incomplete-canonical-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_forged_empty_guard_findings_raises(self, tmp_path):
+        """guard_findings_json is forged to an empty array -- internally
+        self-consistent with a canonical_json built from the same empty
+        sequence, so this exercises a distinct code path from the previous
+        test: `_row_to_verdict`'s own bottom-up domain reconstruction of
+        this row's raw columns (independent of canonical_json's own
+        content) rejects an empty guard_findings sequence outright, since
+        it can never be a genuine prefix of `ADMISSION_GUARD_SEQUENCE`."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-empty-guard-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                guard_findings=[],
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-empty-guard-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_forged_null_finalization_detail_json_raises(self, tmp_path):
+        """The linked attempt's finalization_detail_json is forged to NULL
+        while canonical_json/guard_findings/verdict_hash all stay genuine
+        -- `reconstruct_and_authenticate_admission_verdict_row` accepts the
+        row itself, so this exercises the store's own separate attempt-
+        binding check: a same-trigger terminal attempt is not "genuine"
+        merely because its state/acquisition_result/outcome look terminal;
+        its own finalization_detail_json must also canonically bind this
+        exact verdict's own evaluated_at."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-null-finalization-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                finalization_detail_json=None,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-null-finalization-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # Phase 9 Packet B remediation (Important, follow-up): finalized_at was
+    # previously checked only for non-NULL, and risk_evaluation_evidence was
+    # authenticated only through acquisition_result/external_evidence_hash/
+    # policy_hash. Independent review reproduced four distinct ways a
+    # tampered/corrupted attempt-evidence graph still passed: finalized_at
+    # drifted away from the verdict's own evaluated_at, an unsupported
+    # evidence_schema_version, a forged broker_evidence_json on a path that
+    # genuinely never acquires external broker evidence, and evidence_
+    # completed_at drifted forward. Each is isolated below so it fails
+    # closed independently, and each is re-run under `python -O` (assert
+    # statements stripped) to prove the fix never depends on `assert`.
+    # -----------------------------------------------------------------
+
+    def test_finalized_at_drift_raises(self, tmp_path):
+        """A genuine `_finalize_attempt`/`_commit_attempt_using_connection`
+        call always stamps `finalized_at` to the exact epoch-microseconds
+        conversion of this verdict's own `evaluated_at` -- a row whose
+        `finalized_at` merely happens to be non-NULL but drifted by even one
+        microsecond is not a genuine terminal attempt for this exact
+        verdict."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="finalized-at-drift-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            drifted_finalized_at_us = (
+                _epoch_us(datetime.fromisoformat(entry_decision_iso)) + 123_456
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                finalized_at_us=drifted_finalized_at_us,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="finalized-at-drift-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_unsupported_evidence_schema_version_raises(self, tmp_path):
+        """`risk_evaluation_evidence.evidence_schema_version` is forged to a
+        value no genuine `AcquisitionEvidenceInput` this codebase ever
+        produces would carry -- must fail closed rather than silently
+        trusting an unrecognized evidence shape."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="unsupported-schema-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                evidence_schema_version=999,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="unsupported-schema-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_forged_broker_evidence_json_raises(self, tmp_path):
+        """This REJECTED-before-external-evidence path's genuine evidence
+        row never carries `broker_evidence_json` at all (the real
+        `RiskContextService._finalize_attempt` never supplies one) -- a
+        forged non-NULL value must fail closed even though it is
+        syntactically valid JSON."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-broker-evidence-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                broker_evidence_json='{"forged":true}',
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="forged-broker-evidence-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    def test_evidence_completed_at_drift_raises(self, tmp_path):
+        """`evidence_completed_at` is stamped from this exact verdict's own
+        `evaluated_at` by the same `_datetime_to_epoch_us` conversion
+        `finalized_at` uses -- a one-microsecond drift forward is still
+        schema-valid (retrieval_completed_at <= evidence_completed_at still
+        holds) but is no longer genuine evidence for this exact verdict."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="evidence-completed-drift-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            drifted_evidence_completed_at_us = (
+                _epoch_us(datetime.fromisoformat(entry_decision_iso)) + 1
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                evidence_completed_at_us=drifted_evidence_completed_at_us,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="evidence-completed-drift-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "seed_kwargs",
+        [
+            pytest.param({"attempt_failure_reason": "forged_failure"}, id="attempt-failure-reason"),
+            pytest.param({"provenance_verified": 1}, id="attempt-provenance-verified"),
+            pytest.param({"market_context_json": "{}"}, id="evidence-market-context-json"),
+        ],
+    )
+    def test_representative_optional_field_tampering_raises(self, tmp_path, seed_kwargs):
+        """A same-trigger terminal COMMITTED/FINAL_POLICY_REJECTED attempt
+        genuinely produced by `RiskContextService._finalize_attempt` never
+        carries a `failure_reason` (only `fail_attempt` sets one) or a
+        provenance/backfill marker (`observed_terminal_evaluation_id`/
+        `provenance_verified` are never set on this path), and its evidence
+        row never carries `market_context_json` (no market-context
+        acquisition happens before a REJECTED verdict on this guard
+        sequence) -- each forged field alone must still fail closed even
+        though every other dimension stays genuine."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="representative-tamper-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+                **seed_kwargs,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="representative-tamper-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+        finally:
+            conn.close()
+
+    # -----------------------------------------------------------------
+    # The narrow, authenticated, causally-proven soft-reject profile.
+    # -----------------------------------------------------------------
+
+    def test_valid_rejected_entry_with_zero_downstream_state_returns_true(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="valid-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn, suffix="valid-exit", action="exit_long", decision_time_iso=DECISION_TIME_ISO
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is True
+        finally:
+            conn.close()
+
+    def test_valid_rejected_entry_verdict_is_accepted_by_both_authorities(self, tmp_path):
+        """Phase 9 Packet B remediation (Critical): the exact same
+        persisted `admission_verdicts` row `has_entry_never_admitted_for_
+        exit` accepts must also be independently accepted by the real
+        `RiskContextService` authority itself
+        (`reconstruct_and_authenticate_admission_verdict_row`, applied
+        directly to the raw row here) -- proving the default fixture is
+        genuine, authoritative evidence, never merely evidence this store's
+        own check happens to accept."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="both-authorities-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            verdict_row = conn.execute(
+                "SELECT av.*, ave.atr_evidence_identity AS atr_evidence_identity, "
+                "asi.atr_evidence_acquired_at AS atr_evidence_acquired_at, "
+                "asi.atr_stable_evidence_identity AS atr_stable_evidence_identity "
+                "FROM admission_verdicts av "
+                "LEFT JOIN admission_verdict_atr_evidence ave ON ave.verdict_id = av.verdict_id "
+                "LEFT JOIN admission_verdict_atr_stable_identity asi "
+                "ON asi.verdict_id = av.verdict_id "
+                "WHERE av.trigger_key = ?",
+                (entry_trigger_key,),
+            ).fetchone()
+            verdict = reconstruct_and_authenticate_admission_verdict_row(verdict_row)
+            assert verdict.trigger_key == entry_trigger_key
+            assert verdict.outcome == "REJECTED"
+
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="both-authorities-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is True
+        finally:
+            conn.close()
+
+    def test_valid_rejected_entry_after_an_older_completed_signal_pair_returns_true(self, tmp_path):
+        """An older ENTER_LONG/EXIT_LONG signal pair for the same
+        strategy/symbol/timeframe completed *before* a later ENTER_LONG
+        was genuinely rejected -- the later rejection is still the
+        immediately relevant candidate for this exit, and must soft-reject
+        idempotently."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            _seed_signal_trigger(
+                conn,
+                suffix="older-entry",
+                action="enter_long",
+                decision_time_iso="2026-08-01T14:00:00+00:00",
+            )
+            _seed_signal_trigger(
+                conn,
+                suffix="older-exit",
+                action="exit_long",
+                decision_time_iso="2026-08-01T15:00:00+00:00",
+            )
+            entry_decision_iso = "2026-08-09T14:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="after-older-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="after-older-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is True
+            # Idempotent under retry: calling again yields the identical result.
+            assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is True
+        finally:
+            conn.close()
+
+    def test_is_select_only_and_never_mutates(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            trigger_key = _seed_signal_trigger(
+                conn, suffix="select-only", action="exit_long", decision_time_iso=DECISION_TIME_ISO
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            before = conn.total_changes
+            try:
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
+            finally:
+                conn.set_trace_callback(None)
+
+            assert (
+                conn.total_changes == before
+            ), "has_entry_never_admitted_for_exit must be SELECT-only"
+            dml_prefixes = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ", "BEGIN", "COMMIT")
+            assert [
+                statement
+                for statement in statements
+                if statement.lstrip().upper().startswith(dml_prefixes)
+            ] == []
         finally:
             conn.close()

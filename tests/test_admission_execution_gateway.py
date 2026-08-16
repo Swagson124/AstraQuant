@@ -52,6 +52,8 @@ from tradebot.core.timeframe import Timeframe
 from tradebot.execution.admission.execution_lifecycle_store import ExecutionLifecycleStore
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.protective_exit_handoff_models import (
+    ProtectiveExitHandoffIncoherentBrokerEvidenceError,
+    ProtectiveExitHandoffNoLiveTargetError,
     ProtectiveExitHandoffStateError,
 )
 from tradebot.execution.admission.protective_exit_handoff_store import ProtectiveExitHandoffStore
@@ -1109,10 +1111,15 @@ def test_advance_retries_high_water_mark_failure_after_committed_ingestion_witho
 
 
 def test_exit_long_without_a_live_target_fails_closed(tmp_path):
-    """No admitted/filled position exists for this strategy/symbol -- the
-    real resolver (SELECT-only, no handler/broker call) must fail closed
-    with its own typed exception rather than the gateway silently doing
-    nothing or fabricating a receipt."""
+    """A bare EXIT_LONG with no ENTER_LONG trigger at all for this
+    strategy/symbol -- there is nothing to authenticate an orphan-rejected-
+    entry claim against, so this is exactly the "bare EXIT" profile Phase 9
+    Packet B remediation keeps as a genuine hard failure (Critical finding:
+    the earlier draft's `has_no_position_episode_ever_existed_for_exit`
+    over-broadly soft-rejected this case). The real resolver (SELECT-only,
+    no handler/broker call) must fail closed with its own typed exception
+    rather than the gateway silently doing nothing or fabricating a
+    receipt."""
     strategy, timeframe = _spy_strategy_and_timeframe()
     _service, _handler, gateway, _db_path = _build_gateway(tmp_path, strategy.name)
     bar = _spy_bar(
@@ -1125,6 +1132,26 @@ def test_exit_long_without_a_live_target_fails_closed(tmp_path):
 
     with pytest.raises(ProtectiveExitHandoffStateError):
         gateway.route(signal=exit_signal, source_bar=bar, evaluated_at=EVALUATED_AT)
+
+
+def test_exit_long_for_an_admitted_unfilled_entry_fails_closed(tmp_path):
+    """The immediately relevant ENTER_LONG for this strategy/symbol was
+    genuinely ADMITTED (not REJECTED) and has not yet filled -- a real
+    entry_reservations/orders graph durably exists for it. This must
+    remain a hard failure, never the narrow ENTRY_NEVER_ADMITTED soft
+    reject: `has_entry_never_admitted_for_exit` only softens a terminal
+    REJECTED verdict with zero downstream state."""
+    strategy, timeframe, _service, handler, gateway, _db, _receipt, _fill_bar, _fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+
+    exit_bar_end = EVALUATED_AT + timeframe.nominal_duration
+    exit_bar = _spy_bar(timeframe=timeframe, start=EVALUATED_AT, end=exit_bar_end, price=100.0)
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+
+    with pytest.raises(ProtectiveExitHandoffNoLiveTargetError):
+        gateway.route(signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end)
+    assert len(handler.list_open_orders()) == 2
 
 
 def test_exit_long_confirmed_end_to_end_sell(tmp_path):
@@ -1242,6 +1269,351 @@ def test_exit_long_returns_already_resolved_for_a_same_bar_protective_fill_closu
 
     assert route_receipt.outcome == "ALREADY_RESOLVED"
     assert route_receipt.handoff_id is None
+
+
+def test_exit_long_returns_already_resolved_for_a_later_bar_protective_fill_closure(tmp_path):
+    """Independently reproduced production defect (read-only investigator,
+    2026-08-15): the protective stop can genuinely close the episode on bar
+    N while the strategy's own stale local "I still hold this position"
+    state does not notice until it dispatches its own EXIT_LONG one further
+    bar later, on bar N+1 -- never only the identical bar
+    `test_exit_long_returns_already_resolved_for_a_same_bar_protective_fill_
+    closure` already proves. `route()` must still recognize this exact
+    closure (never any unrelated historical one) and return ALREADY_RESOLVED
+    with no handoff and no new order, using the closing batch's own durable
+    `protection_expires_at` (event_at plus that bar's own
+    timeframe.nominal_duration) as the evidence-backed bound."""
+    strategy, timeframe, _service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert protective_stop.status.value == "submitted"
+
+    stop_bar_end = fill_end + timeframe.nominal_duration
+    stop_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=stop_bar_end, price=protective_stop.stop_price
+    )
+    stop_advance_receipt = gateway.advance(stop_bar)
+    assert stop_advance_receipt.lifecycle_receipt is not None
+    filled_stop = handler.get_order(protective_client_order_id)
+    assert filled_stop.status.value == "filled"
+    assert handler.list_open_orders() == []
+
+    # One further bar advances with no change for this symbol -- the
+    # strategy's own stale local state has not yet noticed the closure. No
+    # new execution_batches row is created for a no-change bar (advance()'s
+    # own `if not orders:` short-circuit), so the closing batch discovered
+    # above remains the only, and therefore still the most recent, evidence
+    # for this strategy/symbol.
+    later_bar_end = stop_bar_end + timeframe.nominal_duration
+    later_bar = _spy_bar(
+        timeframe=timeframe, start=stop_bar_end, end=later_bar_end, price=protective_stop.stop_price
+    )
+    later_advance_receipt = gateway.advance(later_bar)
+    assert later_advance_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, later_bar_end, SignalAction.EXIT_LONG)
+
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=later_bar, evaluated_at=later_bar_end
+    )
+
+    assert route_receipt.outcome == "ALREADY_RESOLVED"
+    assert route_receipt.handoff_id is None
+    assert handler.list_open_orders() == []
+
+
+def test_exit_long_many_bars_after_a_protective_fill_closure_still_resolves(tmp_path):
+    """Independent-review remediation (Critical 1): the arbitrary one-bar
+    `protection_expires_at` causality window is removed -- a stale EXIT_LONG
+    lagging by many further bars, with no intervening ENTER/EXIT signal of
+    any kind, is still the legitimate first EXIT for this exact causal
+    chain and must resolve, never hard-fail merely because it is not the
+    very next bar (`TestFindProtectiveFillClosedEpisode.
+    test_many_days_later_closure_with_no_intervening_signal_is_returned`'s
+    own unit-level proof, generalized here through the real gateway,
+    including the gateway's own fresh broker-evidence confirmation that no
+    position/open order exists for this symbol before trusting
+    ALREADY_RESOLVED)."""
+    strategy, timeframe, _service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert protective_stop.status.value == "submitted"
+
+    stop_bar_end = fill_end + timeframe.nominal_duration
+    stop_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=stop_bar_end, price=protective_stop.stop_price
+    )
+    stop_advance_receipt = gateway.advance(stop_bar)
+    assert stop_advance_receipt.lifecycle_receipt is not None
+    assert handler.list_open_orders() == []
+
+    bar_end = stop_bar_end
+    for _ in range(2):
+        next_end = bar_end + timeframe.nominal_duration
+        no_change_bar = _spy_bar(
+            timeframe=timeframe, start=bar_end, end=next_end, price=protective_stop.stop_price
+        )
+        no_change_receipt = gateway.advance(no_change_bar)
+        assert no_change_receipt.lifecycle_receipt is None
+        bar_end = next_end
+
+    exit_signal = _spy_signal(strategy.name, timeframe, bar_end, SignalAction.EXIT_LONG)
+    exit_bar = _spy_bar(
+        timeframe=timeframe,
+        start=bar_end - timeframe.nominal_duration,
+        end=bar_end,
+        price=protective_stop.stop_price,
+    )
+
+    route_receipt = gateway.route(signal=exit_signal, source_bar=exit_bar, evaluated_at=bar_end)
+
+    assert route_receipt.outcome == "ALREADY_RESOLVED"
+    assert route_receipt.handoff_id is None
+
+
+def test_exit_long_for_a_never_admitted_entry_soft_rejects_instead_of_raising(tmp_path):
+    """Phase 9 Packet B remediation: a strategy tracks "I hold a position"
+    as its own local flag, independent of whether its own ENTER_LONG was
+    ever actually admitted. When risk/admission genuinely rejects that
+    ENTER_LONG (forced here via test_enter_long_rejection_submits_
+    nothing's own daily-loss-guard technique), zero position_episode is
+    ever created for that strategy/symbol -- a later EXIT_LONG dispatched
+    against it (the strategy's own confused belief) must soft-reject with
+    ENTRY_NEVER_ADMITTED, never raise ProtectiveExitHandoffNoLiveTargetError."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, handler, gateway, _db_path = _build_gateway(
+        tmp_path, strategy.name, daily_baseline_equity=Decimal("200000")
+    )
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    enter_signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.ENTER_LONG)
+    enter_receipt = gateway.route(
+        signal=enter_signal,
+        source_bar=bar,
+        evaluated_at=EVALUATED_AT,
+        ownership_token="owner-orphan",
+    )
+    assert enter_receipt.outcome == "REJECTED"
+    assert handler.list_open_orders() == []
+
+    exit_bar_end = EVALUATED_AT + timeframe.nominal_duration
+    exit_bar = _spy_bar(timeframe=timeframe, start=EVALUATED_AT, end=exit_bar_end, price=100.0)
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+
+    route_receipt = gateway.route(
+        signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end
+    )
+
+    assert route_receipt.outcome == "ENTRY_NEVER_ADMITTED"
+    assert route_receipt.handoff_id is None
+    assert handler.list_open_orders() == []
+
+
+class _PositionInjectingHandler:
+    """Wraps a real `ExecutionHandler`, injecting one extra broker
+    `Position` for `symbol` into every `get_positions()` call -- proves
+    `_route_exit_long` independently distrusts local ENTRY_NEVER_ADMITTED
+    evidence when a coherent broker/handler snapshot disagrees, rather than
+    trusting local SQLite evidence alone (AGENTS.md rule 5: the broker is
+    always the source of truth, local SQLite is only a journal)."""
+
+    def __init__(self, handler, *, symbol: str) -> None:
+        self._handler = handler
+        self._symbol = symbol
+
+    def __getattr__(self, name):
+        return getattr(self._handler, name)
+
+    def get_positions(self) -> list[Position]:
+        phantom = Position(
+            symbol=self._symbol, quantity=1.0, avg_entry_price=100.0, current_price=100.0
+        )
+        return [*self._handler.get_positions(), phantom]
+
+
+def test_exit_long_for_a_never_admitted_entry_hard_fails_when_broker_disagrees(tmp_path):
+    """Phase 9 Packet B remediation: even when `has_entry_never_admitted_
+    for_exit`'s own local proof would soft-reject, one coherent broker/
+    handler snapshot reporting a live position for this exact symbol must
+    hard-fail instead of trusting local evidence over broker-grounded
+    truth."""
+    strategy, timeframe = _spy_strategy_and_timeframe()
+    _service, handler, gateway, _db_path = _build_gateway(
+        tmp_path, strategy.name, daily_baseline_equity=Decimal("200000")
+    )
+    bar = _spy_bar(
+        timeframe=timeframe,
+        start=EVALUATED_AT - timeframe.nominal_duration,
+        end=EVALUATED_AT,
+        price=100.0,
+    )
+    enter_signal = _spy_signal(strategy.name, timeframe, EVALUATED_AT, SignalAction.ENTER_LONG)
+    enter_receipt = gateway.route(
+        signal=enter_signal,
+        source_bar=bar,
+        evaluated_at=EVALUATED_AT,
+        ownership_token="owner-orphan-broker-disagreement",
+    )
+    assert enter_receipt.outcome == "REJECTED"
+
+    exit_bar_end = EVALUATED_AT + timeframe.nominal_duration
+    exit_bar = _spy_bar(timeframe=timeframe, start=EVALUATED_AT, end=exit_bar_end, price=100.0)
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    gateway._handler = _PositionInjectingHandler(handler, symbol="SPY")  # noqa: SLF001
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+
+    with pytest.raises(ProtectiveExitHandoffStateError):
+        gateway.route(signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end)
+
+
+class _OpenOrderInjectingHandler:
+    """Wraps a real `ExecutionHandler`, injecting one extra broker-open
+    `Order` for `symbol` into every `list_open_orders()` call -- proves
+    `_route_exit_long` independently distrusts a genuine local protective-
+    fill-closure proof (`find_protective_fill_closed_episode`) when a
+    coherent broker/handler snapshot still reports a live open order for
+    this exact symbol, rather than trusting local evidence alone
+    (AGENTS.md rule 5: the broker is always the source of truth)."""
+
+    def __init__(self, handler, *, symbol: str) -> None:
+        self._handler = handler
+        self._symbol = symbol
+
+    def __getattr__(self, name):
+        return getattr(self._handler, name)
+
+    def list_open_orders(self) -> list[Order]:
+        phantom = Order(
+            client_order_id=f"phantom-open-order-{self._symbol}",
+            symbol=self._symbol,
+            side=OrderSide.SELL,
+            quantity=1.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.SUBMITTED,
+            limit_price=100.0,
+        )
+        return [*self._handler.list_open_orders(), phantom]
+
+
+class _IncoherentBrokerHandler:
+    """Wraps a real `ExecutionHandler`, alternating an extra broker
+    `Position` for `symbol` in and out of every other `get_positions()`
+    call so no two consecutive reads ever agree -- proves `_route_exit_
+    long` hard-fails an ALREADY_RESOLVED protective-fill closure when the
+    broker snapshot never stabilizes, rather than trusting either read."""
+
+    def __init__(self, handler, *, symbol: str) -> None:
+        self._handler = handler
+        self._symbol = symbol
+        self._call_count = 0
+
+    def __getattr__(self, name):
+        return getattr(self._handler, name)
+
+    def get_positions(self) -> list[Position]:
+        self._call_count += 1
+        positions = list(self._handler.get_positions())
+        if self._call_count % 2 == 1:
+            positions.append(
+                Position(
+                    symbol=self._symbol, quantity=1.0, avg_entry_price=100.0, current_price=100.0
+                )
+            )
+        return positions
+
+
+def _fill_and_close_via_protective_stop(tmp_path):
+    """Shared setup for the three broker-evidence-before-ALREADY_RESOLVED
+    tests below: admits, fills, and genuinely closes one episode through a
+    real protective-stop fill via the same production `advance()` seam
+    `test_exit_long_returns_already_resolved_for_a_same_bar_protective_
+    fill_closure` uses."""
+    strategy, timeframe, _service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert protective_stop.status.value == "submitted"
+
+    stop_bar_end = fill_end + timeframe.nominal_duration
+    stop_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=stop_bar_end, price=protective_stop.stop_price
+    )
+    stop_advance_receipt = gateway.advance(stop_bar)
+    assert stop_advance_receipt.lifecycle_receipt is not None
+    assert handler.list_open_orders() == []
+
+    exit_signal = _spy_signal(strategy.name, timeframe, stop_bar_end, SignalAction.EXIT_LONG)
+    return strategy, timeframe, handler, gateway, exit_signal, stop_bar, stop_bar_end
+
+
+def test_already_resolved_hard_fails_when_broker_reports_a_live_position(tmp_path):
+    """Independent-review remediation (Critical 3): before trusting a
+    genuine local protective-fill-closure proof enough to return
+    ALREADY_RESOLVED, `_route_exit_long` must acquire one fresh coherent
+    `BrokerEvidenceAdapter` snapshot and hard-fail on any same-symbol
+    broker position -- local SQLite evidence is a journal, never the
+    source of truth."""
+    strategy, timeframe, handler, gateway, exit_signal, stop_bar, stop_bar_end = (
+        _fill_and_close_via_protective_stop(tmp_path)
+    )
+
+    gateway._handler = _PositionInjectingHandler(handler, symbol="SPY")  # noqa: SLF001
+
+    with pytest.raises(ProtectiveExitHandoffStateError):
+        gateway.route(signal=exit_signal, source_bar=stop_bar, evaluated_at=stop_bar_end)
+
+
+def test_already_resolved_hard_fails_when_broker_reports_a_live_open_order(tmp_path):
+    """Independent-review remediation (Critical 3): the same fresh broker
+    check must also hard-fail on any same-symbol broker-open order, not
+    only a position."""
+    strategy, timeframe, handler, gateway, exit_signal, stop_bar, stop_bar_end = (
+        _fill_and_close_via_protective_stop(tmp_path)
+    )
+
+    gateway._handler = _OpenOrderInjectingHandler(handler, symbol="SPY")  # noqa: SLF001
+
+    with pytest.raises(ProtectiveExitHandoffStateError):
+        gateway.route(signal=exit_signal, source_bar=stop_bar, evaluated_at=stop_bar_end)
+
+
+def test_already_resolved_hard_fails_when_broker_evidence_is_incoherent(tmp_path):
+    """Independent-review remediation (Critical 3): a broker snapshot that
+    never stabilizes across the double-read/retry coherence algorithm must
+    hard-fail rather than trusting either unstable read."""
+    strategy, timeframe, handler, gateway, exit_signal, stop_bar, stop_bar_end = (
+        _fill_and_close_via_protective_stop(tmp_path)
+    )
+
+    gateway._handler = _IncoherentBrokerHandler(handler, symbol="SPY")  # noqa: SLF001
+
+    with pytest.raises(ProtectiveExitHandoffIncoherentBrokerEvidenceError):
+        gateway.route(signal=exit_signal, source_bar=stop_bar, evaluated_at=stop_bar_end)
 
 
 def test_exit_long_ambiguous_submitted_profile_stages_and_blocks_replay_for_reconciliation(

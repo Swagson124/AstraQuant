@@ -38,7 +38,12 @@ import sqlite3
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from tradebot.core.identity import build_bar_identity
+from tradebot.core.identity import (
+    build_bar_identity,
+    build_entry_reservation_id,
+    build_expected_child_spec_id,
+    build_trigger_key_for_protective_stop_breach,
+)
 from tradebot.core.models import (
     Bar,
     Order,
@@ -60,9 +65,11 @@ from tradebot.execution.admission.phase7b_close_reservation_store import (
     _resolve_market_type,
     _resolve_time_in_force,
 )
+from tradebot.execution.admission.phase7b_models import AcquisitionEvidenceInput
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.admission.phase8_execution_schema import (
     _is_canonical_identifier_value,
+    build_executable_entry_protective_spec_id,
     build_protective_exit_handoff_canonical_content,
     build_protective_exit_handoff_id,
     build_protective_exit_reconciliation_content,
@@ -82,12 +89,17 @@ from tradebot.execution.admission.protective_exit_handoff_models import (
     ProtectiveExitHandoffValidationError,
     ResolvedLiveTargetForExit,
 )
+from tradebot.execution.admission.risk_context_service import (
+    AdmissionVerdictRowIntegrityError,
+    _canonical_json,
+    reconstruct_and_authenticate_admission_verdict_row,
+)
 from tradebot.execution.broker_evidence_adapter import (
     DEFAULT_MAX_SNAPSHOT_RETRIES,
     BrokerEvidenceAdapter,
     BrokerEvidenceSource,
 )
-from tradebot.execution.idempotency import build_canonical_identity
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.instruction_models import AdmittedOrderInstruction
 from tradebot.execution.replacement_models import (
     AmbiguityReconciliationResult,
@@ -1053,6 +1065,7 @@ def _verify_protective_fill_closure_graph_authority(
     target_client_order_id: str,
     granted_quantity: int,
     decision_time: datetime,
+    closed_at: datetime,
 ) -> None:
     """Full C3-style graph reauthentication for one candidate protective-
     stop-fill closure `find_protective_fill_closed_episode` has already
@@ -1083,7 +1096,7 @@ def _verify_protective_fill_closure_graph_authority(
         or episode_row["quantity_scale"] != quantity_scale
         or episode_row["price_scale"] != price_scale
         or episode_row["state"] != "CLOSED"
-        or episode_row["closed_at"] != decision_time.isoformat()
+        or episode_row["closed_at"] != closed_at.isoformat()
     ):
         raise ProtectiveExitHandoffRelationshipMismatchError(
             f"position_episode {episode_id!r} disagrees with its own claimed protective-fill "
@@ -1121,6 +1134,34 @@ def _verify_protective_fill_closure_graph_authority(
             f"entry_reservations row for position_episode {episode_id!r} disagrees with its own "
             f"claimed protective-fill closure for trigger_key {trigger_key!r}"
         )
+
+    # Task 9 Packet B follow-up remediation: a genuinely new entry_
+    # reservations row for this exact strategy_id/symbol -- created at any
+    # point strictly after this closure's own batch event_at and at or
+    # before the current EXIT_LONG's own decision_time -- is real ambiguity
+    # this fallback must never paper over: the strategy's own confused
+    # EXIT_LONG could equally be reacting to that newer attempt, never only
+    # to the already-closed episode this candidate names. `created_at` (set
+    # once, directly, at genuine reservation time -- unlike `claimed_at`,
+    # which stays NULL until a later claim) is the one durable timestamp
+    # every entry_reservations row always carries, from `RESERVED` onward.
+    for intervening_row in conn.execute(
+        "SELECT entry_reservation_id, created_at FROM entry_reservations "
+        "WHERE strategy_id = ? AND symbol = ? AND entry_reservation_id != ?",
+        (strategy_id, symbol, parent_entry_reservation_id),
+    ).fetchall():
+        intervening_created_at = _parse_persisted_utc(
+            intervening_row["created_at"],
+            "entry_reservations created_at",
+            ProtectiveExitHandoffIntegrityError,
+        )
+        if closed_at <= intervening_created_at <= decision_time:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"strategy_id {strategy_id!r}/symbol {symbol!r} has an intervening "
+                f"entry_reservations row {intervening_row['entry_reservation_id']!r} created "
+                "between this protective-fill closure and trigger_key "
+                f"{trigger_key!r}'s own exit decision_time"
+            )
 
     parent_order_row = _require_row(
         conn,
@@ -1401,6 +1442,51 @@ def _verify_protective_fill_closure_graph_authority(
             "claimed FILLED economics"
         )
 
+    # Independent-review remediation (Important 4): every fill that closed
+    # this target must fall within the exact chronology this closure
+    # itself claims -- at or after the episode's own opened_at, at or
+    # after the opening fill's own filled_at (already proven equal to
+    # opened_at above, checked again here directly against the fill
+    # evidence for defense in depth), at or after the target order's own
+    # submitted_at, and at or before this closure's own batch event_at
+    # (closed_at). A fill dated before the position was ever opened, or
+    # before its own target order was ever submitted, is a chronology
+    # violation this closure must never silently accept.
+    episode_opened_at = _parse_persisted_utc(
+        episode_row["opened_at"], "position_episode opened_at", ProtectiveExitHandoffIntegrityError
+    )
+    opening_fill_filled_at = _parse_persisted_utc(
+        opening_fill["filled_at"], "opening fill filled_at", ProtectiveExitHandoffIntegrityError
+    )
+    target_submitted_at = _parse_optional_persisted_utc(
+        target_row["submitted_at"], "target order submitted_at"
+    )
+    if target_submitted_at is None:
+        raise ProtectiveExitHandoffIntegrityError(
+            f"target order {target_client_order_id!r} has no submitted_at despite a FILLED "
+            "aggregate"
+        )
+    closing_fill_rows = conn.execute(
+        "SELECT fill_id, filled_at FROM fills WHERE client_order_id = ?", (target_client_order_id,)
+    ).fetchall()
+    for closing_fill_row in closing_fill_rows:
+        closing_fill_filled_at = _parse_persisted_utc(
+            closing_fill_row["filled_at"],
+            "target order fill filled_at",
+            ProtectiveExitHandoffIntegrityError,
+        )
+        if not (
+            episode_opened_at <= closing_fill_filled_at
+            and opening_fill_filled_at <= closing_fill_filled_at
+            and target_submitted_at <= closing_fill_filled_at
+            and closing_fill_filled_at <= closed_at
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"target order {target_client_order_id!r}'s fill {closing_fill_row['fill_id']!r} "
+                f"filled_at {closing_fill_filled_at!r} violates the required opened_at/opening-"
+                "fill/submitted_at/closure chronology"
+            )
+
     # Task 9 exact-review remediation (Important 1): a SELL LIMIT/STOP_LIMIT
     # protective target order must never be accepted as a genuine closure
     # with any fill -- individual or weighted-average -- priced *below* its
@@ -1544,6 +1630,92 @@ def _verify_protective_fill_closure_graph_authority(
         raise ProtectiveExitHandoffRelationshipMismatchError(
             "protective-fill close reservation identity provenance drifted"
         )
+
+
+def _is_genuinely_reconstructed_non_strategy_signal_trigger(
+    conn: sqlite3.Connection, candidate_row: sqlite3.Row
+) -> bool:
+    """Decisive final remediation contract for an envelope-less `triggers`
+    candidate: `protective_stop_breach` is the *only* family ever
+    genuinely reconstructible here. Every other envelope-less candidate
+    -- `strategy_signal`, `daily_loss_breach`, `drawdown_breach`,
+    `kill_switch`, `startup_protection_sweep`, or any other/unknown
+    value -- is an unconditional hard failure, with no exception.
+
+    `strategy_signal` is never legitimate here (the caller already
+    established this candidate has no envelope, and the only production
+    seam that ever creates a strategy_signal trigger --
+    `Phase7BSignalIntakeStore.record_strategy_signal` -- always inserts
+    its envelope atomically, in the same call, in the same transaction).
+
+    A prior remediation round accepted `daily_loss_breach`/
+    `drawdown_breach`/`kill_switch` whenever `source_signal_key`/
+    `control_epoch_id`/`liquidation_batch_id` were all NULL and a genuine
+    `risk_decisions` row existed for the candidate's own trigger_key --
+    reasoning that this was the exact, and only, shape `AdmissionStore.
+    t1_decision_and_initial_reservation` produces for those types. That
+    reasoning was unsound: `t1_decision_and_initial_reservation` is
+    *also* the one real production primitive that records a genuine
+    `risk_decisions` row for a genuine `strategy_signal` trigger
+    (`risk_context_service.py` calls it with exactly
+    `trigger_type='strategy_signal'` for every real admission decision),
+    and `risk_decisions` carries no independent, immutable record of
+    which `trigger_type` it was originally decided under -- it is keyed
+    by `trigger_key` alone. A once-genuine `strategy_signal` trigger's
+    own envelope can be deleted and its mutable `triggers.trigger_type`
+    column silently relabeled to `kill_switch` (or either breach type)
+    while its own already-durable `risk_decisions` row survives
+    untouched, and `risk_decisions` existence alone can never tell that
+    apart from a genuinely-intended activation of that family. No
+    immutable trigger-type binding exists anywhere in this schema for
+    any of these families -- the schema itself provides no way to prove
+    which `trigger_type` a bare `risk_decisions` row was ever decided
+    under, so `risk_decisions` existence is retired entirely as an
+    acceptance path, not narrowed further. A nominal journal never
+    carries an envelope-less trigger of any of these families at all
+    (their own genuine writers -- where any exist -- either pair an
+    envelope atomically or, for control families, never touch `triggers`
+    in the first place, per `Phase7DCapitalControlStore`), so this
+    unconditional rejection costs no real closure its own resolution.
+
+    `protective_stop_breach`: `source_signal_key` must hold a genuine
+    `position_episodes.position_episode_id`, and recomputing
+    `build_trigger_key_for_protective_stop_breach` from that episode's
+    own symbol/strategy_id must reproduce this exact trigger_key --
+    `core.identity`'s own documented, purely deterministic identity
+    scheme for this family (`control_epoch_id`/`liquidation_batch_id`,
+    belonging to other families, must be NULL). This remains the only
+    exception because it is the only family with a real, pure,
+    non-spoofable identity function to recompute against -- never a bare
+    row's mere existence.
+
+    Pure SELECT; never mutates."""
+    trigger_type = candidate_row["trigger_type"]
+    source_signal_key = candidate_row["source_signal_key"]
+    control_epoch_id = candidate_row["control_epoch_id"]
+    liquidation_batch_id = candidate_row["liquidation_batch_id"]
+    candidate_trigger_key = candidate_row["trigger_key"]
+
+    if trigger_type != "protective_stop_breach":
+        return False
+    if (
+        control_epoch_id is not None
+        or liquidation_batch_id is not None
+        or source_signal_key is None
+    ):
+        return False
+    episode_row = conn.execute(
+        "SELECT symbol, strategy_id FROM position_episodes WHERE position_episode_id = ?",
+        (source_signal_key,),
+    ).fetchone()
+    if episode_row is None:
+        return False
+    return (
+        build_trigger_key_for_protective_stop_breach(
+            episode_row["symbol"], episode_row["strategy_id"], source_signal_key
+        )
+        == candidate_trigger_key
+    )
 
 
 def _row_to_handoff_record(
@@ -4655,18 +4827,23 @@ class ProtectiveExitHandoffStore:
     def find_protective_fill_closed_episode(
         self, *, trigger_key: str, source_bar: Bar
     ) -> str | None:
-        """Read-only detection of the one sanctioned case
+        """Read-only detection of the two sanctioned cases
         `resolve_live_target_for_exit`'s own strict candidate query cannot
         see: `EventDrivenEngine.advance()` always runs before that same
         bar's own strategy dispatch, so `ExecutionLifecycleStore.
         ingest_execution_batch` can genuinely close a `position_episode`
         purely through the protective stop's own fill -- strictly before the
         strategy's own EXIT_LONG signal for that identical bar is ever
-        dispatched. A caller (`AdmissionExecutionGateway._route_exit_long`)
-        consults this only after `resolve_live_target_for_exit` has already
-        raised `ProtectiveExitHandoffNoLiveTargetError` for this exact
-        trigger_key -- this method never substitutes for that resolver's own
-        authoritative, fully re-authenticated candidate graph.
+        dispatched (the same-bar case); a strategy's own stale local "I
+        still hold this position" belief can also persist for one further
+        bar before it notices the closure and emits its own EXIT_LONG (the
+        one-bar-later case) -- never any older, genuinely unrelated
+        historical closure. A caller (`AdmissionExecutionGateway.
+        _route_exit_long`) consults this only after `resolve_live_target_
+        for_exit` has already raised `ProtectiveExitHandoffNoLiveTargetError`
+        for this exact trigger_key -- this method never substitutes for that
+        resolver's own authoritative, fully re-authenticated candidate
+        graph.
 
         `source_bar` must be the exact `Bar` the caller's own `route()` call
         was itself invoked with (the same bar `record_strategy_exit_signal`
@@ -4680,22 +4857,27 @@ class ProtectiveExitHandoffStore:
         Candidate discovery is anchored on the append-only, content-bound
         `execution_batches` ledger (`ExecutionLifecycleStore.
         ingest_execution_batch`'s own immutable receipt), never on
-        `position_episodes.closed_at` string equality alone: the batch
-        whose `event_at` equals this exact `decision_time`, whose
-        `closed_episode_ids` contains the candidate episode, whose
-        `accepted_order_ids` contains its protective-stop target order, and
-        whose `newly_applied_fill_ids` contains at least one genuinely new
-        fill for that target -- with that target's own final fill time
-        additionally required to fall within `[source_bar.start,
-        source_bar.end]`. Zero matches after that identity-bound discovery
-        returns `None` (the sanctioned "no evidence of this case" answer,
-        letting the caller's own original hard failure propagate); once a
-        candidate is uniquely identified this way, `_verify_protective_
-        fill_closure_graph_authority` fully re-authenticates its entire
-        transitively-dependent graph (mirroring `_verify_referenced_graph_
-        authority`'s own rigor) and *raises* on any disagreement -- a
-        corrupted or malformed graph is never silently reported as `None`
-        once its identity has already been bound this specifically."""
+        `position_episodes.closed_at` string equality alone: a qualifying
+        batch is one whose `closed_episode_ids` contains the candidate
+        episode, whose `accepted_order_ids` contains its protective-stop
+        target order, whose `newly_applied_fill_ids` contains at least one
+        genuinely new fill for that target, and whose own durable
+        `event_at`/`protection_expires_at` window (`event_at <=
+        decision_time <= protection_expires_at`) contains this exact
+        `decision_time` -- `protection_expires_at` is that batch's own
+        bar.end plus that bar's own timeframe.nominal_duration, stamped once
+        at genuine ingestion, never derived or guessed here. That target's
+        own final fill time is additionally required to fall at or before
+        the matched batch's own `event_at`. Zero matches after that
+        identity-bound discovery returns `None` (the sanctioned "no evidence
+        of this case" answer, letting the caller's own original hard failure
+        propagate); once a candidate is uniquely identified this way,
+        `_verify_protective_fill_closure_graph_authority` fully
+        re-authenticates its entire transitively-dependent graph (mirroring
+        `_verify_referenced_graph_authority`'s own rigor) and *raises* on any
+        disagreement -- a corrupted or malformed graph is never silently
+        reported as `None` once its identity has already been bound this
+        specifically."""
         trigger_key = _require_nonempty_str("trigger_key", trigger_key)
         if type(source_bar) is not Bar:
             raise ProtectiveExitHandoffValidationError(
@@ -4784,24 +4966,23 @@ class ProtectiveExitHandoffStore:
         if open_row is not None:
             return None
 
-        candidates = conn.execute(
+        candidate_rows = conn.execute(
             "SELECT pe.position_episode_id AS episode_id, "
             "cr.close_reservation_id AS close_reservation_id, "
             "cr.granted_quantity AS granted_quantity, "
             "cr.quantity_scale AS cr_quantity_scale, cr.price_scale AS cr_price_scale, "
             "cr.claimed_client_order_id AS target_client_order_id, "
             "ps.protective_stop_id AS protective_stop_id, "
-            "eb.batch_id AS batch_id "
+            "eb.batch_id AS batch_id, eb.event_at AS batch_event_at "
             "FROM position_episodes pe "
             "JOIN close_reservations cr ON cr.position_episode_id = pe.position_episode_id "
             "AND cr.reservation_kind = 'protective_stop' "
             "JOIN protective_stops ps ON ps.close_reservation_id = cr.close_reservation_id "
-            "JOIN execution_batches eb ON eb.event_at = ? "
-            "WHERE pe.state = 'CLOSED' AND pe.strategy_id = ? AND pe.symbol = ? "
-            "AND EXISTS ("
+            "JOIN execution_batches eb ON EXISTS ("
             "SELECT 1 FROM json_each(eb.closed_episode_ids_json) je "
             "WHERE je.value = pe.position_episode_id"
             ") "
+            "WHERE pe.state = 'CLOSED' AND pe.strategy_id = ? AND pe.symbol = ? "
             "AND EXISTS ("
             "SELECT 1 FROM json_each(eb.accepted_order_ids_json) je "
             "WHERE je.value = cr.claimed_client_order_id"
@@ -4811,16 +4992,47 @@ class ProtectiveExitHandoffStore:
             "JOIN fills f ON f.fill_id = je.value "
             "WHERE f.client_order_id = cr.claimed_client_order_id"
             ")",
-            (decision_time.isoformat(), strategy_id, symbol),
+            (strategy_id, symbol),
         ).fetchall()
-        if len(candidates) == 0:
+
+        # Independent-review remediation (Critical 1): the arbitrary
+        # protection_expires_at-bounded one-bar window is removed --
+        # causality is proven through the signal-series chain itself
+        # below, never a local time bound. Among every candidate
+        # protective-fill closure for this exact strategy_id/symbol whose
+        # own batch_event_at is at or before this EXIT_LONG's own
+        # decision_time (a closure that happened *after* this EXIT can
+        # never resolve it), the single most-recently-closed one is the
+        # only candidate that can possibly be causally connected to this
+        # exact EXIT: an older closure always has the newer one's own
+        # opening ENTER as an intervening signal, caught by the causal-
+        # chain verification below. Two candidates genuinely tied on the
+        # same latest batch_event_at is real, structurally-anomalous
+        # ambiguity (one strategy/symbol can only ever hold one open
+        # position at a time) this fallback must never silently pick
+        # between.
+        parsed_candidates: list[tuple[datetime, sqlite3.Row]] = [
+            (
+                _parse_persisted_utc(
+                    row["batch_event_at"],
+                    "execution_batches event_at",
+                    ProtectiveExitHandoffIntegrityError,
+                ),
+                row,
+            )
+            for row in candidate_rows
+        ]
+        not_future = [item for item in parsed_candidates if item[0] <= decision_time]
+        if len(not_future) == 0:
             return None
-        if len(candidates) > 1:
+        latest_batch_event_at = max(item[0] for item in not_future)
+        tied = [item for item in not_future if item[0] == latest_batch_event_at]
+        if len(tied) > 1:
             raise ProtectiveExitHandoffRelationshipMismatchError(
                 f"multiple candidate protective-fill closures found for trigger_key "
                 f"{trigger_key!r}"
             )
-        candidate = candidates[0]
+        closure_event_at, candidate = tied[0]
 
         # Independent-reviewer follow-up to Task 9 Important 5: a hand-
         # rolled manual verifier here (top-level payload keyset plus
@@ -4866,6 +5078,166 @@ class ProtectiveExitHandoffStore:
                 f"trigger_key {trigger_key!r}'s verified signal-envelope evidence disagrees with "
                 "this candidate closure's own already-authenticated identity or source_bar"
             )
+
+        # Independent-review remediation (Critical 1): causal-chain proof
+        # replacing the removed time window. The candidate closure's own
+        # opening ENTER is authenticated through the identical authoritative
+        # `SignalEnvelopeAdapter` production admission already trusts
+        # (payload/hash/trigger authority, never a hand-rolled re-check),
+        # requiring the exact same strategy_id/symbol/timeframe as this
+        # EXIT -- a closure whose opening ENTER was recorded on a different
+        # timeframe series is never the same causal chain. The current EXIT
+        # must then be the first same-series EXIT after that opening ENTER:
+        # no other strategy-signal ENTER_LONG/EXIT_LONG envelope for this
+        # exact strategy_id/symbol/timeframe -- including one whose own
+        # admission was later REJECTED, since the envelope itself is
+        # durably recorded at signal-intake time regardless of the
+        # eventual verdict -- may fall strictly after the opening ENTER's
+        # own decision_time (the ENTER is the causal anchor -- nothing
+        # "intervenes" at the exact instant the chain begins) and at or
+        # before this EXIT's own decision_time -- inclusive on this exact
+        # EXIT's own boundary so a distinct same-timestamp trigger is never
+        # excused on an equality technicality; only the opening ENTER's and
+        # this EXIT's own trigger_key identities are ever excused. A
+        # legitimate first EXIT resolves no matter how many bars later it
+        # is dispatched; a second, distinct EXIT (or any intervening
+        # ENTER) hard-fails.
+        entry_link_row = _require_row(
+            conn,
+            "SELECT er.trigger_key AS entry_trigger_key FROM position_episodes pe "
+            "JOIN entry_reservations er "
+            "ON er.entry_reservation_id = pe.opening_entry_reservation_id "
+            "WHERE pe.position_episode_id = ?",
+            (candidate["episode_id"],),
+            f"opening entry_reservations link for position_episode {candidate['episode_id']!r}",
+        )
+        entry_trigger_key = entry_link_row["entry_trigger_key"]
+        try:
+            entry_envelope_evidence = SignalEnvelopeAdapter(conn).get_for_trigger(entry_trigger_key)
+        except SignalEnvelopeAdapterIntegrityError as exc:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"opening ENTER trigger_key {entry_trigger_key!r}'s referenced signal-envelope "
+                f"evidence failed authoritative verification: {exc}"
+            ) from exc
+        if (
+            entry_envelope_evidence.action is not SignalAction.ENTER_LONG
+            or entry_envelope_evidence.strategy_id != strategy_id
+            or entry_envelope_evidence.symbol != symbol
+            or entry_envelope_evidence.timeframe != envelope_evidence.timeframe
+            or entry_envelope_evidence.decision_time > decision_time
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"opening ENTER trigger_key {entry_trigger_key!r}'s verified envelope disagrees "
+                f"with this candidate closure's own already-authenticated identity"
+            )
+        entry_decision_time = entry_envelope_evidence.decision_time
+
+        # Independent-review remediation (Important 2): the opening ENTER's
+        # own risk-policy evidence gets exactly the same authoritative
+        # `RiskPolicyAdapter` re-verification the EXIT already receives
+        # below -- entry and exit may legitimately reference different
+        # policy snapshots (policy can change between them), so the EXIT's
+        # own separate check can never stand in for the ENTER's. A
+        # `policy_hash` repointed at a shape-valid-but-content-corrupted
+        # `risk_policy_snapshots` row must never be accepted merely
+        # because `SignalEnvelopeAdapter`'s own envelope-shape check
+        # already passed.
+        try:
+            RiskPolicyAdapter(conn).get_for_trigger(entry_trigger_key)
+        except RiskPolicyAdapterIntegrityError as exc:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"opening ENTER trigger_key {entry_trigger_key!r}'s referenced risk-policy "
+                f"evidence failed authoritative verification: {exc}"
+            ) from exc
+
+        # Independent-review remediation (Important 1): the intervening
+        # strategy-signal scan must never prefilter its own candidate rows
+        # by raw, unauthenticated strategy_id/symbol/timeframe/action
+        # (`trigger_signal_envelopes`) or trigger_type (`triggers`)
+        # columns -- every one of those is exactly a causal discriminator
+        # a tampered intervening envelope could evade a raw SQL WHERE
+        # clause through while its own canonical payload_json/payload_hash
+        # stay genuinely valid for a *different* identity than its own raw
+        # columns claim, hiding it from a prefiltered query entirely
+        # before it is ever authenticated.
+        #
+        # Independent-review remediation (Important, orphan-trigger
+        # finding): enumerating `trigger_signal_envelopes` alone is itself
+        # a second, subtler instance of the identical evasion -- deleting
+        # only a genuine EXIT's own envelope row (schema-permitted; no
+        # cascade or DB trigger prevents it) while its own `triggers` row
+        # survives untouched hides it from that scan just as completely.
+        # The full universe of `triggers` rows is instead enumerated (no
+        # WHERE clause, LEFT JOINed against `trigger_signal_envelopes` so
+        # both a candidate's own existence and its envelope's presence or
+        # absence are read in one pass). Every candidate other than the
+        # already-authenticated opening ENTER and this exact EXIT
+        # (excused by trigger_key identity alone) is classified:
+        #
+        # - A candidate with its own envelope row present is authenticated
+        #   through the identical `SignalEnvelopeAdapter` production
+        #   admission already trusts, and only its resulting *typed*,
+        #   adapter-verified fields are ever compared against this
+        #   candidate closure's own already-authenticated identity. A
+        #   candidate envelope that fails authentication can never be
+        #   proven to fall outside the causal interval, so it is never
+        #   silently skipped -- only ever a hard failure.
+        # - A candidate with no envelope row is classified through exact
+        #   per-family authoritative reconstruction (`_is_genuinely_
+        #   reconstructed_non_strategy_signal_trigger`, below the class):
+        #   the bare `trigger_type` text column, and the bare presence of
+        #   a value in `source_signal_key`/`control_epoch_id`/
+        #   `liquidation_batch_id`, are never trusted alone (each is
+        #   exactly as raw-column-manipulable as every discriminator
+        #   Important 1 already closed) -- only a value that itself
+        #   resolves to genuine evidence in that exact family's own
+        #   owning table(s) is ever accepted. A candidate that cannot be
+        #   positively, exactly reconstructed this way can never be ruled
+        #   out as an orphaned strategy-signal trigger evading detection
+        #   by disguise, and is always a hard failure.
+        for candidate_row in conn.execute(
+            "SELECT t.trigger_key AS trigger_key, t.trigger_type AS trigger_type, "
+            "t.source_signal_key AS source_signal_key, t.control_epoch_id AS control_epoch_id, "
+            "t.liquidation_batch_id AS liquidation_batch_id, "
+            "e.trigger_key AS envelope_trigger_key "
+            "FROM triggers t LEFT JOIN trigger_signal_envelopes e ON e.trigger_key = t.trigger_key"
+        ).fetchall():
+            candidate_trigger_key = candidate_row["trigger_key"]
+            if candidate_trigger_key in (entry_trigger_key, trigger_key):
+                continue
+            if candidate_row["envelope_trigger_key"] is None:
+                if not _is_genuinely_reconstructed_non_strategy_signal_trigger(conn, candidate_row):
+                    raise ProtectiveExitHandoffIntegrityError(
+                        f"trigger_key {trigger_key!r}: candidate trigger {candidate_trigger_key!r} "
+                        "has no strategy-signal envelope and cannot be exactly reconstructed as a "
+                        "genuine non-strategy-signal trigger -- cannot be ruled out as an "
+                        "orphaned intervening strategy-signal trigger"
+                    )
+                continue
+            try:
+                candidate_envelope = SignalEnvelopeAdapter(conn).get_for_trigger(
+                    candidate_trigger_key
+                )
+            except SignalEnvelopeAdapterIntegrityError as exc:
+                raise ProtectiveExitHandoffIntegrityError(
+                    f"trigger_key {trigger_key!r}: candidate strategy-signal envelope "
+                    f"{candidate_trigger_key!r} failed authoritative verification and cannot be "
+                    f"ruled out as an intervening signal: {exc}"
+                ) from exc
+            if (
+                candidate_envelope.strategy_id != strategy_id
+                or candidate_envelope.symbol != symbol
+                or candidate_envelope.timeframe != envelope_evidence.timeframe
+                or candidate_envelope.action
+                not in (SignalAction.ENTER_LONG, SignalAction.EXIT_LONG)
+            ):
+                continue
+            if entry_decision_time < candidate_envelope.decision_time <= decision_time:
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    f"trigger_key {trigger_key!r}: an intervening strategy-signal trigger "
+                    f"{candidate_trigger_key!r} exists between the opening ENTER and this "
+                    "EXIT_LONG's own decision_time"
+                )
 
         # Full Phase7B risk-policy authority, via the same dependency-safe,
         # SQLite-only RiskEvidenceComposer adapter production admission
@@ -4939,11 +5311,11 @@ class ProtectiveExitHandoffStore:
                 "target order fill filled_at",
                 ProtectiveExitHandoffIntegrityError,
             )
-            if not (source_bar.start <= fill_filled_at <= source_bar.end):
+            if fill_filled_at > closure_event_at:
                 raise ProtectiveExitHandoffRelationshipMismatchError(
                     f"target order {candidate['target_client_order_id']!r}'s fill "
-                    f"{fill_row['fill_id']!r} filled_at {fill_filled_at!r} is not within "
-                    f"source_bar [{source_bar.start!r}, {source_bar.end!r}]"
+                    f"{fill_row['fill_id']!r} filled_at {fill_filled_at!r} is after its own "
+                    f"closing batch's event_at {closure_event_at!r}"
                 )
 
         _verify_protective_fill_closure_graph_authority(
@@ -4959,8 +5331,525 @@ class ProtectiveExitHandoffStore:
             target_client_order_id=candidate["target_client_order_id"],
             granted_quantity=candidate["granted_quantity"],
             decision_time=decision_time,
+            closed_at=closure_event_at,
         )
         return candidate["episode_id"]
+
+    def has_entry_never_admitted_for_exit(self, *, trigger_key: str) -> bool:
+        """Read-only causal proof of the one other sanctioned zero-
+        candidate profile `resolve_live_target_for_exit`'s own strict
+        candidate query cannot see (Phase 9 Packet B remediation): among
+        every strategy-signal trigger sharing `trigger_key`'s own EXIT_LONG
+        strategy_id/symbol/timeframe with a strictly earlier decision_time,
+        the single latest one must be an ENTER_LONG whose own persisted,
+        immutable `admission_verdicts` row is authenticated REJECTED with a
+        deterministic verdict_id, a reproducible canonical payload/hash,
+        duplicated-column agreement, a policy binding that matches its own
+        trigger's persisted risk-policy evidence, a same-trigger terminal
+        COMMITTED/SUCCESS/FINAL_POLICY_REJECTED `risk_evaluation_attempts`
+        row genuinely bound to this exact verdict (finalized_at exactly the
+        epoch-microseconds conversion of this verdict's own evaluated_at --
+        never merely non-NULL --, a canonical finalization_detail_json of
+        that same evaluated_at, NULL failure_reason/observed_terminal_
+        evaluation_id/provenance_verified, and a linked
+        `risk_evaluation_evidence` row whose evidence_schema_version/
+        acquisition_result/external_evidence_hash/policy_hash/evidence_
+        completed_at all bind exactly to it and whose broker_evidence_json/
+        market_context_json/nested_order_evidence_json/protection_request_
+        plan_json/protection_request_plan_hash/error_detail_json are all
+        NULL, the genuine shape of this REJECTED-before-external-evidence
+        path), and zero downstream execution descendant of any kind: no
+        `entry_reservations`, no `orders`/`fills` at the entry's own
+        deterministic client_order_id, no
+        `contingent_protective_authorizations`/`oto_expected_children`/
+        `oto_children`, no `executable_entry_protective_specs`, no
+        `execution_plans`, and no contradicting `risk_decisions` row.
+        `trigger_key`'s own envelope and the winning candidate's envelope
+        are both retrieved and authenticated through the same production
+        `SignalEnvelopeAdapter` Phase7B admission already trusts -- never a
+        second, weaker ad-hoc verifier. Broker exposure is net by symbol,
+        never scoped to one strategy: an OPEN `position_episodes` row or a
+        live local `orders` row for *any* strategy on this exact symbol is
+        also a hard failure.
+
+        If the single latest prior signal is instead a distinct EXIT_LONG,
+        it has already consumed whatever rejected entry preceded it -- this
+        exit can never reuse that older evidence, so this method returns
+        `False` (never a hard failure). Identical-trigger replay stays
+        idempotent because this method is pure SELECT and its answer for
+        one `trigger_key` depends only on durable evidence strictly earlier
+        than that trigger's own decision_time.
+
+        Returns `False` (never a hard failure) for every other
+        "insufficient evidence to prove an orphan" profile a caller must
+        still hard-fail on: no candidate at all (a bare EXIT_LONG with
+        nothing to authenticate against), a candidate excluded because its
+        own timeframe disagrees with this exit's, a candidate with no
+        persisted verdict yet (pending), or a non-REJECTED verdict
+        (admitted, whether or not later filled). Raises a genuine
+        `ProtectiveExitHandoffStateError`/
+        `ProtectiveExitHandoffRelationshipMismatchError`/
+        `ProtectiveExitHandoffIntegrityError` for a detected anomaly this
+        method must never silently paper over: two candidates tied on the
+        same latest decision_time (ambiguous); an OPEN `position_episodes`
+        row or a live local `orders` row already live for this exact
+        symbol (any strategy -- broker exposure is net by symbol); a
+        REJECTED verdict contradicted by a stray durable
+        `entry_reservations` row, a stray durable `orders` row at the
+        candidate's own canonical entry identity or own deterministic
+        client_order_id, an orphan `fills` row at that same
+        client_order_id, a stray `contingent_protective_authorizations`
+        row at the candidate's own deterministic entry_reservation_id, a
+        stray `oto_expected_children` row at that same client_order_id, a
+        stray `execution_plans` row for the candidate's own trigger_key, a
+        `risk_decisions` row disagreeing with the REJECTED outcome, an
+        unreproducible verdict_id/canonical payload/hash/policy binding,
+        or an attempt row that is not itself a same-trigger terminal
+        COMMITTED/SUCCESS/FINAL_POLICY_REJECTED row (tampered/corrupted
+        history). This method never catches a sibling
+        `ProtectiveExitHandoffStateError` it did not itself raise.
+
+        A caller (`AdmissionExecutionGateway._route_exit_long`) consults
+        this only after `resolve_live_target_for_exit` has already raised
+        `ProtectiveExitHandoffNoLiveTargetError` for this exact
+        trigger_key, and only after `find_protective_fill_closed_episode`
+        has already found no matching protective-fill closure -- this
+        method never substitutes for either resolver's own authoritative
+        graph, and never touches the broker (the caller's own separate
+        broker/handler snapshot is what proves zero *current* exposure).
+        Pure SELECT, no DML; idempotent under retry."""
+        trigger_key = _require_nonempty_str("trigger_key", trigger_key)
+        conn = self._conn
+        verify_v9_schema_authority(conn)
+
+        trigger_exists = conn.execute(
+            "SELECT 1 FROM triggers WHERE trigger_key = ?", (trigger_key,)
+        ).fetchone()
+        if trigger_exists is None:
+            raise ProtectiveExitHandoffNotFoundError(
+                f"no triggers row for trigger_key {trigger_key!r}"
+            )
+        exit_raw_row = conn.execute(
+            "SELECT timeframe FROM trigger_signal_envelopes WHERE trigger_key = ?",
+            (trigger_key,),
+        ).fetchone()
+        if exit_raw_row is None:
+            raise ProtectiveExitHandoffNotFoundError(
+                f"no trigger_signal_envelopes row for trigger_key {trigger_key!r}"
+            )
+        try:
+            exit_envelope = SignalEnvelopeAdapter(conn).get_for_trigger(trigger_key)
+        except SignalEnvelopeAdapterIntegrityError as exc:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"trigger_key {trigger_key!r}'s own signal-envelope evidence failed "
+                f"authoritative verification: {exc}"
+            ) from exc
+        if exit_envelope.action is not SignalAction.EXIT_LONG:
+            raise ProtectiveExitHandoffStateError(
+                f"trigger_key {trigger_key!r}'s envelope action is not EXIT_LONG"
+            )
+        strategy_id = exit_envelope.strategy_id
+        symbol = exit_envelope.symbol
+        exit_decision_time = exit_envelope.decision_time
+
+        candidate_rows = conn.execute(
+            "SELECT e.trigger_key AS candidate_trigger_key, e.decision_time AS decision_time, "
+            "e.action AS action "
+            "FROM trigger_signal_envelopes e "
+            "JOIN triggers t ON t.trigger_key = e.trigger_key "
+            "WHERE e.strategy_id = ? AND e.symbol = ? AND e.timeframe = ? "
+            "AND e.action IN ('enter_long', 'exit_long') AND t.trigger_type = 'strategy_signal'",
+            (strategy_id, symbol, exit_raw_row["timeframe"]),
+        ).fetchall()
+
+        candidates: list[tuple[datetime, str, str]] = []
+        for row in candidate_rows:
+            candidate_decision_time = _parse_persisted_utc(
+                row["decision_time"],
+                "candidate trigger_signal_envelopes.decision_time",
+                ProtectiveExitHandoffIntegrityError,
+            )
+            if candidate_decision_time < exit_decision_time:
+                candidates.append(
+                    (candidate_decision_time, row["candidate_trigger_key"], row["action"])
+                )
+
+        if not candidates:
+            return False
+
+        latest_decision_time = max(item[0] for item in candidates)
+        tied = [item for item in candidates if item[0] == latest_decision_time]
+        if len(tied) != 1:
+            raise ProtectiveExitHandoffStateError(
+                f"trigger_key {trigger_key!r}'s exit is ambiguous: multiple strategy-signal "
+                f"triggers for {strategy_id!r}/{symbol!r} share the same latest decision_time "
+                f"{latest_decision_time.isoformat()!r}"
+            )
+        entry_decision_time, entry_trigger_key, latest_action = tied[0]
+
+        if latest_action != "enter_long":
+            # A distinct EXIT_LONG signal already intervened after whatever
+            # rejected entry preceded it -- it has already consumed that
+            # evidence, so this exit can never reuse it.
+            return False
+
+        try:
+            entry_envelope = SignalEnvelopeAdapter(conn).get_for_trigger(entry_trigger_key)
+        except SignalEnvelopeAdapterIntegrityError as exc:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"candidate entry trigger_key {entry_trigger_key!r}'s own signal-envelope "
+                f"evidence failed authoritative verification: {exc}"
+            ) from exc
+        if (
+            entry_envelope.action is not SignalAction.ENTER_LONG
+            or entry_envelope.strategy_id != strategy_id
+            or entry_envelope.symbol != symbol
+            or entry_envelope.timeframe != exit_envelope.timeframe
+            or entry_envelope.decision_time != entry_decision_time
+            or entry_envelope.decision_time >= exit_decision_time
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"candidate entry trigger_key {entry_trigger_key!r}'s verified envelope "
+                "disagrees with its own already-authenticated candidate identity"
+            )
+
+        # The authoritative `_row_to_verdict`/`_CanonicalVerdictPayload`
+        # reconstruction (`reconstruct_and_authenticate_admission_verdict_
+        # row`, below) expects the exact same joined row shape
+        # `RiskContextService`'s own replay path queries -- a bare
+        # `admission_verdicts` row alone has no atr_evidence_identity/
+        # atr_evidence_acquired_at/atr_stable_evidence_identity columns at
+        # all (they live in two companion tables), never merely NULL ones.
+        verdict_row = conn.execute(
+            "SELECT av.*, ave.atr_evidence_identity AS atr_evidence_identity, "
+            "asi.atr_evidence_acquired_at AS atr_evidence_acquired_at, "
+            "asi.atr_stable_evidence_identity AS atr_stable_evidence_identity "
+            "FROM admission_verdicts av "
+            "LEFT JOIN admission_verdict_atr_evidence ave ON ave.verdict_id = av.verdict_id "
+            "LEFT JOIN admission_verdict_atr_stable_identity asi "
+            "ON asi.verdict_id = av.verdict_id "
+            "WHERE av.trigger_key = ?",
+            (entry_trigger_key,),
+        ).fetchone()
+        if verdict_row is None or verdict_row["outcome"] != "REJECTED":
+            return False
+        if (
+            verdict_row["entry_reservation_id"] is not None
+            or verdict_row["contingent_authorization_id"] is not None
+            or verdict_row["rejection_reason"] is None
+            or verdict_row["candidate_symbol"] != symbol
+        ):
+            raise ProtectiveExitHandoffIntegrityError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but carries an inconsistent downstream-state or duplicated-column projection"
+            )
+
+        # Phase 9 Packet B remediation (Critical): a self-hashed canonical_
+        # json/verdict_hash pair is only *internally* self-consistent -- it
+        # never proves canonical_json actually reproduces this row's own
+        # other duplicated columns (guard_findings_json, candidate_symbol,
+        # scales, ...), so a forged row carrying a tiny, incomplete
+        # canonical_json (e.g. only trigger_key/outcome/rejection_reason,
+        # with an empty guard_findings_json) used to pass here undetected.
+        # `reconstruct_and_authenticate_admission_verdict_row` is the real
+        # `RiskContextService` authority: the same bottom-up
+        # `_CanonicalVerdictPayload` domain reconstruction of every raw
+        # column (rejecting, among other things, a guard_findings sequence
+        # that is not a genuine prefix of `ADMISSION_GUARD_SEQUENCE`) plus
+        # the exact non-ATR/non-broker-dependent canonical-content
+        # reproduction its own in-transaction replay path applies -- never
+        # a second, weaker parser reimplemented here.
+        try:
+            verdict = reconstruct_and_authenticate_admission_verdict_row(verdict_row)
+        except AdmissionVerdictRowIntegrityError as exc:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} failed "
+                f"authoritative RiskContextService reconstruction: {exc}"
+            ) from exc
+
+        try:
+            policy_evidence = RiskPolicyAdapter(conn).get_for_trigger(entry_trigger_key)
+        except RiskPolicyAdapterIntegrityError as exc:
+            raise ProtectiveExitHandoffIntegrityError(
+                f"entry trigger_key {entry_trigger_key!r}'s referenced risk-policy evidence "
+                f"failed authoritative verification: {exc}"
+            ) from exc
+        if verdict.policy_hash != policy_evidence.policy_hash:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} disagrees "
+                "with its own trigger's persisted risk-policy evidence"
+            )
+
+        # Phase 9 Packet B remediation (Critical, hardened by a Packet B
+        # follow-up, Important): a same-trigger terminal COMMITTED/SUCCESS/
+        # FINAL_POLICY_REJECTED risk_evaluation_attempts row alone is not
+        # yet a *genuine* terminal attempt for this exact verdict --
+        # state/acquisition_result/outcome are free-standing columns a
+        # corrupted/tampered row could carry regardless of whether admission
+        # ever really finalized against this verdict. `_finalize_attempt`
+        # (risk_context_service.py) always: stamps `finalized_at` to the
+        # exact `_datetime_to_epoch_us` conversion of this verdict's own
+        # `evaluated_at` (never merely non-NULL); binds a canonical
+        # finalization_detail_json of exactly {"evaluated_at": <verdict's
+        # own evaluated_at>}; leaves `failure_reason` (only `fail_attempt`
+        # ever sets one) and `observed_terminal_evaluation_id`/
+        # `provenance_verified` (never set on this live-admission path) all
+        # NULL; and (on risk_evaluation_evidence, T1 of the attempt
+        # lifecycle, via `AcquisitionEvidenceInput`) stamps an
+        # `evidence_schema_version` of exactly the one supported default, an
+        # `evidence_completed_at` of that exact same epoch-microseconds
+        # conversion, an external_evidence_hash/policy_hash that are exactly
+        # this verdict's own verdict_hash/policy_hash, and leaves
+        # broker_evidence_json/market_context_json/nested_order_evidence_
+        # json/protection_request_plan_json/protection_request_plan_hash/
+        # error_detail_json all NULL (this REJECTED-before-external-evidence
+        # path never acquires any of them) -- every one of those bindings is
+        # checked directly here, never merely assumed from state/outcome
+        # alone.
+        attempt_row = conn.execute(
+            "SELECT * FROM risk_evaluation_attempts WHERE attempt_id = ?",
+            (verdict.attempt_id,),
+        ).fetchone()
+        expected_finalization_detail_json = _canonical_json(
+            {"evaluated_at": verdict.evaluated_at.isoformat()}
+        )
+        expected_evaluated_at_us = _exact_epoch_microseconds(verdict.evaluated_at)
+        if (
+            attempt_row is None
+            or attempt_row["trigger_key"] != entry_trigger_key
+            or attempt_row["state"] != "COMMITTED"
+            or attempt_row["acquisition_result"] != "SUCCESS"
+            or attempt_row["outcome"] != "FINAL_POLICY_REJECTED"
+            or attempt_row["finalized_at"] != expected_evaluated_at_us
+            or attempt_row["finalization_detail_json"] != expected_finalization_detail_json
+            or attempt_row["failure_reason"] is not None
+            or attempt_row["observed_terminal_evaluation_id"] is not None
+            or attempt_row["provenance_verified"] is not None
+        ):
+            raise ProtectiveExitHandoffIntegrityError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is not "
+                "linked to a same-trigger terminal COMMITTED/SUCCESS/FINAL_POLICY_REJECTED "
+                "risk_evaluation_attempts row with a genuine finalized_at/finalization_detail_"
+                "json bound to this exact verdict's own evaluated_at and NULL failure_reason/"
+                "observed_terminal_evaluation_id/provenance_verified"
+            )
+
+        evidence_row = conn.execute(
+            "SELECT * FROM risk_evaluation_evidence WHERE attempt_id = ?",
+            (verdict.attempt_id,),
+        ).fetchone()
+        expected_evidence_schema_version = AcquisitionEvidenceInput.model_fields[
+            "evidence_schema_version"
+        ].default
+        if (
+            evidence_row is None
+            or evidence_row["evidence_schema_version"] != expected_evidence_schema_version
+            or evidence_row["acquisition_result"] != "SUCCESS"
+            or evidence_row["external_evidence_hash"] != verdict.verdict_hash
+            or evidence_row["policy_hash"] != verdict.policy_hash
+            or evidence_row["evidence_completed_at"] != expected_evaluated_at_us
+            or evidence_row["broker_evidence_json"] is not None
+            or evidence_row["market_context_json"] is not None
+            or evidence_row["nested_order_evidence_json"] is not None
+            or evidence_row["protection_request_plan_json"] is not None
+            or evidence_row["protection_request_plan_hash"] is not None
+            or evidence_row["error_detail_json"] is not None
+        ):
+            raise ProtectiveExitHandoffIntegrityError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r}'s linked "
+                "risk_evaluation_evidence row is missing or does not bind its own "
+                "evidence_schema_version/acquisition_result/external_evidence_hash/policy_hash/"
+                "evidence_completed_at exactly to this verdict, or carries unexpected non-NULL "
+                "optional evidence fields for a REJECTED-before-external-evidence attempt"
+            )
+
+        stray_reservation = conn.execute(
+            "SELECT 1 FROM entry_reservations WHERE trigger_key = ? LIMIT 1",
+            (entry_trigger_key,),
+        ).fetchone()
+        if stray_reservation is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable entry_reservations row exists for it"
+            )
+
+        expected_entry_identity = build_canonical_identity(
+            strategy_id, symbol, OrderSide.BUY, entry_decision_time
+        )
+        stray_order = conn.execute(
+            "SELECT 1 FROM orders WHERE canonical_identity = ? LIMIT 1",
+            (expected_entry_identity,),
+        ).fetchone()
+        if stray_order is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable order exists at its own canonical entry identity"
+            )
+
+        # Every downstream execution descendant a REJECTED entry could still
+        # show up in (Phase 9 Packet B remediation, Important 2), each
+        # checked directly by the exact deterministic identity a real
+        # admitted entry would have used -- never inferred merely from
+        # `stray_reservation`/`stray_order`'s own absence, since several of
+        # these tables (`fills`, `execution_plans`, `risk_decisions`) carry
+        # no FOREIGN KEY tying them back to `entry_reservations`/`orders`,
+        # and the rest are checked here too as explicit defense-in-depth
+        # against a corrupted/restored database that transiently ran with
+        # `PRAGMA foreign_keys=OFF`.
+        expected_entry_client_order_id = generate_client_order_id(
+            strategy_id, symbol, OrderSide.BUY, entry_decision_time
+        )
+        stray_order_by_client_order_id = conn.execute(
+            "SELECT 1 FROM orders WHERE client_order_id = ? LIMIT 1",
+            (expected_entry_client_order_id,),
+        ).fetchone()
+        if stray_order_by_client_order_id is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable order exists at its own deterministic client_order_id"
+            )
+
+        stray_fill = conn.execute(
+            "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
+            (expected_entry_client_order_id,),
+        ).fetchone()
+        if stray_fill is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but an orphan fill exists at its own deterministic client_order_id"
+            )
+
+        expected_entry_reservation_id = build_entry_reservation_id(entry_trigger_key)
+        stray_cpa = conn.execute(
+            "SELECT 1 FROM contingent_protective_authorizations WHERE entry_reservation_id = ? "
+            "LIMIT 1",
+            (expected_entry_reservation_id,),
+        ).fetchone()
+        if stray_cpa is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable contingent_protective_authorizations row exists at its own "
+                "deterministic entry_reservation_id"
+            )
+
+        stray_expected_child = conn.execute(
+            "SELECT 1 FROM oto_expected_children WHERE parent_client_order_id = ? LIMIT 1",
+            (expected_entry_client_order_id,),
+        ).fetchone()
+        if stray_expected_child is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable oto_expected_children row exists at its own deterministic "
+                "parent_client_order_id"
+            )
+
+        # Phase 9 Packet B remediation (Important): `oto_children` is a
+        # distinct table from `oto_expected_children` above (T2b's own
+        # resolution evidence, not T2a's specification) keyed by its own
+        # deterministic expected_child_spec_id -- an orphan row there,
+        # under a corruption/restore profile that also dropped its own
+        # oto_expected_children row, is not implied by the
+        # stray_expected_child check above and must be checked directly.
+        expected_child_spec_id = build_expected_child_spec_id(
+            expected_entry_client_order_id, "stop_child"
+        )
+        stray_oto_child = conn.execute(
+            "SELECT 1 FROM oto_children WHERE expected_child_spec_id = ? LIMIT 1",
+            (expected_child_spec_id,),
+        ).fetchone()
+        if stray_oto_child is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable oto_children row exists at its own deterministic "
+                "expected_child_spec_id"
+            )
+
+        # Phase 9 Packet B remediation (Important): the Phase 8
+        # executable_entry_protective_specs row a real ADMITTED trigger_key
+        # would have -- a REJECTED verdict never has (or needs) one (see
+        # RiskContextService.MissingExecutableEntrySpecError's own
+        # docstring) -- checked directly by its own deterministic spec_id,
+        # never merely inferred from entry_reservations/orders absence.
+        stray_executable_entry_spec = conn.execute(
+            "SELECT 1 FROM executable_entry_protective_specs WHERE spec_id = ? LIMIT 1",
+            (build_executable_entry_protective_spec_id(entry_trigger_key),),
+        ).fetchone()
+        if stray_executable_entry_spec is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable executable_entry_protective_specs row exists at its own "
+                "deterministic spec_id"
+            )
+
+        stray_plan = conn.execute(
+            "SELECT 1 FROM execution_plans WHERE trigger_key = ? LIMIT 1",
+            (entry_trigger_key,),
+        ).fetchone()
+        if stray_plan is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"admission_verdicts row for entry trigger_key {entry_trigger_key!r} is REJECTED "
+                "but a durable execution_plans row exists for its own trigger_key"
+            )
+
+        decision_row = conn.execute(
+            "SELECT state, reservation_id, plan_id FROM risk_decisions WHERE trigger_key = ?",
+            (entry_trigger_key,),
+        ).fetchone()
+        if decision_row is not None and (
+            decision_row["state"] != "FINAL_POLICY_REJECTED"
+            or decision_row["reservation_id"] is not None
+            or decision_row["plan_id"] is not None
+        ):
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"risk_decisions row for entry trigger_key {entry_trigger_key!r} disagrees with "
+                "its own admission_verdicts REJECTED outcome"
+            )
+
+        # Broker exposure is net by symbol, never scoped to one strategy
+        # (Phase 9 Packet B remediation, Important 3): only checked once
+        # every stray-order/stray-fill check above has already proven the
+        # candidate's own entry never itself reached a durable order, so any
+        # OPEN episode or live order found here for this symbol is
+        # necessarily *unrelated* exposure -- never the candidate's own
+        # still-in-flight order (that profile is a distinct, genuine
+        # ADMITTED-but-unfilled candidate, which already hard-fails earlier
+        # via `resolve_live_target_for_exit`'s own
+        # `ProtectiveExitHandoffNoLiveTargetError` propagation, never this
+        # soft-reject path). Symbol-only -- never additionally filtered by
+        # this exit's own strategy_id.
+        open_episode = conn.execute(
+            "SELECT 1 FROM position_episodes WHERE state = 'OPEN' AND symbol = ?",
+            (symbol,),
+        ).fetchone()
+        if open_episode is not None:
+            raise ProtectiveExitHandoffStateError(
+                f"trigger_key {trigger_key!r}: an OPEN position_episode already exists for "
+                f"symbol {symbol!r} -- broker exposure is net by symbol regardless of strategy, "
+                "so ENTRY_NEVER_ADMITTED must never soften while a position may currently be "
+                "live for this symbol"
+            )
+        # Reuses OrderStatus.is_terminal (never a duplicated status literal
+        # list) so this stays authoritative against the same terminal-status
+        # vocabulary tradebot.core.models.OrderStatus already owns.
+        live_local_order = next(
+            (
+                row
+                for row in conn.execute(
+                    "SELECT status FROM orders WHERE symbol = ?", (symbol,)
+                ).fetchall()
+                if not OrderStatus(row["status"]).is_terminal
+            ),
+            None,
+        )
+        if live_local_order is not None:
+            raise ProtectiveExitHandoffStateError(
+                f"trigger_key {trigger_key!r}: a live local order already exists for symbol "
+                f"{symbol!r} -- broker exposure is net by symbol regardless of strategy, so "
+                "ENTRY_NEVER_ADMITTED must never soften while an order may currently be live "
+                "for this symbol"
+            )
+
+        return True
 
     def _find_existing_handoff_for_exit(
         self, trigger_key: str, *, strategy_id: str, symbol: str
