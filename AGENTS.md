@@ -50,11 +50,9 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-Use Codex Extra High for routine coordination and independent review. Use
-Codex Ultra for architecture, risk policy, unresolved safety disputes, Gate A,
-and Gate B. Flag when a fresh task would materially reduce context usage.
+Codex High handles routine coordination. Codex Extra High handles independent candidate review and genuinely difficult adjudication. Codex Ultra handles architecture, capital/risk policy, unresolved safety disputes, Gate A, and Gate B. Flag when a fresh task would materially reduce context usage.
 
-Claude Sonnet High is the primary programmer for the remaining approved roadmap. Claude runs provider-quota-only: no local turn, dollar, or call-count limit applies, and provider quota is the sole Claude usage stop. The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion. Compact hash-bound packets, closed paths, deterministic local gates, independent review, and same-finding safety adjudication remain mandatory. Phase 9 state lives in `automation/claude/phase9-state.json`; its pre-audit terminal state is `ready_for_cowork_audit`.
+Claude Sonnet High is the primary programmer for the remaining approved roadmap. Claude runs provider-quota-only: no local turn, dollar, or call-count limit applies, and provider quota is the sole Claude usage stop. The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion. While a provider-reported quota stop remains active, preserve the Claude session and implementation state, recheck availability every 20 minutes, and resume automatically when the provider permits it. Compact hash-bound packets, closed paths, deterministic local gates, independent review, and same-finding safety adjudication remain mandatory. Phase 9 state lives in `automation/claude/phase9-state.json`; its pre-audit terminal state is `ready_for_cowork_audit`.
 
 ## Phase discipline
 

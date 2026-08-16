@@ -42,8 +42,10 @@ def test_protocol_documents_state_machine_provider_quota_routing_and_human_bound
         "NEEDS_HUMAN",
         "provider quota is the sole Claude usage stop",
         "same finding may recur only twice",
-        "Codex Extra High handles routine coordination and independent review",
-        "Codex Ultra handles architecture, risk policy, unresolved safety disputes",
+        "Codex High handles routine coordination",
+        "Codex Extra High handles independent candidate review and genuinely "
+        "difficult adjudication",
+        "Codex Ultra handles architecture, capital/risk policy, unresolved safety disputes",
         "automatic phase transition",
         "Cowork",
         "ready_for_cowork_audit",
@@ -251,3 +253,35 @@ def test_ignore_policy_tracks_structured_reports_only() -> None:
         "!/reports/agent-loop/.gitkeep",
     ):
         assert line in ignore
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "automation/AUTONOMOUS_PROJECT_LOOP.md",
+        "AGENTS.md",
+        "automation/prompts/codex-plan.md",
+    ],
+)
+def test_applicable_docs_pin_codex_effort_ladder_and_reject_stale_routine_extra_high(
+    path: str,
+) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+
+    for clause in (
+        "Codex High handles routine coordination",
+        "Codex Extra High handles independent candidate review and genuinely "
+        "difficult adjudication",
+        "Codex Ultra handles architecture, capital/risk policy, unresolved "
+        "safety disputes, Gate A, and Gate B",
+    ):
+        assert clause in text
+
+    for stale_clause in (
+        "Extra High handles routine coordination and independent review",
+        "Extra High for routine coordination and independent review",
+        "architecture, risk policy, unresolved safety disputes",
+        "routine planning and review to Codex Extra High",
+        "risk-policy, unresolved safety disputes, Gate A, and Gate B to Codex Ultra",
+    ):
+        assert stale_clause not in text

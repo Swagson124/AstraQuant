@@ -69,7 +69,7 @@ credentials/permissions, Gate A, Gate B, destructive out-of-scope actions,
 unresolved safety disputes, subjective product choices, and explicit
 in-session authorization before live trading.
 
-Claude Sonnet High is the primary programmer for the remaining approved roadmap, not limited to a single packet at a time. Claude runs provider-quota-only: no local turn, dollar, or call-count limit applies, and provider quota is the sole Claude usage stop. The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion. Repeated identical findings still require independent safety adjudication. Workers never commit or push. Cowork is reserved for the exact completed Phase 9 audit candidate and protected gates.
+Claude Sonnet High is the primary programmer for the remaining approved roadmap, not limited to a single packet at a time. Claude runs provider-quota-only: no local turn, dollar, or call-count limit applies, and provider quota is the sole Claude usage stop. The loop continues until a provider-reported quota stop and resumes at the reset time reported by the provider, or until structured completion. While a provider-reported quota stop remains active, preserve the Claude session and implementation state, recheck availability every 20 minutes, and resume automatically when the provider permits it. Repeated identical findings still require independent safety adjudication. Workers never commit or push. Cowork is reserved for the exact completed Phase 9 audit candidate and protected gates.
 
 ## Phase discipline
 
