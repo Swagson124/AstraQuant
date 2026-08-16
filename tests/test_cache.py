@@ -73,6 +73,18 @@ def test_write_merges_with_existing_cache_without_duplicating(tmp_path):
     assert [b.start for b in result] == [BASE + timedelta(minutes=i) for i in range(5)]
 
 
+def test_replace_discards_stale_rows_in_a_namespace(tmp_path):
+    cache = BarCache(cache_dir=tmp_path)
+    namespace = "alpaca-crypto-us-none-complete-v1"
+    stale = _minute_bar("BTC/USD", BASE.replace(second=30))
+    canonical = _minute_bar("BTC/USD", BASE)
+    cache.write("BTC/USD", 2026, [stale], namespace=namespace)
+
+    cache.replace("BTC/USD", 2026, [canonical], namespace=namespace)
+
+    assert cache.read("BTC/USD", 2026, namespace=namespace) == [canonical]
+
+
 def test_separate_years_are_independent(tmp_path):
     cache = BarCache(cache_dir=tmp_path)
     cache.write("SPY", 2025, [_minute_bar("SPY", BASE.replace(year=2025))])
@@ -80,6 +92,19 @@ def test_separate_years_are_independent(tmp_path):
 
     assert len(cache.read("SPY", 2025)) == 1
     assert len(cache.read("SPY", 2026)) == 1
+
+
+def test_provenance_namespaces_are_isolated(tmp_path):
+    cache = BarCache(cache_dir=tmp_path)
+    iex_bar = _minute_bar("SPY", BASE, price=100.0)
+    sip_bar = _minute_bar("SPY", BASE, price=200.0)
+
+    cache.write("SPY", 2026, [iex_bar], namespace="alpaca-equity-iex-raw")
+    cache.write("SPY", 2026, [sip_bar], namespace="alpaca-equity-sip-all")
+
+    assert cache.read("SPY", 2026, namespace="alpaca-equity-iex-raw") == [iex_bar]
+    assert cache.read("SPY", 2026, namespace="alpaca-equity-sip-all") == [sip_bar]
+    assert cache.read("SPY", 2026) == []
 
 
 def test_symbol_with_slash_is_stored_safely(tmp_path):

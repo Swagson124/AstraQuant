@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "slice_id": "phase-9-task-8-dataset-acquisition-v1",
+  "objective": "Prepare the deterministic, local-only historical dataset acquisition and publication tooling required before Phase 9 Task 8 can execute. Implement and verify the exact Alpaca historical stock/crypto/calendar acquisition boundary, provenance-separated cache, canonical calendar bytes, contained dataset publication, and all-five manifest construction. This slice must not contact a provider during implementation or tests, read credentials or .env, call broker account/position/order endpoints, execute historical validation, authorize Gate A, or start paper/live trading. The later credentialed read-only acquisition command remains a human boundary.",
+  "baseline_commit": "e5f32234ff580ffe0824b8e5f78a346e511f4e3e",
+  "candidate_commit": null,
+  "requirement_sources": [
+    "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
+    "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md",
+    "PROJECT.md",
+    "AGENTS.md"
+  ],
+  "allowed_paths": [
+    "automation/manifests/phase-9-task-8-dataset-acquisition-v1.json",
+    "scripts/build_phase9_dataset.py",
+    "src/tradebot/core/calendar.py",
+    "src/tradebot/data/alpaca_historical.py",
+    "src/tradebot/data/cache.py",
+    "tests/backtest/test_build_phase9_dataset.py",
+    "tests/test_alpaca_historical.py",
+    "tests/test_cache.py",
+    "tests/test_calendar.py"
+  ],
+  "forbidden_paths": [
+    ".env",
+    "config/",
+    "data/",
+    "logs/",
+    "PROJECT.md",
+    "README.md",
+    "automation/claude/phase9-state.json",
+    "automation/manifests/phase-9-packet-a.json",
+    "automation/manifests/phase-9-packet-b.json",
+    "scripts/run_backtest.py",
+    "scripts/run_validation.py",
+    "src/tradebot/backtest/",
+    "src/tradebot/brokers/",
+    "src/tradebot/execution/",
+    "src/tradebot/risk/",
+    "src/tradebot/strategies/"
+  ],
+  "artifact_paths": [
+    "reports/agent-loop/phase-9-task-8-dataset-acquisition-v1/cowork-audit.json",
+    "reports/agent-loop/phase-9-task-8-dataset-acquisition-v1/final-result.json"
+  ],
+  "gates": [
+    {
+      "name": "task8-dataset-focused",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_alpaca_historical.py",
+        "tests/test_cache.py",
+        "tests/test_calendar.py",
+        "tests/backtest/test_build_phase9_dataset.py",
+        "tests/backtest/test_dataset.py",
+        "tests/test_aggregation.py"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "task8-dataset-optimized",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-O",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_alpaca_historical.py",
+        "tests/test_cache.py",
+        "tests/test_calendar.py",
+        "tests/backtest/test_build_phase9_dataset.py",
+        "tests/backtest/test_dataset.py",
+        "tests/test_aggregation.py"
+      ],
+      "timeout_seconds": 900,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "ruff",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "ruff",
+        "check",
+        "scripts/build_phase9_dataset.py",
+        "src/tradebot/core/calendar.py",
+        "src/tradebot/data/alpaca_historical.py",
+        "src/tradebot/data/cache.py",
+        "tests/backtest/test_build_phase9_dataset.py",
+        "tests/test_alpaca_historical.py",
+        "tests/test_cache.py",
+        "tests/test_calendar.py"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "black",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "black",
+        "--check",
+        "scripts/build_phase9_dataset.py",
+        "src/tradebot/core/calendar.py",
+        "src/tradebot/data/alpaca_historical.py",
+        "src/tradebot/data/cache.py",
+        "tests/backtest/test_build_phase9_dataset.py",
+        "tests/test_alpaca_historical.py",
+        "tests/test_cache.py",
+        "tests/test_calendar.py"
+      ],
+      "timeout_seconds": 300,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "py-compile",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "py_compile",
+        "scripts/build_phase9_dataset.py",
+        "src/tradebot/core/calendar.py",
+        "src/tradebot/data/alpaca_historical.py",
+        "src/tradebot/data/cache.py"
+      ],
+      "timeout_seconds": 120,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "diff-check",
+      "argv": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "timeout_seconds": 60,
+      "expected_exit_code": 0
+    }
+  ],
+  "invariants": [
+    "Implementation and tests use socket denial or injected provider clients; no real provider or broker network request occurs.",
+    "The production command exposes historical calendar, stock-bar, and crypto-bar acquisition only; account, position, order, cancellation, paper, and live operations are absent.",
+    "Equity authority is SIP with all adjustments; BTC authority records one exact supported Alpaca crypto loc; cache identities cannot cross feeds, adjustments, market types, or crypto locs.",
+    "Incomplete, duplicate, off-session, corrupt, or provenance-mismatched cache data never becomes authoritative and remains recoverably refetchable.",
+    "Calendar, series, dataset manifest, and publication bytes are deterministic, contained, reparse-safe, immutable, and transactionally published as one complete set.",
+    "Risk, execution, strategy, validation, PROJECT, README, durable phase state, and Packet A/B manifest paths remain unchanged.",
+    "Gate A, paper trading, live trading, credentials, and read-only historical acquisition remain unauthorized by this implementation slice."
+  ],
+  "adopted_changes": [],
+  "preserved_changes": [],
+  "reviewer_criteria": [
+    "Recompute the exact candidate scope from baseline and confirm every changed path is allowed and no forbidden path changed.",
+    "Replay the exact feed/adjustment/crypto-loc cache isolation, strict raw-minute completeness and healing, calendar determinism, reparse/UNC containment, manifest preflight, whole-set publication, GLD/USO partial-session, and no-network tests under normal and optimized Python.",
+    "Confirm the command cannot call account, position, order, cancellation, paper, or live provider methods and every credential-present test remains socket denied with injected clients.",
+    "Confirm Ruff, Black, py_compile, and git diff --check pass on the exact candidate.",
+    "Confirm no credential, provider network, broker, Gate A, paper, or live action occurred."
+  ],
+  "cowork_required": false,
+  "human_only_actions": [
+    "Authorize and provide any credentials or permissions needed for the later read-only historical acquisition command.",
+    "Run or explicitly authorize the later credentialed read-only historical acquisition command and confirm its exact Alpaca crypto loc.",
+    "Submit the exact completed Phase 9 candidate for Cowork audit.",
+    "Decide Gate A after validation and Cowork approval; paper and live trading remain separately protected boundaries."
+  ],
+  "model_routing": {
+    "codex_coordinator": "gpt-5.6-sol",
+    "codex_effort": "high",
+    "claude_implementer": "sonnet",
+    "claude_effort": "high",
+    "cowork_auditor": "opus",
+    "cowork_effort": "max"
+  },
+  "context_sources": [
+    {
+      "path": "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md",
+      "headings": [
+        "## Global Constraints",
+        "### Task 8: Historical execution and evidence sealing"
+      ],
+      "max_bytes": 16000
+    },
+    {
+      "path": "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
+      "headings": [
+        "## Objective",
+        "## Non-negotiable architecture",
+        "## Historical-data authority",
+        "## Canonical outputs",
+        "## Review and completion"
+      ],
+      "max_bytes": 18000
+    },
+    {
+      "path": "AGENTS.md",
+      "headings": [
+        "## Automation packet mode",
+        "## Non-negotiable architecture rules",
+        "## Phase discipline"
+      ],
+      "max_bytes": 12000
+    },
+    {
+      "path": "PROJECT.md",
+      "headings": [
+        "## 79. Phase 9 maximum-safe-throughput plan approved (2026-08-15)"
+      ],
+      "max_bytes": 10000
+    }
+  ],
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": null,
+    "max_context_bytes": 65536
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": null,
+    "max_context_bytes": 65536
+  },
+  "max_remediation_passes": null,
+  "same_finding_limit": 2
+}

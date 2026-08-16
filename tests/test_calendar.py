@@ -169,6 +169,24 @@ def test_disk_cache_avoids_backend_call_on_fresh_instance(tmp_path):
     assert backend.call_count == 1  # unchanged: no new backend call
 
 
+def test_disk_cache_bytes_are_independent_of_backend_insertion_order(tmp_path):
+    first = date(2026, 3, 9)
+    second = date(2026, 3, 10)
+    sessions = {
+        first: _utc_session((13, 30), (20, 0), first),
+        second: _utc_session((13, 30), (20, 0), second),
+    }
+    forward = FakeCalendarBackend({2026: sessions})
+    reverse = FakeCalendarBackend({2026: dict(reversed(tuple(sessions.items())))})
+
+    MarketCalendar(forward, cache_dir=tmp_path / "forward").session_for_date(first)
+    MarketCalendar(reverse, cache_dir=tmp_path / "reverse").session_for_date(first)
+
+    assert (tmp_path / "forward" / "2026.json").read_bytes() == (
+        tmp_path / "reverse" / "2026.json"
+    ).read_bytes()
+
+
 def test_stale_cache_triggers_backend_refetch(tmp_path):
     backend = FakeCalendarBackend(
         {2026: {date(2026, 3, 9): _utc_session((13, 30), (20, 0), date(2026, 3, 9))}}

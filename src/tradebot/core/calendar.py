@@ -141,6 +141,8 @@ class MarketCalendar:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             d.isoformat(): {"open": s.open.isoformat(), "close": s.close.isoformat()}
-            for d, s in sessions.items()
+            for d, s in sorted(sessions.items())
         }
-        cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        cache_file.write_text(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+        )
