@@ -3,7 +3,7 @@
   "slice_id": "phase-9-task-8-dataset-acquisition-v1",
   "objective": "Prepare the deterministic, local-only historical dataset acquisition and publication tooling required before Phase 9 Task 8 can execute. Implement and verify the exact Alpaca historical stock/crypto/calendar acquisition boundary, provenance-separated cache, canonical calendar bytes, contained dataset publication, and all-five manifest construction. This slice must not contact a provider during implementation or tests, read credentials or .env, call broker account/position/order endpoints, execute historical validation, authorize Gate A, or start paper/live trading. The later credentialed read-only acquisition command remains a human boundary.",
   "baseline_commit": "e5f32234ff580ffe0824b8e5f78a346e511f4e3e",
-  "candidate_commit": null,
+  "candidate_commit": "dac145ac5a3bc59ad8aa5d2a77c3b07420810b16",
   "requirement_sources": [
     "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
     "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md",
