@@ -2,7 +2,7 @@
   "schema_version": 1,
   "phase": 9,
   "phase9_state": "ready_for_cowork_audit",
-  "candidate_commit": "c463432c46b5f8cdb0d77e1d7ff5dbd55f3b6c1f1",
+  "candidate_commit": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
   "decision": "PENDING_REVIEW",
   "reviewer": "Codex Ultra (external)",
   "critical_findings": null,

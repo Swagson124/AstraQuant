@@ -5,9 +5,10 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "c463432",
-  "last_completed_head_subject": "feat: complete phase-9-packet-b-tasks-5-7",
+  "last_completed_head": "c0247f3",
+  "last_completed_head_subject": "chore(phase-9): bind pre-audit state and candidate for packet B",
   "completed_gates": [
+    "phase-9-task-9-documentation-and-audit-ready-closure",
     "phase8-consolidated-cowork-audit",
     "phase9-canonical-stage-path-ordering",
     "phase9-claude-primary-programmer-policy",
@@ -34,5 +35,5 @@
     "human_required",
     "complete"
   ],
-  "notes": "Phase 9 Packet B (Tasks 5-7) is committed and all Packet B gates are passing. Packet B codex review and Task 8/9 closure steps remain to be completed."
+  "notes": "Phase 9 Packet B (Tasks 5-7) is committed and Packet B gates are passing. Pre-audit artifacts and state binding are committed for Cowork-ready handoff."
 }
