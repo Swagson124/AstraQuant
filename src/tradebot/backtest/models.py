@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -27,6 +28,7 @@ from tradebot.execution.instruction_models import AdmittedOrderInstruction
 __all__ = [
     "AdmittedOrderInstruction",
     "BacktestResult",
+    "ControlActivationRecord",
     "EquityPoint",
     "ExecutionResult",
     "RoundTripTrade",
@@ -137,11 +139,53 @@ class RoundTripTrade(BaseModel):
         return self
 
 
+class ControlActivationRecord(BaseModel):
+    """One genuine daily-loss/drawdown risk-control activation this run's
+    own shared `RiskContextService` actually persisted during replay
+    (Phase 7D `control_epochs`, `daily_loss_breach`/`drawdown_breach`
+    `control_type` rows only -- a `kill_switch` epoch is a distinct,
+    externally-triggered operator action, never a threshold breach an
+    ordinary backtest replay could produce) -- never an inferred proxy
+    derived from the equity curve.
+
+    Phase 9 Packet B v6a remediation, invariant (C): this is the one
+    canonical authority for control-activation evidence, carried directly
+    on `BacktestResult` -- nothing downstream (`compute_metrics`, the
+    artifact writer/reader) can derive it from any other field of
+    `BacktestResult`, and nothing may substitute an independently-supplied
+    value that was never actually part of the reconstructed `BacktestResult`
+    itself."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    control_epoch_id: str
+    control_type: Literal["daily_loss_breach", "drawdown_breach"]
+    activated_at: datetime
+    deactivated_at: datetime | None
+
+    @model_validator(mode="after")
+    def _validate(self) -> ControlActivationRecord:
+        if not self.control_epoch_id.strip():
+            raise ValueError("ControlActivationRecord.control_epoch_id must not be empty")
+        _require_utc("ControlActivationRecord.activated_at", self.activated_at)
+        if self.deactivated_at is not None:
+            _require_utc("ControlActivationRecord.deactivated_at", self.deactivated_at)
+            if self.deactivated_at < self.activated_at:
+                raise ValueError(
+                    "ControlActivationRecord.deactivated_at must not precede activated_at"
+                )
+        return self
+
+
 class BacktestResult(BaseModel):
     """The complete output of one backtest run: its configuration, UTC
-    equity curve, every realized fill, and every completed round trip.
-    Task 6's EventDrivenEngine is the only producer; Task 7/8 are its
-    consumers (metrics, artifacts)."""
+    equity curve, every realized fill, every completed round trip, and
+    every genuine risk-control activation this run's own `RiskContextService`
+    persisted (`control_activations`, Phase 9 Packet B v6a remediation,
+    invariant (C) -- see `ControlActivationRecord`'s own docstring; defaults
+    to empty so every pre-existing caller/comparison is unaffected). Task 6's
+    EventDrivenEngine is the only producer; Task 7/8 are its consumers
+    (metrics, artifacts)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -149,6 +193,7 @@ class BacktestResult(BaseModel):
     equity_curve: tuple[EquityPoint, ...]
     execution_results: tuple[ExecutionResult, ...]
     round_trip_trades: tuple[RoundTripTrade, ...]
+    control_activations: tuple[ControlActivationRecord, ...] = ()
 
     @model_validator(mode="after")
     def _validate(self) -> BacktestResult:
@@ -160,4 +205,16 @@ class BacktestResult(BaseModel):
                     f"got {point.at} after {previous_at}"
                 )
             previous_at = point.at
+        activation_keys = [
+            (activation.activated_at, activation.control_epoch_id)
+            for activation in self.control_activations
+        ]
+        if activation_keys != sorted(activation_keys):
+            raise ValueError(
+                "BacktestResult.control_activations must be sorted by "
+                "(activated_at, control_epoch_id)"
+            )
+        activation_ids = [activation.control_epoch_id for activation in self.control_activations]
+        if len(set(activation_ids)) != len(activation_ids):
+            raise ValueError("BacktestResult.control_activations must have no duplicate epoch ids")
         return self

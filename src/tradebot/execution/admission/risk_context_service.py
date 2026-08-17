@@ -835,9 +835,9 @@ def _row_to_canonical_payload_dict(row: sqlite3.Row) -> dict[str, object]:
         "contingent_authorization_id": row["contingent_authorization_id"],
         "control_epoch_id": row["control_epoch_id"],
         "liquidation_batch_id": row["liquidation_batch_id"],
-        "atr_evidence_identity": (row["atr_evidence_identity"] or None),
-        "atr_evidence_acquired_at": (row["atr_evidence_acquired_at"] or None),
-        "atr_stable_evidence_identity": (row["atr_stable_evidence_identity"] or None),
+        "atr_evidence_identity": row["atr_evidence_identity"],
+        "atr_evidence_acquired_at": row["atr_evidence_acquired_at"],
+        "atr_stable_evidence_identity": row["atr_stable_evidence_identity"],
         "evaluated_at": row["evaluated_at"],
     }
 
@@ -907,6 +907,124 @@ def _row_to_verdict(row: sqlite3.Row) -> AdmissionVerdict:
         verdict_hash=verdict_hash,
         evaluated_at=datetime.fromisoformat(payload.evaluated_at),
     )
+
+
+def _require_canonical_content_matches_verdict(verdict: AdmissionVerdict) -> None:
+    """The exact non-ATR/non-broker-dependent portion (steps (1)-(4) of
+    `_verify_and_return_replayed_verdict`'s own docstring) of this row's own
+    authoritative canonical-content reproduction: recompute canonical_json/
+    verdict_hash from this same verdict's own other fields via
+    `_build_canonical_verdict_content`, require the persisted canonical_json
+    is exactly that recomputation, require it independently re-validates
+    against `_CanonicalVerdictPayload` on its own reparsed content, and
+    require verdict_hash/verdict_id both agree. Reused, never reimplemented,
+    by `reconstruct_and_authenticate_admission_verdict_row` (a cross-module,
+    pure-SELECT caller with no ATR/broker provider of its own).
+    `_verify_and_return_replayed_verdict` applies the identical checks
+    inline instead of calling this helper, since a live in-transaction
+    replay must raise `AdmissionVerdictConflictError` on disagreement, never
+    this helper's `AdmissionVerdictRowIntegrityError` -- the same
+    authoritative canonical-content contract, expressed through two
+    exception-type-appropriate call sites, not two independently-drifted
+    parsers. Raises `AdmissionVerdictRowIntegrityError` fail-closed -- never
+    `AdmissionVerdictConflictError`, since there is no in-flight replay
+    request here to conflict with, only a persisted row that must prove its
+    own honesty."""
+    recomputed_canonical_json, recomputed_verdict_hash = _build_canonical_verdict_content(
+        trigger_key=verdict.trigger_key,
+        policy_hash=verdict.policy_hash,
+        policy_schema_version=verdict.policy_schema_version,
+        evaluator_version=verdict.evaluator_version,
+        account_snapshot_identity=verdict.account_snapshot_identity,
+        exposure_ledger_snapshot_identity=verdict.exposure_ledger_snapshot_identity,
+        market_context_bar_identity=verdict.market_context_bar_identity,
+        candidate_symbol=verdict.candidate_symbol,
+        candidate_quantity_scaled=verdict.candidate_quantity_scaled,
+        candidate_notional_scaled=verdict.candidate_notional_scaled,
+        candidate_risk_amount_scaled=verdict.candidate_risk_amount_scaled,
+        quantity_scale=verdict.quantity_scale,
+        price_scale=verdict.price_scale,
+        money_scale=verdict.money_scale,
+        guard_findings=verdict.guard_findings,
+        outcome=verdict.outcome,
+        rejection_reason=verdict.rejection_reason,
+        entry_reservation_id=verdict.entry_reservation_id,
+        contingent_authorization_id=verdict.contingent_authorization_id,
+        control_epoch_id=verdict.control_epoch_id,
+        liquidation_batch_id=verdict.liquidation_batch_id,
+        atr_evidence_identity=verdict.atr_evidence_identity,
+        atr_evidence_acquired_at=verdict.atr_evidence_acquired_at,
+        atr_stable_evidence_identity=verdict.atr_stable_evidence_identity,
+        evaluated_at=verdict.evaluated_at,
+    )
+    if recomputed_canonical_json != verdict.canonical_json:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts row for trigger_key {verdict.trigger_key!r}: canonical_json "
+            "disagrees with content freshly recomputed from this same row's other columns -- "
+            "possible persisted-row corruption or a duplicated-column tamper"
+        )
+    try:
+        reparsed_canonical = json.loads(
+            verdict.canonical_json, object_pairs_hook=_reject_duplicate_keys
+        )
+    except ValueError as exc:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts row for trigger_key {verdict.trigger_key!r}: canonical_json "
+            f"does not parse as duplicate-key-free canonical JSON: {exc}"
+        ) from exc
+    if _canonical_json(reparsed_canonical) != verdict.canonical_json:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts row for trigger_key {verdict.trigger_key!r}: canonical_json is "
+            "not byte-identical to its own canonical serialization -- possible whitespace or "
+            "key-order tampering"
+        )
+    try:
+        _CanonicalVerdictPayload.model_validate(reparsed_canonical, strict=True)
+    except ValidationError as exc:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts row for trigger_key {verdict.trigger_key!r}: canonical_json's "
+            f"own reparsed content failed exact storage-class/domain reconstruction: {exc}"
+        ) from exc
+    if recomputed_verdict_hash != verdict.verdict_hash:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts row for trigger_key {verdict.trigger_key!r}: verdict_hash "
+            f"{verdict.verdict_hash!r} disagrees with the hash freshly recomputed from "
+            f"canonical_json ({recomputed_verdict_hash!r}) -- possible tampering"
+        )
+    expected_verdict_id = build_admission_verdict_id(verdict.trigger_key)
+    if verdict.verdict_id != expected_verdict_id:
+        raise AdmissionVerdictRowIntegrityError(
+            f"admission_verdicts row for trigger_key {verdict.trigger_key!r}: verdict_id "
+            f"{verdict.verdict_id!r} disagrees with the deterministic id recomputed from "
+            f"trigger_key alone ({expected_verdict_id!r}) -- possible identity/basis corruption"
+        )
+
+
+def reconstruct_and_authenticate_admission_verdict_row(row: sqlite3.Row) -> AdmissionVerdict:
+    """The narrow, read-only, cross-module authoritative entry point for a
+    caller outside this module (e.g.
+    `protective_exit_handoff_store.has_entry_never_admitted_for_exit`) that
+    must authenticate a persisted `admission_verdicts` row without this
+    service's own bootstrapped ATR/broker providers. Applies the exact same
+    bottom-up column reconstruction (`_row_to_verdict`) and canonical-
+    content reproduction (`_require_canonical_content_matches_verdict`)
+    this service's own `_verify_and_return_replayed_verdict` already
+    applies for steps (1)-(4) of its own docstring -- deliberately never
+    that method's live ATR-reacquisition/entry_reservation-expiry steps
+    (5b)/(5c), which require this service's own bootstrapped broker/ATR
+    providers and only make sense for a fresh in-transaction replay of a
+    request that is still in flight, never a pure historical SELECT against
+    an already-terminal row (and, for a REJECTED-before-ATR verdict -- the
+    only profile a REJECTED-entry caller like `has_entry_never_admitted_
+    for_exit` ever authenticates -- both of those steps are no-ops anyway,
+    since `verdict.outcome != \"ADMITTED\"` and
+    `verdict.atr_stable_evidence_identity is None` guard them). Never a
+    second, weaker reimplementation of this authority -- the same private
+    building blocks this service's own replay path uses. Raises
+    `AdmissionVerdictRowIntegrityError` fail-closed on any disagreement."""
+    verdict = _row_to_verdict(row)
+    _require_canonical_content_matches_verdict(verdict)
+    return verdict
 
 
 def _persist_verdict_using_connection(conn: sqlite3.Connection, verdict: AdmissionVerdict) -> None:

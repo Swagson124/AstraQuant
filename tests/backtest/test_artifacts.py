@@ -53,6 +53,7 @@ NOW = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
 # update here) is caught rather than silently rubber-stamped.
 EXPECTED_ARTIFACT_NAMES = (
     "config.json",
+    "control_activations.jsonl",
     "equity_curve.jsonl",
     "execution_results.jsonl",
     "metrics.json",
@@ -128,21 +129,40 @@ def _result(
     equity_curve: tuple[EquityPoint, ...] = (),
     execution_results: tuple[ExecutionResult, ...] = (),
     round_trip_trades: tuple[RoundTripTrade, ...] = (),
+    control_activations: tuple = (),
 ) -> BacktestResult:
     return BacktestResult(
         config=config or _config(),
         equity_curve=equity_curve,
         execution_results=execution_results,
         round_trip_trades=round_trip_trades,
+        control_activations=control_activations,
     )
 
 
-def _artifact_inputs(**kwargs):
+def _control_activation(**overrides):
+    from tradebot.backtest.metrics import ControlActivationRecord
+
+    defaults = dict(
+        control_epoch_id="epoch-1",
+        control_type="daily_loss_breach",
+        activated_at=NOW,
+        deactivated_at=None,
+    )
+    defaults.update(overrides)
+    return ControlActivationRecord(**defaults)
+
+
+def _artifact_inputs(*, control_activations=(), **kwargs):
     """Build a (result, metrics, comparison) triple through the real Task 7
     compute_metrics/compare_strategies, never a hand-built MetricsResult/
     StrategyComparison -- proves this module's own encoding against
-    genuinely produced, cross-module-consistent data."""
-    result = _result(**kwargs)
+    genuinely produced, cross-module-consistent data. `control_activations`
+    (Phase 9 Packet B v6a remediation, invariant (C)) is forwarded straight
+    onto the canonical `BacktestResult` -- the one authoritative source
+    `compute_metrics` reads it from -- the exact same way
+    `runner.run_backtest` does."""
+    result = _result(control_activations=control_activations, **kwargs)
     metrics = compute_metrics(result)
     comparison = compare_strategies(metrics)
     return result, metrics, comparison
@@ -165,9 +185,11 @@ def _provenance() -> BacktestRunProvenance:
 
 
 def _write(
-    tmp_path: Path, run_id: str = "a" * 64, **kwargs
+    tmp_path: Path, run_id: str = "a" * 64, *, control_activations=(), **kwargs
 ) -> tuple[Path, BacktestArtifactManifest]:
-    result, metrics, comparison = _artifact_inputs(**kwargs)
+    result, metrics, comparison = _artifact_inputs(
+        control_activations=control_activations, **kwargs
+    )
     writer = BacktestArtifactWriter(tmp_path)
     manifest = writer.write(
         run_id=run_id,
@@ -217,6 +239,8 @@ class TestBuildRunId:
             "config": config.model_dump(mode="json"),
             "data_file_digests": [hashlib.sha256(data_path.read_bytes()).hexdigest()],
             "provenance": provenance.model_dump(mode="json"),
+            "score_start": None,
+            "score_end": None,
         }
         real_digest = hashlib.sha256(
             (json.dumps(real_payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -230,6 +254,66 @@ class TestBuildRunId:
             )
         ).hexdigest()
         assert run_id != tampered_digest
+
+    def test_score_window_changes_the_run_id(self, tmp_path: Path) -> None:
+        """Phase 9 Packet B v6a remediation, invariant (B): an otherwise-
+        identical scored run and unscored run -- and two runs scored over
+        different windows -- must never collide on the same run ID."""
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        config = _config()
+        provenance = _provenance()
+        unscored = build_run_id(config=config, data_paths=(data_path,), provenance=provenance)
+        scored_a = build_run_id(
+            config=config,
+            data_paths=(data_path,),
+            provenance=provenance,
+            score_start=NOW,
+            score_end=NOW + timedelta(hours=1),
+        )
+        scored_b = build_run_id(
+            config=config,
+            data_paths=(data_path,),
+            provenance=provenance,
+            score_start=NOW,
+            score_end=NOW + timedelta(hours=2),
+        )
+        assert len({unscored, scored_a, scored_b}) == 3
+
+    def test_rejects_score_start_without_score_end(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(
+                config=_config(),
+                data_paths=(data_path,),
+                provenance=_provenance(),
+                score_start=NOW,
+            )
+
+    def test_rejects_naive_score_start(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(
+                config=_config(),
+                data_paths=(data_path,),
+                provenance=_provenance(),
+                score_start=NOW.replace(tzinfo=None),
+                score_end=NOW + timedelta(hours=1),
+            )
+
+    def test_rejects_score_end_at_or_before_score_start(self, tmp_path: Path) -> None:
+        data_path = tmp_path / "spy.jsonl"
+        data_path.write_text("bar-data\n", encoding="utf-8")
+        with pytest.raises(ArtifactWriteError):
+            build_run_id(
+                config=_config(),
+                data_paths=(data_path,),
+                provenance=_provenance(),
+                score_start=NOW,
+                score_end=NOW,
+            )
 
     def test_path_insensitive_across_two_directories(self, tmp_path: Path) -> None:
         """Identical content at two entirely different absolute paths must
@@ -767,6 +851,114 @@ class TestWriteInputValidation:
 # ---------------------------------------------------------------------------
 # BacktestArtifactWriter.write: exact artifact set / manifest truthfulness
 # ---------------------------------------------------------------------------
+
+
+class TestControlActivations:
+    """Phase 9 Packet B v6a remediation, invariant (C): `MetricsResult.
+    control_activations` (genuine RiskContextService-observed evidence,
+    never an equity-curve-derived proxy) round-trips through `metrics.json`,
+    is independently written to the closed, hash-bound
+    `control_activations.jsonl` artifact (see `TestExactArtifactSet`
+    below), and every *other* metrics field is still independently proven
+    to match the supplied `result`."""
+
+    def test_round_trips_through_control_activations_jsonl(self, tmp_path: Path) -> None:
+        activation = _control_activation()
+        run_dir, _manifest = _write(tmp_path, control_activations=(activation,))
+        lines = (run_dir / "control_activations.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        assert json.loads(lines[0]) == {
+            "control_epoch_id": "epoch-1",
+            "control_type": "daily_loss_breach",
+            "activated_at": activation.activated_at.isoformat().replace("+00:00", "Z"),
+            "deactivated_at": None,
+        }
+
+    def test_control_activations_jsonl_is_empty_by_default(self, tmp_path: Path) -> None:
+        run_dir, _manifest = _write(tmp_path)
+        assert (run_dir / "control_activations.jsonl").read_text(encoding="utf-8") == ""
+
+    def test_control_activations_jsonl_hash_is_recorded_in_manifest(self, tmp_path: Path) -> None:
+        import hashlib
+
+        run_dir, manifest = _write(tmp_path, control_activations=(_control_activation(),))
+        actual_digest = hashlib.sha256(
+            (run_dir / "control_activations.jsonl").read_bytes()
+        ).hexdigest()
+        recorded = {entry.name: entry.sha256 for entry in manifest.files}
+        assert recorded["control_activations.jsonl"] == actual_digest
+
+    def test_metrics_json_control_activations_cannot_be_supplied_independently_of_result(
+        self, tmp_path: Path
+    ) -> None:
+        """A caller cannot smuggle in `metrics.control_activations` that
+        was never part of the supplied `BacktestResult` -- the writer's own
+        authoritative recomputation always reads control-activation
+        evidence from `result.control_activations` alone (invariant (C))."""
+        output_dir = tmp_path / "artifacts"
+        result, metrics, comparison = _artifact_inputs()
+        hostile_metrics = metrics.model_copy(
+            update={"control_activations": (_control_activation(),)}
+        )
+        with pytest.raises(ArtifactWriteError, match="metrics"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id="5" * 64,
+                result=result,
+                metrics=hostile_metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
+        assert not output_dir.exists()
+
+    def test_round_trips_through_metrics_json(self, tmp_path: Path) -> None:
+        activation = _control_activation()
+        run_dir, _manifest = _write(tmp_path, control_activations=(activation,))
+        payload = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+        assert payload["control_activations"] == [
+            {
+                "control_epoch_id": "epoch-1",
+                "control_type": "daily_loss_breach",
+                "activated_at": activation.activated_at.isoformat().replace("+00:00", "Z"),
+                "deactivated_at": None,
+            }
+        ]
+
+    def test_empty_by_default(self, tmp_path: Path) -> None:
+        run_dir, _manifest = _write(tmp_path)
+        payload = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+        assert payload["control_activations"] == []
+
+    def test_other_field_mismatch_is_still_caught_alongside_control_activations(
+        self, tmp_path: Path
+    ) -> None:
+        """Supplying genuine `control_activations` must never weaken the
+        writer's own authoritative-recomputation check for every *other*
+        metrics field -- a tampered, non-activation field is still
+        rejected."""
+        output_dir = tmp_path / "artifacts"
+        result, metrics, comparison = _artifact_inputs(control_activations=(_control_activation(),))
+        hostile_metrics = metrics.model_copy(
+            update={"trades": metrics.trades.model_copy(update={"net_profit": 999999.0})}
+        )
+        with pytest.raises(ArtifactWriteError, match="metrics"):
+            BacktestArtifactWriter(output_dir).write(
+                run_id="5" * 64,
+                result=result,
+                metrics=hostile_metrics,
+                comparison=comparison,
+                provenance=_provenance(),
+            )
+        assert not output_dir.exists()
+
+    def test_byte_identical_across_two_directories(self, tmp_path: Path) -> None:
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        activation = _control_activation()
+        run_dir_a, _ = _write(dir_a, control_activations=(activation,))
+        run_dir_b, _ = _write(dir_b, control_activations=(activation,))
+        assert (run_dir_a / "metrics.json").read_bytes() == (
+            run_dir_b / "metrics.json"
+        ).read_bytes()
 
 
 class TestExactArtifactSet:

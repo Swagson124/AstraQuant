@@ -70,9 +70,10 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from tradebot.backtest.models import BacktestResult, RoundTripTrade
+from tradebot.backtest.models import BacktestResult, ControlActivationRecord, RoundTripTrade
 
 __all__ = [
+    "ControlActivationRecord",
     "DrawdownMetrics",
     "EquityMetrics",
     "MetricsResult",
@@ -287,7 +288,14 @@ class SymbolBreakdown(BaseModel):
 class MetricsResult(BaseModel):
     """The complete Phase 8 metric set for one `BacktestResult`: overall
     equity- and trade-level metrics, plus per-strategy/per-symbol
-    breakdowns in stable, sorted, duplicate-free key order."""
+    breakdowns in stable, sorted, duplicate-free key order.
+
+    `control_activations` (Phase 9 Packet B) is never independently supplied
+    -- `compute_metrics` always echoes it straight from the canonical
+    `BacktestResult.control_activations` authority (see
+    `ControlActivationRecord`'s own docstring in `tradebot.backtest.models`).
+    Defaults to empty so every pre-existing caller/comparison is
+    unaffected."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -295,6 +303,7 @@ class MetricsResult(BaseModel):
     trades: TradeMetrics
     by_strategy: tuple[StrategyBreakdown, ...]
     by_symbol: tuple[SymbolBreakdown, ...]
+    control_activations: tuple[ControlActivationRecord, ...] = ()
 
     @model_validator(mode="after")
     def _validate(self) -> MetricsResult:
@@ -306,6 +315,18 @@ class MetricsResult(BaseModel):
         symbols = [b.symbol for b in self.by_symbol]
         if symbols != sorted(symbols) or len(set(symbols)) != len(symbols):
             raise ValueError("MetricsResult.by_symbol must be sorted by symbol with no duplicates")
+        activation_keys = [
+            (activation.activated_at, activation.control_epoch_id)
+            for activation in self.control_activations
+        ]
+        if activation_keys != sorted(activation_keys):
+            raise ValueError(
+                "MetricsResult.control_activations must be sorted by "
+                "(activated_at, control_epoch_id)"
+            )
+        activation_ids = [activation.control_epoch_id for activation in self.control_activations]
+        if len(set(activation_ids)) != len(activation_ids):
+            raise ValueError("MetricsResult.control_activations must have no duplicate epoch ids")
         return self
 
 
@@ -714,10 +735,20 @@ def compute_metrics(result: BacktestResult) -> MetricsResult:
     docstring). Defensively re-derives `result` through ordinary validated
     construction first -- exactly `tradebot.backtest.portfolio`'s own
     discipline -- so an unsafe `model_construct`/`model_copy(update=...)`
-    bypass can never reach this module's arithmetic un-validated."""
+    bypass can never reach this module's arithmetic un-validated.
+
+    Phase 9 Packet B v6a remediation, invariant (C): `control_activations`
+    is never independently supplied -- it is read straight from this same
+    canonically-reconstructed `result.control_activations` (the one
+    authoritative `ControlActivationRecord` source, see that model's own
+    docstring in `tradebot.backtest.models`) and echoed onto the returned
+    `MetricsResult` unchanged, so a caller can never authenticate its own
+    control-activation evidence independently of the `BacktestResult` it
+    actually supplied."""
     if type(result) is not BacktestResult:
         raise ValueError(f"compute_metrics: result must be a BacktestResult, got {type(result)!r}")
     result = BacktestResult.model_validate(result.model_dump(warnings=False))
+    canonical_control_activations = result.control_activations
 
     with decimal.localcontext(_DECIMAL_CONTEXT):
         equity_points = [(point.at, point.equity) for point in result.equity_curve]
@@ -793,6 +824,7 @@ def compute_metrics(result: BacktestResult) -> MetricsResult:
             trades=overall_trades,
             by_strategy=by_strategy,
             by_symbol=by_symbol,
+            control_activations=canonical_control_activations,
         )
 
 

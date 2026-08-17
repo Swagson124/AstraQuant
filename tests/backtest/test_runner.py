@@ -24,8 +24,10 @@ separately by `tests/test_admission_store.py`'s own
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
+import sqlite3
 import tempfile
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -42,8 +44,11 @@ from tradebot.backtest.artifacts import BacktestRunProvenance, build_run_id
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.costs import CommissionSchedule, CompositeCostModel
 from tradebot.backtest.execution import SimulatedExecutionHandler
+from tradebot.backtest.metrics import ControlActivationRecord
+from tradebot.backtest.models import BacktestResult, EquityPoint, RoundTripTrade
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.backtest.runner import (
+    RunBacktestControlEvidenceIntegrityError,
     RunBacktestInputError,
     _build_strategy_resolver,
     _copy_exact_bytes,
@@ -60,7 +65,7 @@ from tradebot.core.config import (
     load_strategy_configs,
 )
 from tradebot.core.identity import build_atr_evidence_identity, build_atr_evidence_stable_identity
-from tradebot.core.models import Bar, Signal, SignalAction
+from tradebot.core.models import AccountInfo, Bar, OrderSide, Signal, SignalAction
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.risk_context_service import RiskContextService
@@ -74,6 +79,7 @@ _TF = Timeframe(amount=1, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR)
 EXPECTED_ARTIFACT_NAMES = frozenset(
     {
         "config.json",
+        "control_activations.jsonl",
         "equity_curve.jsonl",
         "execution_results.jsonl",
         "metrics.json",
@@ -1392,6 +1398,1451 @@ def _code_lines(source: str) -> list[str]:
             continue
         kept.append(line)
     return kept
+
+
+# ---------------------------------------------------------------------------
+# Phase 9 Packet B focused Critical remediation, blocker (A): protected
+# outer-OOS/final-holdout requests replay from the canonical anchor through
+# the fold end while a separate score_start/score_end scores only that
+# fold's own half-open interval (design doc, "Walk-forward scoring").
+# ---------------------------------------------------------------------------
+
+
+def _scoring_equity_point(at: datetime, equity) -> EquityPoint:
+    return EquityPoint(at=at, cash=Decimal(str(equity)), equity=Decimal(str(equity)))
+
+
+def _scoring_round_trip(*, entry_time: datetime, exit_time: datetime) -> RoundTripTrade:
+    return RoundTripTrade(
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        side=OrderSide.BUY,
+        quantity=10.0,
+        entry_time=entry_time,
+        entry_price=100.0,
+        entry_commission=Decimal("0"),
+        exit_time=exit_time,
+        exit_price=110.0,
+        exit_commission=Decimal("0"),
+        realized_pnl=Decimal("100"),
+    )
+
+
+def _scoring_result(
+    *,
+    equity_curve: tuple[EquityPoint, ...] = (),
+    round_trip_trades: tuple[RoundTripTrade, ...] = (),
+) -> BacktestResult:
+    return BacktestResult(
+        config=BacktestConfig(),
+        equity_curve=equity_curve,
+        execution_results=(),
+        round_trip_trades=round_trip_trades,
+    )
+
+
+class TestScopeResultToScoringWindow:
+    """Pure unit tests of `_scope_result_to_scoring_window` -- the exact
+    new filtering logic protected outer-OOS/final-holdout requests depend
+    on."""
+
+    def test_equity_curve_starts_at_the_first_boundary_mark(self) -> None:
+        """ "Equity scoring starts from the first scoring-boundary mark"
+        (design doc) -- the surviving first point is the real engine's own
+        mark at (or immediately after) score_start, never reset to
+        starting_cash, and a mark exactly at score_end is excluded
+        (half-open)."""
+        score_start = NOW
+        score_end = NOW + timedelta(hours=3)
+        curve = (
+            _scoring_equity_point(NOW - timedelta(hours=1), 100500),  # warmup mark, excluded
+            _scoring_equity_point(NOW, 101000),  # exactly at score_start -- included
+            _scoring_equity_point(NOW + timedelta(hours=1), 102000),
+            _scoring_equity_point(NOW + timedelta(hours=3), 103000),  # at score_end -- excluded
+        )
+        result = _scoring_result(equity_curve=curve)
+
+        scoped = runner_module._scope_result_to_scoring_window(result, score_start, score_end)
+
+        assert scoped.equity_curve == curve[1:3]
+        assert scoped.equity_curve[0].equity == Decimal("101000")
+
+    def test_excludes_round_trips_that_cross_a_scoring_boundary(self) -> None:
+        """Only complete round trips whose entry and exit are *both*
+        inside the scoring interval count (design doc) -- a trade entered
+        during warmup but exited inside the window, and a trade entered
+        inside the window but exited after it, are both excluded."""
+        score_start = NOW
+        score_end = NOW + timedelta(hours=2)
+        entered_before_window = _scoring_round_trip(
+            entry_time=NOW - timedelta(hours=1), exit_time=NOW + timedelta(hours=1)
+        )
+        fully_inside = _scoring_round_trip(
+            entry_time=NOW + timedelta(minutes=10), exit_time=NOW + timedelta(hours=1)
+        )
+        exited_after_window = _scoring_round_trip(
+            entry_time=NOW + timedelta(minutes=30), exit_time=NOW + timedelta(hours=3)
+        )
+        result = _scoring_result(
+            round_trip_trades=(entered_before_window, fully_inside, exited_after_window)
+        )
+
+        scoped = runner_module._scope_result_to_scoring_window(result, score_start, score_end)
+
+        assert scoped.round_trip_trades == (fully_inside,)
+
+    def test_execution_results_are_never_filtered(self) -> None:
+        result = _scoring_result().model_copy(
+            update={
+                "execution_results": (
+                    _execution_result(
+                        instruction_id="i1",
+                        fill=_fill(
+                            client_order_id="c1", fill_id="f1", filled_at=NOW - timedelta(hours=1)
+                        ),
+                    ),
+                )
+            }
+        )
+        scoped = runner_module._scope_result_to_scoring_window(
+            result, NOW, NOW + timedelta(hours=1)
+        )
+        assert scoped.execution_results == result.execution_results
+
+
+def _fill(*, client_order_id: str, fill_id: str, filled_at: datetime):
+    from tradebot.core.models import Fill
+
+    return Fill(
+        client_order_id=client_order_id,
+        fill_id=fill_id,
+        symbol="SPY",
+        side=OrderSide.BUY,
+        quantity=10.0,
+        price=100.0,
+        filled_at=filled_at,
+    )
+
+
+def _execution_result(*, instruction_id: str, fill):
+    from tradebot.backtest.models import ExecutionResult
+
+    return ExecutionResult(instruction_id=instruction_id, fill=fill, commission=Decimal("0"))
+
+
+class TestRunBacktestScoreWindowValidation:
+    def test_score_start_and_score_end_must_be_both_or_neither(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
+        with pytest.raises(RunBacktestInputError, match="score_start"):
+            run_backtest(str(config_path), [str(data_path)], str(tmp_path / "out"), score_start=NOW)
+
+    def test_rejects_naive_score_start(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
+        with pytest.raises(RunBacktestInputError, match="UTC"):
+            run_backtest(
+                str(config_path),
+                [str(data_path)],
+                str(tmp_path / "out"),
+                score_start=datetime(2026, 1, 2, 14, 30),
+                score_end=NOW + timedelta(minutes=5),
+            )
+
+    def test_rejects_score_end_at_or_before_score_start(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
+        with pytest.raises(RunBacktestInputError, match="score_end"):
+            run_backtest(
+                str(config_path),
+                [str(data_path)],
+                str(tmp_path / "out"),
+                score_start=NOW,
+                score_end=NOW,
+            )
+
+
+class TestRunBacktestScoreWindowIntegration:
+    def test_every_bar_before_score_start_still_warms_up_the_engine(self, tmp_path: Path) -> None:
+        """Every supplied bar -- including every bar strictly before
+        score_start -- still passes through the real engine/strategy
+        dispatch path (design doc: "only ever excluded from the scored
+        equity curve/round trips, never skipped by the replay itself")."""
+        config_path = _write_config(tmp_path)
+        bars = [_bar_payload("SPY", i) for i in range(5)]
+        data_path = _write_bars(tmp_path, "spy.jsonl", bars)
+        fake_strategy = _CountingStrategy("fake-spy", "SPY")
+        score_start = NOW + timedelta(minutes=3)
+        score_end = NOW + timedelta(minutes=10)
+
+        with patch(
+            "tradebot.backtest.runner.build_strategies_from_config",
+            return_value=(fake_strategy,),
+        ):
+            run_backtest(
+                str(config_path),
+                [str(data_path)],
+                str(tmp_path / "out"),
+                score_start=score_start,
+                score_end=score_end,
+            )
+
+        assert fake_strategy.calls == 5
+
+    def test_equity_curve_is_scoped_in_the_written_artifact(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        bars = [_bar_payload("SPY", i) for i in range(5)]
+        data_path = _write_bars(tmp_path, "spy.jsonl", bars)
+        unscoped_dir_out = tmp_path / "out-unscoped"
+        scoped_dir_out = tmp_path / "out-scoped"
+        score_start = NOW + timedelta(minutes=2)
+        score_end = NOW + timedelta(minutes=4)
+
+        with patch(
+            "tradebot.backtest.runner.build_strategies_from_config",
+            return_value=(_CountingStrategy("fake-spy", "SPY"),),
+        ):
+            unscoped_dir = run_backtest(str(config_path), [str(data_path)], str(unscoped_dir_out))
+        RiskContextService._reset_for_testing()
+        with patch(
+            "tradebot.backtest.runner.build_strategies_from_config",
+            return_value=(_CountingStrategy("fake-spy", "SPY"),),
+        ):
+            scoped_dir = run_backtest(
+                str(config_path),
+                [str(data_path)],
+                str(scoped_dir_out),
+                score_start=score_start,
+                score_end=score_end,
+            )
+
+        def _equity_ats(run_dir: Path) -> list[datetime]:
+            lines = (run_dir / "equity_curve.jsonl").read_text(encoding="utf-8").splitlines()
+            return [
+                datetime.fromisoformat(json.loads(line)["at"]) for line in lines if line.strip()
+            ]
+
+        unscoped_ats = _equity_ats(unscoped_dir)
+        scoped_ats = _equity_ats(scoped_dir)
+
+        assert len(unscoped_ats) == 5
+        assert 0 < len(scoped_ats) < len(unscoped_ats)
+        for at in scoped_ats:
+            assert score_start <= at < score_end
+
+
+# ---------------------------------------------------------------------------
+# Phase 9 Packet B focused Critical remediation, blocker (B): genuine
+# RiskContextService-observed daily-loss/drawdown control-epoch activations
+# are read back and threaded into metrics.control_activations -- never an
+# equity-curve-derived proxy.
+# ---------------------------------------------------------------------------
+
+
+class _ControlBreachBroker:
+    """A minimal `BrokerEvidenceSource`-shaped (structural Protocol, see
+    `tradebot.execution.broker_evidence_adapter`) fake broker reporting one
+    fixed equity figure -- never subclasses `tradebot.brokers.base.
+    BrokerInterface` (an out-of-scope forbidden path for this packet)."""
+
+    def __init__(self, equity: float) -> None:
+        self._equity = equity
+
+    def get_account(self) -> AccountInfo:
+        return AccountInfo(
+            account_id="acct-1",
+            is_active=True,
+            is_trading_blocked=False,
+            currency="USD",
+            cash=self._equity,
+            equity=self._equity,
+            buying_power=self._equity,
+        )
+
+    def get_positions(self) -> list:
+        return []
+
+    def list_open_orders(self) -> list:
+        return []
+
+
+class _NeverCalledAtrProvider:
+    def get_atr_evidence(self, **kwargs):
+        raise AssertionError(
+            "ATR evidence must never be acquired -- daily_loss_guard rejects before it"
+        )
+
+
+def _seed_low_daily_baseline_and_seed_control_epoch(
+    db_path: Path, *, high_equity: float, low_equity: float, evaluated_at: datetime
+):
+    """Seeds a real daily-loss baseline/high-water mark from a real
+    high-equity `RiskContextService` bootstrap (production
+    `roll_daily_baseline_for_new_trading_day`/`synchronize_high_water_mark`
+    seams -- the exact same ones `run_backtest`'s own `AdmissionExecution
+    Gateway.advance` calls every bar), then re-bootstraps against the same
+    `db_path` with a genuinely lower-equity broker and evaluates one real
+    `ENTER_LONG` signal -- a genuine `daily_loss_breach` control epoch is
+    minted by the real `Phase7DCapitalControlStore` production mint path,
+    never a hand-rolled row insert."""
+    seed_broker = _ControlBreachBroker(high_equity)
+    seed_service = RiskContextService.bootstrap(
+        db_path=db_path, broker=seed_broker, atr_provider=_NeverCalledAtrProvider()
+    )
+    seed_service.roll_daily_baseline_for_new_trading_day(observed_at=evaluated_at)
+    seed_service.synchronize_high_water_mark(observed_at=evaluated_at)
+    RiskContextService._reset_for_testing()
+
+    breach_broker = _ControlBreachBroker(low_equity)
+    breach_service = RiskContextService.bootstrap(
+        db_path=db_path, broker=breach_broker, atr_provider=_NeverCalledAtrProvider()
+    )
+    entry_bar = Bar(
+        symbol="SPY",
+        timeframe=_TF,
+        start=evaluated_at - timedelta(minutes=1),
+        end=evaluated_at,
+        open=100.0,
+        high=101.0,
+        low=99.0,
+        close=100.5,
+        volume=1000.0,
+    )
+    signal = Signal(
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        timeframe=_TF,
+        action=SignalAction.ENTER_LONG,
+        decision_time=evaluated_at,
+        reason="control activation test",
+    )
+    verdict = breach_service.evaluate_and_admit_entry(
+        signal=signal,
+        source_bar=entry_bar,
+        economic_expiry_at=evaluated_at + timedelta(days=365),
+        entry_reservation_expires_at=evaluated_at + timedelta(hours=1),
+        evaluated_at=evaluated_at,
+        ownership_token="owner-1",
+    )
+    RiskContextService._reset_for_testing()
+    return verdict
+
+
+class TestReadControlActivations:
+    def test_reads_back_a_genuine_daily_loss_breach_epoch(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "risk_context.sqlite3"
+        evaluated_at = datetime.now(UTC)
+        verdict = _seed_low_daily_baseline_and_seed_control_epoch(
+            db_path, high_equity=200000.0, low_equity=100000.0, evaluated_at=evaluated_at
+        )
+
+        assert verdict.outcome == "REJECTED"
+        assert verdict.control_epoch_id is not None
+
+        activations = runner_module._read_control_activations(db_path)
+
+        assert len(activations) == 1
+        assert activations[0].control_epoch_id == verdict.control_epoch_id
+        assert activations[0].control_type == "daily_loss_breach"
+
+    def test_no_breach_means_no_activations(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "risk_context.sqlite3"
+        RiskContextService._reset_for_testing()
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_ControlBreachBroker(100000.0),
+            atr_provider=_NeverCalledAtrProvider(),
+        )
+        now = datetime.now(UTC) - timedelta(days=2)
+        service.roll_daily_baseline_for_new_trading_day(observed_at=now)
+        service.synchronize_high_water_mark(observed_at=now)
+        RiskContextService._reset_for_testing()
+
+        activations = runner_module._read_control_activations(db_path)
+
+        assert activations == ()
+
+    def test_false_positive_multi_session_drawdown_without_a_real_breach_call_is_empty(
+        self, tmp_path: Path
+    ) -> None:
+        """A large aggregate equity decline that is never actually
+        evaluated through `evaluate_and_admit_entry` (no genuine control
+        decision was ever made) must never fabricate an activation --
+        `_read_control_activations` only ever reflects real
+        `Phase7DCapitalControlStore` mint-path rows."""
+        db_path = tmp_path / "risk_context.sqlite3"
+        RiskContextService._reset_for_testing()
+        # Seeded high, then genuinely lowered -- but no evaluate_and_admit_
+        # entry call is ever made against the lowered broker, so no
+        # RiskContextService decision -- hence no real control epoch --
+        # ever exists, regardless of how large the decline is.
+        service = RiskContextService.bootstrap(
+            db_path=db_path,
+            broker=_ControlBreachBroker(200000.0),
+            atr_provider=_NeverCalledAtrProvider(),
+        )
+        now = datetime.now(UTC) - timedelta(days=2)
+        service.roll_daily_baseline_for_new_trading_day(observed_at=now)
+        service.synchronize_high_water_mark(observed_at=now)
+        RiskContextService._reset_for_testing()
+
+        activations = runner_module._read_control_activations(db_path)
+
+        assert activations == ()
+
+
+def _causation_row(db_path: Path, control_epoch_id: str) -> sqlite3.Row:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at "
+            "FROM control_epoch_causation_evidence WHERE control_epoch_id = ?",
+            (control_epoch_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    return row
+
+
+def _drop_causation_immutability_triggers(conn: sqlite3.Connection) -> None:
+    """Real production `control_epoch_causation_evidence` rows are
+    immutable (append-only, enforced by `trg_control_epoch_causation_
+    evidence_immutable_update`/`_delete`) -- the same `DROP TRIGGER`
+    technique `tests/test_phase7d_schema.py` already uses to construct a
+    deliberately-tampered row for its own preflight-integrity-scan proofs."""
+    for trigger in (
+        "trg_control_epoch_causation_evidence_immutable_update",
+        "trg_control_epoch_causation_evidence_immutable_delete",
+    ):
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+
+
+def _overwrite_causation_row(db_path: Path, control_epoch_id: str, **overrides: object) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        _drop_causation_immutability_triggers(conn)
+        existing = _causation_row(db_path, control_epoch_id)
+        merged = {
+            "cause_type": existing["cause_type"],
+            "evidence_json": existing["evidence_json"],
+            "evidence_hash": existing["evidence_hash"],
+            "recorded_at": existing["recorded_at"],
+        }
+        merged.update(overrides)
+        conn.execute(
+            "UPDATE control_epoch_causation_evidence SET cause_type = ?, evidence_json = ?, "
+            "evidence_hash = ?, recorded_at = ? WHERE control_epoch_id = ?",
+            (
+                merged["cause_type"],
+                merged["evidence_json"],
+                merged["evidence_hash"],
+                merged["recorded_at"],
+                control_epoch_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _delete_causation_row(db_path: Path, control_epoch_id: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        _drop_causation_immutability_triggers(conn)
+        conn.execute(
+            "DELETE FROM control_epoch_causation_evidence WHERE control_epoch_id = ?",
+            (control_epoch_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestReadControlActivationsCausationEvidenceAuthentication:
+    """Phase 9 Packet B v6c remediation: `_read_control_activations` must
+    authenticate a genuine `control_epochs` row's own `control_epoch_
+    causation_evidence` row -- missing causation, non-canonical/duplicate-
+    key evidence JSON, a hash mismatch, a cause/type mismatch, storage/
+    timestamp drift, or a `control_epoch_id` that disagrees with
+    `build_control_epoch_id(control_type, activated_at)` -- before any
+    `BacktestResult` evidence is ever constructed. Every seeded epoch below
+    is a genuine `Phase7DCapitalControlStore` mint-path row (never a
+    hand-rolled insert); only the already-immutable `control_epoch_
+    causation_evidence` row is deliberately tampered with afterward."""
+
+    def _seed(self, tmp_path: Path) -> tuple[Path, str]:
+        db_path = tmp_path / "risk_context.sqlite3"
+        evaluated_at = datetime.now(UTC)
+        verdict = _seed_low_daily_baseline_and_seed_control_epoch(
+            db_path, high_equity=200000.0, low_equity=100000.0, evaluated_at=evaluated_at
+        )
+        assert verdict.control_epoch_id is not None
+        return db_path, verdict.control_epoch_id
+
+    def test_missing_causation_row_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        _delete_causation_row(db_path, control_epoch_id)
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_hash_mismatch_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        _overwrite_causation_row(db_path, control_epoch_id, evidence_hash="0" * 64)
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_duplicate_key_evidence_json_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        row = _causation_row(db_path, control_epoch_id)
+        dup_key_json = row["evidence_json"][:-1] + ',"cause_type":"forged"}'
+        recomputed_hash = hashlib.sha256(dup_key_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path,
+            control_epoch_id,
+            evidence_json=dup_key_json,
+            evidence_hash=recomputed_hash,
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_noncanonical_evidence_json_bytes_are_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        row = _causation_row(db_path, control_epoch_id)
+        whitespace_tampered = row["evidence_json"].replace(":", ": ")
+        recomputed_hash = hashlib.sha256(whitespace_tampered.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path,
+            control_epoch_id,
+            evidence_json=whitespace_tampered,
+            evidence_hash=recomputed_hash,
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_cause_type_column_disagreeing_with_control_type_is_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        parsed["cause_type"] = "drawdown_breach"
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path,
+            control_epoch_id,
+            cause_type="drawdown_breach",
+            evidence_json=forged_json,
+            evidence_hash=recomputed_hash,
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_embedded_cause_type_disagreeing_with_column_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        parsed["cause_type"] = "drawdown_breach"
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path,
+            control_epoch_id,
+            evidence_json=forged_json,
+            evidence_hash=recomputed_hash,
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_noncanonical_recorded_at_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        _overwrite_causation_row(db_path, control_epoch_id, recorded_at="2024-01-01T00:00:00Z")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_control_epoch_id_not_matching_build_control_epoch_id_is_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("DROP TRIGGER IF EXISTS trg_control_epochs_immutable_identity")
+            conn.execute(
+                "UPDATE control_epochs SET activated_at = ? WHERE control_epoch_id = ?",
+                ("2024-01-01T00:00:00+00:00", control_epoch_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_noncanonical_activated_at_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        existing_recorded_at = _causation_row(db_path, control_epoch_id)["recorded_at"]
+        noncanonical_activated_at = existing_recorded_at.replace("+00:00", "Z")
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("DROP TRIGGER IF EXISTS trg_control_epochs_immutable_identity")
+            conn.execute(
+                "UPDATE control_epochs SET activated_at = ? WHERE control_epoch_id = ?",
+                (noncanonical_activated_at, control_epoch_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_noncanonical_deactivated_at_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            # Real deactivation writes are trigger-enforced canonical --
+            # dropping these (the same technique used elsewhere in this
+            # class for control_epoch_id's own identity trigger) is what
+            # lets this test construct the otherwise-unreachable corrupted
+            # row this remediation's own read-path defense must still
+            # reject on its own.
+            conn.execute("DROP TRIGGER IF EXISTS trg_control_epochs_deactivation_authorized")
+            conn.execute("DROP TRIGGER IF EXISTS trg_control_epochs_deactivation_one_way")
+            conn.execute("DROP TRIGGER IF EXISTS trg_control_epochs_deactivation_calendar_valid")
+            conn.execute(
+                "UPDATE control_epochs SET deactivated_at = ? WHERE control_epoch_id = ?",
+                ("2999-01-01T00:00:00Z", control_epoch_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_duplicate_causation_row_under_a_hostile_schema_without_pk_is_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        """`_authenticate_causation_evidence` must reject a duplicate
+        `control_epoch_causation_evidence` row itself (`fetchall` +
+        require-exactly-one), never merely rely on the production schema's
+        own `PRIMARY KEY` constraint to guarantee uniqueness -- proven by
+        recreating the table without that constraint (a hostile/corrupted
+        schema) and inserting a genuine second row for the same
+        `control_epoch_id`."""
+        db_path, control_epoch_id = self._seed(tmp_path)
+        existing = _causation_row(db_path, control_epoch_id)
+        conn = sqlite3.connect(db_path)
+        try:
+            _drop_causation_immutability_triggers(conn)
+            conn.execute(
+                "ALTER TABLE control_epoch_causation_evidence "
+                "RENAME TO control_epoch_causation_evidence_old"
+            )
+            conn.execute(
+                "CREATE TABLE control_epoch_causation_evidence ("
+                "control_epoch_id TEXT NOT NULL, cause_type TEXT NOT NULL, "
+                "evidence_json TEXT NOT NULL, evidence_hash TEXT NOT NULL, "
+                "recorded_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO control_epoch_causation_evidence "
+                "SELECT * FROM control_epoch_causation_evidence_old"
+            )
+            conn.execute("DROP TABLE control_epoch_causation_evidence_old")
+            conn.execute(
+                "INSERT INTO control_epoch_causation_evidence "
+                "(control_epoch_id, cause_type, evidence_json, evidence_hash, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    control_epoch_id,
+                    existing["cause_type"],
+                    existing["evidence_json"],
+                    existing["evidence_hash"],
+                    existing["recorded_at"],
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_missing_embedded_cause_type_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        del parsed["cause_type"]
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path,
+            control_epoch_id,
+            evidence_json=forged_json,
+            evidence_hash=recomputed_hash,
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_missing_embedded_evaluated_at_is_rejected(self, tmp_path: Path) -> None:
+        db_path, control_epoch_id = self._seed(tmp_path)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        del parsed["evaluated_at"]
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path,
+            control_epoch_id,
+            evidence_json=forged_json,
+            evidence_hash=recomputed_hash,
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_evaluated_at_disagreeing_with_activated_at_is_rejected(self, tmp_path: Path) -> None:
+        """`evidence_json.evaluated_at` must exactly equal `control_epochs.
+        activated_at`/`control_epoch_causation_evidence.recorded_at` -- a
+        same-cause-type, hash-consistent, individually-canonical but
+        causally-unrelated `evaluated_at` must still be rejected."""
+        db_path, control_epoch_id = self._seed(tmp_path)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        parsed["evaluated_at"] = "2024-01-01T00:00:00+00:00"
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path,
+            control_epoch_id,
+            evidence_json=forged_json,
+            evidence_hash=recomputed_hash,
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+
+def _seed_drawdown_only_control_epoch(
+    db_path: Path, *, high_water_mark_equity: float, breach_equity: float, evaluated_at: datetime
+):
+    """Phase 9 Packet B v6a remediation, invariant (F): seeds a real,
+    high-water-mark-only `RiskContextService` breach -- never daily loss.
+    First advances the durable high-water mark from a genuinely higher
+    equity (`synchronize_high_water_mark`, the same production seam
+    `AdmissionExecutionGateway.advance` calls every bar), then rolls
+    *that same, lower* `breach_equity` in as today's own daily-loss
+    baseline (`roll_daily_baseline_for_new_trading_day`) -- so evaluating
+    an entry at that identical `breach_equity` measures exactly 0% daily
+    loss (safe) while still measuring a genuine drawdown from the earlier,
+    higher high-water mark. The real `Phase7DCapitalControlStore.
+    mint_drawdown_breach_epoch_using_connection` production mint path mints
+    the epoch; nothing here hand-rolls a row."""
+    hwm_broker = _ControlBreachBroker(high_water_mark_equity)
+    hwm_service = RiskContextService.bootstrap(
+        db_path=db_path, broker=hwm_broker, atr_provider=_NeverCalledAtrProvider()
+    )
+    hwm_service.synchronize_high_water_mark(observed_at=evaluated_at)
+    RiskContextService._reset_for_testing()
+
+    baseline_broker = _ControlBreachBroker(breach_equity)
+    baseline_service = RiskContextService.bootstrap(
+        db_path=db_path, broker=baseline_broker, atr_provider=_NeverCalledAtrProvider()
+    )
+    baseline_service.roll_daily_baseline_for_new_trading_day(observed_at=evaluated_at)
+    RiskContextService._reset_for_testing()
+
+    breach_service = RiskContextService.bootstrap(
+        db_path=db_path, broker=baseline_broker, atr_provider=_NeverCalledAtrProvider()
+    )
+    entry_bar = Bar(
+        symbol="SPY",
+        timeframe=_TF,
+        start=evaluated_at - timedelta(minutes=1),
+        end=evaluated_at,
+        open=100.0,
+        high=101.0,
+        low=99.0,
+        close=100.5,
+        volume=1000.0,
+    )
+    signal = Signal(
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        timeframe=_TF,
+        action=SignalAction.ENTER_LONG,
+        decision_time=evaluated_at,
+        reason="drawdown-only control activation test",
+    )
+    verdict = breach_service.evaluate_and_admit_entry(
+        signal=signal,
+        source_bar=entry_bar,
+        economic_expiry_at=evaluated_at + timedelta(days=365),
+        entry_reservation_expires_at=evaluated_at + timedelta(hours=1),
+        evaluated_at=evaluated_at,
+        ownership_token="owner-1",
+    )
+    RiskContextService._reset_for_testing()
+    return verdict
+
+
+class TestDrawdownOnlyControlActivationProductionMintReadArtifact:
+    """Phase 9 Packet B v6a remediation, invariant (F): a genuine
+    `RiskContextService` drawdown-only breach -- with daily loss safe (0%
+    loss against today's own baseline) -- is minted through the real
+    production path, read back by `_read_control_activations`, and reaches
+    the real `run_backtest` artifact set."""
+
+    def test_genuine_drawdown_breach_with_daily_loss_safe_is_minted_and_read(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "risk_context.sqlite3"
+        evaluated_at = datetime.now(UTC)
+        verdict = _seed_drawdown_only_control_epoch(
+            db_path,
+            high_water_mark_equity=200000.0,
+            breach_equity=170000.0,
+            evaluated_at=evaluated_at,
+        )
+
+        assert verdict.outcome == "REJECTED"
+        assert verdict.control_epoch_id is not None
+
+        activations = runner_module._read_control_activations(db_path)
+
+        assert len(activations) == 1
+        assert activations[0].control_epoch_id == verdict.control_epoch_id
+        assert activations[0].control_type == "drawdown_breach"
+        # Daily loss safe: no daily_loss_breach activation was ever minted
+        # alongside the genuine drawdown_breach.
+        assert all(a.control_type != "daily_loss_breach" for a in activations)
+
+    def test_genuine_drawdown_breach_reaches_the_run_backtest_artifact(
+        self, tmp_path: Path
+    ) -> None:
+        """The exact genuine tuple `_read_control_activations` returns
+        against the real, production-minted db above is fed through the
+        real `run_backtest` -> `BacktestArtifactWriter` path (only
+        `_read_control_activations` itself is patched, to the *already
+        genuine* evidence -- never a hand-built canned value), proving it
+        reaches both `metrics.json` and the independent `control_
+        activations.jsonl` artifact."""
+        db_path = tmp_path / "risk_context.sqlite3"
+        evaluated_at = datetime.now(UTC)
+        _seed_drawdown_only_control_epoch(
+            db_path,
+            high_water_mark_equity=200000.0,
+            breach_equity=170000.0,
+            evaluated_at=evaluated_at,
+        )
+        genuine_activations = runner_module._read_control_activations(db_path)
+        assert genuine_activations
+
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
+        with patch.object(
+            runner_module, "_read_control_activations", return_value=genuine_activations
+        ):
+            result_dir = run_backtest(str(config_path), [str(data_path)], str(tmp_path / "out"))
+
+        metrics_payload = json.loads((result_dir / "metrics.json").read_text(encoding="utf-8"))
+        assert metrics_payload["control_activations"] == [
+            {
+                "control_epoch_id": genuine_activations[0].control_epoch_id,
+                "control_type": "drawdown_breach",
+                "activated_at": genuine_activations[0]
+                .activated_at.isoformat()
+                .replace("+00:00", "Z"),
+                "deactivated_at": None,
+            }
+        ]
+        jsonl_lines = (
+            (result_dir / "control_activations.jsonl").read_text(encoding="utf-8").splitlines()
+        )
+        assert len(jsonl_lines) == 1
+        assert json.loads(jsonl_lines[0])["control_type"] == "drawdown_breach"
+
+
+def _seed_causation_row_for_cause_type(tmp_path: Path, cause_type: str) -> tuple[Path, str]:
+    """Seeds one genuine `Phase7DCapitalControlStore` mint-path control
+    epoch for `cause_type` (Phase 9 Packet B remediation, Important finding
+    2) -- `daily_loss_breach` via `_seed_low_daily_baseline_and_seed_
+    control_epoch`, `drawdown_breach` via `_seed_drawdown_only_control_
+    epoch`; never a hand-rolled row."""
+    db_path = tmp_path / "risk_context.sqlite3"
+    evaluated_at = datetime.now(UTC)
+    if cause_type == "daily_loss_breach":
+        verdict = _seed_low_daily_baseline_and_seed_control_epoch(
+            db_path, high_equity=200000.0, low_equity=100000.0, evaluated_at=evaluated_at
+        )
+    elif cause_type == "drawdown_breach":
+        verdict = _seed_drawdown_only_control_epoch(
+            db_path,
+            high_water_mark_equity=200000.0,
+            breach_equity=170000.0,
+            evaluated_at=evaluated_at,
+        )
+    else:  # pragma: no cover - defensive, parametrize list is closed
+        raise AssertionError(f"unsupported cause_type {cause_type!r}")
+    assert verdict.control_epoch_id is not None
+    return db_path, verdict.control_epoch_id
+
+
+@pytest.mark.parametrize("cause_type", ["daily_loss_breach", "drawdown_breach"])
+class TestControlCausationEvidenceV2SchemaAuthentication:
+    """Phase 9 Packet B remediation, Important finding 2: `_authenticate_
+    causation_evidence` must require exact `schema_version == 2` and the
+    complete mandatory cause-specific v2 field set/types/invariants both
+    genuine `Phase7DCapitalControlStore._prepare_daily_loss_breach_
+    evidence`/`_prepare_drawdown_breach_evidence` mint paths actually embed
+    -- never merely `cause_type`/`evaluated_at` alone. Every seeded epoch
+    below is a genuine production mint (`_seed_causation_row_for_cause_
+    type`); only the already-immutable `evidence_json` is tampered with
+    afterward, cause-parameterized across both real cause types."""
+
+    def test_genuine_evidence_is_accepted(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+
+        activations = runner_module._read_control_activations(db_path)
+
+        assert len(activations) == 1
+        assert activations[0].control_epoch_id == control_epoch_id
+
+    def test_missing_schema_version_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        del parsed["schema_version"]
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path, control_epoch_id, evidence_json=forged_json, evidence_hash=recomputed_hash
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="schema_version"):
+            runner_module._read_control_activations(db_path)
+
+    def test_unknown_schema_version_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        parsed["schema_version"] = 999
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path, control_epoch_id, evidence_json=forged_json, evidence_hash=recomputed_hash
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="schema_version"):
+            runner_module._read_control_activations(db_path)
+
+    def test_underspecified_two_field_payload_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        forged = {"cause_type": parsed["cause_type"], "evaluated_at": parsed["evaluated_at"]}
+        forged_json = json.dumps(forged, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path, control_epoch_id, evidence_json=forged_json, evidence_hash=recomputed_hash
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_missing_cause_specific_field_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        del parsed["policy_hash"]
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path, control_epoch_id, evidence_json=forged_json, evidence_hash=recomputed_hash
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="policy_hash"):
+            runner_module._read_control_activations(db_path)
+
+    def test_wrong_type_field_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        parsed["is_breached"] = "true"
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path, control_epoch_id, evidence_json=forged_json, evidence_hash=recomputed_hash
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="is_breached"):
+            runner_module._read_control_activations(db_path)
+
+    def test_inappropriate_cause_specific_shape_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """The anchor-equity field embedded must match this cause_type's own
+        production field name (`daily_baseline_equity` for
+        daily_loss_breach, `high_water_mark_equity` for drawdown_breach) --
+        swapping in the other cause's own anchor field name is an
+        inappropriate cause-specific shape and must still be rejected."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        own_field = (
+            "daily_baseline_equity"
+            if cause_type == "daily_loss_breach"
+            else "high_water_mark_equity"
+        )
+        other_field = (
+            "high_water_mark_equity"
+            if cause_type == "daily_loss_breach"
+            else "daily_baseline_equity"
+        )
+        parsed[other_field] = parsed.pop(own_field)
+        forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+        _overwrite_causation_row(
+            db_path, control_epoch_id, evidence_json=forged_json, evidence_hash=recomputed_hash
+        )
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+
+_CAUSATION_EVIDENCE_OTHER_EVALUATOR_VERSION = {
+    "daily_loss_breach": "drawdown_guard_v1",
+    "drawdown_breach": "daily_loss_guard_v1",
+}
+_CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE = {
+    "daily_loss_breach": "daily_baseline_equity",
+    "drawdown_breach": "high_water_mark_equity",
+}
+
+
+def _forge_causation_field(db_path: Path, control_epoch_id: str, **field_overrides: object) -> None:
+    """Tampers one or more fields of an already-immutable genuine
+    `control_epoch_causation_evidence` row's `evidence_json`, re-serializing
+    canonically and recomputing `evidence_hash` so `_authenticate_
+    causation_evidence`'s own hash/canonical-serialization checks still
+    pass -- isolating each regression to exactly the semantic check under
+    test."""
+    row = _causation_row(db_path, control_epoch_id)
+    parsed = json.loads(row["evidence_json"])
+    parsed.update(field_overrides)
+    forged_json = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    recomputed_hash = hashlib.sha256(forged_json.encode("utf-8")).hexdigest()
+    _overwrite_causation_row(
+        db_path, control_epoch_id, evidence_json=forged_json, evidence_hash=recomputed_hash
+    )
+
+
+@pytest.mark.parametrize("cause_type", ["daily_loss_breach", "drawdown_breach"])
+class TestControlCausationEvidenceV2SemanticAuthentication:
+    """Phase 9 Packet B causation remediation follow-up: `_authenticate_
+    causation_evidence_v2_shape`/`_authenticate_causation_evidence_anchor_
+    row` must authenticate the actual cause-specific v2 *semantic* contract
+    -- never merely a nonempty/Decimal-parseable string -- exact cause-to-
+    evaluator-version mapping, canonical account/exposure snapshot identity
+    formats, finite Decimal strings within the exact production bounds
+    (positive account/anchor equities, the [0, 100] percent limit domain,
+    no NaN/Infinity/negative zero), cause-appropriate deterministic anchor
+    identity shape, and -- this database always persists the referenced
+    anchor authority alongside `control_epoch_causation_evidence` -- that
+    the referenced anchor row actually exists and its own equity/timestamp
+    agree. Every seeded epoch below is a genuine `Phase7DCapitalControlStore`
+    mint-path row; only the already-immutable `evidence_json` is tampered
+    with afterward."""
+
+    def test_cross_cause_evaluator_version_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        wrong_version = _CAUSATION_EVIDENCE_OTHER_EVALUATOR_VERSION[cause_type]
+        _forge_causation_field(db_path, control_epoch_id, evaluator_version=wrong_version)
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="evaluator_version"):
+            runner_module._read_control_activations(db_path)
+
+    def test_malformed_anchor_event_id_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, anchor_event_id="unrelated-anchor")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="anchor_event_id"):
+            runner_module._read_control_activations(db_path)
+
+    def test_other_cause_shaped_anchor_event_id_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """A syntactically hash-shaped anchor_event_id stolen from the
+        *other* cause type's own identity namespace (e.g. a real
+        `high_water_mark_events`-shaped id substituted into a
+        `daily_loss_breach` row) must still be rejected -- anchor identity
+        shape is cause-specific, not merely 'looks like a hash'."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        other_shape = "hwe-" + "0" * 16 if cause_type == "daily_loss_breach" else "dbe-" + "0" * 32
+        _forge_causation_field(db_path, control_epoch_id, anchor_event_id=other_shape)
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="anchor_event_id"):
+            runner_module._read_control_activations(db_path)
+
+    def test_well_formed_but_unlinked_anchor_event_id_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """A correctly cause-shaped anchor_event_id that does not
+        correspond to any persisted anchor row (a wrong/unlinked anchor)
+        must be rejected -- format alone is never sufficient when this same
+        database persists the actual anchor authority."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        unlinked = "dbe-" + "0" * 32 if cause_type == "daily_loss_breach" else "hwe-" + "0" * 16
+        _forge_causation_field(db_path, control_epoch_id, anchor_event_id=unlinked)
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="anchor_event_id"):
+            runner_module._read_control_activations(db_path)
+
+    def test_malformed_exposure_ledger_snapshot_identity_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(
+            db_path,
+            control_epoch_id,
+            exposure_ledger_snapshot_identity="not-a-snapshot-identity",
+        )
+
+        with pytest.raises(
+            RunBacktestControlEvidenceIntegrityError, match="exposure_ledger_snapshot_identity"
+        ):
+            runner_module._read_control_activations(db_path)
+
+    def test_nan_limit_pct_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, limit_pct="NaN")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="limit_pct"):
+            runner_module._read_control_activations(db_path)
+
+    def test_infinite_limit_pct_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, limit_pct="Infinity")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="limit_pct"):
+            runner_module._read_control_activations(db_path)
+
+    def test_out_of_domain_limit_pct_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, limit_pct="150")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="limit_pct"):
+            runner_module._read_control_activations(db_path)
+
+    def test_negative_zero_limit_pct_is_normalized_and_genuine_breach_accepted(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """`limit_pct='-0.0'` is a value a genuine `RiskConfig` percent
+        field can legitimately serialize as (`PercentagePolicyField`'s own
+        `ge=0` float validation admits `-0.0`, and `repr(-0.0) ==
+        '-0.0'`) -- production's own evaluators never choke on it because
+        `risk.position_limits._canonical_unsigned_percent` collapses it to
+        unsigned `Decimal(0)` before ever multiplying by it. This row's own
+        genuine `account_equity` is already below its anchor (a real
+        decline), so at an effective 0% limit it is still a genuine
+        breach and must be accepted -- never rejected, and never leak a
+        raw (untyped) `ValueError` from the exact-arithmetic predicate."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        anchor_field = _CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE[cause_type]
+        assert Decimal(parsed["account_equity"]) <= Decimal(parsed[anchor_field])
+        _forge_causation_field(db_path, control_epoch_id, limit_pct="-0.0")
+
+        activations = runner_module._read_control_activations(db_path)
+
+        assert len(activations) == 1
+        assert activations[0].control_epoch_id == control_epoch_id
+
+    def test_negative_account_equity_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, account_equity="-1")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="account_equity"):
+            runner_module._read_control_activations(db_path)
+
+    def test_negative_zero_account_equity_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, account_equity="-0")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="account_equity"):
+            runner_module._read_control_activations(db_path)
+
+    def test_infinite_account_equity_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, account_equity="Infinity")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match="account_equity"):
+            runner_module._read_control_activations(db_path)
+
+    def test_negative_anchor_equity_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        anchor_field = _CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE[cause_type]
+        _forge_causation_field(db_path, control_epoch_id, **{anchor_field: "-1"})
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match=anchor_field):
+            runner_module._read_control_activations(db_path)
+
+    def test_negative_zero_anchor_equity_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        """Unlike `limit_pct`, the anchor-equity field must be strictly
+        positive -- negative zero must remain rejected, never normalized
+        to an accepted zero (a genuine anchor can never be $0)."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        anchor_field = _CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE[cause_type]
+        _forge_causation_field(db_path, control_epoch_id, **{anchor_field: "-0"})
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError, match=anchor_field):
+            runner_module._read_control_activations(db_path)
+
+    def test_anchor_row_equity_mismatch_is_rejected(self, tmp_path: Path, cause_type: str) -> None:
+        """A syntactically valid, positive, finite anchor-equity value that
+        simply disagrees with what this same database's own persisted
+        anchor row actually recorded must be rejected -- evidence can never
+        self-authorize an anchor value the persisted authority disagrees
+        with."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        anchor_field = _CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE[cause_type]
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        genuine_value = Decimal(parsed[anchor_field])
+        forged_value = str(genuine_value + 1)
+        _forge_causation_field(db_path, control_epoch_id, **{anchor_field: forged_value})
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_above_anchor_account_equity_cannot_breach_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """`account_equity` strictly *above* the persisted anchor equity can
+        never constitute a breach against a nonnegative limit_pct -- even
+        with the real anchor id/equity, a valid evaluator/snapshot identity/
+        canonical timestamps, and `is_breached=true`, `evidence_json.
+        is_breached` alone must never be trusted; the row must be rejected
+        because the persisted numbers themselves do not satisfy the
+        production breach predicate."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        anchor_field = _CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE[cause_type]
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        anchor_equity = Decimal(parsed[anchor_field])
+        above_anchor_equity = str(anchor_equity + 1)
+        _forge_causation_field(db_path, control_epoch_id, account_equity=above_anchor_equity)
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_positive_sub_threshold_decline_is_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """A genuine decline from the anchor that is nevertheless too small
+        to cross this row's own real `limit_pct` threshold must be
+        rejected -- a real, but insufficient, loss can never mint a
+        genuine breach."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        anchor_field = _CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE[cause_type]
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        anchor_equity = Decimal(parsed[anchor_field])
+        limit_pct = Decimal(parsed["limit_pct"])
+        boundary_equity = anchor_equity - (anchor_equity * limit_pct) / Decimal(100)
+        sub_threshold_equity = boundary_equity + 1
+        assert sub_threshold_equity < anchor_equity
+        _forge_causation_field(db_path, control_epoch_id, account_equity=str(sub_threshold_equity))
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_100_percent_limit_with_positive_equity_is_impossible_and_rejected(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """At `limit_pct=100`, the production predicate `100 * anchor >=
+        100 * equity + anchor * limit_pct` reduces to `equity <= 0` -- no
+        strictly positive `account_equity` can ever breach it, regardless
+        of how large the real decline from anchor was. Only `limit_pct` is
+        forged; `account_equity` is left at this row's own genuine
+        (already-breaching-under-the-real-limit) value."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        _forge_causation_field(db_path, control_epoch_id, limit_pct="100")
+
+        with pytest.raises(RunBacktestControlEvidenceIntegrityError):
+            runner_module._read_control_activations(db_path)
+
+    def test_exact_threshold_boundary_equity_is_accepted(
+        self, tmp_path: Path, cause_type: str
+    ) -> None:
+        """Boundary equality must remain breached exactly as `risk.
+        daily_loss_guard`/`risk.drawdown_guard` themselves define (`100 *
+        anchor >= 100 * equity + anchor * limit_pct` uses `>=`, not `>`) --
+        an `account_equity` landing exactly on the threshold is a genuine
+        breach and must still be accepted, not rejected by an
+        over-strict recomputation."""
+        db_path, control_epoch_id = _seed_causation_row_for_cause_type(tmp_path, cause_type)
+        anchor_field = _CAUSATION_EVIDENCE_ANCHOR_FIELD_BY_CAUSE[cause_type]
+        row = _causation_row(db_path, control_epoch_id)
+        parsed = json.loads(row["evidence_json"])
+        anchor_equity = Decimal(parsed[anchor_field])
+        limit_pct = Decimal(parsed["limit_pct"])
+        boundary_equity = anchor_equity - (anchor_equity * limit_pct) / Decimal(100)
+        _forge_causation_field(db_path, control_epoch_id, account_equity=str(boundary_equity))
+
+        activations = runner_module._read_control_activations(db_path)
+
+        assert len(activations) == 1
+        assert activations[0].control_epoch_id == control_epoch_id
+
+
+class TestRunBacktestControlActivationWiring:
+    def test_normal_run_writes_empty_control_activations(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
+
+        result_dir = run_backtest(str(config_path), [str(data_path)], str(tmp_path / "out"))
+
+        payload = json.loads((result_dir / "metrics.json").read_text(encoding="utf-8"))
+        assert payload["control_activations"] == []
+
+    def test_genuine_activation_is_read_before_the_ephemeral_db_is_removed(
+        self, tmp_path: Path
+    ) -> None:
+        """Proves `run_backtest` itself wires `_read_control_activations`
+        into `metrics.control_activations` before the ephemeral
+        `risk_context.sqlite3` working state is removed (see
+        `run_backtest`'s own `finally` cleanup) -- monkeypatched to a
+        canned, `ControlActivationRecord`-shaped return so this test does
+        not need to also fight the full engine/strategy admission path;
+        the read side against a real database is separately proven by
+        `TestReadControlActivations` above."""
+        config_path = _write_config(tmp_path)
+        data_path = _write_bars(tmp_path, "spy.jsonl", [_bar_payload("SPY", 0)])
+        canned = (
+            ControlActivationRecord(
+                control_epoch_id="epoch-1",
+                control_type="drawdown_breach",
+                activated_at=NOW,
+                deactivated_at=None,
+            ),
+        )
+        with patch.object(runner_module, "_read_control_activations", return_value=canned):
+            result_dir = run_backtest(str(config_path), [str(data_path)], str(tmp_path / "out"))
+
+        payload = json.loads((result_dir / "metrics.json").read_text(encoding="utf-8"))
+        assert payload["control_activations"] == [
+            {
+                "control_epoch_id": "epoch-1",
+                "control_type": "drawdown_breach",
+                "activated_at": NOW.isoformat().replace("+00:00", "Z"),
+                "deactivated_at": None,
+            }
+        ]
+
+    def test_activations_outside_the_scoring_window_are_excluded(self, tmp_path: Path) -> None:
+        config_path = _write_config(tmp_path)
+        bars = [_bar_payload("SPY", i) for i in range(3)]
+        data_path = _write_bars(tmp_path, "spy.jsonl", bars)
+        # `outside` both began and (genuinely) ended strictly before
+        # score_start -- its real active interval never overlaps the
+        # scoring window at all.
+        outside = ControlActivationRecord(
+            control_epoch_id="epoch-outside",
+            control_type="daily_loss_breach",
+            activated_at=NOW - timedelta(hours=1),
+            deactivated_at=NOW - timedelta(minutes=30),
+        )
+        inside = ControlActivationRecord(
+            control_epoch_id="epoch-inside",
+            control_type="daily_loss_breach",
+            activated_at=NOW + timedelta(minutes=1),
+            deactivated_at=None,
+        )
+        with patch.object(
+            runner_module, "_read_control_activations", return_value=(outside, inside)
+        ):
+            result_dir = run_backtest(
+                str(config_path),
+                [str(data_path)],
+                str(tmp_path / "out"),
+                score_start=NOW,
+                score_end=NOW + timedelta(minutes=2),
+            )
+
+        payload = json.loads((result_dir / "metrics.json").read_text(encoding="utf-8"))
+        epoch_ids = [row["control_epoch_id"] for row in payload["control_activations"]]
+        assert epoch_ids == ["epoch-inside"]
+
+    def test_warmup_activation_still_active_at_the_boundary_is_retained(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 9 Packet B v6a remediation, invariant (D): a control
+        activation that began *before* score_start during warmup replay and
+        is still active (never deactivated) when scoring begins must be
+        retained -- it genuinely overlaps the scoring window even though it
+        never literally activated inside it."""
+        config_path = _write_config(tmp_path)
+        bars = [_bar_payload("SPY", i) for i in range(3)]
+        data_path = _write_bars(tmp_path, "spy.jsonl", bars)
+        warmup_still_active = ControlActivationRecord(
+            control_epoch_id="epoch-warmup",
+            control_type="drawdown_breach",
+            activated_at=NOW - timedelta(hours=1),
+            deactivated_at=None,
+        )
+        deactivated_during_window = ControlActivationRecord(
+            control_epoch_id="epoch-during",
+            control_type="daily_loss_breach",
+            activated_at=NOW - timedelta(minutes=30),
+            deactivated_at=NOW + timedelta(minutes=1),
+        )
+        deactivated_exactly_at_score_start = ControlActivationRecord(
+            control_epoch_id="epoch-boundary",
+            control_type="daily_loss_breach",
+            activated_at=NOW - timedelta(minutes=45),
+            deactivated_at=NOW,
+        )
+        with patch.object(
+            runner_module,
+            "_read_control_activations",
+            return_value=(
+                warmup_still_active,
+                deactivated_exactly_at_score_start,
+                deactivated_during_window,
+            ),
+        ):
+            result_dir = run_backtest(
+                str(config_path),
+                [str(data_path)],
+                str(tmp_path / "out"),
+                score_start=NOW,
+                score_end=NOW + timedelta(minutes=2),
+            )
+
+        payload = json.loads((result_dir / "metrics.json").read_text(encoding="utf-8"))
+        epoch_ids = {row["control_epoch_id"] for row in payload["control_activations"]}
+        assert epoch_ids == {"epoch-warmup", "epoch-during"}
 
 
 class TestRunnerSourceBoundaries:

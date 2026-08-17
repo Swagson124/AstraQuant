@@ -1918,3 +1918,208 @@ def test_folds_has_no_forbidden_import_surface():
 
 def test_validation_costs_has_no_forbidden_import_surface():
     _assert_phase9_module_has_no_forbidden_import_surface("backtest/validation_costs.py")
+
+
+# --- Phase 9 Packet B (Task 5-7) purity: artifact_reader.py/optimizer.py/
+# validation_report.py must remain equally free of a broker, credential,
+# environment, or network dependency. validation_runner.py is the one
+# deliberate exception -- it is the module that launches
+# scripts/run_backtest.py as a real subprocess with an explicitly scrubbed
+# environment (design doc, "Deterministic scheduling and cache"), so it
+# legitimately needs `os`/`subprocess`; it is checked separately below,
+# still forbidding every broker/network/credential-adjacent import and any
+# wholesale `os.environ` pass-through. scripts/run_validation.py -- the
+# thin Task 7 CLI -- gets its own dedicated check further below. ---
+
+
+def test_artifact_reader_has_no_forbidden_import_surface():
+    _assert_phase9_module_has_no_forbidden_import_surface("backtest/artifact_reader.py")
+
+
+def test_optimizer_has_no_forbidden_import_surface():
+    _assert_phase9_module_has_no_forbidden_import_surface("backtest/optimizer.py")
+
+
+def test_validation_report_has_no_forbidden_import_surface():
+    # validation_report.py's crash-safe stage-publish reconciliation
+    # legitimately needs `os` for exactly two atomic filesystem primitives:
+    # os.path.lexists (symlink-aware existence check) and os.replace (atomic
+    # rename). Unlike validation_models.py/dataset.py/folds.py/
+    # validation_costs.py/artifact_reader.py/optimizer.py, `os` is narrowly
+    # permitted here -- but only for that exact surface, verified below --
+    # while every other forbidden root (broker/network/credential-adjacent,
+    # subprocess, sqlite3, tradebot.execution/risk) stays fully forbidden.
+    path = SRC_ROOT / "backtest" / "validation_report.py"
+    imported_modules, forbidden_calls = _pure_module_import_surface(path)
+    forbidden_roots = _PHASE9_FORBIDDEN_IMPORT_ROOTS - {"os"}
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], f"validation_report.py imports forbidden surface: {offenders}"
+    assert forbidden_calls == [], f"validation_report.py makes forbidden calls: {forbidden_calls}"
+
+    # No other os attribute access is permitted -- in particular no
+    # os.environ, os.getenv, os.system, os.popen, os.fork, os.exec*, or
+    # os.remove/os.unlink/os.makedirs -- so this module can never read
+    # secrets/credentials, touch the environment, or spawn a process.
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    allowed_os_attrs = {"replace", "path"}
+    allowed_os_path_attrs = {"lexists"}
+    os_surface_offenders = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "os"
+            and node.attr not in allowed_os_attrs
+        ):
+            os_surface_offenders.append((node.attr, node.lineno))
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id == "os"
+            and node.value.attr == "path"
+            and node.attr not in allowed_os_path_attrs
+        ):
+            os_surface_offenders.append((f"path.{node.attr}", node.lineno))
+    assert (
+        os_surface_offenders == []
+    ), f"validation_report.py uses forbidden os surface: {os_surface_offenders}"
+
+
+def test_validation_runner_has_no_broker_credential_or_network_import_surface():
+    path = SRC_ROOT / "backtest" / "validation_runner.py"
+    imported_modules, _forbidden_calls = _pure_module_import_surface(path)
+    forbidden_roots = {
+        "alpaca",
+        "httpx",
+        "requests",
+        "socket",
+        "sqlite3",
+        "urllib",
+        "tradebot.brokers",
+        "tradebot.execution",
+        "tradebot.risk",
+    }
+    offenders = [
+        module
+        for module in imported_modules
+        if module
+        and any(module == root or module.startswith(f"{root}.") for root in forbidden_roots)
+    ]
+    assert offenders == [], f"validation_runner.py imports forbidden surface: {offenders}"
+
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    string_constants = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    assert ".env" not in string_constants, "validation_runner.py must never reference a .env file"
+
+    # os.environ is only ever accessed for a single explicitly-allowlisted
+    # key via `.get(...)` -- never copied, iterated, or splatted wholesale
+    # into a candidate subprocess's own environment.
+    non_get_environ_accesses = [
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "os"
+        and node.value.attr == "environ"
+        and node.attr != "get"
+    ]
+    assert non_get_environ_accesses == [], (
+        "validation_runner.py must access os.environ only through .get(), never "
+        f"{non_get_environ_accesses}"
+    )
+    splat_offenders = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.keyword)
+        and node.arg is None
+        and isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "os"
+        and node.value.attr == "environ"
+    ]
+    assert splat_offenders == [], "validation_runner.py must never splat os.environ into a call"
+
+
+# --- Phase 9 Task 7 CLI purity: scripts/run_validation.py must remain
+# local-only -- no broker SDK, no credential/environment read of its own, no
+# paper/live flag, mirroring scripts/run_backtest.py's own already-
+# documented Phase 8 guarantees. ---
+
+RUN_VALIDATION_CLI_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_validation.py"
+
+
+def test_run_validation_cli_never_imports_a_broker_sdk():
+    text = RUN_VALIDATION_CLI_PATH.read_text(encoding="utf-8")
+    assert "import alpaca" not in text and "from alpaca" not in text
+    assert "tradebot.brokers" not in text
+
+
+def test_run_validation_cli_never_reads_environment_variables_or_dotenv():
+    tree = ast.parse(
+        RUN_VALIDATION_CLI_PATH.read_text(encoding="utf-8"), filename=str(RUN_VALIDATION_CLI_PATH)
+    )
+    forbidden_calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in {"getenv", "environ"}:
+            forbidden_calls.append((node.attr, node.lineno))
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getenv"
+        ):
+            forbidden_calls.append(("getenv", node.lineno))
+    assert forbidden_calls == [], (
+        f"scripts/run_validation.py must never read an environment variable itself: "
+        f"{forbidden_calls}"
+    )
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.append(node.module)
+    assert "dotenv" not in imported_modules
+    string_constants = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    assert ".env" not in string_constants
+
+
+def test_run_validation_cli_never_accepts_a_paper_or_live_flag():
+    tree = ast.parse(
+        RUN_VALIDATION_CLI_PATH.read_text(encoding="utf-8"), filename=str(RUN_VALIDATION_CLI_PATH)
+    )
+    flag_names: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            flag_names.append(node.args[0].value)
+    forbidden_substrings = ("paper", "live", "gate-a", "gate_a")
+    offenders = [
+        flag
+        for flag in flag_names
+        if any(substring in flag.lower() for substring in forbidden_substrings)
+    ]
+    assert (
+        offenders == []
+    ), f"scripts/run_validation.py must never accept a paper/live/Gate A flag: {offenders}"
+    assert flag_names, "scripts/run_validation.py must declare its documented CLI flags"

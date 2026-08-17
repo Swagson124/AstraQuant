@@ -149,13 +149,14 @@ whole snapshot directory is removed in a `finally` block on every exit path
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path, PosixPath, WindowsPath
 
 import yaml
@@ -169,7 +170,7 @@ from tradebot.backtest.artifacts import (
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.costs import CompositeCostModel
 from tradebot.backtest.execution import SimulatedExecutionHandler
-from tradebot.backtest.metrics import compare_strategies, compute_metrics
+from tradebot.backtest.metrics import ControlActivationRecord, compare_strategies, compute_metrics
 from tradebot.backtest.models import BacktestResult
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
@@ -180,9 +181,15 @@ from tradebot.core.config import (
     load_strategy_configs,
 )
 from tradebot.core.engine import EventDrivenEngine
-from tradebot.core.identity import build_atr_evidence_identity, build_atr_evidence_stable_identity
+from tradebot.core.exposure_ledger import _exact_product, _exact_sum
+from tradebot.core.identity import (
+    build_atr_evidence_identity,
+    build_atr_evidence_stable_identity,
+    build_control_epoch_id,
+)
 from tradebot.core.models import Bar
 from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
+from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import Timeframe
 from tradebot.execution.admission.risk_context_service import (
     PRICE_SCALE,
@@ -195,6 +202,7 @@ from tradebot.strategies.base import build_strategies_from_config
 from tradebot.strategies.indicators import ATR
 
 __all__ = [
+    "RunBacktestControlEvidenceIntegrityError",
     "RunBacktestError",
     "RunBacktestInputError",
     "RunBacktestUnsupportedError",
@@ -225,6 +233,28 @@ class RunBacktestUnsupportedError(RunBacktestError):
     module does not implement (see module docstring) -- e.g. an ATR period
     this run's local ATR evidence source has no tracker for, or that has not
     yet seeded. Never silently approximated."""
+
+
+class RunBacktestControlEvidenceIntegrityError(RunBacktestError):
+    """Raised by `_read_control_activations` (Phase 9 Packet B v6c
+    remediation) when a `control_epochs` row this run's own
+    `RiskContextService` persisted does not carry exactly one authenticated
+    `control_epoch_causation_evidence` row: missing or duplicate causation
+    rows (`fetchall`-and-require-exactly-one, never `fetchone`, so a
+    hostile schema lacking the production `PRIMARY KEY` constraint can never
+    silently pick one arbitrary row among several), non-canonical or
+    duplicate-key `evidence_json`, a recomputed hash disagreeing with the
+    persisted `evidence_hash`, non-canonical `recorded_at`/`activated_at`/
+    `deactivated_at`, a missing or disagreeing embedded/columnar
+    `cause_type`, a missing `evidence_json.evaluated_at`, `control_epochs.
+    activated_at`/`control_epoch_causation_evidence.recorded_at`/
+    `evidence_json.evaluated_at` disagreeing with one another, or a
+    `control_epoch_id` that does not equal `build_control_epoch_id(
+    control_type, activated_at)`. A control activation is independently
+    hash-bound result evidence, never a field `metrics.json`
+    self-authorizes -- this scan runs before any `ControlActivationRecord`/
+    `BacktestResult` is ever constructed, so a tampered or incomplete
+    causation row can never silently reach evidence."""
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +797,720 @@ def _build_strategy_resolver(admission_store: AdmissionStore):
 
 
 # ---------------------------------------------------------------------------
+# Scoring-window replay (Phase 9 Packet B, focused Critical remediation).
+# `run_backtest` always replays every supplied bar (unchanged) -- an
+# optional `score_start`/`score_end` pair instead scopes which *evidence*
+# (equity curve, completed round trips, control activations) counts toward
+# this run's own metrics/artifacts, exactly mirroring `ValidationFold`'s own
+# half-open `[score_start, score_end)` convention (design doc, "Walk-forward
+# scoring": "replayed from the canonical anchor through the relevant fold
+# end. Scoring uses only complete round trips whose entry and exit are both
+# inside the scoring interval. Equity scoring starts from the first
+# scoring-boundary mark"). Every bar strictly before `score_start` still
+# runs through the real engine/risk/gateway/simulator path -- warming up
+# indicators, opening real positions, and genuinely evaluating (and, if
+# warranted, activating) daily-loss/drawdown controls -- it is only ever
+# excluded from the *scored* equity curve/round trips, never skipped by the
+# replay itself.
+# ---------------------------------------------------------------------------
+
+
+def _require_utc_datetime(name: str, value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise RunBacktestInputError(f"{name} must be timezone-aware UTC, got {value!r}")
+
+
+def _scope_result_to_scoring_window(
+    result: BacktestResult, score_start: datetime, score_end: datetime
+) -> BacktestResult:
+    """Filters `result.equity_curve` to points at/after `score_start` and
+    strictly before `score_end` (the first surviving point is therefore the
+    real engine's own mark at or immediately after `score_start` --
+    "the first scoring-boundary mark", already reflecting every position and
+    control effect the full warmup replay produced), and `result.
+    round_trip_trades` to only those whose `entry_time`/`exit_time` are
+    *both* inside that same half-open interval. `execution_results` (the
+    raw fill-level audit trail) is left complete/unfiltered -- Phase 8's own
+    trade-level metrics never read it directly (see `metrics.py`'s module
+    docstring). `result.control_activations` is left untouched here -- see
+    `_activations_overlapping_scoring_window` (Phase 9 Packet B v6a
+    remediation, invariant (D)), applied by `run_backtest` before this
+    function's own `result` is ever constructed."""
+    scoped_equity_curve = tuple(
+        point for point in result.equity_curve if score_start <= point.at < score_end
+    )
+    scoped_round_trip_trades = tuple(
+        trade
+        for trade in result.round_trip_trades
+        if trade.entry_time >= score_start and trade.exit_time < score_end
+    )
+    return BacktestResult(
+        config=result.config,
+        equity_curve=scoped_equity_curve,
+        execution_results=result.execution_results,
+        round_trip_trades=scoped_round_trip_trades,
+        control_activations=result.control_activations,
+    )
+
+
+def _activations_overlapping_scoring_window(
+    activations: tuple[ControlActivationRecord, ...], score_start: datetime, score_end: datetime
+) -> tuple[ControlActivationRecord, ...]:
+    """Retains every control activation whose real active interval
+    `[activated_at, deactivated_at or +inf)` overlaps the half-open scoring
+    window `[score_start, score_end)` -- including a warmup activation that
+    began *before* `score_start` and is either still active (`deactivated_at
+    is None`) or deactivated strictly after `score_start` (Phase 9 Packet B
+    v6a remediation, invariant (D); design doc, "no daily-loss or drawdown
+    control activation is hidden by later recovery"). An activation that
+    both began and ended strictly before `score_start`, or that only begins
+    at/after `score_end`, never overlaps and is excluded."""
+    return tuple(
+        activation
+        for activation in activations
+        if activation.activated_at < score_end
+        and (activation.deactivated_at is None or activation.deactivated_at > score_start)
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """`object_pairs_hook` for `json.loads` -- rejects a duplicate JSON
+    object key fail-closed rather than silently keeping only the last value
+    (Python `json`'s own default). Mirrors `phase7d_schema._reject_
+    duplicate_keys`'s own documented rationale."""
+    seen: set[str] = set()
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        seen.add(key)
+        result[key] = value
+    return result
+
+
+def _canonical_causation_json_dumps(obj: object) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _require_canonical_utc_timestamp(label: str, raw: object) -> datetime:
+    """`label`'s own persisted timestamp column must be canonical UTC
+    ISO-8601 spelling -- exact `.isoformat()` output only, matching
+    `phase7d_schema._parse_canonical_utc`'s own documented rationale: every
+    timestamp this codebase's stores ever persist is written via `datetime.
+    isoformat()` on an already-UTC-aware value, so any other spelling can
+    only originate from tampering. Returns the parsed value. Phase 9 Packet
+    B v6c remediation applies this to every `control_epochs`/`control_
+    epoch_causation_evidence` timestamp column this module reads
+    (`activated_at`/`deactivated_at` too, not just `recorded_at`)."""
+    if type(raw) is not str:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"{label} must be a persisted TEXT timestamp, got {raw!r}"
+        )
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"{label} {raw!r} is not a valid ISO-8601 timestamp: {exc}"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0) or parsed.isoformat() != raw:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"{label} {raw!r} is not canonical UTC ISO-8601 spelling"
+        )
+    return parsed
+
+
+_CAUSATION_CAUSE_TYPE_TO_CONTROL_TYPE: dict[str, str] = {
+    "daily_loss_breach": "daily_loss_breach",
+    "drawdown_breach": "drawdown_breach",
+}
+"""`daily_loss_breach`/`drawdown_breach` only -- `_read_control_activations`
+already filters `control_epochs` to these two `control_type` values (a
+`kill_switch` epoch is a distinct, externally-triggered operator action no
+ordinary backtest replay can produce), so `cause_type == 'kill_switch_file'`
+(the third value `phase7d_schema`'s own committed `CHECK` constraint allows)
+can never legitimately appear here."""
+
+_CAUSATION_EVIDENCE_SCHEMA_VERSION = 2
+"""The exact `schema_version` every genuine `daily_loss_breach`/
+`drawdown_breach` causation row's `evidence_json` embeds -- both
+`Phase7DCapitalControlStore._prepare_daily_loss_breach_evidence`/
+`_prepare_drawdown_breach_evidence` (`phase7d_capital_control_store.py`)
+mint only this one literal value; there is no other genuine mint path for
+either cause type this backtest replay can ever produce."""
+
+_CAUSATION_EVIDENCE_ANCHOR_EQUITY_FIELD: dict[str, str] = {
+    "daily_loss_breach": "daily_baseline_equity",
+    "drawdown_breach": "high_water_mark_equity",
+}
+"""The one cause-specific v2 evidence field name distinguishing
+`_prepare_daily_loss_breach_evidence`'s own payload from `_prepare_
+drawdown_breach_evidence`'s -- every other v2 field name below is shared
+verbatim between both mint paths."""
+
+_CAUSATION_EVIDENCE_COMMON_STRING_FIELDS = (
+    "evaluator_version",
+    "policy_hash",
+    "limit_pct",
+    "exposure_ledger_snapshot_identity",
+    "account_snapshot_identity",
+    "anchor_event_id",
+    "account_equity",
+    "detail",
+)
+"""Every plain non-empty-string v2 causation-evidence field both mint paths
+embed identically -- `schema_version`/`cause_type`/`evaluated_at`/
+`is_breached`/the cause-specific anchor-equity field each have their own
+distinct type/invariant, checked separately."""
+
+_SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+_CAUSATION_EVIDENCE_EVALUATOR_VERSION: dict[str, str] = {
+    "daily_loss_breach": "daily_loss_guard_v1",
+    "drawdown_breach": "drawdown_guard_v1",
+}
+"""The exact `evaluator_version` string each cause type's own mint path
+embeds -- `Phase7DCapitalControlStore._DAILY_LOSS_EVALUATOR_VERSION`/
+`_DRAWDOWN_EVALUATOR_VERSION` (`phase7d_capital_control_store.py`)
+respectively -- never the other cause's own version string."""
+
+_CAUSATION_EVIDENCE_ANCHOR_EVENT_ID_PATTERN: dict[str, re.Pattern[str]] = {
+    "daily_loss_breach": re.compile(r"^dbe-[0-9a-f]{32}$"),
+    "drawdown_breach": re.compile(r"^hwe-[0-9a-f]{16}$"),
+}
+"""Cause-appropriate deterministic anchor identity shape. A genuine
+`daily_loss_breach` anchor is always the current trading day's `daily_
+baseline_events` row, minted only via `core.identity.build_daily_baseline_
+rollover_event_id` (a `dbe-` prefix over a 32-lowercase-hex SHA-256
+prefix) -- backtest replay's own `roll_daily_baseline_for_new_trading_day`
+seam (see this module's docstring above) never exercises the alternate
+account-activity-adjustment mint path. A genuine `drawdown_breach` anchor
+is always the current `high_water_mark_events` row, minted only via
+`Phase7DCapitalControlStore.advance_high_water_mark_using_connection`'s own
+`_new_id("hwe")` (a `hwe-` prefix over 16 lowercase hex digits drawn from a
+random UUID) -- the account-activity-adjustment `hwe-`-prefixed 32-hex path
+is likewise never exercised by backtest replay's `synchronize_high_water_
+mark` seam."""
+
+_CAUSATION_EVIDENCE_ANCHOR_TABLE: dict[str, str] = {
+    "daily_loss_breach": "daily_baseline_events",
+    "drawdown_breach": "high_water_mark_events",
+}
+_CAUSATION_EVIDENCE_ANCHOR_TABLE_EQUITY_COLUMN: dict[str, str] = {
+    "daily_loss_breach": "baseline_equity",
+    "drawdown_breach": "high_water_mark_equity",
+}
+"""The persisted anchor table/equity-column pair each cause type's own
+`anchor_event_id` must resolve to -- both tables share this same run's one
+SQLite database with `control_epoch_causation_evidence`, so the referenced
+anchor authority is always available to cross-check."""
+
+
+def _require_causation_evidence_string_field(
+    control_epoch_id: str, parsed: dict, field: str
+) -> str:
+    value = parsed[field]
+    if type(value) is not str or not value.strip():
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json.{field} "
+            f"must be a non-empty string, got {value!r}"
+        )
+    return value
+
+
+def _require_canonical_percent_causation_decimal(
+    control_epoch_id: str, field: str, raw: str
+) -> Decimal:
+    """`field`'s own string must parse as a finite Decimal within
+    `core.config.PercentagePolicyField`'s own `[0, 100]` domain (`RiskConfig.
+    daily_loss_limit_pct`/`max_drawdown_circuit_breaker_pct`) -- rejects
+    non-Decimal text, NaN, +/-Infinity, and any out-of-range percentage.
+
+    Returns the *canonical* Decimal: a signed-zero value (`Decimal('-0.0')`
+    -- the exact string a genuine `RiskConfig` percent field's legitimate
+    0% limit can serialize as, since `PercentagePolicyField`'s own `ge=0`
+    float validation admits `-0.0`) is collapsed to unsigned `Decimal(0)`,
+    exactly mirroring `risk.position_limits._canonical_unsigned_percent` --
+    both `evaluate_daily_loss`/`evaluate_drawdown` call that same helper
+    before ever multiplying by a limit, because `_exact_product` rejects
+    any negative sign bit regardless of numeric value. Callers must use
+    this function's own return value wherever `limit_pct` feeds arithmetic
+    -- never re-parse `raw` directly -- or that same sign bit leaks back
+    in."""
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"{field} must parse as an exact Decimal, got {raw!r}"
+        ) from exc
+    if not value.is_finite() or value < 0 or value > 100:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"{field} must be a finite Decimal in [0, 100] (matching core.config."
+            f"PercentagePolicyField's own domain), got {raw!r}"
+        )
+    if value == 0:
+        return Decimal(0)
+    return value
+
+
+def _require_positive_finite_causation_decimal(
+    control_epoch_id: str, field: str, raw: str
+) -> Decimal:
+    """`field`'s own string must parse as a finite, strictly positive
+    Decimal -- matching `risk.daily_loss_guard`/`risk.drawdown_guard`'s own
+    identical `account_equity`/`daily_baseline_equity`/`high_water_mark_
+    equity` invariant (each evaluator rejects `<= 0`, which -- since
+    `Decimal('-0') == 0` -- also rejects negative zero). Rejects
+    non-Decimal text, NaN, +/-Infinity, zero, and any negative value."""
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"{field} must parse as an exact Decimal, got {raw!r}"
+        ) from exc
+    if not value.is_finite() or value <= 0:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"{field} must be a finite, strictly positive Decimal (matching risk.daily_loss_"
+            f"guard/risk.drawdown_guard's own account/anchor equity invariant), got {raw!r}"
+        )
+    return value
+
+
+def _authenticate_causation_evidence_v2_shape(
+    parsed: dict, *, control_epoch_id: str, cause_type: str
+) -> None:
+    """Authenticates `parsed`'s own complete `schema_version == 2` shape for
+    `cause_type` (Phase 9 Packet B remediation, Important finding 2): the
+    exact mandatory field set, per-field type, and cause-specific invariants
+    both `Phase7DCapitalControlStore._prepare_daily_loss_breach_evidence`/
+    `_prepare_drawdown_breach_evidence` actually mint -- never merely
+    `cause_type`/`evaluated_at` alone. Rejects a missing or non-`2`
+    `schema_version`, an incomplete or over-complete field set (e.g. a
+    hand-rolled two-field `{cause_type, evaluated_at}` payload, or the
+    other cause type's own anchor-equity field name substituted for this
+    one's), a wrong field type, or an `is_breached` other than `True` (a
+    control epoch can only ever be minted from a genuine breach).
+
+    Causation remediation follow-up: also authenticates the actual
+    cause-specific v2 *semantic* contract, never merely arbitrary non-empty/
+    Decimal-parseable strings -- `evaluator_version` must be exactly this
+    `cause_type`'s own evaluator (`_CAUSATION_EVIDENCE_EVALUATOR_VERSION`,
+    never the other cause's), `anchor_event_id` must match this cause
+    type's own deterministic identity shape
+    (`_CAUSATION_EVIDENCE_ANCHOR_EVENT_ID_PATTERN`), `policy_hash`/
+    `exposure_ledger_snapshot_identity` must each be a canonical lowercase
+    64-hex SHA-256 digest, `limit_pct` must be a finite Decimal in the
+    production `[0, 100]` percent domain, and `account_equity`/the
+    cause-specific anchor-equity field must each be a finite, strictly
+    positive Decimal -- rejecting NaN, +/-Infinity, negative, and negative-
+    zero values the same way `risk.daily_loss_guard`/`risk.drawdown_guard`
+    themselves would. Called only for `cause_type in _CAUSATION_CAUSE_TYPE_
+    TO_CONTROL_TYPE`, so `cause_type` is always one of the two known keys."""
+    anchor_field = _CAUSATION_EVIDENCE_ANCHOR_EQUITY_FIELD[cause_type]
+    expected_fields = frozenset(
+        {"schema_version", "cause_type", "evaluated_at", "is_breached", anchor_field}
+        | set(_CAUSATION_EVIDENCE_COMMON_STRING_FIELDS)
+    )
+    actual_fields = frozenset(parsed)
+    if actual_fields != expected_fields:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json must "
+            f"contain exactly the schema_version={_CAUSATION_EVIDENCE_SCHEMA_VERSION} "
+            f"{cause_type!r} field set {sorted(expected_fields)!r}, got {sorted(actual_fields)!r}"
+        )
+
+    schema_version = parsed["schema_version"]
+    if type(schema_version) is not int or schema_version != _CAUSATION_EVIDENCE_SCHEMA_VERSION:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"schema_version must be exactly the int {_CAUSATION_EVIDENCE_SCHEMA_VERSION!r}, "
+            f"got {schema_version!r}"
+        )
+
+    for field in _CAUSATION_EVIDENCE_COMMON_STRING_FIELDS:
+        _require_causation_evidence_string_field(control_epoch_id, parsed, field)
+    _require_causation_evidence_string_field(control_epoch_id, parsed, anchor_field)
+    _require_causation_evidence_string_field(control_epoch_id, parsed, "evaluated_at")
+
+    for sha256_field in ("policy_hash", "exposure_ledger_snapshot_identity"):
+        sha256_value = parsed[sha256_field]
+        if _SHA256_HEX_PATTERN.fullmatch(sha256_value) is None:
+            raise RunBacktestControlEvidenceIntegrityError(
+                f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+                f"{sha256_field} must be a canonical lowercase 64-hex SHA-256 digest, got "
+                f"{sha256_value!r}"
+            )
+
+    expected_evaluator_version = _CAUSATION_EVIDENCE_EVALUATOR_VERSION[cause_type]
+    evaluator_version = parsed["evaluator_version"]
+    if evaluator_version != expected_evaluator_version:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"evaluator_version for cause_type {cause_type!r} must be exactly "
+            f"{expected_evaluator_version!r}, got {evaluator_version!r}"
+        )
+
+    anchor_event_id = parsed["anchor_event_id"]
+    anchor_event_id_pattern = _CAUSATION_EVIDENCE_ANCHOR_EVENT_ID_PATTERN[cause_type]
+    if anchor_event_id_pattern.fullmatch(anchor_event_id) is None:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"anchor_event_id for cause_type {cause_type!r} must match "
+            f"{anchor_event_id_pattern.pattern!r}, got {anchor_event_id!r}"
+        )
+
+    _require_canonical_percent_causation_decimal(control_epoch_id, "limit_pct", parsed["limit_pct"])
+    _require_positive_finite_causation_decimal(
+        control_epoch_id, "account_equity", parsed["account_equity"]
+    )
+    _require_positive_finite_causation_decimal(control_epoch_id, anchor_field, parsed[anchor_field])
+
+    is_breached = parsed["is_breached"]
+    if type(is_breached) is not bool or is_breached is not True:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"is_breached must be exactly True, got {is_breached!r}"
+        )
+
+
+def _authenticate_causation_evidence_anchor_row(
+    conn, *, control_epoch_id: str, cause_type: str, parsed: dict, activated_at: datetime
+) -> None:
+    """Causation remediation follow-up: `parsed["anchor_event_id"]` must
+    resolve to a genuinely persisted anchor row in this exact same run's
+    SQLite database -- `daily_baseline_events` for `daily_loss_breach`,
+    `high_water_mark_events` for `drawdown_breach` (`_CAUSATION_EVIDENCE_
+    ANCHOR_TABLE`/`_CAUSATION_EVIDENCE_ANCHOR_TABLE_EQUITY_COLUMN`) --
+    never merely a well-formed-looking string. Requires: a matching row
+    exists (a well-formed but wrong/unlinked anchor is rejected); its own
+    scaled-integer equity (`core.scaled_decimal.from_scaled_int`) equals
+    `parsed`'s own already-validated anchor-equity Decimal exactly (an
+    anchor-row equity mismatch is rejected -- evidence can never
+    self-authorize a value the persisted anchor authority disagrees with);
+    and its own canonical `recorded_at` is never after `activated_at` (an
+    anchor cannot justify a breach evaluated before that anchor was ever
+    established). Called only after `_authenticate_causation_evidence_v2_
+    shape` has already validated `anchor_event_id`'s own format and the
+    anchor-equity field's own finite/positive Decimal domain."""
+    table = _CAUSATION_EVIDENCE_ANCHOR_TABLE[cause_type]
+    equity_column = _CAUSATION_EVIDENCE_ANCHOR_TABLE_EQUITY_COLUMN[cause_type]
+    anchor_field = _CAUSATION_EVIDENCE_ANCHOR_EQUITY_FIELD[cause_type]
+    anchor_event_id = parsed["anchor_event_id"]
+
+    row = conn.execute(
+        f"SELECT {equity_column}, money_scale, recorded_at FROM {table} WHERE event_id = ?",
+        (anchor_event_id,),
+    ).fetchone()
+    if row is None:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"anchor_event_id {anchor_event_id!r} does not correspond to any persisted "
+            f"{table} row"
+        )
+
+    stored_equity = row[equity_column]
+    stored_scale = row["money_scale"]
+    if type(stored_equity) is not int or type(stored_scale) is not int:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: {table} row for "
+            f"anchor_event_id {anchor_event_id!r} must persist {equity_column}/money_scale as "
+            "SQLite INTEGER"
+        )
+    try:
+        persisted_equity = from_scaled_int(stored_equity, stored_scale)
+    except ValueError as exc:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: {table} row for "
+            f"anchor_event_id {anchor_event_id!r} has an unreadable scaled equity: {exc}"
+        ) from exc
+
+    evidence_equity = Decimal(parsed[anchor_field])
+    if persisted_equity != evidence_equity:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json."
+            f"{anchor_field} {evidence_equity!r} disagrees with the persisted {table}."
+            f"{equity_column} {persisted_equity!r} for anchor_event_id {anchor_event_id!r}"
+        )
+
+    anchor_recorded_at = _require_canonical_utc_timestamp(
+        f"{table} row for anchor_event_id {anchor_event_id!r}: recorded_at",
+        row["recorded_at"],
+    )
+    if anchor_recorded_at > activated_at:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: {table}.recorded_at "
+            f"{row['recorded_at']!r} for anchor_event_id {anchor_event_id!r} is after this "
+            f"row's own activated_at {activated_at.isoformat()!r} -- an anchor cannot justify a "
+            "breach evaluated before that anchor was ever established"
+        )
+
+    _require_genuine_breach_predicate(
+        control_epoch_id,
+        anchor_field=anchor_field,
+        anchor_equity=persisted_equity,
+        account_equity=Decimal(parsed["account_equity"]),
+        limit_pct=_require_canonical_percent_causation_decimal(
+            control_epoch_id, "limit_pct", parsed["limit_pct"]
+        ),
+    )
+
+
+def _require_genuine_breach_predicate(
+    control_epoch_id: str,
+    *,
+    anchor_field: str,
+    anchor_equity: Decimal,
+    account_equity: Decimal,
+    limit_pct: Decimal,
+) -> None:
+    """Causation remediation follow-up (Important finding): independently
+    recomputes the exact cross-multiplied breach predicate `risk.daily_
+    loss_guard.evaluate_daily_loss`/`risk.drawdown_guard.evaluate_drawdown`
+    themselves compute -- `100 * anchor_equity >= 100 * account_equity +
+    anchor_equity * limit_pct` -- from already-authenticated persisted
+    anchor equity, evidence `account_equity`, and evidence `limit_pct`, and
+    requires it to hold. `evidence_json.is_breached` is never trusted
+    alone: `account_equity` strictly above `anchor_equity` can never
+    breach a nonnegative `limit_pct`; a genuine decline too small to cross
+    `limit_pct` never breaches either; and at `limit_pct == 100` no
+    strictly positive `account_equity` can ever breach (the inequality
+    reduces to `account_equity <= 0`). Boundary equality (`lhs == rhs`) is
+    still accepted -- both evaluators themselves use `>=`, never `>`.
+    Uses `core.exposure_ledger._exact_product`/`_exact_sum`, the identical
+    ambient-Decimal-context-independent exact arithmetic both evaluators
+    use, never a plain `Decimal` multiply/add that could silently round or
+    trap under a hostile ambient context. `_exact_product`/`_exact_sum`
+    themselves reject any negative sign bit (including signed zero) with a
+    raw `ValueError` -- every caller must already hand this function
+    canonicalized, sign-collapsed operands (`_require_positive_finite_
+    causation_decimal`/`_require_canonical_percent_causation_decimal`'s own
+    return values, never a raw re-parse of the evidence string), but a raw
+    `ValueError` is still never allowed to leak past this integrity scan:
+    caught here and re-raised as the one typed `RunBacktestControl
+    EvidenceIntegrityError` every other check in this scan already uses."""
+    try:
+        lhs = _exact_product(Decimal(100), anchor_equity)
+        rhs = _exact_sum(
+            (
+                _exact_product(Decimal(100), account_equity),
+                _exact_product(anchor_equity, limit_pct),
+            )
+        )
+    except ValueError as exc:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json's own "
+            f"account_equity={account_equity!r}/limit_pct={limit_pct!r} against persisted anchor "
+            f"{anchor_field}={anchor_equity!r} could not be evaluated by the exact breach "
+            f"predicate arithmetic: {exc}"
+        ) from exc
+    if lhs < rhs:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json's own "
+            f"account_equity={account_equity!r}/limit_pct={limit_pct!r} against persisted anchor "
+            f"{anchor_field}={anchor_equity!r} does not satisfy the production breach predicate "
+            "(100 * anchor >= 100 * equity + anchor * limit_pct) -- evidence_json.is_breached is "
+            "never trusted alone"
+        )
+
+
+def _authenticate_causation_evidence(
+    conn, *, control_epoch_id: str, control_type: str, activated_at_raw: str
+) -> None:
+    """Authenticates `control_epoch_id`'s own `control_epoch_causation_
+    evidence` row before any `ControlActivationRecord`/`BacktestResult`
+    evidence is ever constructed from it (Phase 9 Packet B v6c remediation):
+    a control activation is independently hash-bound result evidence, never
+    a field `metrics.json` self-authorizes. Mirrors `phase7d_schema._scan_
+    causation_evidence_integrity`'s own documented checks, applied read-only
+    to exactly this one already-selected `control_epochs` row (never a
+    schema-wide preflight scan, and never a write of any kind).
+
+    Reads with `fetchall` and requires exactly one matching row -- never
+    `fetchone`, which would silently pick one arbitrary row and ignore a
+    duplicate under a hostile schema that lacks (or no longer enforces) the
+    production `control_epoch_causation_evidence.control_epoch_id PRIMARY
+    KEY` constraint. `evidence_json`'s own embedded `cause_type`/
+    `evaluated_at` are mandatory (never optional, "if present" checks) --
+    the production evidence schema (`phase7d_capital_control_store.
+    _prepare_daily_loss_breach_evidence`/`_prepare_drawdown_breach_
+    evidence`) always embeds both, so a row missing either can only be
+    tampered or hand-rolled. Phase 9 Packet B remediation, Important
+    finding 2: `_authenticate_causation_evidence_v2_shape` additionally
+    requires the *complete* mandatory `schema_version == 2` field set,
+    per-field type, and cause-specific invariants both mint paths actually
+    embed -- an underspecified payload carrying only `cause_type`/
+    `evaluated_at` (or any other incomplete/over-complete/mistyped shape)
+    is rejected before any of the checks below ever run. `activated_at`
+    (the `control_epochs` column),
+    `recorded_at` (the causation row's own column), and `evidence_json.
+    evaluated_at` must all agree exactly -- `_mint_control_epoch` always
+    persists `recorded_at = activated_at.isoformat()`, and this codebase's
+    own admission-side re-authentication (`risk_context_service`'s own
+    `evaluated_at` cross-check) already requires `evidence_json.
+    evaluated_at == activated_at` for a genuine mint -- so any disagreement
+    among the three can only originate from tampering."""
+    rows = conn.execute(
+        "SELECT cause_type, evidence_json, evidence_hash, recorded_at "
+        "FROM control_epoch_causation_evidence WHERE control_epoch_id = ?",
+        (control_epoch_id,),
+    ).fetchall()
+    if len(rows) != 1:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epochs row {control_epoch_id!r} must have exactly one matching "
+            f"control_epoch_causation_evidence row, found {len(rows)}"
+        )
+    row = rows[0]
+    try:
+        parsed = json.loads(row["evidence_json"], object_pairs_hook=_reject_duplicate_json_keys)
+    except ValueError as exc:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json is not "
+            f"valid duplicate-key-free JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json must "
+            f"parse as a JSON object, got {type(parsed).__name__}"
+        )
+    canonical = _canonical_causation_json_dumps(parsed)
+    if row["evidence_json"] != canonical:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json is not "
+            "byte-identical to its own canonical serialization"
+        )
+    recomputed_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if recomputed_hash != row["evidence_hash"]:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: recomputed evidence "
+            f"hash {recomputed_hash!r} disagrees with the persisted evidence_hash "
+            f"{row['evidence_hash']!r}"
+        )
+    _require_canonical_utc_timestamp(
+        f"control_epoch_causation_evidence row {control_epoch_id!r}: recorded_at",
+        row["recorded_at"],
+    )
+    if "cause_type" not in parsed:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json must "
+            "embed its own cause_type"
+        )
+    embedded_cause_type = parsed["cause_type"]
+    if embedded_cause_type != row["cause_type"]:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: evidence_json's own "
+            f"cause_type {embedded_cause_type!r} disagrees with the column value "
+            f"{row['cause_type']!r}"
+        )
+    expected_control_type = _CAUSATION_CAUSE_TYPE_TO_CONTROL_TYPE.get(row["cause_type"])
+    if expected_control_type is None or expected_control_type != control_type:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: cause_type "
+            f"{row['cause_type']!r} is inconsistent with linked control_epochs.control_type "
+            f"{control_type!r}"
+        )
+    _authenticate_causation_evidence_v2_shape(
+        parsed, control_epoch_id=control_epoch_id, cause_type=row["cause_type"]
+    )
+    activated_at = _require_canonical_utc_timestamp(
+        f"control_epochs row {control_epoch_id!r}: activated_at", activated_at_raw
+    )
+    expected_control_epoch_id = build_control_epoch_id(control_type, activated_at)
+    if expected_control_epoch_id != control_epoch_id:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epochs row {control_epoch_id!r} does not equal its own deterministic "
+            f"build_control_epoch_id(control_type={control_type!r}, "
+            f"activated_at={activated_at_raw!r}) = {expected_control_epoch_id!r}"
+        )
+    embedded_evaluated_at = parsed["evaluated_at"]
+    if row["recorded_at"] != activated_at_raw or embedded_evaluated_at != activated_at_raw:
+        raise RunBacktestControlEvidenceIntegrityError(
+            f"control_epoch_causation_evidence row {control_epoch_id!r}: control_epochs."
+            f"activated_at ({activated_at_raw!r}), control_epoch_causation_evidence."
+            f"recorded_at ({row['recorded_at']!r}), and evidence_json.evaluated_at "
+            f"({embedded_evaluated_at!r}) must all agree exactly"
+        )
+    _authenticate_causation_evidence_anchor_row(
+        conn,
+        control_epoch_id=control_epoch_id,
+        cause_type=row["cause_type"],
+        parsed=parsed,
+        activated_at=activated_at,
+    )
+
+
+def _read_control_activations(db_path: Path) -> tuple[ControlActivationRecord, ...]:
+    """Reads every genuine daily-loss/drawdown control-epoch activation
+    this run's own `RiskContextService` actually persisted during replay
+    (Phase 7D `control_epochs` -- `daily_loss_breach`/`drawdown_breach`
+    `control_type` rows only; a `kill_switch` epoch is a distinct,
+    externally-triggered operator action no ordinary backtest replay can
+    produce) -- never an inferred/proxy value. Called with `db_path` still
+    intact, strictly before this run's ephemeral SQLite journal is removed
+    (see `run_backtest`'s own `finally` cleanup).
+
+    Phase 9 Packet B v6c remediation: each candidate row's own `control_
+    epoch_causation_evidence` row is authenticated (`_authenticate_
+    causation_evidence`) before it is ever allowed to become a
+    `ControlActivationRecord` -- a missing or duplicate causation row,
+    non-canonical/duplicate-key evidence JSON, a hash mismatch, a missing
+    or disagreeing cause/type, a `control_epoch_id` that disagrees with its
+    own deterministic `build_control_epoch_id`, or `activated_at`/
+    `recorded_at`/`evidence_json.evaluated_at` disagreeing with one another
+    all fail closed here, raising `RunBacktestControlEvidenceIntegrityError`
+    before any `BacktestResult` is ever constructed. `activated_at`/
+    `deactivated_at` (this table's own columns) must each be canonical UTC
+    ISO-8601 spelling too, independently of `_authenticate_causation_
+    evidence`'s own `activated_at` check."""
+    conn = open_connection(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT control_epoch_id, control_type, activated_at, deactivated_at "
+            "FROM control_epochs "
+            "WHERE control_type IN ('daily_loss_breach', 'drawdown_breach') "
+            "ORDER BY activated_at, control_epoch_id"
+        ).fetchall()
+        activated_ats: list[datetime] = []
+        deactivated_ats: list[datetime | None] = []
+        for row in rows:
+            _authenticate_causation_evidence(
+                conn,
+                control_epoch_id=row["control_epoch_id"],
+                control_type=row["control_type"],
+                activated_at_raw=row["activated_at"],
+            )
+            activated_ats.append(
+                _require_canonical_utc_timestamp(
+                    f"control_epochs row {row['control_epoch_id']!r}: activated_at",
+                    row["activated_at"],
+                )
+            )
+            deactivated_ats.append(
+                _require_canonical_utc_timestamp(
+                    f"control_epochs row {row['control_epoch_id']!r}: deactivated_at",
+                    row["deactivated_at"],
+                )
+                if row["deactivated_at"] is not None
+                else None
+            )
+    finally:
+        conn.close()
+    return tuple(
+        ControlActivationRecord(
+            control_epoch_id=row["control_epoch_id"],
+            control_type=row["control_type"],
+            activated_at=activated_at,
+            deactivated_at=deactivated_at,
+        )
+        for row, activated_at, deactivated_at in zip(
+            rows, activated_ats, deactivated_ats, strict=True
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
 # run_backtest
 # ---------------------------------------------------------------------------
 
@@ -777,6 +1521,8 @@ def run_backtest(
     output_dir: str | Path,
     *,
     runtime_config_dir: str | Path = DEFAULT_CONFIG_DIR,
+    score_start: datetime | None = None,
+    score_end: datetime | None = None,
 ) -> Path:
     """Runs one complete local Phase 8 backtest and writes its canonical
     artifact set. See module docstring for the full composition and its
@@ -802,7 +1548,26 @@ def run_backtest(
     `build_run_id`'s own identity (see that function's docstring) so two
     runs over genuinely different runtime configuration can never silently
     collide on the same run ID, while two differently-laid-out directories
-    holding identical content always agree."""
+    holding identical content always agree.
+
+    `score_start`/`score_end` (Phase 9 Packet B) are an optional, both-or-
+    neither half-open `[score_start, score_end)` scoring window -- see the
+    "Scoring-window replay" section above `_scope_result_to_scoring_window`
+    for the exact scoping semantics. `None`/`None` (the default) preserves
+    every pre-existing caller's exact behavior: every replayed bar's own
+    evidence counts, exactly as before this parameter existed."""
+    if (score_start is None) != (score_end is None):
+        raise RunBacktestInputError(
+            "score_start and score_end must both be provided or both omitted, got "
+            f"score_start={score_start!r} score_end={score_end!r}"
+        )
+    if score_start is not None:
+        _require_utc_datetime("score_start", score_start)
+        _require_utc_datetime("score_end", score_end)
+        if score_end <= score_start:
+            raise RunBacktestInputError(
+                f"score_end ({score_end!r}) must be after score_start ({score_start!r})"
+            )
     checked_config_path = _require_local_file(
         _reject_url_and_resolve(config_path, "config_path"), "config_path"
     )
@@ -835,7 +1600,13 @@ def run_backtest(
         snapshot_data_paths = _snapshot_data_paths(checked_data_paths, input_snapshot_dir / "data")
 
         provenance = _load_run_provenance(snapshot_runtime_config_dir)
-        run_id = build_run_id(config=config, data_paths=snapshot_data_paths, provenance=provenance)
+        run_id = build_run_id(
+            config=config,
+            data_paths=snapshot_data_paths,
+            provenance=provenance,
+            score_start=score_start,
+            score_end=score_end,
+        )
 
         per_file_bars = tuple(_load_local_bars(p) for p in snapshot_data_paths)
         seen_bar_keys: dict[tuple[datetime, str, str, str, int], int] = {}
@@ -916,12 +1687,36 @@ def run_backtest(
             engine = EventDrivenEngine(observing_feed, strategies, gateway)
             engine.run()
 
+            # Phase 9 Packet B: read every genuine daily-loss/drawdown
+            # control-epoch activation this run's own RiskContextService
+            # actually persisted, while `db_path` is still intact --
+            # strictly before this run's ephemeral SQLite journal is
+            # removed in the `finally` block below.
+            control_activations = _read_control_activations(db_path)
+            if score_start is not None:
+                # Phase 9 Packet B v6a remediation, invariant (D): retain
+                # every activation whose real active interval overlaps the
+                # scoring window -- including a warmup activation that
+                # began before score_start and is still active at the
+                # boundary -- never only activations that literally began
+                # inside the window.
+                control_activations = _activations_overlapping_scoring_window(
+                    control_activations, score_start, score_end
+                )
+
+            # Phase 9 Packet B v6a remediation, invariant (C):
+            # `control_activations` is carried directly on the canonical
+            # `BacktestResult` -- the one authority `compute_metrics` reads
+            # it from -- never supplied to `compute_metrics` independently.
             result = BacktestResult(
                 config=config,
                 equity_curve=handler.equity_curve,
                 execution_results=handler.execution_results,
                 round_trip_trades=ledger.round_trip_trades,
+                control_activations=control_activations,
             )
+            if score_start is not None:
+                result = _scope_result_to_scoring_window(result, score_start, score_end)
             metrics = compute_metrics(result)
             comparison = compare_strategies(metrics)
 

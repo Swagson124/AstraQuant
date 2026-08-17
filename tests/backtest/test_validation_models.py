@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -493,6 +493,10 @@ def test_validation_fold_accepts_final_holdout_kind() -> None:
 # --- ParameterCandidate / ValidationRunKey / ValidationRunReceipt ---
 
 
+_RUN_KEY_REPLAY_START = datetime(2020, 1, 1, tzinfo=UTC)
+_RUN_KEY_REPLAY_END = datetime(2020, 6, 1, tzinfo=UTC)
+
+
 def _run_key(**overrides: object) -> dict:
     payload = {
         "strategy_name": "spy_mean_reversion",
@@ -501,31 +505,53 @@ def _run_key(**overrides: object) -> dict:
         "fold_sha256": "3" * 64,
         "candidate_hash": "4" * 64,
         "backtest_config_sha256": "5" * 64,
+        "config_sha256": "8" * 64,
+        "data_sha256": "6" * 64,
+        "runtime_config_sha256": "7" * 64,
         "cost_multiplier": 1,
         "engine_version": "phase8-engine-v1",
         "provenance_version": "phase8-provenance-v1",
+        "run_stage": "training",
+        "replay_start": _RUN_KEY_REPLAY_START,
+        "replay_end": _RUN_KEY_REPLAY_END,
+        "score_start": None,
+        "score_end": None,
     }
     payload.update(overrides)
+
+    def _json_value(name: str) -> bytes:
+        value = payload[name]
+        if name in ("replay_start", "replay_end"):
+            return b'"' + value.isoformat().encode() + b'"'
+        if name in ("score_start", "score_end"):
+            return b"null" if value is None else b'"' + value.isoformat().encode() + b'"'
+        if name == "cost_multiplier":
+            return str(value).encode()
+        return b'"' + str(value).encode() + b'"'
+
+    ordered_fields = (
+        "backtest_config_sha256",
+        "candidate_hash",
+        "config_sha256",
+        "cost_multiplier",
+        "data_sha256",
+        "dataset_manifest_sha256",
+        "engine_version",
+        "fold_sha256",
+        "provenance_version",
+        "replay_end",
+        "replay_start",
+        "run_stage",
+        "runtime_config_sha256",
+        "score_end",
+        "score_start",
+        "strategy_name",
+        "validation_policy_sha256",
+    )
     canonical = (
-        b'{"backtest_config_sha256":"'
-        + str(payload["backtest_config_sha256"]).encode()
-        + b'","candidate_hash":"'
-        + str(payload["candidate_hash"]).encode()
-        + b'","cost_multiplier":'
-        + str(payload["cost_multiplier"]).encode()
-        + b',"dataset_manifest_sha256":"'
-        + str(payload["dataset_manifest_sha256"]).encode()
-        + b'","engine_version":"'
-        + str(payload["engine_version"]).encode()
-        + b'","fold_sha256":"'
-        + str(payload["fold_sha256"]).encode()
-        + b'","provenance_version":"'
-        + str(payload["provenance_version"]).encode()
-        + b'","strategy_name":"'
-        + str(payload["strategy_name"]).encode()
-        + b'","validation_policy_sha256":"'
-        + str(payload["validation_policy_sha256"]).encode()
-        + b'"}'
+        b"{"
+        + b",".join(b'"' + name.encode() + b'":' + _json_value(name) for name in ordered_fields)
+        + b"}"
     )
     payload["digest"] = hashlib.sha256(canonical).hexdigest()
     return payload
@@ -572,6 +598,9 @@ def test_validation_run_key_binds_every_authoritative_input() -> None:
     assert run_key.fold_sha256 == "3" * 64
     assert run_key.candidate_hash == "4" * 64
     assert run_key.backtest_config_sha256 == "5" * 64
+    assert run_key.config_sha256 == "8" * 64
+    assert run_key.data_sha256 == "6" * 64
+    assert run_key.runtime_config_sha256 == "7" * 64
     assert run_key.engine_version == "phase8-engine-v1"
     assert run_key.provenance_version == "phase8-provenance-v1"
 
@@ -579,6 +608,100 @@ def test_validation_run_key_binds_every_authoritative_input() -> None:
 def test_validation_run_key_rejects_noncanonical_digest() -> None:
     with pytest.raises(ValidationError):
         ValidationRunKey.model_validate(_run_key() | {"digest": _VALID_HASH})
+
+
+# --- Phase 9 Packet B v6a remediation, invariant (A): ValidationRunKey
+# canonically binds run_stage/replay_start/replay_end/score_start/score_end
+# so a training/inner-validation replay and a protected outer-OOS/final-
+# holdout replay of the identical candidate/fold/cost-multiplier can never
+# alias on the same digest. ---
+
+
+def _scored_run_key(**overrides: object) -> dict:
+    fields: dict[str, object] = {
+        "run_stage": "outer_oos",
+        "score_start": _RUN_KEY_REPLAY_START + timedelta(days=30),
+        "score_end": _RUN_KEY_REPLAY_END,
+    }
+    fields.update(overrides)
+    return _run_key(**fields)
+
+
+def test_validation_run_key_binds_run_stage_and_replay_window() -> None:
+    run_key = ValidationRunKey.model_validate(_run_key())
+    assert run_key.run_stage == "training"
+    assert run_key.replay_start == _RUN_KEY_REPLAY_START
+    assert run_key.replay_end == _RUN_KEY_REPLAY_END
+    assert run_key.score_start is None
+    assert run_key.score_end is None
+
+
+def test_training_and_outer_oos_run_keys_never_alias_on_identical_other_fields() -> None:
+    """A training-window-only replay and a protected outer-OOS replay of the
+    exact same candidate/fold/cost-multiplier/engine/provenance must never
+    collide on the same digest -- without run_stage/replay/score binding,
+    every other ValidationRunKey field would be identical between them."""
+    training_key = ValidationRunKey.model_validate(_run_key())
+    outer_oos_key = ValidationRunKey.model_validate(_scored_run_key())
+    assert training_key.digest != outer_oos_key.digest
+
+
+def test_outer_oos_and_final_holdout_run_keys_never_alias() -> None:
+    outer_oos_key = ValidationRunKey.model_validate(_scored_run_key())
+    holdout_key = ValidationRunKey.model_validate(_scored_run_key(run_stage="final_holdout"))
+    assert outer_oos_key.digest != holdout_key.digest
+
+
+def test_different_score_windows_never_alias_on_the_same_replay_window() -> None:
+    first = ValidationRunKey.model_validate(_scored_run_key())
+    second = ValidationRunKey.model_validate(
+        _scored_run_key(score_start=_RUN_KEY_REPLAY_START + timedelta(days=60))
+    )
+    assert first.digest != second.digest
+
+
+def test_validation_run_key_rejects_score_window_on_training_stage() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunKey.model_validate(
+            _run_key(
+                score_start=_RUN_KEY_REPLAY_START + timedelta(days=30),
+                score_end=_RUN_KEY_REPLAY_END,
+            )
+        )
+
+
+def test_validation_run_key_requires_score_window_on_outer_oos_stage() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunKey.model_validate(_run_key(run_stage="outer_oos"))
+
+
+def test_validation_run_key_requires_score_window_on_final_holdout_stage() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunKey.model_validate(_run_key(run_stage="final_holdout"))
+
+
+def test_validation_run_key_rejects_score_window_outside_replay_window() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunKey.model_validate(
+            _scored_run_key(score_end=_RUN_KEY_REPLAY_END + timedelta(days=1))
+        )
+
+
+def test_validation_run_key_rejects_half_open_score_window() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunKey.model_validate(_scored_run_key(score_end=None))
+
+
+def test_validation_run_key_rejects_replay_end_not_after_replay_start() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunKey.model_validate(_run_key(replay_end=_RUN_KEY_REPLAY_START))
+
+
+def test_validation_run_key_rejects_naive_replay_start() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunKey.model_validate(
+            _run_key(replay_start=_RUN_KEY_REPLAY_START.replace(tzinfo=None))
+        )
 
 
 def test_validation_run_receipt_uses_digest_derived_relative_run_dir() -> None:
@@ -765,3 +888,190 @@ def test_validation_config_semantic_validation_survives_python_optimized_mode() 
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
+
+
+# --- Task 6 (Packet B): InnerValidationEvidence/StrategyValidationEvidence
+# additive evidence DTOs ---
+
+from tradebot.backtest.validation_models import (  # noqa: E402
+    InnerValidationEvidence,
+    StrategyValidationEvidence,
+)
+
+
+def _inner_candidate() -> ParameterCandidate:
+    return ParameterCandidate(
+        strategy_type="mean_reversion",
+        parameter_values=(("moving_average_period", "20"),),
+        candidate_hash=hashlib.sha256(
+            json.dumps(
+                {
+                    "parameter_values": [["moving_average_period", "20"]],
+                    "strategy_type": "mean_reversion",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest(),
+    )
+
+
+def test_inner_validation_evidence_has_no_outer_oos_or_holdout_field() -> None:
+    field_names = " ".join(InnerValidationEvidence.model_fields).lower()
+    assert "outer_oos" not in field_names
+    assert "holdout" not in field_names
+
+
+def test_inner_validation_evidence_accepts_valid_evidence() -> None:
+    evidence = InnerValidationEvidence(
+        candidate=_inner_candidate(),
+        net_profit=Decimal("100"),
+        profit_factor=Decimal("1.4"),
+        max_drawdown_pct=Decimal("5.0"),
+        round_trip_count=42,
+        distance_to_baseline=Decimal("1"),
+    )
+    assert evidence.round_trip_count == 42
+
+
+def test_inner_validation_evidence_rejects_nonpositive_profit_factor() -> None:
+    with pytest.raises(ValidationError):
+        InnerValidationEvidence(
+            candidate=_inner_candidate(),
+            net_profit=Decimal("100"),
+            profit_factor=Decimal("0"),
+            max_drawdown_pct=None,
+            round_trip_count=1,
+            distance_to_baseline=Decimal("0"),
+        )
+
+
+def test_inner_validation_evidence_rejects_negative_distance() -> None:
+    with pytest.raises(ValidationError):
+        InnerValidationEvidence(
+            candidate=_inner_candidate(),
+            net_profit=Decimal("100"),
+            profit_factor=None,
+            max_drawdown_pct=None,
+            round_trip_count=1,
+            distance_to_baseline=Decimal("-1"),
+        )
+
+
+def _strategy_validation_evidence(**overrides: object) -> StrategyValidationEvidence:
+    fields: dict[str, object] = dict(
+        strategy_name="spy_mean_reversion",
+        strategy_type="mean_reversion",
+        selected_candidate=_inner_candidate(),
+        has_sufficient_history=True,
+        has_profitable_neighborhood=True,
+        has_hidden_control_activation=False,
+        minimum_oos_round_trips=100,
+        minimum_profit_factor=Decimal("1.2"),
+        maximum_drawdown_pct=Decimal("10.0"),
+        outer_oos_round_trip_count=150,
+        outer_oos_net_profit_1x=Decimal("1000"),
+        outer_oos_net_profit_2x=Decimal("500"),
+        outer_oos_profit_factor_1x=Decimal("1.5"),
+        outer_oos_profit_factor_2x=Decimal("1.3"),
+        outer_oos_max_drawdown_pct=Decimal("5.0"),
+        holdout_round_trip_count=50,
+        holdout_net_profit_1x=Decimal("300"),
+        holdout_net_profit_2x=Decimal("150"),
+        holdout_profit_factor_1x=Decimal("1.4"),
+        holdout_profit_factor_2x=Decimal("1.25"),
+        holdout_max_drawdown_pct=Decimal("4.0"),
+    )
+    fields.update(overrides)
+    return StrategyValidationEvidence(**fields)
+
+
+def test_strategy_validation_evidence_accepts_valid_content() -> None:
+    evidence = _strategy_validation_evidence()
+    assert evidence.strategy_name == "spy_mean_reversion"
+
+
+def test_strategy_validation_evidence_rejects_mismatched_candidate_strategy_type() -> None:
+    mismatched = ParameterCandidate(
+        strategy_type="momentum_breakout",
+        parameter_values=(("breakout_period", "20"),),
+        candidate_hash=hashlib.sha256(
+            json.dumps(
+                {
+                    "parameter_values": [["breakout_period", "20"]],
+                    "strategy_type": "momentum_breakout",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest(),
+    )
+    with pytest.raises(ValidationError):
+        _strategy_validation_evidence(selected_candidate=mismatched)
+
+
+def test_strategy_validation_evidence_rejects_drawdown_ceiling_above_100() -> None:
+    with pytest.raises(ValidationError):
+        _strategy_validation_evidence(maximum_drawdown_pct=Decimal("150"))
+
+
+def test_strategy_validation_evidence_rejects_nonpositive_min_profit_factor() -> None:
+    with pytest.raises(ValidationError):
+        _strategy_validation_evidence(minimum_profit_factor=Decimal("0"))
+
+
+def test_strategy_validation_evidence_allows_undefined_profit_factor_and_drawdown() -> None:
+    evidence = _strategy_validation_evidence(
+        outer_oos_profit_factor_1x=None, holdout_max_drawdown_pct=None
+    )
+    assert evidence.outer_oos_profit_factor_1x is None
+    assert evidence.holdout_max_drawdown_pct is None
+
+
+# --- Phase 9 Packet B remediation: strictly-additive *_3x diagnostic fields ---
+
+
+def test_strategy_validation_evidence_3x_fields_default_to_none() -> None:
+    evidence = _strategy_validation_evidence()
+    assert evidence.outer_oos_net_profit_3x is None
+    assert evidence.outer_oos_profit_factor_3x is None
+    assert evidence.holdout_net_profit_3x is None
+    assert evidence.holdout_profit_factor_3x is None
+
+
+def test_strategy_validation_evidence_accepts_defined_3x_diagnostics() -> None:
+    evidence = _strategy_validation_evidence(
+        outer_oos_net_profit_3x=Decimal("10"),
+        outer_oos_profit_factor_3x=Decimal("1.1"),
+        holdout_net_profit_3x=Decimal("-5"),
+        holdout_profit_factor_3x=Decimal("0.9"),
+    )
+    assert evidence.outer_oos_net_profit_3x == Decimal("10")
+    assert evidence.holdout_profit_factor_3x == Decimal("0.9")
+
+
+def test_strategy_validation_evidence_rejects_nonpositive_3x_profit_factor() -> None:
+    with pytest.raises(ValidationError):
+        _strategy_validation_evidence(outer_oos_profit_factor_3x=Decimal("0"))
+    with pytest.raises(ValidationError):
+        _strategy_validation_evidence(holdout_profit_factor_3x=Decimal("-1"))
+
+
+def test_classify_strategy_ignores_3x_diagnostics_entirely() -> None:
+    """The design doc's diagnostic-cost-multiplier policy: 3x figures are
+    purely informational and must never change a technical verdict --
+    proven directly against the real classify_strategy call path, not
+    merely by field-shape inspection."""
+    from tradebot.backtest.validation_report import classify_strategy
+
+    baseline = classify_strategy(_strategy_validation_evidence())
+    with_bad_3x = classify_strategy(
+        _strategy_validation_evidence(
+            outer_oos_net_profit_3x=Decimal("-999999"),
+            outer_oos_profit_factor_3x=Decimal("0.01"),
+            holdout_net_profit_3x=Decimal("-999999"),
+            holdout_profit_factor_3x=Decimal("0.01"),
+        )
+    )
+    assert baseline.classification == with_bad_3x.classification
+    assert baseline.reasons == with_bad_3x.reasons

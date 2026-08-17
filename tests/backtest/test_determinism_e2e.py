@@ -68,6 +68,7 @@ _EXPECTED_STRATEGY_SYMBOL_PAIRS = frozenset(
 EXPECTED_ARTIFACT_NAMES = frozenset(
     {
         "config.json",
+        "control_activations.jsonl",
         "equity_curve.jsonl",
         "execution_results.jsonl",
         "metrics.json",

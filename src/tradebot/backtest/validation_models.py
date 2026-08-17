@@ -60,11 +60,13 @@ __all__ = [
     "CalendarFileEvidence",
     "DatasetFileEvidence",
     "DatasetManifest",
+    "InnerValidationEvidence",
     "MeanReversionParameterSpace",
     "MomentumBreakoutParameterSpace",
     "ParameterCandidate",
     "ParameterSpaces",
     "StrategyTechnicalClassification",
+    "StrategyValidationEvidence",
     "StrategyValidationVerdict",
     "TrendFollowingParameterSpace",
     "ValidationConfig",
@@ -700,7 +702,50 @@ def _parameter_candidate_hash(
 class ValidationRunKey(BaseModel):
     """The deterministic identity of one candidate's replay through one
     fold at one cost multiplier -- worker completion order must never
-    affect this identity (design doc, "Non-negotiable architecture")."""
+    affect this identity (design doc, "Non-negotiable architecture").
+
+    `run_stage`/`replay_start`/`replay_end`/`score_start`/`score_end`
+    (Phase 9 Packet B v6a remediation, invariant (A)) are digest-bound so
+    an unscored training/inner-validation replay and a protected outer-OOS/
+    final-holdout replay of the identical candidate/fold/cost-multiplier
+    combination can never collide on the same identity -- without them, two
+    such requests (e.g. a fold's own training-window candidate-selection
+    replay and that same fold's own canonical-anchor-to-score-end outer-OOS
+    replay, at the same cost multiplier) would otherwise share every other
+    field and therefore alias. `run_stage == "training"` carries no score
+    window (a whole-window, unscored replay); `"inner_validation"`
+    (Phase 9 Packet B v6c remediation) is a nested, deterministic
+    walk-forward candidate-selection replay wholly inside one outer fold's
+    own training window -- it always carries a score window, scoping
+    evidence to that one non-overlapping inner-OOS interval alone, but
+    (like `"training"`) is never protected outer-OOS/holdout evidence and
+    remains fully visible to candidate selection. `"outer_oos"`/
+    `"final_holdout"` always carry a score window too, nested inside
+    `[replay_start, replay_end]`, and are the only protected stages.
+
+    `data_sha256`/`runtime_config_sha256`/`config_sha256` (Phase 9 Packet B
+    v6c remediation) are the exact content hashes of this run's own
+    immutable materialized child-process inputs -- the sliced bar data this
+    request's own `ValidationRunRequest.data_paths` was written with, the
+    generated candidate `runtime_config_dir` (`settings.yaml`/`risk.yaml`/
+    `strategies/<name>.yaml`), and the exact `--config` YAML file bytes this
+    request's own `ValidationRunRequest.config_path` was written with --
+    computed once from the exact bytes this codebase's own orchestration
+    just wrote (never a later re-read of a caller-supplied source path).
+    `config_sha256` is deliberately independent of `backtest_config_sha256`
+    (which hashes only the in-memory `BacktestConfig` model's own canonical
+    field values): binding the actual on-disk `--config` file bytes too
+    means a request whose `config_path` was mutated after `run_key`
+    construction (e.g. a `starting_cash` edit landing directly on the YAML
+    file, never touching the in-memory model this key was built from) can
+    never silently reuse a cached run or launch a subprocess with content
+    other than what its own identity implies. Binding all three into this
+    identity means a cache/artifact-reuse decision can never silently accept
+    a run whose actual materialized inputs disagree with what this key's
+    other fields already imply -- a defensive, independently re-verifiable
+    check against a slicing/materialization bug or a post-construction
+    mutation, not mere trust that those other fields alone were derived
+    correctly."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -710,9 +755,17 @@ class ValidationRunKey(BaseModel):
     fold_sha256: str
     candidate_hash: str
     backtest_config_sha256: str
+    config_sha256: str
+    data_sha256: str
+    runtime_config_sha256: str
     cost_multiplier: int = Field(gt=0, strict=True)
     engine_version: str
     provenance_version: str
+    run_stage: Literal["training", "inner_validation", "outer_oos", "final_holdout"]
+    replay_start: datetime
+    replay_end: datetime
+    score_start: datetime | None = None
+    score_end: datetime | None = None
     digest: str
 
     @model_validator(mode="after")
@@ -724,11 +777,51 @@ class ValidationRunKey(BaseModel):
             ("fold_sha256", self.fold_sha256),
             ("candidate_hash", self.candidate_hash),
             ("backtest_config_sha256", self.backtest_config_sha256),
+            ("config_sha256", self.config_sha256),
+            ("data_sha256", self.data_sha256),
+            ("runtime_config_sha256", self.runtime_config_sha256),
             ("digest", self.digest),
         ):
             _require_sha256(f"ValidationRunKey.{name}", value)
         _require_nonblank("ValidationRunKey.engine_version", self.engine_version)
         _require_nonblank("ValidationRunKey.provenance_version", self.provenance_version)
+        _require_utc("ValidationRunKey.replay_start", self.replay_start)
+        _require_utc("ValidationRunKey.replay_end", self.replay_end)
+        if self.replay_end <= self.replay_start:
+            raise ValueError(
+                f"ValidationRunKey.replay_end ({self.replay_end}) must be after replay_start "
+                f"({self.replay_start})"
+            )
+        if (self.score_start is None) != (self.score_end is None):
+            raise ValueError(
+                "ValidationRunKey.score_start and score_end must both be set or both omitted, "
+                f"got score_start={self.score_start!r} score_end={self.score_end!r}"
+            )
+        if self.score_start is not None:
+            _require_utc("ValidationRunKey.score_start", self.score_start)
+            _require_utc("ValidationRunKey.score_end", self.score_end)
+            if self.score_end <= self.score_start:
+                raise ValueError(
+                    f"ValidationRunKey.score_end ({self.score_end}) must be after score_start "
+                    f"({self.score_start})"
+                )
+            if self.score_start < self.replay_start or self.score_end > self.replay_end:
+                raise ValueError(
+                    "ValidationRunKey.score_start/score_end must fall within "
+                    f"[replay_start, replay_end] ({self.replay_start}, {self.replay_end}), got "
+                    f"({self.score_start}, {self.score_end})"
+                )
+        if self.run_stage == "training" and self.score_start is not None:
+            raise ValueError(
+                'ValidationRunKey.run_stage == "training" must carry no score_start/score_end'
+            )
+        if (
+            self.run_stage in ("inner_validation", "outer_oos", "final_holdout")
+            and self.score_start is None
+        ):
+            raise ValueError(
+                f"ValidationRunKey.run_stage == {self.run_stage!r} requires score_start/score_end"
+            )
         expected_digest = _validation_run_key_digest(self)
         if self.digest != expected_digest:
             raise ValueError(
@@ -746,9 +839,17 @@ def _validation_run_key_digest(value: ValidationRunKey) -> str:
         "fold_sha256": value.fold_sha256,
         "candidate_hash": value.candidate_hash,
         "backtest_config_sha256": value.backtest_config_sha256,
+        "config_sha256": value.config_sha256,
+        "data_sha256": value.data_sha256,
+        "runtime_config_sha256": value.runtime_config_sha256,
         "cost_multiplier": value.cost_multiplier,
         "engine_version": value.engine_version,
         "provenance_version": value.provenance_version,
+        "run_stage": value.run_stage,
+        "replay_start": value.replay_start.isoformat(),
+        "replay_end": value.replay_end.isoformat(),
+        "score_start": value.score_start.isoformat() if value.score_start is not None else None,
+        "score_end": value.score_end.isoformat() if value.score_end is not None else None,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -834,4 +935,159 @@ class StrategyValidationVerdict(BaseModel):
                 "StrategyValidationVerdict.selected_candidate must be null when classification "
                 "is insufficient_evidence"
             )
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Task 6 (Phase 9 Packet B): candidate-selection/technical-verdict evidence
+# shapes -- strictly additive to this module. Every model above this comment
+# (through StrategyValidationVerdict) is unchanged Packet A shape/behavior.
+# ---------------------------------------------------------------------------
+
+
+class InnerValidationEvidence(BaseModel):
+    """One candidate's training/inner-validation-only evidence (design doc,
+    "Fast-track execution strategy": "Early elimination may consult only
+    training and inner-validation data, never an outer OOS fold or the
+    final holdout"). Deliberately carries no outer-OOS or final-holdout
+    field of any kind, by type -- candidate-selection code that only ever
+    accepts this model can therefore never structurally inspect either
+    protected scoring surface, regardless of what its own implementation
+    tries to do."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate: ParameterCandidate
+    net_profit: CanonicalDecimal
+    profit_factor: CanonicalDecimal | None
+    max_drawdown_pct: CanonicalDecimal | None
+    round_trip_count: int = Field(ge=0, strict=True)
+    distance_to_baseline: CanonicalDecimal
+
+    @model_validator(mode="after")
+    def _validate(self) -> InnerValidationEvidence:
+        ParameterCandidate.model_validate(_exact_model_fields(self.candidate, ParameterCandidate))
+        if self.profit_factor is not None and self.profit_factor <= 0:
+            raise ValueError(
+                "InnerValidationEvidence.profit_factor must be positive when defined, got "
+                f"{self.profit_factor!r}"
+            )
+        if self.max_drawdown_pct is not None and (
+            self.max_drawdown_pct < 0 or self.max_drawdown_pct > 100
+        ):
+            raise ValueError(
+                "InnerValidationEvidence.max_drawdown_pct must be in [0, 100] when defined, got "
+                f"{self.max_drawdown_pct!r}"
+            )
+        if self.distance_to_baseline < 0:
+            raise ValueError(
+                "InnerValidationEvidence.distance_to_baseline must be >= 0, got "
+                f"{self.distance_to_baseline!r}"
+            )
+        return self
+
+
+class StrategyValidationEvidence(BaseModel):
+    """One strategy's complete outer-OOS/holdout technical evidence bundle,
+    assembled only after its selected candidate and cost assumptions are
+    frozen (design doc, "Walk-forward scoring"). Carries the exact policy
+    thresholds (`minimum_oos_round_trips`/`minimum_profit_factor`/
+    `maximum_drawdown_pct`) it was evaluated against, so
+    `classify_strategy` can remain a pure, total function of this type
+    alone -- never separately re-importing `ValidationConfig`, which would
+    risk silently drifting from the policy this evidence was actually
+    produced under."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    strategy_name: str
+    strategy_type: Literal["mean_reversion", "momentum_breakout", "trend_following"]
+    selected_candidate: ParameterCandidate | None
+    has_sufficient_history: bool
+    has_profitable_neighborhood: bool
+    has_hidden_control_activation: bool
+    minimum_oos_round_trips: int = Field(gt=0, strict=True)
+    minimum_profit_factor: CanonicalDecimal
+    maximum_drawdown_pct: CanonicalDecimal
+    required_cost_multipliers: tuple[int, ...] = (1, 2)
+    outer_oos_round_trip_count: int = Field(ge=0, strict=True)
+    outer_oos_net_profit_1x: CanonicalDecimal
+    outer_oos_net_profit_2x: CanonicalDecimal
+    outer_oos_profit_factor_1x: CanonicalDecimal | None
+    outer_oos_profit_factor_2x: CanonicalDecimal | None
+    outer_oos_max_drawdown_pct: CanonicalDecimal | None
+    holdout_round_trip_count: int = Field(ge=0, strict=True)
+    holdout_net_profit_1x: CanonicalDecimal
+    holdout_net_profit_2x: CanonicalDecimal
+    holdout_profit_factor_1x: CanonicalDecimal | None
+    holdout_profit_factor_2x: CanonicalDecimal | None
+    holdout_max_drawdown_pct: CanonicalDecimal | None
+
+    # Phase 9 Packet B (strictly additive, design doc's diagnostic-cost-
+    # multiplier policy): three-times-cost figures are purely informational
+    # stress diagnostics, computed only for the selected candidate -- never
+    # inspected by classify_strategy's own eligibility predicates. `None`
+    # whenever no selected candidate exists (e.g. insufficient_evidence) or
+    # the 3x diagnostic run was never produced.
+    outer_oos_net_profit_3x: CanonicalDecimal | None = None
+    outer_oos_profit_factor_3x: CanonicalDecimal | None = None
+    holdout_net_profit_3x: CanonicalDecimal | None = None
+    holdout_profit_factor_3x: CanonicalDecimal | None = None
+
+    @model_validator(mode="after")
+    def _validate(self) -> StrategyValidationEvidence:
+        _require_nonblank("StrategyValidationEvidence.strategy_name", self.strategy_name)
+        _require_sorted_unique_ints(
+            "StrategyValidationEvidence.required_cost_multipliers",
+            self.required_cost_multipliers,
+        )
+        if 1 not in self.required_cost_multipliers or any(
+            multiplier not in (1, 2) for multiplier in self.required_cost_multipliers
+        ):
+            raise ValueError(
+                "StrategyValidationEvidence.required_cost_multipliers must contain 1 and may "
+                f"only contain the structurally represented required costs 1/2, got "
+                f"{self.required_cost_multipliers!r}"
+            )
+        if self.selected_candidate is not None:
+            canonical_candidate = ParameterCandidate.model_validate(
+                _exact_model_fields(self.selected_candidate, ParameterCandidate)
+            )
+            if canonical_candidate.strategy_type != self.strategy_type:
+                raise ValueError(
+                    "StrategyValidationEvidence.selected_candidate.strategy_type must match "
+                    "strategy_type"
+                )
+        if self.minimum_profit_factor <= 0:
+            raise ValueError(
+                "StrategyValidationEvidence.minimum_profit_factor must be positive, got "
+                f"{self.minimum_profit_factor!r}"
+            )
+        if self.maximum_drawdown_pct <= 0 or self.maximum_drawdown_pct > 100:
+            raise ValueError(
+                "StrategyValidationEvidence.maximum_drawdown_pct must be in (0, 100], got "
+                f"{self.maximum_drawdown_pct!r}"
+            )
+        for name, value in (
+            ("outer_oos_profit_factor_1x", self.outer_oos_profit_factor_1x),
+            ("outer_oos_profit_factor_2x", self.outer_oos_profit_factor_2x),
+            ("outer_oos_profit_factor_3x", self.outer_oos_profit_factor_3x),
+            ("holdout_profit_factor_1x", self.holdout_profit_factor_1x),
+            ("holdout_profit_factor_2x", self.holdout_profit_factor_2x),
+            ("holdout_profit_factor_3x", self.holdout_profit_factor_3x),
+        ):
+            if value is not None and value <= 0:
+                raise ValueError(
+                    f"StrategyValidationEvidence.{name} must be positive when defined, got "
+                    f"{value!r}"
+                )
+        for name, value in (
+            ("outer_oos_max_drawdown_pct", self.outer_oos_max_drawdown_pct),
+            ("holdout_max_drawdown_pct", self.holdout_max_drawdown_pct),
+        ):
+            if value is not None and (value < 0 or value > 100):
+                raise ValueError(
+                    f"StrategyValidationEvidence.{name} must be in [0, 100] when defined, got "
+                    f"{value!r}"
+                )
         return self

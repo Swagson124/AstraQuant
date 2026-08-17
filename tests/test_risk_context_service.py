@@ -5438,3 +5438,110 @@ class TestSynchronizeHighWaterMark:
         finally:
             conn.close()
         assert hwm.high_water_mark_equity == Decimal("150000")
+
+
+class TestReconstructAndAuthenticateAdmissionVerdictRowAtrCompanionMasking:
+    """Concrete finding: `_row_to_canonical_payload_dict` used to coerce
+    each LEFT JOIN ATR companion column with `row[col] or None`, silently
+    erasing a falsey non-NULL persisted value (e.g. an empty-string
+    `atr_evidence_identity`) to `None` before `_CanonicalVerdictPayload`
+    ever saw it. A genuine REJECTED-before-ATR verdict's own
+    `admission_verdicts` row records no ATR evidence at all -- with check
+    constraints bypassed for corruption simulation, a companion row
+    carrying a falsey ATR value could be grafted on and would silently
+    reconstruct as if the companion row never existed, letting
+    `reconstruct_and_authenticate_admission_verdict_row` (the exact
+    authority `ProtectiveExitHandoffStore.has_entry_never_admitted_for_
+    exit` trusts) hand back a verdict indistinguishable from clean,
+    ATR-evidence-free REJECTED-before-ATR history."""
+
+    def _reject_before_atr(self, tmp_path: Path) -> tuple[Path, AdmissionVerdict]:
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path, daily_baseline_equity=Decimal("200000"))
+        RiskContextService._reset_for_testing()
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "REJECTED"
+        assert verdict.atr_evidence_identity is None
+        assert verdict.atr_evidence_acquired_at is None
+        assert verdict.atr_stable_evidence_identity is None
+        return db_path, verdict
+
+    def _fetch_joined_row(self, db_path: Path, trigger_key: str) -> sqlite3.Row:
+        conn = open_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT av.*, ave.atr_evidence_identity AS atr_evidence_identity, "
+                "asi.atr_evidence_acquired_at AS atr_evidence_acquired_at, "
+                "asi.atr_stable_evidence_identity AS atr_stable_evidence_identity "
+                "FROM admission_verdicts av "
+                "LEFT JOIN admission_verdict_atr_evidence ave ON ave.verdict_id = av.verdict_id "
+                "LEFT JOIN admission_verdict_atr_stable_identity asi "
+                "ON asi.verdict_id = av.verdict_id "
+                "WHERE av.trigger_key = ?",
+                (trigger_key,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        return row
+
+    def test_falsey_empty_string_atr_evidence_identity_companion_is_rejected(self, tmp_path):
+        """A lone corrupted `admission_verdict_atr_evidence` companion row
+        (empty-string identity, no matching `admission_verdict_atr_stable_
+        identity` row) must never reconstruct as clean, ATR-free history."""
+        db_path, verdict = self._reject_before_atr(tmp_path)
+
+        conn = open_connection(db_path)
+        try:
+            conn.execute("PRAGMA ignore_check_constraints = 1")
+            conn.execute(
+                "INSERT INTO admission_verdict_atr_evidence "
+                "(verdict_id, atr_evidence_identity) VALUES (?, ?)",
+                (verdict.verdict_id, ""),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        row = self._fetch_joined_row(db_path, verdict.trigger_key)
+        assert row["atr_evidence_identity"] == ""
+
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            rcs.reconstruct_and_authenticate_admission_verdict_row(row)
+
+    def test_falsey_empty_string_atr_stable_identity_companion_is_rejected(self, tmp_path):
+        """The same masking bug, independently reachable through the
+        second (phase7e-v3) companion table: an empty-string
+        `atr_stable_evidence_identity`/`atr_evidence_acquired_at` pair with
+        no matching `admission_verdict_atr_evidence` row."""
+        db_path, verdict = self._reject_before_atr(tmp_path)
+
+        conn = open_connection(db_path)
+        try:
+            conn.execute("PRAGMA ignore_check_constraints = 1")
+            conn.execute(
+                "INSERT INTO admission_verdict_atr_stable_identity "
+                "(verdict_id, atr_evidence_acquired_at, atr_stable_evidence_identity) "
+                "VALUES (?, ?, ?)",
+                (verdict.verdict_id, "", ""),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        row = self._fetch_joined_row(db_path, verdict.trigger_key)
+        assert row["atr_evidence_acquired_at"] == ""
+        assert row["atr_stable_evidence_identity"] == ""
+
+        with pytest.raises(AdmissionVerdictRowIntegrityError):
+            rcs.reconstruct_and_authenticate_admission_verdict_row(row)

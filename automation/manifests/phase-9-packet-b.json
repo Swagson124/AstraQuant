@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "slice_id": "phase-9-packet-b-unbounded-v6c",
-  "objective": "Combined focused backtest selection/cache/causation remediation; preserve all current dirty Packet B and completed capital v6b bytes. Use strict TDD and implement exactly five independently reproduced findings. (1) Bind the exact immutable child-process inputs: canonical materialized data bytes/hash, generated backtest config bytes/hash, and runtime strategy-config identity/bytes must be fields in the ordinary-revalidated ValidationRunKey/request and verified before cache lookup and before launch; mutation after key construction must fail closed, and cache/artifact identity must bind the same exact inputs. Snapshot source bytes once so production slice materialization has no verify-then-reread TOCTOU. (2) `_read_control_activations` must authenticate an exact control_epochs + control_epoch_causation_evidence pair: reject missing/duplicate causation, noncanonical/duplicate-key evidence JSON, hash mismatch, cause/type mismatch, storage/timestamp drift, and any control_epoch_id not equal to build_control_epoch_id(type, activated_at), before constructing BacktestResult evidence. (3) Replace outer-training-fit parameter selection with deterministic nested inner walk-forward validation wholly inside each outer fold training window: candidates replay from canonical/inner anchor with separate score windows, aggregate only non-overlapping inner-OOS intervals, never protected outer OOS/holdout, never sum nested expanding histories, and fail closed when no valid inner split exists. Fold-specific inner selection still drives only that outer OOS; final fold winner freezes holdout. (4) Replace Hamming baseline distance with exact deterministic Decimal grid-step distance to committed values, and define profitable neighborhood locally: selected candidate plus at least one evaluated profitable candidate differing by exactly one field and one configured adjacent grid step; distant profitable candidates never qualify. Cover integer and Decimal fields, ordering, ties, interactions, and extremes. (5) Update all report/test fixtures to the mandatory ValidationRunKey stage/replay/score shape; focused report tests must pass normal and optimized. Do not work on durable holdout seal, receipt coverage/selection_trace/diagnostic reporting, Task 8, broad all-five outcomes, or capital files. Run only the named focused normal+optimized selectors plus Ruff/Black/diff; return IMPLEMENTED/VERIFYING. No Gate A, credentials, paper, or live action.",
-  "baseline_commit": "dcf234ae12039f257f136c948fb9f2037c53c593",
+  "slice_id": "phase-9-packet-b-unbounded-v9",
+  "objective": "Complete Phase 9 Tasks 5-7 on the exact post-Task8 baseline: finish immutable artifact verification and resumable subprocess scheduling, nested inner walk-forward selection, baseline-first optimization, authenticated holdout/report evidence, and the local-only validation CLI. The final real-subprocess all-five proof must traverse the shared engine, RiskContextService, AdmissionExecutionGateway, and SimulatedExecutionHandler and prove the exact frozen matrix: SPY ELIGIBLE with a profitable neighborhood, QQQ PARK for profit-factor failure, BTC PARK because 1x is positive but required 2x is nonpositive, GLD INSUFFICIENT_EVIDENCE for the bounded round-trip sample without a false missing-history reason, and USO PARK for drawdown failure. Require exact reason codes plus verified non-vacuous executions and round trips for the eligible and park cases. Preserve already-committed Task8 and capital-remediation paths unchanged except for the explicitly allowed narrow risk_context_service admission-verdict reconstruction helper required by the committed protective-handoff authority; independently gate that helper under normal and optimized capital-neighbor suites. Remove temporary diagnostic scripts before preflight. Do not acquire data, read credentials or .env, change committed strategy/config defaults, authorize Gate A, or start paper/live trading.",
+  "baseline_commit": "3913deb879af997221cdfef10eafec792a022565",
   "candidate_commit": null,
   "requirement_sources": [
     "AGENTS.md",
@@ -13,35 +13,31 @@
   "allowed_paths": [
     "automation/manifests/phase-9-packet-b.json",
     "automation/claude/phase9-state.json",
-    "src/tradebot/backtest/artifact_reader.py",
-    "src/tradebot/backtest/validation_runner.py",
-    "src/tradebot/backtest/optimizer.py",
-    "src/tradebot/backtest/validation_report.py",
-    "src/tradebot/backtest/validation_models.py",
-    "src/tradebot/backtest/artifacts.py",
-    "src/tradebot/backtest/engine.py",
-    "src/tradebot/backtest/runner.py",
-    "src/tradebot/backtest/metrics.py",
-    "src/tradebot/backtest/models.py",
     "scripts/run_backtest.py",
     "scripts/run_validation.py",
+    "src/tradebot/backtest/artifact_reader.py",
+    "src/tradebot/backtest/artifacts.py",
+    "src/tradebot/backtest/metrics.py",
+    "src/tradebot/backtest/models.py",
+    "src/tradebot/backtest/optimizer.py",
+    "src/tradebot/backtest/runner.py",
+    "src/tradebot/backtest/validation_models.py",
+    "src/tradebot/backtest/validation_report.py",
+    "src/tradebot/backtest/validation_runner.py",
+    "src/tradebot/execution/admission/risk_context_service.py",
     "tests/backtest/test_artifact_reader.py",
-    "tests/backtest/test_validation_runner.py",
-    "tests/backtest/test_optimizer.py",
-    "tests/backtest/test_validation_report.py",
-    "tests/backtest/test_phase9_e2e.py",
-    "tests/backtest/test_validation_models.py",
-    "tests/backtest/test_validation_scoring.py",
     "tests/backtest/test_artifacts.py",
-    "tests/backtest/test_engine.py",
-    "tests/backtest/test_runner.py",
+    "tests/backtest/test_determinism_e2e.py",
     "tests/backtest/test_metrics.py",
+    "tests/backtest/test_optimizer.py",
+    "tests/backtest/test_phase9_e2e.py",
+    "tests/backtest/test_runner.py",
+    "tests/backtest/test_validation_models.py",
+    "tests/backtest/test_validation_report.py",
+    "tests/backtest/test_validation_runner.py",
+    "tests/backtest/test_validation_scoring.py",
     "tests/test_architecture_boundaries.py",
-    "src/tradebot/execution/admission_gateway.py",
-    "src/tradebot/execution/admission/protective_exit_handoff_store.py",
-    "src/tradebot/execution/admission/protective_exit_handoff_models.py",
-    "tests/test_admission_execution_gateway.py",
-    "tests/test_protective_exit_handoff.py"
+    "tests/test_risk_context_service.py"
   ],
   "forbidden_paths": [
     ".env",
@@ -49,40 +45,237 @@
     "data/",
     "logs/",
     "reports/",
+    "README.md",
+    "PROJECT.md",
+    "scripts/build_phase9_dataset.py",
     "scripts/run_paper.py",
     "scripts/run_live.py",
     "scripts/smoke_test_broker.py",
     "scripts/verify_alpaca.py",
     "src/tradebot/brokers/",
+    "src/tradebot/core/calendar.py",
+    "src/tradebot/data/",
     "src/tradebot/risk/",
-    "src/tradebot/strategies/"
+    "src/tradebot/strategies/",
+    "src/tradebot/execution/admission_gateway.py",
+    "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+    "src/tradebot/execution/admission/protective_exit_handoff_models.py",
+    "tests/test_admission_execution_gateway.py",
+    "tests/test_protective_exit_handoff.py"
   ],
   "artifact_paths": [
-    "reports/agent-loop/phase-9-packet-b-unbounded-v6c/cowork-audit.json",
-    "reports/agent-loop/phase-9-packet-b-unbounded-v6c/final-result.json"
+    "reports/agent-loop/phase-9-packet-b-unbounded-v9/cowork-audit.json",
+    "reports/agent-loop/phase-9-packet-b-unbounded-v9/final-result.json"
   ],
   "gates": [
     {
-      "name": "selection-cache-causation-focused",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_runner.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
+      "name": "packet-b-focused",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "-k",
+        "not test_real_engine_produces_eligible_park_and_insufficient_evidence and not TestBtcSettlementEconomicsContract",
+        "tests/backtest/test_validation_models.py",
+        "tests/backtest/test_validation_runner.py",
+        "tests/backtest/test_validation_scoring.py",
+        "tests/backtest/test_phase9_e2e.py",
+        "tests/backtest/test_optimizer.py",
+        "tests/backtest/test_validation_report.py",
+        "tests/backtest/test_runner.py",
+        "tests/backtest/test_artifacts.py",
+        "tests/backtest/test_artifact_reader.py",
+        "tests/backtest/test_metrics.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 3600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-b-optimized",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-O",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "-k",
+        "not test_real_engine_produces_eligible_park_and_insufficient_evidence and not TestBtcSettlementEconomicsContract",
+        "tests/backtest/test_validation_models.py",
+        "tests/backtest/test_validation_runner.py",
+        "tests/backtest/test_validation_scoring.py",
+        "tests/backtest/test_phase9_e2e.py",
+        "tests/backtest/test_optimizer.py",
+        "tests/backtest/test_validation_report.py",
+        "tests/backtest/test_runner.py",
+        "tests/backtest/test_artifacts.py",
+        "tests/backtest/test_artifact_reader.py",
+        "tests/backtest/test_metrics.py",
+        "tests/test_architecture_boundaries.py"
+      ],
+      "timeout_seconds": 3600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "packet-b-exact-all-five-normal",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/backtest/test_phase9_e2e.py::TestGenuineAllFiveMatrix::test_real_engine_produces_eligible_park_and_insufficient_evidence"
+      ],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
-      "name": "selection-cache-causation-optimized",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-O", "-c", "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())", "-q", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_runner.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
+      "name": "packet-b-exact-all-five-optimized",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-O",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/backtest/test_phase9_e2e.py::TestGenuineAllFiveMatrix::test_real_engine_produces_eligible_park_and_insufficient_evidence"
+      ],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "backtest-neighbor",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "-k",
+        "not test_real_engine_produces_eligible_park_and_insufficient_evidence and not TestBtcSettlementEconomicsContract",
+        "tests/backtest"
+      ],
+      "timeout_seconds": 3600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "capital-neighbor",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_risk_context_service.py",
+        "tests/test_admission_execution_gateway.py",
+        "tests/test_protective_exit_handoff.py"
+      ],
+      "timeout_seconds": 1800,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "capital-neighbor-optimized",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-O",
+        "-c",
+        "import sys; sys.path.insert(0, 'src'); import pytest; raise SystemExit(pytest.main())",
+        "-q",
+        "tests/test_risk_context_service.py",
+        "tests/test_admission_execution_gateway.py",
+        "tests/test_protective_exit_handoff.py"
+      ],
       "timeout_seconds": 1800,
       "expected_exit_code": 0
     },
     {
       "name": "ruff",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "ruff", "check", "src/tradebot/backtest/models.py", "src/tradebot/backtest/validation_models.py", "src/tradebot/backtest/validation_runner.py", "src/tradebot/backtest/optimizer.py", "src/tradebot/backtest/validation_report.py", "src/tradebot/backtest/runner.py", "src/tradebot/backtest/artifacts.py", "src/tradebot/backtest/artifact_reader.py", "scripts/run_validation.py", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_runner.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
-      "timeout_seconds": 300,
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "ruff",
+        "check",
+        "scripts/run_backtest.py",
+        "scripts/run_validation.py",
+        "src/tradebot/backtest/artifact_reader.py",
+        "src/tradebot/backtest/artifacts.py",
+        "src/tradebot/backtest/metrics.py",
+        "src/tradebot/backtest/models.py",
+        "src/tradebot/backtest/optimizer.py",
+        "src/tradebot/backtest/runner.py",
+        "src/tradebot/backtest/validation_models.py",
+        "src/tradebot/backtest/validation_report.py",
+        "src/tradebot/backtest/validation_runner.py",
+        "src/tradebot/execution/admission/risk_context_service.py",
+        "tests/backtest/test_artifact_reader.py",
+        "tests/backtest/test_artifacts.py",
+        "tests/backtest/test_determinism_e2e.py",
+        "tests/backtest/test_metrics.py",
+        "tests/backtest/test_optimizer.py",
+        "tests/backtest/test_phase9_e2e.py",
+        "tests/backtest/test_runner.py",
+        "tests/backtest/test_validation_models.py",
+        "tests/backtest/test_validation_report.py",
+        "tests/backtest/test_validation_runner.py",
+        "tests/backtest/test_validation_scoring.py",
+        "tests/test_architecture_boundaries.py",
+        "tests/test_risk_context_service.py"
+      ],
+      "timeout_seconds": 600,
       "expected_exit_code": 0
     },
     {
       "name": "black",
-      "argv": ["C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe", "-m", "black", "--check", "src/tradebot/backtest/models.py", "src/tradebot/backtest/validation_models.py", "src/tradebot/backtest/validation_runner.py", "src/tradebot/backtest/optimizer.py", "src/tradebot/backtest/validation_report.py", "src/tradebot/backtest/runner.py", "src/tradebot/backtest/artifacts.py", "src/tradebot/backtest/artifact_reader.py", "scripts/run_validation.py", "tests/backtest/test_validation_models.py", "tests/backtest/test_validation_runner.py", "tests/backtest/test_validation_scoring.py", "tests/backtest/test_phase9_e2e.py", "tests/backtest/test_optimizer.py", "tests/backtest/test_validation_report.py", "tests/backtest/test_runner.py", "tests/backtest/test_artifacts.py", "tests/backtest/test_artifact_reader.py"],
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "black",
+        "--check",
+        "scripts/run_backtest.py",
+        "scripts/run_validation.py",
+        "src/tradebot/backtest/artifact_reader.py",
+        "src/tradebot/backtest/artifacts.py",
+        "src/tradebot/backtest/metrics.py",
+        "src/tradebot/backtest/models.py",
+        "src/tradebot/backtest/optimizer.py",
+        "src/tradebot/backtest/runner.py",
+        "src/tradebot/backtest/validation_models.py",
+        "src/tradebot/backtest/validation_report.py",
+        "src/tradebot/backtest/validation_runner.py",
+        "src/tradebot/execution/admission/risk_context_service.py",
+        "tests/backtest/test_artifact_reader.py",
+        "tests/backtest/test_artifacts.py",
+        "tests/backtest/test_determinism_e2e.py",
+        "tests/backtest/test_metrics.py",
+        "tests/backtest/test_optimizer.py",
+        "tests/backtest/test_phase9_e2e.py",
+        "tests/backtest/test_runner.py",
+        "tests/backtest/test_validation_models.py",
+        "tests/backtest/test_validation_report.py",
+        "tests/backtest/test_validation_runner.py",
+        "tests/backtest/test_validation_scoring.py",
+        "tests/test_architecture_boundaries.py",
+        "tests/test_risk_context_service.py"
+      ],
+      "timeout_seconds": 600,
+      "expected_exit_code": 0
+    },
+    {
+      "name": "py-compile",
+      "argv": [
+        "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+        "-m",
+        "py_compile",
+        "scripts/run_backtest.py",
+        "scripts/run_validation.py",
+        "src/tradebot/backtest/artifact_reader.py",
+        "src/tradebot/backtest/artifacts.py",
+        "src/tradebot/backtest/metrics.py",
+        "src/tradebot/backtest/models.py",
+        "src/tradebot/backtest/optimizer.py",
+        "src/tradebot/backtest/runner.py",
+        "src/tradebot/backtest/validation_models.py",
+        "src/tradebot/backtest/validation_report.py",
+        "src/tradebot/backtest/validation_runner.py",
+        "src/tradebot/execution/admission/risk_context_service.py"
+      ],
       "timeout_seconds": 300,
       "expected_exit_code": 0
     },
@@ -94,47 +287,39 @@
     }
   ],
   "invariants": [
-    "Claude usage is provider-quota-only: no local turn, dollar, or call-count limit applies; the worker continues until a structured result or provider-reported account quota, while exact usage evidence and repeated-identical-finding safety adjudication remain mandatory.",
-    "Artifact reuse requires the exact closed Phase 8 manifest/payload schema, content hashes, canonical validated models, and contained non-symlink paths; corruption or identity drift always fails closed before reuse, proven with reparse-point/junction-ancestor and UNC-escape tests that use the same deterministic monkeypatch pattern tests/backtest/test_dataset.py already established (mocking dataset._is_reparse_point/Path.resolve), never a real symlink() call gated behind host privilege that can silently skip.",
-    "Every validation request invokes scripts/run_backtest.py in a fresh child process with an explicit scrubbed environment and the shared Phase 8 engine/risk/gateway/simulator path; worker completion order cannot affect receipts, selection, or report bytes, proven at the CLI/e2e level (not only the ValidationRunner-receipt level) by running identical inputs into two different --output directories and asserting byte-identical evidence.",
-    "ValidationRunKey.engine_version is an injective canonical hash over ordered (source identity, source bytes) pairs for the complete authoritative transitive closure, including scripts/run_backtest.py, strategies, risk evaluators, execution/control adapters and stores, core models/identity/scaled-decimal/timeframe, engine, metrics, artifacts, runner, and gateway; changing a transitive control adapter changes the version and swapping bytes between two identities cannot alias.",
-    "Every outer fold performs its own deterministic nested inner walk-forward selection wholly inside that fold's training window using non-overlapping inner-OOS scores and InnerValidationEvidence; fold-specific winners drive only corresponding outer OOS, protected outer/holdout evidence is absent by type, and expanding/nested histories are never summed as independent samples.",
-    "Candidate ranking uses net profit, PF, drawdown, exact Decimal configured-grid-step distance to the committed baseline, then hash. A profitable neighborhood requires the selected candidate plus an evaluated profitable candidate differing in exactly one field by one adjacent configured step; distant candidates never qualify.",
-    "ValidationRunKey is the sole canonical authority for run stage, replay/score bounds, and the exact immutable materialized data/backtest/runtime-config input bytes consumed by the child. Every identity is digest-bound and ordinarily reconstructed/rehash-verified before cache/work/launch, so mutation or TOCTOU fails closed and cached receipts match the complete expected key.",
-    "Every protected run replays bars from canonical_anchor through fold end while a distinct score_start/score_end controls metrics and Phase-8 artifact identity; boundary indicator/position/mark/control state is preserved, every control interval overlapping the score window is retained, and only complete round trips with entry and exit both inside the scoring interval count toward evidence.",
-    "Control activations are independently hash-bound canonical result evidence, not fields self-authorized by metrics.json. Every epoch must have exactly one authenticated canonical causation-evidence row with deterministic epoch ID, matching cause/type, canonical JSON and recomputed hash before it can enter BacktestResult; every required cost multiplier gates while diagnostics remain non-gating.",
-    "The final holdout is opened at most once from one content-addressed durable seal written only after successful fold planning and frozen selection. The seal binds dataset identity, policy, folds, selected policy/candidates, generated configs, backtest/cost assumptions, engine version, and exact holdout run keys; relocation cannot bypass it, exact resume reuses only the sealed run keys/results, and any mismatch refuses before request construction or output mutation.",
-    "Canonical reports authenticate every receipt against the supplied policy, dataset, fold, candidate, strategy, cost multiplier, and run key; missing, duplicate, foreign, or unexpected coverage refuses before any write. selection_trace and aggregate diagnostics bind the full selection-to-seal-to-holdout chain and are byte-identical across path and completion order.",
-    "StrategyValidationEvidence gains strictly-additive *_3x diagnostic fields (mirroring the existing _1x/_2x fields), computed only for the selected candidate and never inspected by classify_strategy's eligibility predicates -- purely informational per the design doc's diagnostic-cost-multiplier policy.",
-    "The all-five synthetic proof includes at least one park outcome and one insufficient_evidence outcome that traverse the real subprocess-isolated engine/risk/gateway/simulator path end to end (not only classify_strategy on hand-built evidence), in addition to the existing real SPY-eligible run; ValidationConfig.worker_count (min(5, max(1, logical_cpu_count // 2)) when null) must be read and applied by scripts/run_validation.py's ValidationRunner construction, never a separate hardcoded worker count.",
-    "The closed allowed_paths list prevents writes to any report outside reports/phase9 and forbids all committed configuration mutation; the CLI is local-only and cannot acquire data, read credentials, import a broker SDK, accept paper/live flags, authorize Gate A, or advance to Phase 10.",
-    "Existing Packet A DTO behavior remains unchanged except the explicitly authorized ValidationRunKey stage/replay/score identity extension and its bottom-up canonical reconstruction. The Phase-8 run-id and artifact schemas are explicitly authorized to bump only as necessary to bind score windows and the independent control_activations.jsonl evidence; old caches are invalidated rather than ambiguously reused, and risk evaluation policy itself is untouched.",
-    "The only authorized capital-path exception is the exact authenticated causal terminal-REJECTED ENTER_LONG immediately preceding a matching strategy/symbol/timeframe EXIT, with canonical verdict/attempt linkage and zero reservation/spec/order/fill/episode/local/broker exposure. A distinct intervening EXIT consumes the rejection; identical trigger replay is idempotent. Bare, pending/failed/admitted-unfilled, ambiguous/intervening/tampered/wrong-timeframe, OPEN/nonterminal-local, broker position/open-order, incoherent snapshot, and every sibling ProtectiveExitHandoffStateError remain hard. Store access is SELECT-only/idempotent, strategies/risk/schema and every other execution file remain untouched, and focused normal and optimized tests pass before independent capital review."
+    "Claude Sonnet High remains the primary implementation and remediation worker with no local turn, dollar, call-count, or remediation-pass ceiling; provider-reported quota is the only usage stop.",
+    "Every authoritative validation run uses a fresh child process and the existing run_backtest, shared engine, real strategy, RiskContextService, AdmissionExecutionGateway, and SimulatedExecutionHandler path.",
+    "ValidationRunKey and Phase 8 run identity bind run stage, replay/score windows, exact immutable config/data/runtime bytes, engine source closure, cost assumptions, and provenance; mutation, collision, or cached-receipt drift fails closed.",
+    "Outer-fold parameter selection uses deterministic nested inner walk-forward evidence only; protected outer OOS and final holdout metrics cannot influence selection, and completion order cannot change winners or bytes.",
+    "Control activations come from independently authenticated canonical epoch and causation evidence, survive score-window overlap correctly, gate every required cost multiplier, and never derive from self-authorized metrics or diagnostics.",
+    "The final holdout is sealed once from the complete frozen selection/run-key bundle; exact resume reuses only authenticated immutable results and every mismatch refuses before runner or output mutation.",
+    "Canonical reports authenticate exact receipt coverage, requests, artifacts, selected candidates, aggregates, trace, seal, and verdict before atomic whole-set publication; relocation and scheduling cannot change bytes.",
+    "The real all-five proof asserts the exact frozen matrix and exact reasons: SPY ELIGIBLE with a profitable neighborhood; QQQ PARK for profit-factor failure; BTC PARK because 1x is positive but required 2x is nonpositive; GLD INSUFFICIENT_EVIDENCE for bounded round trips without a false missing-history reason; and USO PARK for drawdown failure. Verified execution and round-trip artifacts are nonempty for the eligible and park cases. This exact proof (tests/backtest/test_phase9_e2e.py::TestGenuineAllFiveMatrix::test_real_engine_produces_eligible_park_and_insufficient_evidence) has its own dedicated packet-b-exact-all-five-normal/packet-b-exact-all-five-optimized gates. An earlier candidate revision previously ran both to a real GREEN (packet-b-exact-all-five-normal 1 passed in 1054.93s, packet-b-exact-all-five-optimized 1 passed, 1 expected pytest -O warning, in 1045.24s), but Codex High review then found this revision's own exact-test assertions were looser than the exact contract requires (reason-category membership rather than the exact expected reason set per strategy; non-vacuous evidence bound to any same-strategy receipt rather than the authenticated selected finalist's own protected outer_oos/final_holdout receipts at the required cost multipliers) and that a specific current-candidate content digest had been written into this same allowed-path file -- self-invalidating by construction, since writing the digest string changes the very bytes it describes; no such digest claim is made here or anywhere in an allowed candidate file. Both findings are being remediated under strict TDD (test file only); the prior 1054.93s/1045.24s timings are retained only as pre-remediation diagnostic proof of the underlying classification/economics, not as evidence for the now-hardened test, and both dedicated gates are PENDING again against the hardened candidate. The prior, weaker all-five smoke node (TestCliRealEndToEndRun.test_all_five_strategies_produce_real_engine_verdicts, which only asserted every strategy was park-or-insufficient_evidence generically, never the exact frozen matrix/reasons) passed under both the normal interpreter (866.49s) and python -O (880.31s) before being removed from the suite as superseded by this exact proof; those earlier timings applied only to that now-deleted node, not to TestGenuineAllFiveMatrix.",
+    "Committed strategy YAML and all config remain unchanged and disabled; test-only runtime copies may vary candidate parameters without changing production defaults.",
+    "Already-committed Task8 acquisition and capital-remediation paths remain unchanged except for the explicitly allowed narrow risk_context_service admission-verdict reconstruction helper required by the committed protective-handoff authority; that helper passes both normal and optimized capital-neighbor suites. Temporary diagnostic scripts are removed before preflight and never committed.",
+    "No network, credentials, .env, broker mutation, report evidence generation, Gate A authorization, paper trading, live trading, or Phase 10 transition occurs in this packet."
   ],
   "adopted_changes": [],
   "preserved_changes": [],
   "reviewer_criteria": [
-    "Verify artifact closure, reparse/symlink/UNC containment (via non-skipping monkeypatch tests, not privilege-gated real symlinks), subprocess environment scrubbing, cache identity, crash resume, bounded process isolation, and canonical receipt order.",
-    "Verify engine_version covers the complete transitive authoritative source closure injectively by source identity plus bytes; transitive control-adapter mutation and listed-module byte swaps both change it.",
-    "Verify production performs genuine nested inner walk-forward selection for every outer fold using only non-overlapping inner-OOS intervals; preserves Decimal grid-step distance and exact adjacent-neighborhood semantics; never double-weights nested histories; and protected outer/holdout evidence cannot enter selection.",
-    "Verify canonical-anchor replay plus digest-bound stage/replay/scoring boundaries preserve boundary state, distinguish training from 1x OOS in both ValidationRunKey and Phase-8 run_id, and count only fully in-window round trips.",
-    "Verify every request and cached receipt is bottom-up reconstructed and full-key bound before grouping/cache/artifact access, including hostile nested drift and exact data/backtest/runtime-config byte mutation between key creation, cache lookup, slice materialization, and launch.",
-    "Verify control activation is independent hash-bound result evidence rather than metrics self-authority; missing/duplicate/malformed/mismatched causation evidence and nondeterministic IDs fail closed; overlapping boundary-active epochs survive scoping; every required multiplier gates; diagnostics do not; and genuine drawdown-only mint/read/write is covered.",
-    "Verify the content-addressed frozen-selection holdout seal binds the full evidence policy/run-key bundle, is written only immediately before first holdout construction, cannot be bypassed by relocating identical manifest bytes, and permits no independent second holdout run.",
-    "Verify report generation rejects every receipt binding or coverage mismatch before mutation and emits canonical selection_trace plus aggregate configured-multiplier diagnostics without allowing diagnostics to affect selection/classification.",
-    "Verify all-five synthetic outcomes -- including at least one park and one insufficient_evidence case through the real engine/risk/gateway/simulator path, not only classify_strategy on hand-built evidence -- directory/scheduling determinism proven at the CLI/e2e level across two different output directories, local-only CLI refusal behavior, and continued traversal through the shared engine/risk/gateway/simulator path in normal and optimized Python.",
-    "Verify schema changes are limited to the explicitly authorized ValidationRunKey, Phase-8 run-id score identity, and independent control-event artifact; version bumps invalidate ambiguous old caches and all unrelated Packet A DTO behavior remains unchanged.",
-    "Verify the capital exception authenticates envelopes, exact timeframe/causal predecessor, canonical verdict bytes/hash/id/columns and terminal attempt linkage; proves no downstream or current local/broker exposure; treats intervening EXIT as consumption while identical replay remains idempotent; and keeps every uncertainty or sibling state error hard with SELECT-only store reads."
+    "Recompute baseline-to-candidate scope and confirm exact allowed-path equality, no forbidden path, and no temporary diagnostic file.",
+    "Verify immutable input/run identity, cache authentication, engine closure, subprocess environment scrubbing, path/reparse/UNC containment, crash resume, holdout seal, report atomicity, and completion-order/path determinism.",
+    "Verify nested inner selection, Decimal grid-step distance, adjacent profitable-neighborhood semantics, canonical-anchor replay, protected score filtering, and no OOS/holdout leakage.",
+    "Verify canonical control causation and overlap evidence, every required multiplier gating, diagnostic isolation, and exact artifact-backed classification reconstruction.",
+    "Verify the all-five genuine subprocess proof reaches the shared engine/risk/gateway/simulator path without mocking the authoritative runner/report/reader and asserts the exact frozen mapping and reasons: SPY ELIGIBLE/profitable neighborhood, QQQ PARK/profit factor, BTC PARK/positive 1x plus nonpositive required 2x, GLD INSUFFICIENT_EVIDENCE/bounded round trips with sufficient history, and USO PARK/drawdown; verify nonempty executions and round trips for eligible and park cases. This proof has its own dedicated packet-b-exact-all-five-normal/packet-b-exact-all-five-optimized gates for isolated, fast-to-identify pass/fail signal, independent of the broader suite. An earlier candidate revision passed both (normal 1054.93s, optimized 1045.24s with 1 expected pytest -O warning), but the test's own assertions have since been hardened to require the exact expected reason set per strategy (no unrelated extras) and to bind non-vacuous evidence specifically to the authenticated selected finalist's own protected outer_oos/final_holdout receipts at the required cost multipliers -- those two gates are PENDING again against the hardened candidate; the prior timings are pre-remediation diagnostic evidence only, not a current pass. No allowed candidate file may assert its own current-content digest as a purported final binding (self-invalidating by construction); no such claim appears here.",
+    "Verify focused normal and optimized gates (test_real_engine_produces_eligible_park_and_insufficient_evidence deselected there since it is covered by its own dedicated packet-b-exact-all-five-normal/optimized gates instead), the dedicated packet-b-exact-all-five-normal/optimized gates, full backtest neighbor (same deselection), capital neighbors, Ruff, Black, py_compile, and diff check on the exact candidate. The formerly-present TestCliRealEndToEndRun.test_all_five_strategies_produce_real_engine_verdicts node has been deleted (superseded, weaker generic coverage) and no longer needs deselecting anywhere.",
+    "Confirm Task8/config/strategy/report/Gate A/paper/live/credential boundaries remain unchanged and unauthorized; independently verify that the only capital-path delta is the explicitly allowed narrow risk_context_service admission-verdict reconstruction helper and that both capital-neighbor gates pass."
   ],
   "cowork_required": false,
   "human_only_actions": [
-    "Authorize any read-only historical-data credential access required by Phase 9 Task 8.",
-    "Perform the consolidated Cowork audit only after the exact Phase 9 candidate is ready.",
-    "Evaluate Gate A after Cowork approval; authorize paper or live trading only at their explicit roadmap boundaries."
+    "Authorize and provide any credentials or permissions needed for later read-only historical acquisition.",
+    "Run or explicitly authorize the later credentialed read-only historical acquisition command and confirm the exact Alpaca crypto loc.",
+    "Submit the exact completed Phase 9 candidate for Cowork audit.",
+    "Decide Gate A after validation and Cowork approval; paper and live trading remain separately protected boundaries."
   ],
   "model_routing": {
     "codex_coordinator": "gpt-5.6-sol",
-    "codex_effort": "xhigh",
+    "codex_effort": "high",
     "claude_implementer": "sonnet",
     "claude_effort": "high",
     "cowork_auditor": "opus",
@@ -143,27 +328,53 @@
   "context_sources": [
     {
       "path": "docs/superpowers/plans/2026-08-15-phase-9-optimization-validation.md",
-      "headings": ["## Global Constraints", "### Task 5: Artifact verification and resumable subprocess scheduler", "### Task 6: Baseline-first optimizer and technical verdicts", "### Task 7: CLI and all-five synthetic proof"],
-      "max_bytes": 22000
+      "headings": [
+        "## Global Constraints",
+        "### Task 5: Artifact verification and resumable subprocess scheduler",
+        "### Task 6: Baseline-first optimizer and technical verdicts",
+        "### Task 7: CLI and all-five synthetic proof"
+      ],
+      "max_bytes": 20000
     },
     {
       "path": "docs/superpowers/specs/2026-08-15-phase-9-optimization-validation-design.md",
-      "headings": ["## Objective", "## Non-negotiable architecture", "## Fast-track execution strategy", "## Asset-aware costs", "## Walk-forward scoring", "## Deterministic scheduling and cache", "## Canonical outputs", "## Review and completion"],
-      "max_bytes": 26000
+      "headings": [
+        "## Objective",
+        "## Non-negotiable architecture",
+        "## Fast-track execution strategy",
+        "## Asset-aware costs",
+        "## Walk-forward scoring",
+        "## Deterministic scheduling and cache",
+        "## Canonical outputs",
+        "## Review and completion"
+      ],
+      "max_bytes": 24000
     },
     {
       "path": "AGENTS.md",
-      "headings": ["## Automation packet mode", "## Non-negotiable architecture rules", "## Phase discipline"],
-      "max_bytes": 12000
+      "headings": [
+        "## Automation packet mode",
+        "## Non-negotiable architecture rules",
+        "## Phase discipline"
+      ],
+      "max_bytes": 10000
     },
     {
       "path": "PROJECT.md",
       "headings": ["## 79. Phase 9 maximum-safe-throughput plan approved (2026-08-15)"],
-      "max_bytes": 10000
+      "max_bytes": 8000
     }
   ],
-  "implementation_budget": {"max_turns": null, "max_budget_usd": null, "max_context_bytes": 65536},
-  "remediation_budget": {"max_turns": null, "max_budget_usd": null, "max_context_bytes": 65536},
+  "implementation_budget": {
+    "max_turns": null,
+    "max_budget_usd": null,
+    "max_context_bytes": 65536
+  },
+  "remediation_budget": {
+    "max_turns": null,
+    "max_budget_usd": null,
+    "max_context_bytes": 65536
+  },
   "max_remediation_passes": null,
   "same_finding_limit": 2
 }

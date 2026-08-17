@@ -29,6 +29,7 @@ from pydantic import ValidationError
 
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.metrics import (
+    ControlActivationRecord,
     DrawdownMetrics,
     MetricsResult,
     RatioResult,
@@ -81,13 +82,26 @@ def _result(
     config: BacktestConfig | None = None,
     equity_curve: tuple[EquityPoint, ...] = (),
     round_trip_trades: tuple[RoundTripTrade, ...] = (),
+    control_activations: tuple[ControlActivationRecord, ...] = (),
 ) -> BacktestResult:
     return BacktestResult(
         config=config or _config(),
         equity_curve=equity_curve,
         execution_results=(),
         round_trip_trades=round_trip_trades,
+        control_activations=control_activations,
     )
+
+
+def _control_activation(**overrides) -> ControlActivationRecord:
+    defaults = dict(
+        control_epoch_id="epoch-1",
+        control_type="daily_loss_breach",
+        activated_at=NOW,
+        deactivated_at=None,
+    )
+    defaults.update(overrides)
+    return ControlActivationRecord(**defaults)
 
 
 # ---------------------------------------------------------------------------
@@ -1002,6 +1016,145 @@ class TestDtoInvariants:
             base.trades.trade_count = 99  # type: ignore[misc]
         with pytest.raises(ValidationError):
             base.equity.starting_equity = 1.0  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Control activation evidence (Phase 9 Packet B focused Critical
+# remediation): genuine RiskContextService-observed daily-loss/drawdown
+# control-epoch activations, never an equity-curve-derived proxy.
+# ---------------------------------------------------------------------------
+
+
+class TestControlActivationRecord:
+    def test_accepts_a_valid_record(self) -> None:
+        activation = _control_activation()
+        assert activation.control_type == "daily_loss_breach"
+        assert activation.deactivated_at is None
+
+    def test_rejects_blank_control_epoch_id(self) -> None:
+        with pytest.raises(ValidationError):
+            _control_activation(control_epoch_id="  ")
+
+    def test_rejects_naive_activated_at(self) -> None:
+        with pytest.raises(ValidationError):
+            _control_activation(activated_at=datetime(2026, 6, 15, 14, 30))
+
+    def test_rejects_deactivated_at_before_activated_at(self) -> None:
+        with pytest.raises(ValidationError):
+            _control_activation(activated_at=NOW, deactivated_at=NOW - timedelta(minutes=1))
+
+    def test_is_frozen(self) -> None:
+        activation = _control_activation()
+        with pytest.raises(ValidationError):
+            activation.control_epoch_id = "epoch-2"  # type: ignore[misc]
+
+
+class TestComputeMetricsControlActivations:
+    def test_default_is_empty(self) -> None:
+        metrics = compute_metrics(_result())
+        assert metrics.control_activations == ()
+
+    def test_compute_metrics_never_accepts_an_independent_control_activations_argument(
+        self,
+    ) -> None:
+        """Phase 9 Packet B v6a remediation, invariant (C):
+        `ControlActivationRecord` evidence is a canonical `BacktestResult`
+        authority -- `compute_metrics` must never accept a separate
+        argument that could disagree with the `BacktestResult` it was
+        actually given."""
+        with pytest.raises(TypeError):
+            compute_metrics(_result(), control_activations=(_control_activation(),))  # type: ignore[call-arg]
+
+    def test_supplied_activations_are_echoed_verbatim(self) -> None:
+        activation = _control_activation()
+        metrics = compute_metrics(_result(control_activations=(activation,)))
+        assert metrics.control_activations == (activation,)
+
+    def test_activations_are_canonically_sorted_regardless_of_input_order(self) -> None:
+        first = _control_activation(control_epoch_id="epoch-a", activated_at=NOW)
+        second = _control_activation(
+            control_epoch_id="epoch-b", activated_at=NOW + timedelta(hours=1)
+        )
+        with pytest.raises(ValidationError):
+            _result(control_activations=(second, first))
+
+    def test_accepts_a_list_coerced_to_a_tuple(self) -> None:
+        """`BacktestResult.control_activations` follows this codebase's own
+        established tuple-field convention (e.g. `equity_curve`,
+        `round_trip_trades`) -- an ordinary list is coerced, exactly like
+        every other tuple field here; only a genuinely wrong element type
+        is ever rejected (see `test_rejects_wrong_element_type`)."""
+        metrics = compute_metrics(_result(control_activations=[_control_activation()]))  # type: ignore[arg-type]
+        assert metrics.control_activations == (_control_activation(),)
+
+    def test_rejects_wrong_element_type(self) -> None:
+        with pytest.raises(ValidationError):
+            _result(control_activations=("not an activation",))  # type: ignore[arg-type]
+
+    def test_false_positive_multi_session_drawdown_never_fabricates_an_activation(self) -> None:
+        """A genuine, large multi-session peak-to-trough equity decline
+        that *never* actually triggered a real RiskContextService control
+        (no `control_activations` supplied) must never itself be treated
+        as an activation -- the exact proxy failure mode this packet
+        removes (design doc: "a multi-session aggregate decline that never
+        fired a control does not fabricate an activation")."""
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(days=1), 100000, 100000),
+            _equity_point(NOW + timedelta(days=2), 60000, 60000),  # 40% decline
+            _equity_point(NOW + timedelta(days=3), 60000, 60000),
+        )
+        metrics = compute_metrics(_result(equity_curve=curve))
+        assert metrics.equity.max_drawdown.percent.value == pytest.approx(0.4)
+        assert metrics.control_activations == ()
+
+    def test_false_negative_real_activation_without_peak_recovery_still_visible(self) -> None:
+        """A genuine control activation must remain visible even when the
+        equity curve never recovers back to its prior peak (no
+        `recovery_at` of any kind is consulted anymore) -- the exact
+        opposite failure mode of the old recovery-gated proxy (design doc:
+        "a real activation followed by recovery remains visible")."""
+        curve = (
+            _equity_point(NOW, 100000, 100000),
+            _equity_point(NOW + timedelta(days=1), 90000, 90000),
+            _equity_point(NOW + timedelta(days=2), 80000, 80000),
+        )
+        activation = _control_activation()
+        metrics = compute_metrics(_result(equity_curve=curve, control_activations=(activation,)))
+        assert metrics.equity.max_drawdown.recovery_at is None
+        assert metrics.control_activations == (activation,)
+
+
+class TestMetricsResultControlActivationsInvariants:
+    def _base(self) -> MetricsResult:
+        return compute_metrics(_result())
+
+    def test_rejects_unsorted_activations(self) -> None:
+        base = self._base()
+        first = _control_activation(control_epoch_id="epoch-a", activated_at=NOW)
+        second = _control_activation(
+            control_epoch_id="epoch-b", activated_at=NOW + timedelta(hours=1)
+        )
+        with pytest.raises(ValidationError):
+            MetricsResult(
+                equity=base.equity,
+                trades=base.trades,
+                by_strategy=base.by_strategy,
+                by_symbol=base.by_symbol,
+                control_activations=(second, first),
+            )
+
+    def test_rejects_duplicate_control_epoch_id(self) -> None:
+        base = self._base()
+        activation = _control_activation()
+        with pytest.raises(ValidationError):
+            MetricsResult(
+                equity=base.equity,
+                trades=base.trades,
+                by_strategy=base.by_strategy,
+                by_symbol=base.by_symbol,
+                control_activations=(activation, activation),
+            )
 
 
 # ---------------------------------------------------------------------------

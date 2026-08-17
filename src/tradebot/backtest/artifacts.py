@@ -34,6 +34,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path, PosixPath, WindowsPath
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
@@ -47,21 +48,30 @@ from tradebot.backtest.metrics import (
 from tradebot.backtest.models import BacktestResult, ExecutionResult, RoundTripTrade
 from tradebot.core.config import RiskConfig, Settings, StrategyConfig
 
-ARTIFACT_SCHEMA_VERSION = 2
+ARTIFACT_SCHEMA_VERSION = 3
 """The one canonical Phase 8 artifact-set schema version this module
 produces. A future incompatible change to the artifact set/shape bumps
 this constant; nothing here ever writes an artifact without recording it
 in ``manifest.json``. v2 (Task 9) adds ``provenance.json`` (the exact
 ``BacktestRunProvenance`` -- settings/risk/strategy config content -- this
-run's own composition was built from) to the closed artifact set."""
+run's own composition was built from) to the closed artifact set. v3
+(Phase 9 Packet B v6a remediation, invariant (C)) adds the independent,
+hash-bound ``control_activations.jsonl`` artifact -- ``metrics.json``'s own
+``control_activations`` field is always recomputed from it (via the
+canonical ``BacktestResult.control_activations`` authority), never
+self-authenticated from ``metrics.json`` alone."""
 
-RUN_ID_SCHEMA_VERSION = 2
+RUN_ID_SCHEMA_VERSION = 3
 """v2 (Task 9) replaces v1's optional, raw-byte-hashed
 ``strategy_config_dir`` binding with a required, parsed-and-validated
 ``BacktestRunProvenance`` binding -- content-sensitive (any real
 settings/risk/strategy field change always changes the run ID) and
 path/comment/formatting-insensitive (two directories holding differently
-laid-out but semantically identical YAML always agree)."""
+laid-out but semantically identical YAML always agree). v3 (Phase 9 Packet B
+v6a remediation, invariant (B)) additionally binds an optional, validated
+``score_start``/``score_end`` scoring window -- so a run scored over one
+interval and an otherwise-identical run scored over a different interval (or
+unscored) never collide on the same run ID."""
 
 
 class BacktestRunProvenance(BaseModel):
@@ -187,6 +197,7 @@ accepting ordinary `Path` instances."""
 
 _ARTIFACT_NAMES = (
     "config.json",
+    "control_activations.jsonl",
     "equity_curve.jsonl",
     "execution_results.jsonl",
     "metrics.json",
@@ -197,7 +208,12 @@ _ARTIFACT_NAMES = (
 """The exact, closed artifact set (excluding ``manifest.json`` itself,
 which is always written last and describes every file in this tuple) --
 pinned so an accidental future addition/removal is caught by
-``test_artifacts.py``'s own exact-set test."""
+``test_artifacts.py``'s own exact-set test. ``control_activations.jsonl``
+(v3, Phase 9 Packet B v6a remediation, invariant (C)) is the one
+independent, hash-bound source of control-activation evidence --
+``metrics.json``'s own ``control_activations`` field is always recomputed
+from it (via the canonical ``BacktestResult.control_activations``
+authority), never self-authenticated."""
 
 __all__ = [
     "ARTIFACT_SCHEMA_VERSION",
@@ -298,20 +314,26 @@ def build_run_id(
     config: object,
     data_paths: tuple[Path, ...],
     provenance: BacktestRunProvenance,
+    score_start: datetime | None = None,
+    score_end: datetime | None = None,
 ) -> str:
-    """Derives a deterministic run ID (schema v2, Task 9) from the exact
-    *content* a run depends on -- ``config``'s own canonical field values,
-    a SHA-256 digest of each data file's bytes, and ``provenance``'s own
-    parsed-and-validated settings/risk/strategy content -- never from the
-    literal filesystem paths supplied for any of them. Two directory
-    layouts holding byte-identical (or merely semantically identical --
-    provenance is parsed content, not raw bytes, so whitespace/comment/key-
-    order differences never matter) config/data/runtime-config content, at
-    any paths and in any ``data_paths`` order, always produce the identical
-    run ID (the per-file digests are sorted before hashing, so caller-
-    supplied order never matters either); a single real change to any data
-    file, any ``config`` field, or any settings/risk/strategy field
-    ``provenance`` carries, always changes it."""
+    """Derives a deterministic run ID (schema v3, Phase 9 Packet B v6a
+    remediation) from the exact *content* a run depends on -- ``config``'s
+    own canonical field values, a SHA-256 digest of each data file's bytes,
+    ``provenance``'s own parsed-and-validated settings/risk/strategy
+    content, and an optional validated ``score_start``/``score_end`` scoring
+    window (invariant (B): binds so a scored run and an otherwise-identical
+    unscored run, or two runs scored over different windows, can never
+    collide on the same run ID) -- never from the literal filesystem paths
+    supplied for any of them. Two directory layouts holding byte-identical
+    (or merely semantically identical -- provenance is parsed content, not
+    raw bytes, so whitespace/comment/key-order differences never matter)
+    config/data/runtime-config content, at any paths and in any
+    ``data_paths`` order, always produce the identical run ID (the per-file
+    digests are sorted before hashing, so caller-supplied order never
+    matters either); a single real change to any data file, any ``config``
+    field, any settings/risk/strategy field ``provenance`` carries, or the
+    scoring window, always changes it."""
     from tradebot.backtest.config import BacktestConfig
 
     if type(config) is not BacktestConfig:
@@ -334,6 +356,23 @@ def build_run_id(
         canonical_provenance = _reconstruct_canonical_provenance(provenance)
     except ArtifactWriteError as exc:
         raise ArtifactWriteError(f"build_run_id: {exc}") from exc
+    if (score_start is None) != (score_end is None):
+        raise ArtifactWriteError(
+            "build_run_id: score_start and score_end must both be provided or both omitted, got "
+            f"score_start={score_start!r} score_end={score_end!r}"
+        )
+    if score_start is not None:
+        for name, value in (("score_start", score_start), ("score_end", score_end)):
+            is_naive_or_offset = value.tzinfo is None or value.utcoffset() != timedelta(0)
+            if type(value) is not datetime or is_naive_or_offset:
+                raise ArtifactWriteError(
+                    f"build_run_id: {name} must be a timezone-aware UTC datetime, got {value!r}"
+                )
+        if score_end <= score_start:
+            raise ArtifactWriteError(
+                f"build_run_id: score_end ({score_end!r}) must be after score_start "
+                f"({score_start!r})"
+            )
 
     digests = []
     for path in data_paths:
@@ -346,6 +385,8 @@ def build_run_id(
         "config": canonical_config.model_dump(mode="json"),
         "data_file_digests": sorted(digests),
         "provenance": canonical_provenance.model_dump(mode="json"),
+        "score_start": score_start.isoformat() if score_start is not None else None,
+        "score_end": score_end.isoformat() if score_end is not None else None,
     }
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 
@@ -461,6 +502,13 @@ class BacktestArtifactWriter:
                 f"write: comparison failed canonical reconstruction: {exc}"
             ) from exc
 
+        # Phase 9 Packet B v6a remediation, invariant (C):
+        # `control_activations` is the canonical `BacktestResult` authority
+        # (see that model's own docstring) -- `compute_metrics` reads it
+        # straight from `canonical_result` itself, never from the caller's
+        # own `canonical_metrics`, so a caller can never smuggle in control-
+        # activation evidence that was never actually part of the
+        # `BacktestResult` it supplied.
         authoritative_metrics = compute_metrics(canonical_result)
         if canonical_metrics != authoritative_metrics:
             raise ArtifactWriteError("write: metrics do not match the supplied result")
@@ -477,6 +525,12 @@ class BacktestArtifactWriter:
 
         contents: dict[str, bytes] = {
             "config.json": _canonical_json_bytes(canonical_result.config.model_dump(mode="json")),
+            "control_activations.jsonl": _canonical_jsonl_bytes(
+                [
+                    activation.model_dump(mode="json")
+                    for activation in canonical_result.control_activations
+                ]
+            ),
             "equity_curve.jsonl": _canonical_jsonl_bytes(
                 [point.model_dump(mode="json") for point in canonical_result.equity_curve]
             ),
