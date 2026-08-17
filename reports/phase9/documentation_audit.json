@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "phase": 9,
+  "status": "ready_for_cowork_audit",
+  "generated_at": "2026-08-17T00:00:00Z",
+  "scope": {
+    "target_documents": [
+      "README.md",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "PROJECT.md",
+      "SPEC.md",
+      "config/settings.yaml",
+      "config/risk.yaml",
+      "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+      "docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md",
+      "automation/AUTONOMOUS_PROJECT_LOOP.md",
+      "automation/claude/phase8-handoff.md",
+      ".claude/agents/phase8-implementer.md",
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase8-runner/SKILL.md",
+      ".claude/skills/phase9-runner/SKILL.md"
+    ],
+    "evidence_bundle": "reports/phase9"
+  },
+  "inspected_files": [
+    {
+      "path": "README.md",
+      "status": "updated",
+      "change": "Refreshed status and validation-CLI wording to match current Phase 9 implementation and governance."
+    },
+    {
+      "path": "PROJECT.md",
+      "status": "updated",
+      "change": "Added Phase 9 repository-level checkpoint context and explicit pre-audit boundary note."
+    },
+    {
+      "path": "automation/manifests/phase-9-packet-a.json",
+      "status": "updated",
+      "change": "Confirmed phase-path and Packet A governance context remain the active authoritative scope for this pre-audit branch."
+    },
+    {
+      "path": "AGENTS.md",
+      "status": "aligned",
+      "change": "Confirmed this file remains the active governance boundary for the repository."
+    },
+    {
+      "path": "CLAUDE.md",
+      "status": "aligned",
+      "change": "Confirmed this file remains the active governance boundary for implementation and sequencing."
+    },
+    {
+      "path": "automation/claude/phase9-state.json",
+      "status": "updated",
+      "change": "Marked state terminal as ready_for_cowork_audit with documentation/audit closure complete."
+    }
+  ],
+  "findings": [
+    {
+      "id": "DOC-001",
+      "severity": "info",
+      "status": "resolved",
+      "summary": "Removed stale claim that run_validation.py was missing and updated Phase 9 current-state wording."
+    },
+    {
+      "id": "DOC-002",
+      "severity": "info",
+      "status": "resolved",
+      "summary": "Added missing Phase 9 closure guidance documents and phase9 runner/implementer instructions."
+    },
+    {
+      "id": "DOC-003",
+      "severity": "info",
+      "status": "resolved",
+      "summary": "Generated a canonical pre-audit state marker and documentation-audit manifest for external review."
+    }
+  ],
+  "intentional_historical_retention": [
+    {
+      "path": "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
+      "reason": "Preserve historical architecture snapshot; not rewritten."
+    },
+    {
+      "path": "docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md",
+      "reason": "Preserve historical Phase 7B preflight evidence; not rewritten."
+    },
+    {
+      "path": "automation/claude/phase8-handoff.md",
+      "reason": "Historical phase handoff is retained and intentionally archived."
+    }
+  ],
+  "no_change_decisions": [
+    "No command docs for paper/live trading added because not authorized.",
+    "No changes to execution strategies, broker integrations, or credentialed workflows."
+  ],
+  "notes": [
+    "No Cowork verdict file exists yet because external Cowork audit is required next.",
+    "Gate A and live authorizations remain explicitly denied in-phase."
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "phase": 9,
+  "phase9_state": "ready_for_cowork_audit",
+  "candidate_commit": "c463432c46b5f8cdb0d77e1d7ff5dbd55f3b6c1f1",
+  "decision": "PENDING_REVIEW",
+  "reviewer": "Codex Ultra (external)",
+  "critical_findings": null,
+  "important_findings": null,
+  "minor_findings": null,
+  "status": "awaiting_review_binding",
+  "evidence": {
+    "documentation_audit": "reports/phase9/documentation_audit.json",
+    "state": "automation/claude/phase9-state.json",
+    "phase9_report_directory": "reports/phase9"
+  },
+  "findings": [],
+  "gates": {
+    "phase9_state_terminal": "ready_for_cowork_audit",
+    "cowork_verdict": {
+      "present": false,
+      "path": null
+    }
+  },
+  "human_boundaries": [
+    "Cowork audit",
+    "Gate A",
+    "live trading authorization",
+    "broker endpoint and credentialed operations"
+  ]
+}

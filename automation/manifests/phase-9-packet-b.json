@@ -3,7 +3,7 @@
   "slice_id": "phase-9-packet-b-unbounded-v9",
   "objective": "Complete Phase 9 Tasks 5-7 on the exact post-Task8 baseline: finish immutable artifact verification and resumable subprocess scheduling, nested inner walk-forward selection, baseline-first optimization, authenticated holdout/report evidence, and the local-only validation CLI. The final real-subprocess all-five proof must traverse the shared engine, RiskContextService, AdmissionExecutionGateway, and SimulatedExecutionHandler and prove the exact frozen matrix: SPY ELIGIBLE with a profitable neighborhood, QQQ PARK for profit-factor failure, BTC PARK because 1x is positive but required 2x is nonpositive, GLD INSUFFICIENT_EVIDENCE for the bounded round-trip sample without a false missing-history reason, and USO PARK for drawdown failure. Require exact reason codes plus verified non-vacuous executions and round trips for the eligible and park cases. Preserve already-committed Task8 and capital-remediation paths unchanged except for the explicitly allowed narrow risk_context_service admission-verdict reconstruction helper required by the committed protective-handoff authority; independently gate that helper under normal and optimized capital-neighbor suites. Remove temporary diagnostic scripts before preflight. Do not acquire data, read credentials or .env, change committed strategy/config defaults, authorize Gate A, or start paper/live trading.",
   "baseline_commit": "3913deb879af997221cdfef10eafec792a022565",
-  "candidate_commit": null,
+  "candidate_commit": "c463432",
   "requirement_sources": [
     "AGENTS.md",
     "PROJECT.md",
