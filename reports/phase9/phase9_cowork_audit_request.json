@@ -4,7 +4,6 @@
   "phase": 9,
   "status": "READY_FOR_AUDIT",
   "candidate_commit": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
-  "sealed_branch_head": "6d4ca043f22fab02ca191e67a78c2612577502bb",
   "branch": "codex/phase-9",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
   "required_action": "Run one fresh consolidated Cowork audit against candidate_commit and replace the superseded phase9_cowork_audit.json with a verdict bound to c0247f3.",
