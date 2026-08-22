@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "status": "ready_for_cowork_audit",
+  "status": "human_required",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "c0247f3",
+  "last_completed_head": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
   "last_completed_head_subject": "chore(phase-9): bind pre-audit state and candidate for packet B",
   "completed_gates": [
     "phase-9-task-9-documentation-and-audit-ready-closure",
@@ -21,9 +21,17 @@
     "phase9-provider-quota-only-claude-policy",
     "phase9-task1-context-packet-bootstrap-approved"
   ],
-  "next_task": "phase-9-cowork-audit",
-  "remaining_roadmap": [],
-  "open_findings": [],
+  "next_task": "phase-9-task-8-historical-execution-and-evidence-sealing",
+  "remaining_roadmap": [
+    "phase-9-task-8-historical-execution-and-evidence-sealing",
+    "phase-9-task-9-documentation-and-exact-candidate-reseal",
+    "phase-9-consolidated-cowork-audit"
+  ],
+  "open_findings": [
+    "P9-B2/P9-B3: exact audit candidate must be the final sealing HEAD, with no later commits.",
+    "P9-I1: independent review/documentation evidence must acknowledge the existing rejected Cowork verdict.",
+    "P9-I3: Task 8 historical execution and evidence sealing requires Mark's explicit read-only credential authorization and exact BTC venue selection."
+  ],
   "human_boundaries": [
     "Read-only historical-data credential access, if required, needs Mark's explicit authorization.",
     "Cowork must audit the exact completed Phase 9 candidate.",
@@ -35,5 +43,5 @@
     "human_required",
     "complete"
   ],
-  "notes": "Phase 9 Tasks 2-9 are complete. Fresh manifest gates pass on sealed candidate c0247f3; documentation is synchronized; the branch is ready for the exact-candidate Cowork audit. The older phase9_cowork_audit.json is a superseded PENDING_REVIEW artifact for 1125708a and must not be reused."
+  "notes": "The 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8 historical execution/evidence was never completed; only its acquisition tooling was implemented. Phase 9 is reopened at human_required pending explicit read-only historical-data authorization and an exact BTC venue. The final reseal will follow the accepted Phase 8 pattern: one final audit candidate at branch HEAD, ready state in that commit, a full 40-character implementation/evidence head, and no later commits."
 }

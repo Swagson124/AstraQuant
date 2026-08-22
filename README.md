@@ -7,11 +7,12 @@ through a broker abstraction. It covers SPY, QQQ, BTC/USD, GLD, and USO.
 
 Phase 8, the deterministic backtesting framework, is complete. The audited tag
 `phase-8-complete` points to `5d036f951f939801b6fdcce34221e776ccb16a92`; the post-audit head is
-`469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9 Tasks 2–9 are complete on `codex/phase-9`
-at exact candidate `c0247f31b35d2fb3512f6282ade63afafbe5c5e6`; the pushed branch contains the
-terminal sealing metadata. Phase 9 is ready for its exact-candidate Cowork audit.
+`469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9 Packet A/B implementation is green on
+`codex/phase-9`, but the 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8's real
+historical execution and frozen evidence remain incomplete and require explicit read-only data
+authorization plus an exact BTC venue before Phase 9 can be resealed.
 
-Gate A, paper trading, and live trading are **not authorized until the Cowork audit is approved**.
+Gate A, paper trading, and live trading are **not authorized until Task 8 is complete and the Cowork audit is approved**.
 All committed strategies remain disabled. This repository is development software, not financial
 advice, and no command documented here places paper or live orders.
 

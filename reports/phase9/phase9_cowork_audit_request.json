@@ -2,11 +2,11 @@
   "schema_version": 1,
   "artifact": "phase9_cowork_audit_request",
   "phase": 9,
-  "status": "READY_FOR_AUDIT",
-  "candidate_commit": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
+  "status": "BLOCKED_PENDING_TASK8",
+  "candidate_commit": null,
   "branch": "codex/phase-9",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
-  "required_action": "Run one fresh consolidated Cowork audit against candidate_commit and replace the superseded phase9_cowork_audit.json with a verdict bound to c0247f3.",
+  "required_action": "Do not audit yet. Complete Task 8 historical execution/evidence after explicit human authorization, regenerate independent review/documentation evidence, then create one final audit candidate at branch HEAD and stop committing.",
   "do_not_reuse": [
     "reports/phase9/phase9_cowork_audit.json for candidate 1125708a",
     "Any audit result for c463432, the parent of c0247f3, or branch master"

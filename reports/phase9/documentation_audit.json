@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "phase": 9,
-  "candidate_commit": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
-  "status": "ready_for_cowork_audit",
+  "candidate_commit": "a54d82cbb260d6458b6638c9d968631517b9b728",
+  "status": "remediation_required",
   "generated_at": "2026-08-22T00:00:00Z",
   "scope": {
     "target_documents": [
@@ -71,9 +71,15 @@
     },
     {
       "id": "DOC-003",
-      "severity": "info",
-      "status": "resolved",
-      "summary": "Generated a canonical pre-audit state marker and documentation-audit manifest for external review."
+      "severity": "important",
+      "status": "open",
+      "summary": "Task 8 historical execution/evidence and the final exact-candidate reseal remain incomplete."
+    },
+    {
+      "id": "DOC-004",
+      "severity": "important",
+      "status": "resolved_in_remediation_checkpoint",
+      "summary": "Corrected the false claim that no Cowork verdict file exists; the current verdict is REJECTED."
     }
   ],
   "intentional_historical_retention": [
@@ -95,7 +101,7 @@
     "No changes to execution strategies, broker integrations, or credentialed workflows."
   ],
   "notes": [
-    "No Cowork verdict file exists yet because external Cowork audit is required next.",
+    "A Cowork verdict exists at reports/phase9/phase9_cowork_audit.json and is REJECTED.",
     "Gate A and live authorizations remain explicitly denied in-phase."
   ]
 }

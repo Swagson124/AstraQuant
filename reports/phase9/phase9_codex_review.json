@@ -2,19 +2,42 @@
   "schema_version": 1,
   "phase": 9,
   "phase9_state": "ready_for_cowork_audit",
-  "candidate_commit": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
-  "decision": "APPROVE",
-  "reviewer": "Codex independent exact-candidate review",
+  "candidate_commit": "a54d82cbb260d6458b6638c9d968631517b9b728",
+  "decision": "REVISE",
+  "reviewer": "Codex post-Cowork-rejection remediation assessment",
   "critical_findings": [],
-  "important_findings": [],
+  "important_findings": [
+    "Task 8 historical execution and frozen evidence were omitted.",
+    "The prior review and documentation audit falsely reported that no Cowork verdict file existed.",
+    "The branch HEAD and requested audit candidate were different commits."
+  ],
   "minor_findings": [],
-  "status": "approved",
+  "status": "remediation_required",
   "evidence": {
     "documentation_audit": "reports/phase9/documentation_audit.json",
     "state": "automation/claude/phase9-state.json",
     "phase9_report_directory": "reports/phase9"
   },
-  "findings": [],
+  "findings": [
+    {
+      "id": "P9-CODEX-1",
+      "severity": "important",
+      "status": "open",
+      "summary": "Complete Task 8 historical execution/evidence after explicit human authorization."
+    },
+    {
+      "id": "P9-CODEX-2",
+      "severity": "important",
+      "status": "open",
+      "summary": "Reseal one final audit candidate at branch HEAD and stop committing after it."
+    },
+    {
+      "id": "P9-CODEX-3",
+      "severity": "important",
+      "status": "resolved_in_remediation_checkpoint",
+      "summary": "Acknowledge the existing rejected Cowork verdict and explicitly track Phase 9 report artifacts."
+    }
+  ],
   "reviewed_at_utc": "2026-08-22",
   "review_basis": [
     "Fresh execution of every Packet B manifest gate on the exact candidate range.",
@@ -24,8 +47,10 @@
   "gates": {
     "phase9_state_terminal": "ready_for_cowork_audit",
     "cowork_verdict": {
-      "present": false,
-      "path": null
+      "present": true,
+      "path": "reports/phase9/phase9_cowork_audit.json",
+      "decision": "REJECTED",
+      "audit_target": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6"
     }
   },
   "fresh_gate_results": {

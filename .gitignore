@@ -24,6 +24,8 @@ __pycache__/
 !/reports/phase8_verification_summary.json
 !/reports/phase8_codex_review.json
 !/reports/phase8_cowork_audit.json
+!/reports/phase9/
+!/reports/phase9/*.json
 
 # Local autonomous-loop state and raw model evidence
 /.agent-loop/
