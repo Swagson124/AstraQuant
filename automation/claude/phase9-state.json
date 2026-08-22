@@ -21,7 +21,7 @@
     "phase9-provider-quota-only-claude-policy",
     "phase9-task1-context-packet-bootstrap-approved"
   ],
-  "next_task": "phase-9-task-9-documentation-and-audit-ready-closure",
+  "next_task": "phase-9-cowork-audit",
   "remaining_roadmap": [],
   "open_findings": [],
   "human_boundaries": [
@@ -35,5 +35,5 @@
     "human_required",
     "complete"
   ],
-  "notes": "Phase 9 Packet B (Tasks 5-7) is committed and Packet B gates are passing. Pre-audit artifacts and state binding are committed for Cowork-ready handoff."
+  "notes": "Phase 9 Tasks 2-9 are complete. Fresh manifest gates pass on sealed candidate c0247f3; documentation is synchronized; the branch is ready for the exact-candidate Cowork audit. The older phase9_cowork_audit.json is a superseded PENDING_REVIEW artifact for 1125708a and must not be reused."
 }

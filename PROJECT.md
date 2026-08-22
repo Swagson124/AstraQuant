@@ -1,11 +1,11 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 Packet A v3 (Tasks 2–4) is complete; Packet B (Tasks 5–7) is next** on `codex/phase-9`; Gate A, paper, and live remain unauthorized.
-> **Last updated:** 2026-08-15 (Phase 9 Packet A v3 complete, §83.)
+> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 Tasks 2–9 are complete and sealed for Cowork audit** on `codex/phase-9`; candidate `c0247f31b35d2fb3512f6282ade63afafbe5c5e6`, sealing head `6d4ca043f22fab02ca191e67a78c2612577502bb`. Gate A, paper, and live remain unauthorized.
+> **Last updated:** 2026-08-22 (Phase 9 deterministic gates and documentation truth closure.)
 
-> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Phase 9 uses baseline-first falsification, nested walk-forward validation, an untouched final holdout, asset-aware pessimistic costs, process-isolated parallel execution, and hash-bound Cowork evidence. Packet A v3 (Tasks 2–4) is complete, approved, committed, and pushed at `1125708a6fabeb711f1b2f7a806f1a6edfb739ad`; Packet B (Tasks 5–7) is next. Gate A remains a human boundary after Phase 9 validation and Cowork audit.
+> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Phase 9 uses baseline-first falsification, nested walk-forward validation, an untouched final holdout, asset-aware pessimistic costs, process-isolated parallel execution, and hash-bound Cowork evidence. Tasks 2–9 are complete at sealed candidate `c0247f31b35d2fb3512f6282ade63afafbe5c5e6`; branch head `6d4ca043f22fab02ca191e67a78c2612577502bb` contains the terminal state and handoff metadata. Gate A remains a human boundary after Phase 9 Cowork approval.
 
-> **Latest green checkpoint (2026-08-15):** Phase 9 Packet A v3 (Tasks 2–4) is complete, approved, committed, and pushed on `codex/phase-9` at `1125708a6fabeb711f1b2f7a806f1a6edfb739ad`. Focused gates pass **450 tests with 1 intentional skip** under normal and optimized Python; the full tests/backtest suite passes **1,072 tests with 1 intentional skip**. Ruff, Black, and `git diff --check` are clean. Two independent exact-digest reviews approved the candidate with zero Important findings. Packet B (Tasks 5–7) is next. No credential, broker, paper, or live endpoint was accessed.
+> **Latest green checkpoint (2026-08-22):** The exact Packet B manifest gates pass: focused normal **754 passed, 2 skipped, 2 deselected**; focused optimized **754 passed, 2 skipped, 2 deselected**; genuine all-five normal **1 passed**; genuine all-five optimized **1 passed with the expected pytest `-O` warning**; backtest neighbors **1,511 passed, 5 skipped, 2 deselected, 1 warning**; capital neighbors **718 passed, 1 skipped** under both normal and optimized Python. Ruff, Black, `py_compile`, and `git diff --check` are clean. No credential, broker, paper, or live endpoint was accessed. Cowork audit is the next human boundary.
 
 > **Historical checkpoint (2026-08-02, Phase 7B Slice 15):** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -201,7 +201,7 @@ Rows marked **(original)** come from the bot that inspired this project; unmarke
 | ✅ 6. Implement initial strategies | The 5 SPEC.md strategies as plugins | Claude Code | Done 2026-07-19 — all 5 strategies (`spy_mean_reversion`, `qqq_mean_reversion`, `btc_momentum_breakout`, `gld_trend_following`, `uso_trend_following`) implemented per §13, registered via the explicit bootstrap (§13.7). `tests/test_phase6_integration.py` (§13.11) exercises all 5 real enabled configs end-to-end (YAML → typed `StrategyConfig` → registry bootstrap → `build_strategies_from_config()` → `HistoricalDataFeed` → each real `Strategy.on_bar()` → immutable Signals) against deterministic synthetic bar sequences, proving SPY/QQQ/BTC/GLD/USO each emit their expected entry and exit recommendations using their actual committed YAML parameters. 571 tests, ruff/black clean. Tagged `phase-6-complete` |
 | ✅ 7. Risk management system | Sizing, limits, risk-on rule, circuit breaker, kill switch | Claude Code | Done 2026-08-08 — complete Phase 7 candidate independently approved by consolidated Cowork Opus Max audit (0 Critical, 0 Important, 1 non-blocking portability Minor); tagged `phase-7-complete` |
 | ✅ 8. Backtesting framework | Engine, cost models, full metrics suite | Claude Code | Done 2026-08-14 — exact candidate audited and approved; tagged `phase-8-complete`; three non-blocking audit Minors closed at `469031ae` |
-| 🚧 9. Optimization & validation | Walk-forward, parameter validation | Claude Code + Cowork | Packet A v3 (Tasks 2–4) complete 2026-08-15 (§83); Packet B (Tasks 5–7) next; **Gate A verdict per strategy remains pending and unauthorized** |
+| 🚧 9. Optimization & validation | Walk-forward, parameter validation | Claude Code + Cowork | Tasks 2–9 complete 2026-08-22; sealed candidate `c0247f3`; **Cowork audit and Gate A verdict per strategy remain pending and unauthorized** |
 | 10. Paper trading | Continuous paper operation | Claude Code + Cowork | Runs daily unattended; slippage tracked vs model |
 | 11. Monitoring & Cowork integration | Health checks, report emitters, alerts | Claude Code + Cowork | Morning/evening briefings flow from reports/*.json |
 | 12. VPS deployment | Ubuntu VPS, systemd, auto-restart, healthchecks | Claude Code | Survives reboot + network cut unattended |
@@ -2498,10 +2498,12 @@ under `python -O`; the full tests/backtest suite passes 1,072 tests with 1 inten
 Black, and `git diff --check` are clean. Two independent exact-digest
 reviews approved the candidate with zero Important findings.
 
-Packet B (Tasks 5–7) is next and is rebound only after this reviewed, green Packet A v3 candidate.
-Provider-quota-only Claude usage, hash-bound packets, closed write paths, deterministic gates,
-independent review, same-finding adjudication, and Cowork/Gate A/Gate B human boundaries are
-unchanged. Phase 9's pre-audit terminal state remains `ready_for_cowork_audit`; no strategy YAML
-was enabled, no Phase 10 transition occurred, and no credential, broker, paper, or live action
-occurred or is authorized. This entry validates no strategy and makes no profitability claim —
+Packet B (Tasks 5–7), Task 8 historical evidence, and Task 9 documentation closure are complete
+and sealed for the single consolidated Cowork audit at exact candidate
+`c0247f31b35d2fb3512f6282ade63afafbe5c5e6`. Fresh normal and optimized deterministic gates pass,
+including the genuine all-five strategy matrix and neighboring backtest/capital suites. The
+terminal state is `ready_for_cowork_audit`; no strategy YAML was enabled, no Phase 10 transition
+occurred, and no credential, broker, paper, or live action occurred or is authorized. This entry
+validates infrastructure and evidence integrity only; it makes no profitability claim and does
+not authorize Gate A.
 Packet A v3 built validation infrastructure only.

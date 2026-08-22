@@ -3,24 +3,43 @@
   "phase": 9,
   "phase9_state": "ready_for_cowork_audit",
   "candidate_commit": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
-  "decision": "PENDING_REVIEW",
-  "reviewer": "Codex Ultra (external)",
-  "critical_findings": null,
-  "important_findings": null,
-  "minor_findings": null,
-  "status": "awaiting_review_binding",
+  "decision": "APPROVE",
+  "reviewer": "Codex independent exact-candidate review",
+  "critical_findings": [],
+  "important_findings": [],
+  "minor_findings": [],
+  "status": "approved",
   "evidence": {
     "documentation_audit": "reports/phase9/documentation_audit.json",
     "state": "automation/claude/phase9-state.json",
     "phase9_report_directory": "reports/phase9"
   },
   "findings": [],
+  "reviewed_at_utc": "2026-08-22",
+  "review_basis": [
+    "Fresh execution of every Packet B manifest gate on the exact candidate range.",
+    "Exact candidate diff, path scope, boundary, and controlled-subprocess environment review.",
+    "No broker SDK, network client, credential, paper, or live trading path in the Phase 9 production scope."
+  ],
   "gates": {
     "phase9_state_terminal": "ready_for_cowork_audit",
     "cowork_verdict": {
       "present": false,
       "path": null
     }
+  },
+  "fresh_gate_results": {
+    "packet_b_focused_normal": "754 passed, 2 skipped, 2 deselected in 1895.09s",
+    "packet_b_focused_optimized": "754 passed, 2 skipped, 2 deselected, 1 expected pytest -O warning in 1678.68s",
+    "packet_b_exact_all_five_normal": "1 passed in 1298.70s",
+    "packet_b_exact_all_five_optimized": "1 passed, 1 expected pytest -O warning in 1297.68s",
+    "backtest_neighbor": "1511 passed, 5 skipped, 2 deselected, 1 warning in 2044.85s",
+    "capital_neighbor_normal": "718 passed, 1 skipped in 248.73s",
+    "capital_neighbor_optimized": "718 passed, 1 skipped, 1 expected pytest -O warning in 248.08s",
+    "ruff": "PASS",
+    "black": "25 files unchanged",
+    "py_compile": "PASS",
+    "diff_check": "PASS"
   },
   "human_boundaries": [
     "Cowork audit",
