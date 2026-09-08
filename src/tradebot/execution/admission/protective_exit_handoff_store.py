@@ -101,6 +101,10 @@ from tradebot.execution.admission.risk_context_service import (
     _canonical_json,
     reconstruct_and_authenticate_admission_verdict_row,
 )
+from tradebot.execution.admission.signal_authority_index import (
+    SignalIdentity,
+    build_zero_downstream_authority_index,
+)
 from tradebot.execution.broker_evidence_adapter import (
     DEFAULT_MAX_SNAPSHOT_RETRIES,
     BrokerEvidenceAdapter,
@@ -6145,52 +6149,36 @@ class ProtectiveExitHandoffStore:
                 candidate_envelope.action is SignalAction.EXIT_LONG
                 and candidate_envelope.decision_time > closure_event_at
             ):
-                # `Phase7BCloseReservationStore`'s own INSERT durably
-                # writes a `close_reservations` row -- `trigger_key` bound
-                # to the requesting EXIT's own trigger_key, in every state
-                # from its very first `RESERVED` through any terminal one
-                # (including `RELEASED`) -- strictly before `_route_exit_
-                # long` ever calls the broker/handler to submit or replace
-                # an order (crash-safe by construction: a crash after this
-                # write always leaves it behind; a crash before it means no
-                # mutation was ever attempted). Presence of that row, at
-                # this exact candidate trigger_key, in any state, in any
-                # position_episode, rejects the skip -- never scoped to the
-                # one episode this call happens to be examining, and never
-                # filtered by reservation_kind/state (a malformed or
-                # merely-unclaimed graph must never be read as "nothing
-                # happened").
-                candidate_has_close_reservation = (
-                    conn.execute(
-                        "SELECT 1 FROM close_reservations WHERE trigger_key = ? LIMIT 1",
-                        (candidate_trigger_key,),
-                    ).fetchone()
-                    is not None
+                # P1 remediation: the prior narrow excusal here checked only
+                # `close_reservations` presence and a deterministic SELL-side
+                # `orders.canonical_identity` stray order -- silently
+                # ignoring every other downstream authority domain
+                # `build_zero_downstream_authority_index` already sweeps
+                # (risk_decisions/risk_evaluation_attempts, execution_plans,
+                # admission_verdicts, protective_exit_handoffs, fills,
+                # execution_batches projections, hold_safety_authorizations/
+                # safety_consumption_evidence, operator_actions,
+                # migration_anomaly_archive/integrity_hold_targets,
+                # contingent_protective_authorizations, and every OTO
+                # table). This candidate is excused only when the identical
+                # comprehensive index every other role in this module
+                # already trusts proves it carries zero downstream authority
+                # of any kind -- never a second, narrower, hand-rolled
+                # sweep that can diverge from it.
+                candidate_recheck_index = build_zero_downstream_authority_index(
+                    conn,
+                    identities=(
+                        SignalIdentity(
+                            trigger_key=candidate_trigger_key,
+                            side=OrderSide.SELL,
+                            strategy_id=candidate_envelope.strategy_id,
+                            symbol=candidate_envelope.symbol,
+                            decision_time=candidate_envelope.decision_time,
+                        ),
+                    ),
+                    config_dir=self._config_dir,
                 )
-                # Defense-in-depth against a corrupted/incomplete graph
-                # that violates the reserve-before-mutate invariant above
-                # (a claimed order without its own close_reservations row,
-                # e.g. `Phase7BCloseReservationStore`'s own claim step,
-                # which INSERTs `orders.canonical_identity` before ever
-                # updating the reservation to CLAIMED): the identical
-                # `orders.canonical_identity` stray-order check
-                # `has_entry_never_admitted_for_exit` already trusts for
-                # the ENTRY side, mirrored here for this candidate's own
-                # SELL-side identity -- never a new, speculative check.
-                candidate_sell_identity = build_canonical_identity(
-                    candidate_envelope.strategy_id,
-                    candidate_envelope.symbol,
-                    OrderSide.SELL,
-                    candidate_envelope.decision_time,
-                )
-                candidate_has_stray_order = (
-                    conn.execute(
-                        "SELECT 1 FROM orders WHERE canonical_identity = ? LIMIT 1",
-                        (candidate_sell_identity,),
-                    ).fetchone()
-                    is not None
-                )
-                if not (candidate_has_close_reservation or candidate_has_stray_order):
+                if candidate_recheck_index.is_broker_inert(candidate_trigger_key):
                     continue
             raise ProtectiveExitHandoffInterveningStrategySignalMismatchError(
                 f"trigger_key {trigger_key!r}: an intervening strategy-signal trigger "

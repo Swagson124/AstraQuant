@@ -90,7 +90,9 @@ from tradebot.core.identity import (
     build_safety_authorization_id,
 )
 from tradebot.core.models import OrderSide
-from tradebot.execution.admission.execution_batch_receipt import _receipt_from_row
+from tradebot.execution.admission.execution_batch_receipt import (
+    _receipt_from_row,
+)
 from tradebot.execution.admission.execution_lifecycle_models import (
     ExecutionLifecycleConflictError,
 )
@@ -1191,89 +1193,6 @@ def _mark_execution_batches(
                 authority.add(stop_owner[identity_value])
 
 
-def _risk_last_trade_outcome_names_a_genuine_unrelated_episode(
-    conn: sqlite3.Connection,
-    position_episode_id: str,
-    *,
-    strategy_id: str,
-    symbol: str,
-    outcome_closed_at: str,
-    counter: QueryCounter | None,
-) -> bool:
-    """Codex review: an outcome row not resolvable through `episode_owner`
-    (no candidate in *this* call owns its episode) is not automatically
-    ambiguous -- it may simply name a real, valid, already fully-resolved
-    historical episode belonging to a genuinely different reservation/
-    trigger this call was never asked about at all (a legitimate,
-    unrelated predecessor for the same `(strategy_id, symbol)`). True only
-    when `position_episode_id` names a real `position_episodes` row, for
-    this exact `(strategy_id, symbol)` (never a mismatched one -- that
-    would itself be corruption, not a genuine predecessor), whose own
-    `opening_entry_reservation_id` resolves, in turn, to a real `entry_
-    reservations` row naming a real `triggers` row. Any break in that
-    chain -- a missing episode row, a strategy/symbol mismatch, a NULL or
-    dangling `opening_entry_reservation_id`, or a dangling `trigger_key`
-    -- is genuine, unresolvable corruption/ambiguity this function's own
-    caller must still fail closed on, never silently waved through as "just
-    unrelated."
-
-    Independent review, Finding 2: a genuine unrelated predecessor must
-    also be an actually-*completed* historical trade, never merely an
-    episode row whose identity chain happens to resolve. `position_
-    episodes` carries no CHECK tying `state`/`closed_at` together -- only
-    the sole production writer's own atomicity does
-    (`execution_lifecycle_store.py`'s closing `UPDATE position_episodes
-    SET state='CLOSED', closed_at=?` always sets both together, exactly
-    once, only when every share of the entry's own fills is genuinely
-    exited) -- so this function itself must require `state = 'CLOSED'`, a
-    non-NULL `closed_at`, and that `closed_at` to agree, exactly, with
-    this outcome row's own claimed `closed_at` (`outcome_closed_at`). An
-    `OPEN` episode, a `CLOSED` episode with a NULL `closed_at` (dangling
-    closure evidence no CHECK forbids), or a `CLOSED` episode whose real
-    `closed_at` disagrees with the outcome's own claim, is genuine,
-    unresolvable incoherence between the two rows -- never proof of an
-    unrelated trade -- and must fail closed exactly like a missing
-    episode.
-
-    Never candidate-scaled: `risk_last_trade_outcome`'s own PRIMARY KEY is
-    `(strategy_id, symbol)`, so at most one row exists per pair this is
-    ever called for -- these are point lookups at the same `(strategy_id,
-    symbol)`-pair granularity the caller's own loop already uses, not a
-    per-candidate cost."""
-    if counter is not None:
-        counter.queries += 1
-    episode_row = conn.execute(
-        "SELECT opening_entry_reservation_id, strategy_id, symbol, state, closed_at "
-        "FROM position_episodes WHERE position_episode_id = ?",
-        (position_episode_id,),
-    ).fetchone()
-    if episode_row is None:
-        return False
-    if episode_row["strategy_id"] != strategy_id or episode_row["symbol"] != symbol:
-        return False
-    if episode_row["state"] != "CLOSED":
-        return False
-    if episode_row["closed_at"] is None or episode_row["closed_at"] != outcome_closed_at:
-        return False
-    opening_entry_reservation_id = episode_row["opening_entry_reservation_id"]
-    if opening_entry_reservation_id is None:
-        return False
-    if counter is not None:
-        counter.queries += 1
-    entry_row = conn.execute(
-        "SELECT trigger_key FROM entry_reservations WHERE entry_reservation_id = ?",
-        (opening_entry_reservation_id,),
-    ).fetchone()
-    if entry_row is None:
-        return False
-    if counter is not None:
-        counter.queries += 1
-    trigger_row = conn.execute(
-        "SELECT 1 FROM triggers WHERE trigger_key = ? LIMIT 1", (entry_row["trigger_key"],)
-    ).fetchone()
-    return trigger_row is not None
-
-
 def _mark_unresolvable_risk_last_trade_outcomes(
     conn: sqlite3.Connection,
     identities: list[SignalIdentity],
@@ -1294,21 +1213,36 @@ def _mark_unresolvable_risk_last_trade_outcomes(
     belong to this exact candidate.
 
     Rather than infer "unresolved therefore unrelated", any outcome row
-    that (a) shares a candidate's own `(strategy_id, symbol)`, (b) cannot
-    be resolved through `episode_owner`, (c) closed at or before that
-    candidate's own `decision_time` -- the only rows that could possibly be
-    causally antecedent to it -- and (d) does not itself independently
-    resolve to a genuine, unrelated, already-fully-verified episode/entry/
-    trigger graph (`_risk_last_trade_outcome_names_a_genuine_unrelated_
-    episode`; Codex review -- a valid unrelated historical predecessor for
-    the same `(strategy_id, symbol)` must never falsely mark a later,
-    wholly unrelated candidate) -- marks that candidate as carrying
-    authority. This never sweeps a `(strategy_id, symbol)` pair no
-    candidate in this call owns, and never an outcome that closed strictly
-    after the candidate's own signal (which could not possibly be
-    causally related to it); genuine ambiguity among the remainder (a
-    truly missing episode, or any break in its own opening-link chain)
-    still fails closed rather than being silently swept aside.
+    that (a) shares a candidate's own `(strategy_id, symbol)` and (b)
+    cannot be resolved through `episode_owner` marks that candidate as
+    carrying authority, subject to a role-aware chronology gate (independent
+    review, Finding 1). Capital-safety adjudication: the prior "genuine
+    unrelated historical episode" excusal is removed entirely -- an
+    unresolved row remains downstream authority regardless of how
+    completely its own claimed closure graph otherwise resolves. This is
+    deliberately conservative: independent architecture review found no
+    production writer for `risk_last_trade_outcome` at all, so this only
+    ever affects legacy/test-inserted rows, never real capital activity.
+
+    Both **ENTER** (`SignalIdentity.side is OrderSide.BUY`) and **EXIT**
+    (`side is OrderSide.SELL`) candidates are marked regardless of whether
+    the unresolved outcome's own `closed_at` falls before or after this
+    candidate's own `decision_time`. A real ENTER's own resulting trade
+    normally closes strictly *after* its own decision, so chronology can
+    never rule out an unresolved, unproven-unrelated outcome being exactly
+    that later closure. An EXIT's own resulting fill and outcome row
+    normally close strictly *after* its own decision too -- a decision
+    always precedes its own downstream fill/outcome -- so a `closed_at`
+    *after* decision_time is the EXIT's own most likely downstream state,
+    not proof of noncausality. There is therefore no direction of
+    chronological mismatch that can ever positively rule out an unresolved
+    row for either side; excluding it by `closed_at` in either direction
+    would silently ignore a candidate's own most likely downstream state.
+
+    This never sweeps a `(strategy_id, symbol)` pair no candidate in this
+    call owns; genuine ambiguity among the remainder (a truly missing
+    episode, or any break in its own opening-link chain) still fails closed
+    rather than being silently swept aside.
 
     This query's own fixed 2-parameter `WHERE` clause is itself bounded by
     `variable_limit` (never candidate-scaled) -- at the degenerate
@@ -1335,26 +1269,20 @@ def _mark_unresolvable_risk_last_trade_outcomes(
                 ).fetchall()
                 if row["strategy_id"] == strategy_id and row["symbol"] == symbol
             ]
-        unresolved_closed_ats = [
-            datetime.fromisoformat(row["closed_at"])
-            for row in rows
-            if row["position_episode_id"] not in episode_owner
-            and not _risk_last_trade_outcome_names_a_genuine_unrelated_episode(
-                conn,
-                row["position_episode_id"],
-                strategy_id=strategy_id,
-                symbol=symbol,
-                outcome_closed_at=row["closed_at"],
-                counter=counter,
-            )
-        ]
-        if not unresolved_closed_ats:
+        has_unresolved_outcome = any(
+            row["position_episode_id"] not in episode_owner for row in rows
+        )
+        if not has_unresolved_outcome:
             continue
         for identity in identities:
             if identity.strategy_id != strategy_id or identity.symbol != symbol:
                 continue
-            if any(closed_at <= identity.decision_time for closed_at in unresolved_closed_ats):
-                authority.add(identity.trigger_key)
+            # Neither ENTER nor EXIT chronology can ever positively rule out
+            # an unresolved outcome: a real decision's own resulting fill
+            # and outcome row normally close strictly after that decision,
+            # for both sides, so any unresolved row for this exact pair
+            # always counts here regardless of its own closed_at.
+            authority.add(identity.trigger_key)
 
 
 def build_zero_downstream_authority_index(

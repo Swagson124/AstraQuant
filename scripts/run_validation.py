@@ -1151,6 +1151,77 @@ def _holdout_pre_execution_marker_identity(
     }
 
 
+def _require_existing_holdout_pre_execution_marker(
+    *, manifest_sha256: str, seal_sha256: str, run_key: ValidationRunKey
+) -> None:
+    """Read-only validation that a canonical, immutable pre-execution marker
+    already exists for `run_key`'s own exact identity (`_holdout_pre_
+    execution_marker_identity`) -- never creates or backfills one. Shared by
+    `_publish_holdout_pre_execution_marker` (validating an already-existing
+    marker agrees with the identity this call would otherwise have
+    published) and `_run_or_resume_holdout_locked` (requiring proof that a
+    completed run's own subprocess execution was itself preceded by a
+    published marker, before that completion is ever accepted). A missing,
+    unreadable, corrupt, malformed, non-canonical, non-UTC-timestamped, or
+    identity-conflicting marker always refuses here."""
+    if manifest_sha256 != run_key.dataset_manifest_sha256:
+        raise RunValidationInputError(
+            f"final-holdout pre-execution marker manifest_sha256 ({manifest_sha256!r}) disagrees "
+            f"with run_key.dataset_manifest_sha256 ({run_key.dataset_manifest_sha256!r}) -- "
+            "refusing before reading the marker path"
+        )
+    identity = _holdout_pre_execution_marker_identity(
+        manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=run_key
+    )
+    raw_path = _holdout_pre_execution_marker_path(manifest_sha256, seal_sha256, run_key.digest)
+    if not raw_path.parent.is_dir():
+        raise RunValidationInputError(
+            f"final-holdout completion for run {run_key.digest} has no already-published "
+            "pre-execution marker -- refusing to accept it without one"
+        )
+    path = _checked_registry_file_path(raw_path, create_parents=False)
+    if not path.is_file():
+        raise RunValidationInputError(
+            f"final-holdout completion for run {run_key.digest} has no already-published "
+            "pre-execution marker -- refusing to accept it without one"
+        )
+    try:
+        existing_bytes = _read_checked_registry_bytes(path)
+    except OSError as exc:
+        raise RunValidationInputError(
+            f"{path}: unreadable holdout pre-execution marker: {exc}"
+        ) from exc
+    try:
+        existing_payload = json.loads(existing_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunValidationInputError(
+            f"{path}: corrupt holdout pre-execution marker: {exc}"
+        ) from exc
+    published_at_ok = False
+    if isinstance(existing_payload, dict):
+        published_at_raw = existing_payload.get("published_at_utc")
+        if isinstance(published_at_raw, str):
+            try:
+                parsed_published_at = datetime.fromisoformat(published_at_raw)
+                _require_utc("published_at_utc", parsed_published_at)
+            except ValueError:
+                published_at_ok = False
+            else:
+                published_at_ok = True
+    conflicting = (
+        not isinstance(existing_payload, dict)
+        or set(existing_payload) != set(identity) | {"published_at_utc"}
+        or any(existing_payload.get(key) != value for key, value in identity.items())
+        or not published_at_ok
+        or _canonical_json_bytes(existing_payload) != existing_bytes
+    )
+    if conflicting:
+        raise RunValidationInputError(
+            f"final-holdout pre-execution marker for run {run_key.digest} exists with "
+            "conflicting immutable identity fields"
+        )
+
+
 def _publish_holdout_pre_execution_marker(
     *, manifest_sha256: str, seal_sha256: str, run_key: ValidationRunKey
 ) -> None:
@@ -1204,42 +1275,9 @@ def _publish_holdout_pre_execution_marker(
         return
     except FileExistsError:
         pass
-    try:
-        existing_bytes = _read_checked_registry_bytes(path)
-    except OSError as exc:
-        raise RunValidationInputError(
-            f"{path}: unreadable holdout pre-execution marker: {exc}"
-        ) from exc
-    try:
-        existing_payload = json.loads(existing_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RunValidationInputError(
-            f"{path}: corrupt holdout pre-execution marker: {exc}"
-        ) from exc
-    published_at_ok = False
-    if isinstance(existing_payload, dict):
-        published_at_raw = existing_payload.get("published_at_utc")
-        if isinstance(published_at_raw, str):
-            try:
-                parsed_published_at = datetime.fromisoformat(published_at_raw)
-                _require_utc("published_at_utc", parsed_published_at)
-            except ValueError:
-                published_at_ok = False
-            else:
-                published_at_ok = True
-    conflicting = (
-        not isinstance(existing_payload, dict)
-        or set(existing_payload) != set(identity) | {"published_at_utc"}
-        or any(existing_payload.get(key) != value for key, value in identity.items())
-        or not published_at_ok
-        or _canonical_json_bytes(existing_payload) != existing_bytes
+    _require_existing_holdout_pre_execution_marker(
+        manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=run_key
     )
-    if conflicting:
-        raise RunValidationInputError(
-            f"final-holdout pre-execution marker for run {run_key.digest} already exists with "
-            "conflicting immutable identity fields -- refusing before this run's own subprocess "
-            "execution"
-        )
 
 
 def _run_or_resume_holdout_locked(
@@ -1263,6 +1301,11 @@ def _run_or_resume_holdout_locked(
         )
         completion_path = _checked_registry_file_path(completion_path, create_parents=True)
         if completion_path.is_file():
+            _require_existing_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256,
+                seal_sha256=seal_sha256,
+                run_key=request.run_key,
+            )
             receipt, summary, artifact_files = _load_holdout_completion(
                 completion_path, request=request, seal_sha256=seal_sha256
             )

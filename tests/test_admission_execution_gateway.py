@@ -53,6 +53,7 @@ from tradebot.execution.admission.execution_lifecycle_store import ExecutionLife
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.protective_exit_handoff_models import (
     ProtectiveExitHandoffIncoherentBrokerEvidenceError,
+    ProtectiveExitHandoffInterveningStrategySignalMismatchError,
     ProtectiveExitHandoffNoLiveTargetError,
     ProtectiveExitHandoffRelationshipMismatchError,
     ProtectiveExitHandoffStateError,
@@ -1838,6 +1839,97 @@ def _fill_and_close_via_protective_stop(tmp_path):
 
     exit_signal = _spy_signal(strategy.name, timeframe, stop_bar_end, SignalAction.EXIT_LONG)
     return strategy, timeframe, handler, gateway, exit_signal, stop_bar, stop_bar_end
+
+
+def test_already_resolved_cannot_bypass_lingering_risk_decision_authority(tmp_path):
+    """P1 remediation, real-gateway E2E: a broker-flat protective-fill
+    closure (no position, no open order) is never sufficient on its own to
+    trust ALREADY_RESOLVED for a later, distinct EXIT_LONG once some other
+    strategy-signal trigger in the interval carries genuine, independent
+    downstream authority the old close_reservations/stray-SELL-order
+    shortcut could never see -- here, a real `risk_decisions` row recorded
+    against a duplicate EXIT_LONG that itself resolved ALREADY_RESOLVED
+    (proving the harmless-duplicate path this fix must not break) but later
+    picked up unrelated risk-evaluation authority of its own. The final,
+    distinct EXIT_LONG must hard-fail instead of silently trusting the
+    broker-flat evidence."""
+    strategy, timeframe, _service, handler, gateway, db_path, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert protective_stop.status.value == "submitted"
+
+    stop_bar_end = fill_end + timeframe.nominal_duration
+    stop_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=stop_bar_end, price=protective_stop.stop_price
+    )
+    stop_advance_receipt = gateway.advance(stop_bar)
+    assert stop_advance_receipt.lifecycle_receipt is not None
+    assert handler.list_open_orders() == []
+
+    # One no-change bar so the first duplicate EXIT_LONG below is dispatched
+    # strictly *after* closure_event_at (the boundary case, dispatched at or
+    # before it, is already an unconditional hard failure unchanged by this
+    # fix) -- only strictly-later duplicates ever reach the excusal branch
+    # this fix replaces.
+    intervening_bar_end = stop_bar_end + timeframe.nominal_duration
+    intervening_bar = _spy_bar(
+        timeframe=timeframe,
+        start=stop_bar_end,
+        end=intervening_bar_end,
+        price=protective_stop.stop_price,
+    )
+    intervening_advance_receipt = gateway.advance(intervening_bar)
+    assert intervening_advance_receipt.lifecycle_receipt is None
+
+    # A first, genuine duplicate EXIT_LONG dispatched strictly after the
+    # closure -- this alone must still resolve ALREADY_RESOLVED (the
+    # harmless-duplicate path this fix must not break).
+    intervening_signal = _spy_signal(
+        strategy.name, timeframe, intervening_bar_end, SignalAction.EXIT_LONG
+    )
+    intervening_receipt = gateway.route(
+        signal=intervening_signal, source_bar=intervening_bar, evaluated_at=intervening_bar_end
+    )
+    assert intervening_receipt.outcome == "ALREADY_RESOLVED"
+    intervening_trigger_key = build_trigger_key_for_signal(
+        strategy.name, "SPY", "exit_long", intervening_bar_end
+    )
+
+    # Some other process later records genuine, independent risk-evaluation
+    # authority against this exact already-dispatched trigger_key -- never a
+    # close_reservations row, never a stray SELL order.
+    conn = open_connection(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO risk_decisions (trigger_key, state, latest_evaluation_id, "
+            "updated_at) VALUES (?, 'FINAL_POLICY_REJECTED', 'eval-lingering-authority', ?)",
+            (intervening_trigger_key, intervening_bar_end.isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    later_bar_end = intervening_bar_end + timeframe.nominal_duration
+    no_change_bar = _spy_bar(
+        timeframe=timeframe,
+        start=intervening_bar_end,
+        end=later_bar_end,
+        price=protective_stop.stop_price,
+    )
+    no_change_receipt = gateway.advance(no_change_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    final_exit_signal = _spy_signal(strategy.name, timeframe, later_bar_end, SignalAction.EXIT_LONG)
+
+    with pytest.raises(ProtectiveExitHandoffInterveningStrategySignalMismatchError):
+        gateway.route(
+            signal=final_exit_signal, source_bar=no_change_bar, evaluated_at=later_bar_end
+        )
 
 
 def test_already_resolved_hard_fails_when_broker_reports_a_live_position(tmp_path):

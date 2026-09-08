@@ -36,8 +36,10 @@ from tradebot.core.identity import (
     build_oto_position_episode_id,
     build_oto_protective_stop_id,
     build_safety_authorization_id,
+    build_trigger_key_for_protective_stop_breach,
+    build_trigger_key_for_signal,
 )
-from tradebot.core.models import OrderSide
+from tradebot.core.models import OrderSide, SignalAction
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission import phase7b_schema, phase7d_schema, signal_authority_index
 from tradebot.execution.admission import phase7e_admission_verdict_schema as p7e
@@ -1073,6 +1075,402 @@ def test_close_reservation_parent_entry_reservation_id_marks_authority(tmp_path:
     assert index.is_broker_inert(identity.trigger_key) is False
 
 
+def _insert_entry_envelope(
+    conn: sqlite3.Connection,
+    *,
+    trigger_key: str,
+    decision_time: datetime,
+    strategy_id: str = _STRATEGY_ID,
+    symbol: str = _SYMBOL,
+    action: str = "ENTER_LONG",
+) -> None:
+    """Persists a real `trigger_signal_envelopes` row in the identical
+    canonical shape `SignalEnvelopeAdapter.get_for_trigger` authenticates
+    (Finding 2's own "canonical ENTER envelope/trigger" provenance leg) --
+    never a bare `triggers` row alone. `trigger_key` must already be
+    `build_trigger_key_for_signal`'s own deterministic recomputation from
+    `(strategy_id, symbol, action, decision_time)` -- the adapter's own
+    validator recomputes and requires exact agreement."""
+    action_value = SignalAction[action].value
+    template = {
+        "schema_version": 1,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "timeframe": {"amount": 1, "unit": "hour", "anchor": "session_open"},
+        "action": action_value,
+        "decision_time": decision_time.isoformat(),
+        "reason": "authority-index provenance fixture",
+    }
+    payload_json = json.dumps(template, sort_keys=True, separators=(",", ":"))
+    payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+    conn.execute(
+        "INSERT INTO trigger_signal_envelopes (trigger_key, schema_version, strategy_id, "
+        "symbol, action, decision_time, timeframe, source_bar_identity, payload_json, "
+        "payload_hash, policy_hash, economic_expiry_at, recorded_at) "
+        "VALUES (?, 1, ?, ?, ?, ?, '1hour:session_open', ?, ?, ?, ?, ?, ?)",
+        (
+            trigger_key,
+            strategy_id,
+            symbol,
+            action_value,
+            decision_time.isoformat(),
+            f"bar-{_fake_hash(trigger_key)}",
+            payload_json,
+            payload_hash,
+            _fake_hash(f"policy-{trigger_key}"),
+            (decision_time + timedelta(hours=1)).isoformat(),
+            decision_time.isoformat(),
+        ),
+    )
+
+
+def _insert_complete_unrelated_episode(
+    conn: sqlite3.Connection,
+    *,
+    position_episode_id: str,
+    entry_reservation_id: str,
+    closed_at: datetime,
+    entry_trigger_key: str | None = None,
+    strategy_id: str = _STRATEGY_ID,
+    symbol: str = _SYMBOL,
+    opened_at: datetime | None = None,
+    link_entry_reservation_to_episode: bool = True,
+    entry_reservation_state: str = "FILLED",
+    entry_reservation_strategy_id: str | None = None,
+    entry_reservation_symbol: str | None = None,
+    insert_envelope: bool = True,
+    envelope_action: str = "ENTER_LONG",
+    envelope_strategy_id: str | None = None,
+    envelope_symbol: str | None = None,
+    insert_opening_fill: bool = True,
+    opening_fill_client_order_id: str | None = None,
+    opening_fill_symbol: str | None = None,
+    insert_closure: bool = True,
+    closing_fill_at: datetime | None = None,
+    close_trigger_key: str | None = None,
+    insert_close_envelope: bool = True,
+    close_envelope_action: str = "EXIT_LONG",
+    close_envelope_strategy_id: str | None = None,
+    close_envelope_symbol: str | None = None,
+    close_reservation_strategy_id: str | None = None,
+    close_reservation_symbol: str | None = None,
+    close_reservation_kind: str = "strategy_exit",
+    close_reservation_parent_entry_reservation_id: str | None = None,
+    close_reservation_granted_quantity: int = 100,
+    close_reservation_filled_quantity: int | None = None,
+    close_reservation_remaining_quantity: int = 0,
+    close_decision_time_override: datetime | None = None,
+    insert_closing_order: bool = True,
+    closing_order_side: str = "sell",
+    closing_order_status: str = "filled",
+    closing_order_strategy_id: str | None = None,
+    closing_order_symbol: str | None = None,
+    closing_order_filled_quantity: float | None = None,
+    closing_order_canonical_identity: str | None = None,
+    insert_closing_batch_receipt: bool = True,
+    second_closing_fill_quantity: int | None = None,
+    second_closing_fill_at: datetime | None = None,
+    second_closing_fill_symbol: str | None = None,
+    second_closing_fill_side: str = "sell",
+    insert_second_closing_fill_receipt: bool = True,
+    second_closing_fill_receipt_event_at: datetime | None = None,
+) -> None:
+    """Builds one complete, genuinely-provable "unrelated historical
+    predecessor" episode -- the full canonical provenance chain independent
+    review Finding 2 now requires (canonical ENTER envelope/trigger,
+    reservation ownership/content, opening fill/episode identity, closure
+    authority and chronology) -- with every component individually
+    overridable so adversarial tests can corrupt exactly one link at a
+    time. Rows are constructed directly in their final shape (this module's
+    own established idiom, e.g. `_bypass_triggers`) rather than replayed
+    through the real multi-step production claim/fill/close sequence.
+
+    `entry_trigger_key` defaults to `build_trigger_key_for_signal`'s own
+    deterministic recomputation from `(envelope_strategy_id or strategy_id,
+    envelope_symbol or symbol, envelope_action, entry_decision_time)` --
+    `SignalEnvelopeAdapter`'s own validator requires the persisted envelope
+    row's `trigger_key` to agree exactly with that recomputation, so a
+    caller-chosen arbitrary string would fail closed for reasons unrelated
+    to whatever this fixture is actually testing. Only a caller that also
+    passes `insert_envelope=False` (no envelope to validate against) may
+    supply an arbitrary `entry_trigger_key`.
+
+    The closure leg (independent review, Finding 2, third pass) is built to
+    the identical rigor: a real `EXIT_LONG` trigger/envelope, a `strategy_
+    exit` close_reservations row fully filled against it, a genuine
+    `sell`/`filled` orders row whose canonical_identity is derived from
+    that exact envelope, and a real `execution_batches` receipt binding the
+    closing fill to this exact episode -- every closure component is
+    likewise individually overridable/omittable for adversarial tests.
+
+    `close_reservation_parent_entry_reservation_id` defaults to this exact
+    `entry_reservation_id` (the identical genuine binding a real writer
+    always leaves) -- pass a different id to build a grafted reservation/
+    episode graph for adversarial tests. `second_closing_fill_quantity`,
+    when set, splits the closing order's own 100-unit fill into this exact
+    `entry_reservation_id`'s primary fill (at `closed_at`, matching the
+    outcome's own claimed closure) plus one earlier secondary fill of the
+    given quantity (`second_closing_fill_at`, default two minutes earlier)
+    -- individually overridable (`symbol`/`side`/its own receipt) so
+    per-fill closing-fill authentication can be exercised in isolation."""
+    opened_at = opened_at or (closed_at - timedelta(hours=2))
+    entry_decision_time = opened_at - timedelta(minutes=30)
+    if entry_trigger_key is None:
+        assert insert_envelope, "entry_trigger_key is required when insert_envelope=False"
+        entry_trigger_key = build_trigger_key_for_signal(
+            envelope_strategy_id or strategy_id,
+            envelope_symbol or symbol,
+            SignalAction[envelope_action].value,
+            entry_decision_time,
+        )
+    _insert_trigger(conn, entry_trigger_key)
+    if insert_envelope:
+        _insert_entry_envelope(
+            conn,
+            trigger_key=entry_trigger_key,
+            decision_time=entry_decision_time,
+            strategy_id=envelope_strategy_id or strategy_id,
+            symbol=envelope_symbol or symbol,
+            action=envelope_action,
+        )
+    claimed_client_order_id = f"co-{entry_reservation_id}"
+    with _bypass_triggers(conn, ("trg_entry_reservation_insert_shape",)):
+        conn.execute(
+            "INSERT INTO entry_reservations (entry_reservation_id, trigger_key, "
+            "position_episode_id, strategy_id, symbol, quantity_scale, price_scale, "
+            "money_scale, original_quantity, filled_quantity, remaining_quantity, "
+            "released_quantity, max_limit_price, original_notional, original_risk_amount, "
+            "state, claimed_client_order_id, created_at, expires_at, claimed_at, "
+            "expected_client_order_id, client_order_id_scheme, client_order_id_scheme_version, "
+            "identity_source_type, identity_source_id) "
+            "VALUES (?, ?, ?, ?, ?, 0, 2, 2, 100, 100, 0, 0, 10000, 1000000, 10000, ?, ?, ?, ?, "
+            "?, ?, 'legacy_migration_v1', 1, 'legacy_migration', ?)",
+            (
+                entry_reservation_id,
+                entry_trigger_key,
+                position_episode_id if link_entry_reservation_to_episode else None,
+                entry_reservation_strategy_id or strategy_id,
+                entry_reservation_symbol or symbol,
+                entry_reservation_state,
+                claimed_client_order_id,
+                opened_at.isoformat(),
+                opened_at.isoformat(),
+                _epoch_us(opened_at),
+                claimed_client_order_id,
+                entry_reservation_id,
+            ),
+        )
+    opening_fill_id = f"fill-open-{entry_reservation_id}"
+    if insert_opening_fill:
+        conn.execute(
+            "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+            "filled_at) VALUES (?, ?, ?, 'buy', 100, 10000, ?)",
+            (
+                opening_fill_id,
+                opening_fill_client_order_id or claimed_client_order_id,
+                opening_fill_symbol or symbol,
+                opened_at.isoformat(),
+            ),
+        )
+    with _bypass_triggers(
+        conn,
+        (
+            "trg_position_episode_opening_evidence_insert_validation",
+            "trg_position_episode_opening_links_entry_reservation",
+        ),
+    ):
+        conn.execute(
+            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
+            "opened_at, closed_at, state, max_attributed_quantity_reached, quantity_scale, "
+            "actual_avg_entry_price, price_scale, opening_entry_reservation_id, "
+            "opening_fill_id) "
+            "VALUES (?, ?, ?, ?, ?, 'CLOSED', 100, 0, 10000, 2, ?, ?)",
+            (
+                position_episode_id,
+                symbol,
+                strategy_id,
+                opened_at.isoformat(),
+                closed_at.isoformat(),
+                entry_reservation_id,
+                opening_fill_id,
+            ),
+        )
+    if insert_closure:
+        closing_client_order_id = f"co-close-{entry_reservation_id}"
+        close_reservation_id = f"cr-close-{entry_reservation_id}"
+        closing_fill_id = f"fill-close-{entry_reservation_id}"
+        close_decision_time = (
+            closed_at - timedelta(minutes=5)
+            if close_decision_time_override is None
+            else close_decision_time_override
+        )
+        resolved_close_trigger_key = close_trigger_key
+        if close_reservation_kind == "protective_stop":
+            if resolved_close_trigger_key is None:
+                resolved_close_trigger_key = build_trigger_key_for_protective_stop_breach(
+                    close_envelope_symbol or symbol,
+                    close_envelope_strategy_id or strategy_id,
+                    position_episode_id,
+                )
+            conn.execute(
+                "INSERT INTO triggers (trigger_id, trigger_key, trigger_type, "
+                "source_signal_key, control_epoch_id, liquidation_batch_id, created_at) "
+                "VALUES (?, ?, 'protective_stop_breach', ?, NULL, NULL, ?)",
+                (
+                    f"trg-id-{resolved_close_trigger_key}",
+                    resolved_close_trigger_key,
+                    position_episode_id,
+                    close_decision_time.isoformat(),
+                ),
+            )
+        else:
+            if resolved_close_trigger_key is None:
+                assert (
+                    insert_close_envelope
+                ), "close_trigger_key is required when insert_close_envelope=False"
+                resolved_close_trigger_key = build_trigger_key_for_signal(
+                    close_envelope_strategy_id or strategy_id,
+                    close_envelope_symbol or symbol,
+                    SignalAction[close_envelope_action].value,
+                    close_decision_time,
+                )
+            _insert_trigger(conn, resolved_close_trigger_key)
+            if insert_close_envelope:
+                _insert_entry_envelope(
+                    conn,
+                    trigger_key=resolved_close_trigger_key,
+                    decision_time=close_decision_time,
+                    strategy_id=close_envelope_strategy_id or strategy_id,
+                    symbol=close_envelope_symbol or symbol,
+                    action=close_envelope_action,
+                )
+        resolved_close_filled_quantity = (
+            close_reservation_granted_quantity
+            if close_reservation_filled_quantity is None
+            else close_reservation_filled_quantity
+        )
+        resolved_close_parent_entry_reservation_id = (
+            entry_reservation_id
+            if close_reservation_parent_entry_reservation_id is None
+            else close_reservation_parent_entry_reservation_id
+        )
+        with _bypass_triggers(conn, ("trg_close_reservation_insert_shape",)):
+            conn.execute(
+                "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+                "position_episode_id, parent_entry_reservation_id, reservation_kind, "
+                "strategy_id, symbol, quantity_scale, "
+                "price_scale, requested_quantity, granted_quantity, filled_quantity, "
+                "remaining_quantity, released_quantity, state, claimed_client_order_id, "
+                "created_at, expires_at, claimed_at, expected_client_order_id, "
+                "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
+                "identity_source_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 2, 100, ?, ?, ?, 0, 'FILLED', "
+                "?, ?, ?, ?, ?, 'legacy_migration_v1', 1, 'legacy_migration', ?)",
+                (
+                    close_reservation_id,
+                    resolved_close_trigger_key,
+                    position_episode_id,
+                    resolved_close_parent_entry_reservation_id,
+                    close_reservation_kind,
+                    close_reservation_strategy_id or strategy_id,
+                    close_reservation_symbol or symbol,
+                    close_reservation_granted_quantity,
+                    resolved_close_filled_quantity,
+                    close_reservation_remaining_quantity,
+                    closing_client_order_id,
+                    closed_at.isoformat(),
+                    closed_at.isoformat(),
+                    _epoch_us(closed_at),
+                    closing_client_order_id,
+                    close_reservation_id,
+                ),
+            )
+        actual_closing_fill_at = closing_fill_at or closed_at
+        if insert_closing_order:
+            expected_canonical_identity = closing_order_canonical_identity
+            if expected_canonical_identity is None:
+                if close_reservation_kind == "protective_stop":
+                    expected_canonical_identity = f"{claimed_client_order_id}|stop_child"
+                else:
+                    expected_canonical_identity = build_canonical_identity(
+                        close_envelope_strategy_id or strategy_id,
+                        close_envelope_symbol or symbol,
+                        OrderSide.SELL,
+                        close_decision_time,
+                    )
+            resolved_closing_order_filled_quantity = (
+                100.0 if closing_order_filled_quantity is None else closing_order_filled_quantity
+            )
+            conn.execute(
+                "INSERT INTO orders (client_order_id, canonical_identity, strategy_id, symbol, "
+                "side, quantity, order_type, time_in_force, status, limit_price, stop_price, "
+                "broker_order_id, filled_quantity, filled_avg_price, submitted_at, updated_at, "
+                "created_at) "
+                "VALUES (?, ?, ?, ?, ?, 100, 'market', 'day', ?, NULL, NULL, "
+                "'broker-unrelated-close', ?, 10000.0, ?, ?, ?)",
+                (
+                    closing_client_order_id,
+                    expected_canonical_identity,
+                    closing_order_strategy_id or strategy_id,
+                    closing_order_symbol or symbol,
+                    closing_order_side,
+                    closing_order_status,
+                    resolved_closing_order_filled_quantity,
+                    closed_at.isoformat(),
+                    closed_at.isoformat(),
+                    closed_at.isoformat(),
+                ),
+            )
+        resolved_primary_closing_fill_quantity = 100 - (second_closing_fill_quantity or 0)
+        conn.execute(
+            "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+            "filled_at) VALUES (?, ?, ?, 'sell', ?, 10000, ?)",
+            (
+                closing_fill_id,
+                closing_client_order_id,
+                symbol,
+                resolved_primary_closing_fill_quantity,
+                actual_closing_fill_at.isoformat(),
+            ),
+        )
+        if insert_closing_batch_receipt:
+            _insert_execution_batch(
+                conn,
+                accepted_order_ids=[closing_client_order_id],
+                accepted_fill_ids=[closing_fill_id],
+                newly_applied_fill_ids=[closing_fill_id],
+                closed_episode_ids=[position_episode_id],
+                event_at=actual_closing_fill_at,
+            )
+        if second_closing_fill_quantity is not None:
+            second_fill_id = f"fill-close2-{entry_reservation_id}"
+            resolved_second_fill_at = second_closing_fill_at or (
+                actual_closing_fill_at - timedelta(minutes=2)
+            )
+            conn.execute(
+                "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+                "filled_at) VALUES (?, ?, ?, ?, ?, 10000, ?)",
+                (
+                    second_fill_id,
+                    closing_client_order_id,
+                    second_closing_fill_symbol or symbol,
+                    second_closing_fill_side,
+                    second_closing_fill_quantity,
+                    resolved_second_fill_at.isoformat(),
+                ),
+            )
+            if insert_second_closing_fill_receipt:
+                _insert_execution_batch(
+                    conn,
+                    accepted_order_ids=[closing_client_order_id],
+                    accepted_fill_ids=[second_fill_id],
+                    newly_applied_fill_ids=[second_fill_id],
+                    closed_episode_ids=[position_episode_id],
+                    event_at=second_closing_fill_receipt_event_at or resolved_second_fill_at,
+                    input_fingerprint_seed=second_fill_id,
+                )
+
+
 def test_risk_last_trade_outcome_position_episode_id_marks_authority(tmp_path: Path):
     conn = _migrated_connection(tmp_path)
     identity = _fresh_identity(1)
@@ -1202,15 +1600,18 @@ def test_risk_last_trade_outcome_corrupt_opening_link_fails_closed(tmp_path: Pat
     assert index.is_broker_inert(identity.trigger_key) is False
 
 
-def test_risk_last_trade_outcome_unresolved_future_outcome_does_not_mark_authority(
+def test_risk_last_trade_outcome_unresolved_future_outcome_marks_exit_authority(
     tmp_path: Path,
 ):
-    """An unresolved outcome that closed strictly *after* the candidate's
-    own decision_time could not possibly be causally antecedent to it --
-    never swept in, preserving the "avoid sweeping unrelated historical
-    outcomes" bound."""
+    """Reversed-causality fix: an EXIT decision normally *precedes* its own
+    resulting fill and outcome row, so an unresolved outcome whose own
+    `closed_at` falls strictly *after* an EXIT candidate's own
+    `decision_time` is exactly the EXIT's own most likely downstream state,
+    not proof of noncausality. The prior BUY/SELL chronology split treated
+    a later `closed_at` as ruling out the EXIT; that inverted the real
+    ordering and must mark authority instead, exactly like ENTER."""
     conn = _migrated_connection(tmp_path)
-    identity = _fresh_identity(1)
+    identity = _fresh_identity(1, side=OrderSide.SELL)
     _insert_trigger(conn, identity.trigger_key)
     future_closed_at = identity.decision_time + timedelta(days=1)
     conn.execute(
@@ -1221,7 +1622,31 @@ def test_risk_last_trade_outcome_unresolved_future_outcome_does_not_mark_authori
     )
     conn.commit()
     index = _index_for(conn, [identity])
-    assert index.is_broker_inert(identity.trigger_key) is True
+    assert index.is_broker_inert(identity.trigger_key) is False
+
+
+def test_risk_last_trade_outcome_unresolved_future_outcome_marks_enter_authority(
+    tmp_path: Path,
+):
+    """Independent review, Finding 1: a real ENTER's own resulting trade
+    normally closes strictly *after* its own decision_time -- an
+    unresolved, genuinely unexplained outcome that closed after an ENTER
+    candidate's own decision_time can never be ruled out as exactly that
+    later closure, so it must count as authority/ambiguity for ENTER,
+    never be silently swept aside merely because of its own closed_at."""
+    conn = _migrated_connection(tmp_path)
+    identity = _fresh_identity(1, side=OrderSide.BUY)
+    _insert_trigger(conn, identity.trigger_key)
+    future_closed_at = identity.decision_time + timedelta(days=1)
+    conn.execute(
+        "INSERT INTO risk_last_trade_outcome (strategy_id, symbol, position_episode_id, "
+        "realized_pnl, risk_amount, money_scale, closed_at) "
+        "VALUES (?, ?, 'pe-genuinely-nonexistent-future', 100, 50, 2, ?)",
+        (_STRATEGY_ID, _SYMBOL, future_closed_at.isoformat()),
+    )
+    conn.commit()
+    index = _index_for(conn, [identity])
+    assert index.is_broker_inert(identity.trigger_key) is False
 
 
 def test_risk_last_trade_outcome_unresolved_different_symbol_does_not_mark_authority(
@@ -2564,11 +2989,13 @@ def _insert_execution_batch(
     materialized_protective_stop_ids: list[str] = [],
     closed_episode_ids: list[str] = [],
     corrupt: bool = False,
+    event_at: datetime | None = None,
+    input_fingerprint_seed: str = "input",
 ) -> None:
-    created_at = _BASE_TIME.isoformat()
-    event_at = _BASE_TIME.isoformat()
+    created_at = (event_at or _BASE_TIME).isoformat()
+    event_at = (event_at or _BASE_TIME).isoformat()
     protection_expires_at = (_BASE_TIME + timedelta(hours=1)).isoformat()
-    input_fingerprint = _fake_hash("input")
+    input_fingerprint = _fake_hash(input_fingerprint_seed)
     payload = {
         "accepted_fill_ids": sorted(set(accepted_fill_ids)),
         "accepted_order_ids": sorted(set(accepted_order_ids)),
@@ -3286,243 +3713,62 @@ def test_operator_action_targeting_trigger_signal_envelope_marks_authority(tmp_p
     assert index.is_broker_inert(identity.trigger_key) is False
 
 
-def test_risk_last_trade_outcome_valid_unrelated_predecessor_does_not_mark_authority(
+def test_risk_last_trade_outcome_well_formed_unrelated_predecessor_marks_authority(
     tmp_path: Path,
 ):
-    """Codex review (false-positive fix): a `risk_last_trade_outcome` row
-    that fully, genuinely resolves -- a real `position_episodes` row, for
-    the identical `(strategy_id, symbol)`, whose own `opening_entry_
-    reservation_id` resolves to a real `entry_reservations` row naming a
-    real `triggers` row -- but simply belongs to a wholly different,
-    unrelated trigger/reservation this call was never asked about, is a
-    genuine unrelated historical predecessor, never ambiguous. It must
-    never mark a later, wholly unrelated candidate for the same
-    `(strategy_id, symbol)`, even though it closed strictly before that
-    candidate's own decision_time."""
+    """Capital-safety adjudication: the prior "genuine unrelated historical
+    episode" excusal is removed entirely. A `risk_last_trade_outcome` row
+    for this exact `(strategy_id, symbol)` that cannot be resolved through
+    `episode_owner` remains downstream authority regardless of its claimed
+    closed episode/chronology -- even a fully genuine, well-formed,
+    completely-authenticated `strategy_exit` closure graph for a wholly
+    different trigger/reservation is deliberately never excused. This is
+    deliberately conservative: independent architecture review found no
+    production writer for `risk_last_trade_outcome`, so this only affects
+    legacy/test-inserted rows, never real capital activity."""
     conn = _migrated_connection(tmp_path)
-    identity = _fresh_identity(1)
+    identity = _fresh_identity(1, side=OrderSide.SELL)
     _insert_trigger(conn, identity.trigger_key)
-    _insert_trigger(conn, "trg-unrelated-predecessor")
-    _insert_entry_reservation(
+    closed_at = identity.decision_time - timedelta(hours=1)
+    _insert_complete_unrelated_episode(
         conn,
-        entry_reservation_id="er-unrelated-predecessor",
-        trigger_key="trg-unrelated-predecessor",
+        position_episode_id="pe-well-formed-unrelated-predecessor",
+        entry_reservation_id="er-well-formed-unrelated-predecessor",
+        closed_at=closed_at,
     )
-    with _bypass_triggers(
-        conn,
-        (
-            "trg_position_episode_opening_evidence_insert_validation",
-            "trg_position_episode_opening_links_entry_reservation",
-        ),
-    ):
-        conn.execute(
-            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
-            "opened_at, closed_at, state, max_attributed_quantity_reached, quantity_scale, "
-            "actual_avg_entry_price, price_scale, opening_entry_reservation_id, "
-            "opening_fill_id) "
-            "VALUES ('pe-unrelated-predecessor', ?, ?, ?, ?, 'CLOSED', 100, 0, 10000, 2, "
-            "'er-unrelated-predecessor', NULL)",
-            (
-                _SYMBOL,
-                _STRATEGY_ID,
-                (_BASE_TIME - timedelta(hours=2)).isoformat(),
-                (_BASE_TIME - timedelta(hours=1)).isoformat(),
-            ),
-        )
     conn.execute(
         "INSERT INTO risk_last_trade_outcome (strategy_id, symbol, position_episode_id, "
         "realized_pnl, risk_amount, money_scale, closed_at) "
-        "VALUES (?, ?, 'pe-unrelated-predecessor', 100, 50, 2, ?)",
-        (_STRATEGY_ID, _SYMBOL, (_BASE_TIME - timedelta(hours=1)).isoformat()),
-    )
-    conn.commit()
-    index = _index_for(conn, [identity])
-    assert index.is_broker_inert(identity.trigger_key) is True
-
-
-def test_risk_last_trade_outcome_predecessor_strategy_mismatch_fails_closed(tmp_path: Path):
-    """Codex review: a `position_episodes` row that otherwise resolves
-    cleanly but does not actually match the outcome row's own claimed
-    `(strategy_id, symbol)` is not a genuine unrelated predecessor -- it is
-    unexplained corruption between the two rows, and must still fail
-    closed exactly like a fully missing episode."""
-    conn = _migrated_connection(tmp_path)
-    identity = _fresh_identity(1)
-    _insert_trigger(conn, identity.trigger_key)
-    _insert_trigger(conn, "trg-mismatched-predecessor")
-    _insert_entry_reservation(
-        conn,
-        entry_reservation_id="er-mismatched-predecessor",
-        trigger_key="trg-mismatched-predecessor",
-    )
-    with _bypass_triggers(
-        conn,
-        (
-            "trg_position_episode_opening_evidence_insert_validation",
-            "trg_position_episode_opening_links_entry_reservation",
-        ),
-    ):
-        conn.execute(
-            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
-            "opened_at, closed_at, state, max_attributed_quantity_reached, quantity_scale, "
-            "actual_avg_entry_price, price_scale, opening_entry_reservation_id, "
-            "opening_fill_id) "
-            "VALUES ('pe-mismatched-predecessor', 'QQQ', ?, ?, ?, 'CLOSED', 100, 0, 10000, 2, "
-            "'er-mismatched-predecessor', NULL)",
-            (
-                _STRATEGY_ID,
-                (_BASE_TIME - timedelta(hours=2)).isoformat(),
-                (_BASE_TIME - timedelta(hours=1)).isoformat(),
-            ),
-        )
-    conn.execute(
-        "INSERT INTO risk_last_trade_outcome (strategy_id, symbol, position_episode_id, "
-        "realized_pnl, risk_amount, money_scale, closed_at) "
-        "VALUES (?, ?, 'pe-mismatched-predecessor', 100, 50, 2, ?)",
-        (_STRATEGY_ID, _SYMBOL, (_BASE_TIME - timedelta(hours=1)).isoformat()),
+        "VALUES (?, ?, 'pe-well-formed-unrelated-predecessor', 100, 50, 2, ?)",
+        (_STRATEGY_ID, _SYMBOL, closed_at.isoformat()),
     )
     conn.commit()
     index = _index_for(conn, [identity])
     assert index.is_broker_inert(identity.trigger_key) is False
 
 
-def test_risk_last_trade_outcome_predecessor_still_open_fails_closed(tmp_path: Path):
-    """Independent review, Finding 2: a `position_episodes` row that
-    otherwise resolves cleanly (real, matching `(strategy_id, symbol)`,
-    real opening entry/trigger chain) but is still `state = 'OPEN'` (never
-    actually closed) is not a genuine completed historical trade -- the
-    schema itself carries no CHECK tying `state`/`closed_at` together, only
-    the production writer's own atomicity does (`execution_lifecycle_
-    store.py`'s closing UPDATE always sets both together) -- so an `OPEN`
-    row must never be accepted as an unrelated predecessor merely because
-    its identity chain resolves. Must still fail closed exactly like a
-    fully missing episode."""
-    conn = _migrated_connection(tmp_path)
-    identity = _fresh_identity(1)
-    _insert_trigger(conn, identity.trigger_key)
-    _insert_trigger(conn, "trg-still-open-predecessor")
-    _insert_entry_reservation(
-        conn,
-        entry_reservation_id="er-still-open-predecessor",
-        trigger_key="trg-still-open-predecessor",
-    )
-    with _bypass_triggers(
-        conn,
-        (
-            "trg_position_episode_opening_evidence_insert_validation",
-            "trg_position_episode_opening_links_entry_reservation",
-        ),
-    ):
-        conn.execute(
-            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
-            "opened_at, closed_at, state, max_attributed_quantity_reached, quantity_scale, "
-            "actual_avg_entry_price, price_scale, opening_entry_reservation_id, "
-            "opening_fill_id) "
-            "VALUES ('pe-still-open-predecessor', ?, ?, ?, NULL, 'OPEN', 100, 0, 10000, 2, "
-            "'er-still-open-predecessor', NULL)",
-            (_SYMBOL, _STRATEGY_ID, (_BASE_TIME - timedelta(hours=2)).isoformat()),
-        )
-    conn.execute(
-        "INSERT INTO risk_last_trade_outcome (strategy_id, symbol, position_episode_id, "
-        "realized_pnl, risk_amount, money_scale, closed_at) "
-        "VALUES (?, ?, 'pe-still-open-predecessor', 100, 50, 2, ?)",
-        (_STRATEGY_ID, _SYMBOL, (_BASE_TIME - timedelta(hours=1)).isoformat()),
-    )
-    conn.commit()
-    index = _index_for(conn, [identity])
-    assert index.is_broker_inert(identity.trigger_key) is False
-
-
-def test_risk_last_trade_outcome_predecessor_closed_at_disagreement_fails_closed(
+def test_risk_last_trade_outcome_well_formed_protective_stop_predecessor_marks_authority(
     tmp_path: Path,
 ):
-    """Independent review, Finding 2: a `CLOSED` episode whose own real
-    `closed_at` disagrees with this outcome row's own claimed `closed_at`
-    is genuine, unresolvable incoherence between the two rows -- never
-    proof of a genuine unrelated trade. Must fail closed exactly like a
-    fully missing episode, even though every identity link otherwise
-    resolves cleanly."""
+    """Same adjudication for a genuine `protective_stop` closure graph: a
+    fully authenticated protective-stop closure is just as deliberately
+    never excused as a `strategy_exit` closure."""
     conn = _migrated_connection(tmp_path)
-    identity = _fresh_identity(1)
+    identity = _fresh_identity(1, side=OrderSide.SELL)
     _insert_trigger(conn, identity.trigger_key)
-    _insert_trigger(conn, "trg-closed-at-disagreement-predecessor")
-    _insert_entry_reservation(
+    closed_at = identity.decision_time - timedelta(hours=1)
+    _insert_complete_unrelated_episode(
         conn,
-        entry_reservation_id="er-closed-at-disagreement-predecessor",
-        trigger_key="trg-closed-at-disagreement-predecessor",
+        position_episode_id="pe-well-formed-protective-stop-predecessor",
+        entry_reservation_id="er-well-formed-protective-stop-predecessor",
+        closed_at=closed_at,
+        close_reservation_kind="protective_stop",
     )
-    with _bypass_triggers(
-        conn,
-        (
-            "trg_position_episode_opening_evidence_insert_validation",
-            "trg_position_episode_opening_links_entry_reservation",
-        ),
-    ):
-        conn.execute(
-            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
-            "opened_at, closed_at, state, max_attributed_quantity_reached, quantity_scale, "
-            "actual_avg_entry_price, price_scale, opening_entry_reservation_id, "
-            "opening_fill_id) "
-            "VALUES ('pe-closed-at-disagreement-predecessor', ?, ?, ?, ?, 'CLOSED', 100, 0, "
-            "10000, 2, 'er-closed-at-disagreement-predecessor', NULL)",
-            (
-                _SYMBOL,
-                _STRATEGY_ID,
-                (_BASE_TIME - timedelta(hours=2)).isoformat(),
-                # Episode's own real closure time -- deliberately disagrees
-                # with the outcome row's own claimed closed_at below.
-                (_BASE_TIME - timedelta(hours=1, minutes=30)).isoformat(),
-            ),
-        )
     conn.execute(
         "INSERT INTO risk_last_trade_outcome (strategy_id, symbol, position_episode_id, "
         "realized_pnl, risk_amount, money_scale, closed_at) "
-        "VALUES (?, ?, 'pe-closed-at-disagreement-predecessor', 100, 50, 2, ?)",
-        (_STRATEGY_ID, _SYMBOL, (_BASE_TIME - timedelta(hours=1)).isoformat()),
-    )
-    conn.commit()
-    index = _index_for(conn, [identity])
-    assert index.is_broker_inert(identity.trigger_key) is False
-
-
-def test_risk_last_trade_outcome_predecessor_dangling_null_closed_at_fails_closed(
-    tmp_path: Path,
-):
-    """Independent review, Finding 2: a `state = 'CLOSED'` episode whose
-    own `closed_at` is NULL -- dangling closure evidence the schema's own
-    CHECK never forbids, only the production writer's own atomicity does
-    -- must never be accepted as a genuine unrelated predecessor. Fails
-    closed exactly like a fully missing episode."""
-    conn = _migrated_connection(tmp_path)
-    identity = _fresh_identity(1)
-    _insert_trigger(conn, identity.trigger_key)
-    _insert_trigger(conn, "trg-dangling-null-closed-at-predecessor")
-    _insert_entry_reservation(
-        conn,
-        entry_reservation_id="er-dangling-null-closed-at-predecessor",
-        trigger_key="trg-dangling-null-closed-at-predecessor",
-    )
-    with _bypass_triggers(
-        conn,
-        (
-            "trg_position_episode_opening_evidence_insert_validation",
-            "trg_position_episode_opening_links_entry_reservation",
-        ),
-    ):
-        conn.execute(
-            "INSERT INTO position_episodes (position_episode_id, symbol, strategy_id, "
-            "opened_at, closed_at, state, max_attributed_quantity_reached, quantity_scale, "
-            "actual_avg_entry_price, price_scale, opening_entry_reservation_id, "
-            "opening_fill_id) "
-            "VALUES ('pe-dangling-null-closed-at-predecessor', ?, ?, ?, NULL, 'CLOSED', 100, 0, "
-            "10000, 2, 'er-dangling-null-closed-at-predecessor', NULL)",
-            (_SYMBOL, _STRATEGY_ID, (_BASE_TIME - timedelta(hours=2)).isoformat()),
-        )
-    conn.execute(
-        "INSERT INTO risk_last_trade_outcome (strategy_id, symbol, position_episode_id, "
-        "realized_pnl, risk_amount, money_scale, closed_at) "
-        "VALUES (?, ?, 'pe-dangling-null-closed-at-predecessor', 100, 50, 2, ?)",
-        (_STRATEGY_ID, _SYMBOL, (_BASE_TIME - timedelta(hours=1)).isoformat()),
+        "VALUES (?, ?, 'pe-well-formed-protective-stop-predecessor', 100, 50, 2, ?)",
+        (_STRATEGY_ID, _SYMBOL, closed_at.isoformat()),
     )
     conn.commit()
     index = _index_for(conn, [identity])

@@ -10066,6 +10066,351 @@ class TestFindProtectiveFillClosedEpisode:
         finally:
             conn.close()
 
+    def test_intervening_exit_strictly_after_closure_with_risk_decision_authority_still_raises(
+        self, tmp_path
+    ):
+        """P1 remediation: the pre-fix shortcut excused a strictly-later
+        EXIT_LONG the instant it found no `close_reservations` row and no
+        stray SELL-side order at that candidate's own identity, ignoring
+        every other downstream authority domain
+        `build_zero_downstream_authority_index` already sweeps. A genuine,
+        independent `risk_decisions` row at this exact candidate's own
+        trigger_key -- real downstream risk-evaluation authority -- is
+        neither of those two narrow shapes, so the old shortcut would have
+        wrongly excused it. It must still block a later, distinct
+        EXIT_LONG."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-risk-decision-authority",
+                decision_time_iso=closed_decision_time_iso,
+            )
+
+            z_decision_time = closed_bar.end + timedelta(hours=1)
+            z_bar = _exit_bar(symbol="SPY", decision_time=z_decision_time)
+            z_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                z_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=z_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=z_decision_time,
+                bar=z_bar,
+            )
+            conn.execute(
+                "INSERT INTO risk_decisions (trigger_key, state, latest_evaluation_id, "
+                "updated_at) VALUES (?, 'FINAL_POLICY_REJECTED', 'eval-lingering-authority', ?)",
+                (z_trigger_key, z_decision_time.isoformat()),
+            )
+
+            y_decision_time = z_decision_time + timedelta(days=1)
+            y_bar = _exit_bar(symbol="SPY", decision_time=y_decision_time)
+            y_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                y_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=y_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=y_decision_time,
+                bar=y_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffInterveningStrategySignalMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=y_trigger_key, source_bar=y_bar
+                )
+        finally:
+            conn.close()
+
+    def test_intervening_exit_strictly_after_closure_with_execution_plan_authority_still_raises(
+        self, tmp_path
+    ):
+        """Same shape as the `risk_decisions` proof above, for the
+        `execution_plans` domain -- a real, independent `plans/verdicts`
+        authority the old close_reservations/stray-order shortcut could
+        never see."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-execution-plan-authority",
+                decision_time_iso=closed_decision_time_iso,
+            )
+
+            z_decision_time = closed_bar.end + timedelta(hours=1)
+            z_bar = _exit_bar(symbol="SPY", decision_time=z_decision_time)
+            z_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                z_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=z_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=z_decision_time,
+                bar=z_bar,
+            )
+            conn.execute(
+                "INSERT INTO execution_plans (plan_id, trigger_key, created_at, state) "
+                "VALUES (?, ?, ?, 'ACTIVE')",
+                (f"plan-{z_trigger_key}", z_trigger_key, z_decision_time.isoformat()),
+            )
+
+            y_decision_time = z_decision_time + timedelta(days=1)
+            y_bar = _exit_bar(symbol="SPY", decision_time=y_decision_time)
+            y_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                y_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=y_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=y_decision_time,
+                bar=y_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffInterveningStrategySignalMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=y_trigger_key, source_bar=y_bar
+                )
+        finally:
+            conn.close()
+
+    def test_intervening_exit_strictly_after_closure_with_admission_verdict_authority_still_raises(  # noqa: E501
+        self, tmp_path
+    ):
+        """Same shape, for the `admission_verdicts`/`risk_evaluation_
+        attempts` domain -- a real, independent verdict (even a REJECTED
+        one, e.g. from a stray duplicated evaluation attempt at this exact
+        candidate's own trigger_key) is genuine downstream authority the
+        old shortcut could never see, and must still block a later,
+        distinct EXIT_LONG."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-admission-verdict-authority",
+                decision_time_iso=closed_decision_time_iso,
+            )
+
+            z_decision_time = closed_bar.end + timedelta(hours=1)
+            z_bar = _exit_bar(symbol="SPY", decision_time=z_decision_time)
+            z_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                z_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=z_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=z_decision_time,
+                bar=z_bar,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=z_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                outcome="REJECTED",
+                evaluated_at_iso=z_decision_time.isoformat(),
+            )
+
+            y_decision_time = z_decision_time + timedelta(days=1)
+            y_bar = _exit_bar(symbol="SPY", decision_time=y_decision_time)
+            y_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                y_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=y_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=y_decision_time,
+                bar=y_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffInterveningStrategySignalMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=y_trigger_key, source_bar=y_bar
+                )
+        finally:
+            conn.close()
+
+    def test_intervening_exit_strictly_after_closure_with_operator_action_authority_still_raises(
+        self, tmp_path
+    ):
+        """Same shape, for the `operator_actions` domain -- an operator
+        action targeting this exact candidate's own real `triggers.
+        trigger_id` primary key is genuine, independent authority the old
+        shortcut could never see, and must still block a later, distinct
+        EXIT_LONG."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-operator-action-authority",
+                decision_time_iso=closed_decision_time_iso,
+            )
+
+            z_decision_time = closed_bar.end + timedelta(hours=1)
+            z_bar = _exit_bar(symbol="SPY", decision_time=z_decision_time)
+            z_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                z_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=z_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=z_decision_time,
+                bar=z_bar,
+            )
+            conn.execute(
+                "INSERT INTO operator_actions (operator_action_id, action_type, target_table, "
+                "target_id, justification, operator, performed_at) "
+                "VALUES (?, 'CLEAR_INTEGRITY_BLOCK', 'triggers', ?, 'hostile fixture', "
+                "'hostile-operator', ?)",
+                (f"op-{z_trigger_key}", f"trg-id-{z_trigger_key}", z_decision_time.isoformat()),
+            )
+
+            y_decision_time = z_decision_time + timedelta(days=1)
+            y_bar = _exit_bar(symbol="SPY", decision_time=y_decision_time)
+            y_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                y_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=y_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=y_decision_time,
+                bar=y_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffInterveningStrategySignalMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=y_trigger_key, source_bar=y_bar
+                )
+        finally:
+            conn.close()
+
+    def test_intervening_exit_strictly_after_closure_with_archive_authority_still_raises(
+        self, tmp_path
+    ):
+        """Same shape, for the `migration_anomaly_archive` domain -- an
+        archived-quarantine row recorded against this exact candidate's own
+        deterministic `entry_reservation_id` is genuine, independent
+        authority the old shortcut could never see, and must still block a
+        later, distinct EXIT_LONG."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-archive-authority",
+                decision_time_iso=closed_decision_time_iso,
+            )
+
+            z_decision_time = closed_bar.end + timedelta(hours=1)
+            z_bar = _exit_bar(symbol="SPY", decision_time=z_decision_time)
+            z_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                z_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=z_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=z_decision_time,
+                bar=z_bar,
+            )
+            z_entry_reservation_id = build_entry_reservation_id(z_trigger_key)
+            conn.execute(
+                "INSERT INTO migration_anomaly_archive (archive_id, original_table, "
+                "original_primary_key, original_row_json, migration_version, "
+                "validator_version, anomaly_reason, transformation_applied, "
+                "canonical_evidence_hash, captured_at) "
+                "VALUES (?, 'entry_reservations', ?, '{}', 'phase_7b_v1', '1', "
+                "'trigger_relationship_unresolvable', 'ARCHIVED_IDENTITY_UNRESOLVABLE', "
+                "'hostile-archive-hash', ?)",
+                (
+                    f"archive-{z_trigger_key}",
+                    z_entry_reservation_id,
+                    _epoch_us(z_decision_time),
+                ),
+            )
+
+            y_decision_time = z_decision_time + timedelta(days=1)
+            y_bar = _exit_bar(symbol="SPY", decision_time=y_decision_time)
+            y_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                y_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=y_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=y_decision_time,
+                bar=y_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffInterveningStrategySignalMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=y_trigger_key, source_bar=y_bar
+                )
+        finally:
+            conn.close()
+
     def test_second_distinct_exit_resolves_via_a_fresh_rejected_reentry_not_this_method(
         self, tmp_path
     ):

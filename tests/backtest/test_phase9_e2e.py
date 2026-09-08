@@ -4900,3 +4900,312 @@ class TestFinalHoldoutPreExecutionMarker:
             run_validation_module._publish_holdout_pre_execution_marker(
                 manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
             )
+
+
+# ---------------------------------------------------------------------------
+# Codex finding remediation: `_run_or_resume_holdout_locked` must never
+# accept an existing completion -- and must never materialize its frozen
+# artifacts into the caller's output tree -- without an already-existing,
+# exact-identity, valid-UTC canonical pre-execution marker. A missing,
+# malformed, non-canonical, non-UTC, or identity-conflicting marker always
+# refuses before `_materialize_frozen_holdout_artifacts` is ever called, and
+# this validation is strictly read-only: it never creates or backfills a
+# missing marker for an already-completed run.
+# ---------------------------------------------------------------------------
+
+
+class TestFinalHoldoutCompletionRequiresPreExecutionMarker:
+    @staticmethod
+    def _plant_raw_completion(run_validation_module, path: Path) -> None:
+        checked_path = run_validation_module._checked_registry_file_path(path, create_parents=True)
+        run_validation_module._atomic_create_once(checked_path, b'{"stub": "completion"}')
+
+    def _setup(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        completion_path = run_validation_module._holdout_completion_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        self._plant_raw_completion(run_validation_module, completion_path)
+
+        receipt = ValidationRunReceipt(
+            run_key=request.run_key,
+            run_dir=Path("runs") / request.run_key.digest,
+            result_hash="f" * 64,
+        )
+        summary = {"net_profit": "0"}
+        artifact_files = {"manifest.json": b"{}"}
+
+        def _fake_load_holdout_completion(_path, *, request, seal_sha256):
+            return receipt, summary, artifact_files
+
+        monkeypatch.setattr(
+            run_validation_module, "_load_holdout_completion", _fake_load_holdout_completion
+        )
+        materialize_calls: list[Path] = []
+
+        def _fake_materialize(output_dir, *, receipt, artifact_files):
+            materialize_calls.append(output_dir)
+
+        monkeypatch.setattr(
+            run_validation_module, "_materialize_frozen_holdout_artifacts", _fake_materialize
+        )
+
+        class _StubRunner:
+            def run(self, requests):
+                raise AssertionError(
+                    "resume of an already-completed request must never call the real runner"
+                )
+
+        return (
+            run_validation_module,
+            request,
+            manifest_sha256,
+            seal_sha256,
+            materialize_calls,
+            _StubRunner(),
+        )
+
+    def test_completed_resume_with_missing_marker_refuses_before_materialization(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run_validation_module, request, manifest_sha256, seal_sha256, materialize_calls, runner = (
+            self._setup(tmp_path, monkeypatch)
+        )
+
+        with pytest.raises(RunValidationInputError, match="pre-execution marker"):
+            run_validation_module._run_or_resume_holdout_locked(
+                runner,
+                tmp_path / "out",
+                (request,),
+                manifest_sha256=manifest_sha256,
+                seal_sha256=seal_sha256,
+            )
+        assert materialize_calls == []
+
+    def test_completed_resume_with_malformed_marker_refuses_before_materialization(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run_validation_module, request, manifest_sha256, seal_sha256, materialize_calls, runner = (
+            self._setup(tmp_path, monkeypatch)
+        )
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        checked_marker_path = run_validation_module._checked_registry_file_path(
+            marker_path, create_parents=True
+        )
+        run_validation_module._atomic_create_once(checked_marker_path, b"not-json-at-all")
+
+        with pytest.raises(RunValidationInputError, match="pre-execution marker"):
+            run_validation_module._run_or_resume_holdout_locked(
+                runner,
+                tmp_path / "out",
+                (request,),
+                manifest_sha256=manifest_sha256,
+                seal_sha256=seal_sha256,
+            )
+        assert materialize_calls == []
+
+    def test_completed_resume_with_noncanonical_marker_refuses_before_materialization(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run_validation_module, request, manifest_sha256, seal_sha256, materialize_calls, runner = (
+            self._setup(tmp_path, monkeypatch)
+        )
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["published_at_utc"] = "2021-01-01T00:00:00+00:00"
+        noncanonical_bytes = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        assert noncanonical_bytes != run_validation_module._canonical_json_bytes(payload)
+        checked_marker_path = run_validation_module._checked_registry_file_path(
+            marker_path, create_parents=True
+        )
+        run_validation_module._atomic_create_once(checked_marker_path, noncanonical_bytes)
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._run_or_resume_holdout_locked(
+                runner,
+                tmp_path / "out",
+                (request,),
+                manifest_sha256=manifest_sha256,
+                seal_sha256=seal_sha256,
+            )
+        assert materialize_calls == []
+
+    def test_completed_resume_with_non_utc_marker_refuses_before_materialization(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run_validation_module, request, manifest_sha256, seal_sha256, materialize_calls, runner = (
+            self._setup(tmp_path, monkeypatch)
+        )
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["published_at_utc"] = "2021-01-01T00:00:00+05:00"
+        checked_marker_path = run_validation_module._checked_registry_file_path(
+            marker_path, create_parents=True
+        )
+        run_validation_module._atomic_create_once(
+            checked_marker_path, run_validation_module._canonical_json_bytes(payload)
+        )
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._run_or_resume_holdout_locked(
+                runner,
+                tmp_path / "out",
+                (request,),
+                manifest_sha256=manifest_sha256,
+                seal_sha256=seal_sha256,
+            )
+        assert materialize_calls == []
+
+    def test_completed_resume_with_conflicting_marker_refuses_before_materialization(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run_validation_module, request, manifest_sha256, seal_sha256, materialize_calls, runner = (
+            self._setup(tmp_path, monkeypatch)
+        )
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["engine_version"] = "9" * 64
+        payload["published_at_utc"] = "2021-01-01T00:00:00+00:00"
+        checked_marker_path = run_validation_module._checked_registry_file_path(
+            marker_path, create_parents=True
+        )
+        run_validation_module._atomic_create_once(
+            checked_marker_path, run_validation_module._canonical_json_bytes(payload)
+        )
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._run_or_resume_holdout_locked(
+                runner,
+                tmp_path / "out",
+                (request,),
+                manifest_sha256=manifest_sha256,
+                seal_sha256=seal_sha256,
+            )
+        assert materialize_calls == []
+
+    def test_completed_resume_with_manifest_sha256_argument_mismatch_refuses_before_materialization(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`_require_existing_holdout_pre_execution_marker` is shared by the
+        marker publisher (which already refuses a `manifest_sha256` argument
+        that disagrees with `run_key.dataset_manifest_sha256`, before any
+        filesystem mutation) and by completed-run resume inside
+        `_run_or_resume_holdout_locked`. A caller that resumes with a
+        `manifest_sha256` argument disagreeing with the completed run's own
+        `run_key.dataset_manifest_sha256` must be refused too -- before
+        `_load_holdout_completion` or `_materialize_frozen_holdout_artifacts`
+        ever runs -- even when a canonical, well-formed marker happens to
+        exist under that wrong manifest namespace."""
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="manifest-mismatch")
+        wrong_manifest_sha256 = "9" * 64
+        assert wrong_manifest_sha256 != request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+
+        completion_path = run_validation_module._holdout_completion_path(
+            wrong_manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        self._plant_raw_completion(run_validation_module, completion_path)
+
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            wrong_manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=wrong_manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["published_at_utc"] = "2021-01-01T00:00:00+00:00"
+        checked_marker_path = run_validation_module._checked_registry_file_path(
+            marker_path, create_parents=True
+        )
+        run_validation_module._atomic_create_once(
+            checked_marker_path, run_validation_module._canonical_json_bytes(payload)
+        )
+
+        load_calls: list[Path] = []
+
+        def _fake_load_holdout_completion(path, *, request, seal_sha256):
+            load_calls.append(path)
+            raise AssertionError("must never load a completion behind a mismatched manifest")
+
+        monkeypatch.setattr(
+            run_validation_module, "_load_holdout_completion", _fake_load_holdout_completion
+        )
+        materialize_calls: list[Path] = []
+
+        def _fake_materialize(output_dir, *, receipt, artifact_files):
+            materialize_calls.append(output_dir)
+
+        monkeypatch.setattr(
+            run_validation_module, "_materialize_frozen_holdout_artifacts", _fake_materialize
+        )
+
+        class _StubRunner:
+            def run(self, requests):
+                raise AssertionError(
+                    "resume of an already-completed request must never call the real runner"
+                )
+
+        with pytest.raises(RunValidationInputError, match="dataset_manifest_sha256"):
+            run_validation_module._run_or_resume_holdout_locked(
+                _StubRunner(),
+                tmp_path / "out",
+                (request,),
+                manifest_sha256=wrong_manifest_sha256,
+                seal_sha256=seal_sha256,
+            )
+        assert load_calls == []
+        assert materialize_calls == []
+
+    def test_completed_resume_with_valid_marker_and_completion_is_accepted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run_validation_module, request, manifest_sha256, seal_sha256, materialize_calls, runner = (
+            self._setup(tmp_path, monkeypatch)
+        )
+        run_validation_module._publish_holdout_pre_execution_marker(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+
+        receipts, summaries, ineligibilities = run_validation_module._run_or_resume_holdout_locked(
+            runner,
+            tmp_path / "out",
+            (request,),
+            manifest_sha256=manifest_sha256,
+            seal_sha256=seal_sha256,
+        )
+
+        assert [receipt.run_key.digest for receipt in receipts] == [request.run_key.digest]
+        assert summaries[request.run_key.digest] == {"net_profit": "0"}
+        assert ineligibilities == ()
+        assert materialize_calls == [tmp_path / "out"]
