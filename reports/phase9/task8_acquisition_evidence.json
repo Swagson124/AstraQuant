@@ -1,0 +1,298 @@
+{
+  "artifact": "task8_acquisition_evidence",
+  "authorization": {
+    "account_endpoints_accessed": false,
+    "authorization_date": "2026-08-22",
+    "authorized_by": "Mark",
+    "credentials_storage": "local only",
+    "endpoint_restrictions": {
+      "allowed": [
+        "StockHistoricalDataClient.get_stock_bars (StockBarsRequest)",
+        "CryptoHistoricalDataClient.get_crypto_bars (CryptoBarsRequest)",
+        "market-calendar data"
+      ],
+      "forbidden": [
+        "account endpoints",
+        "order endpoints",
+        "paper trading endpoints",
+        "live trading endpoints"
+      ]
+    },
+    "forbidden_endpoints_accessed": false,
+    "live_trading_accessed": false,
+    "order_endpoints_accessed": false,
+    "paper_trading_accessed": false,
+    "provider": "Alpaca",
+    "scope_permitted": [
+      "read-only Alpaca historical market data endpoints",
+      "market-calendar data",
+      "locally stored credentials used only for the permitted read-only historical-data and calendar scope"
+    ],
+    "scope_prohibited": [
+      "account endpoints",
+      "order endpoints",
+      "paper trading endpoints",
+      "live trading endpoints"
+    ],
+    "sdk_version": "0.43.5"
+  },
+  "btc_gap_policy": {
+    "authorized_gap_windows": [
+      {
+        "end_exclusive": "2021-01-11T09:00:00Z",
+        "missing_hours": 3,
+        "start": "2021-01-11T06:00:00Z"
+      },
+      {
+        "end_exclusive": "2021-06-22T09:00:00Z",
+        "missing_hours": 7,
+        "start": "2021-06-22T02:00:00Z"
+      },
+      {
+        "end_exclusive": "2024-06-19T16:00:00Z",
+        "missing_hours": 2,
+        "start": "2024-06-19T14:00:00Z"
+      },
+      {
+        "end_exclusive": "2025-06-28T13:00:00Z",
+        "missing_hours": 1,
+        "start": "2025-06-28T12:00:00Z"
+      },
+      {
+        "end_exclusive": "2026-03-12T18:00:00Z",
+        "missing_hours": 1,
+        "start": "2026-03-12T17:00:00Z"
+      }
+    ],
+    "disposition": "carry_forward_previous_close",
+    "fill_method": "zero_volume_flat_ohlc",
+    "longest_contiguous_run_hours": 7,
+    "policy_hash": "d1a1996f8aef5f4b",
+    "policy_id": "phase9-btc-gap-inventory-v1",
+    "source": "src/tradebot/backtest/dataset.py AUTHORIZED_BTC_GAP_WINDOWS/BTC_GAP_POLICY_ID/BTC_GAP_POLICY_HASH",
+    "total_authorized_gap_windows": 5,
+    "total_synthetic_hours": 14
+  },
+  "btc_venue": "us",
+  "dataset_manifest_binding": {
+    "content_sha256": "bd01cbe0ea85a61ab8aed94eaa3de06297de52cb7330473c1fcc723187d8e5bd",
+    "creation_boundary": "2026-08-01T00:00:00Z",
+    "path": "data/task8-authorized-2026-08-22-v2/dataset_manifest.json",
+    "schema_version": 1,
+    "size_bytes": 5454
+  },
+  "native_hourly_diagnostic": {
+    "content_sha256": "e25425edf5303dfd8d8bcab236e3fba814fd55c5c5a0a1cea08c473fde04ac1b",
+    "copied_byte_for_byte": true,
+    "corroborative_not_authoritative_statement": "Native hourly bars are corroborative evidence only. The shared 1-minute-raw aggregation pipeline remains the sole canonical BTC/USD source for backtest/paper/live parity; native hourly bars are never substituted into the dataset or used by any strategy, risk, or execution code path.",
+    "decision": "PASS_WITH_NUMERIC_NORMALIZATION",
+    "local_only_count": 14,
+    "local_record_count": 48840,
+    "native_only_count": 0,
+    "native_record_count": 48826,
+    "numeric_normalization": {
+      "max_absolute_volume_delta": "3E-13",
+      "max_calculated_error_envelope": "3.5014599094940426e-11",
+      "max_math_fsum_to_native_delta": "4.547473508864641e-13",
+      "method": "IEEE-754 naive-summation forward-error bound plus input/native representation ULPs; independently reconstructed math.fsum reference",
+      "numeric_error_bound_violations": 0,
+      "ohlc_mismatches": 0,
+      "project_executable_volume_quantum": "1E-8",
+      "project_quantum_violations": 0,
+      "raw_volume_string_mismatches": 5408
+    },
+    "ohlcv_mismatch_count": 5408,
+    "partition_records_identical": true,
+    "provider_zero_trade_count_hours": 956,
+    "provider_zero_volume_hours": 956,
+    "purpose": "corroborative_not_authoritative",
+    "range": {
+      "end_exclusive": "2026-08-01T00:00:00Z",
+      "start": "2021-01-04T00:00:00Z"
+    },
+    "raw_minute_density_histogram": {
+      "counts": {
+        "le_15": 495,
+        "le_20": 1131,
+        "lt_30": 3107,
+        "lt_45": 9080,
+        "lt_5": 21,
+        "lt_60": 21993
+      },
+      "maximum": 60,
+      "mean": 53.259533854913364,
+      "minimum": 1,
+      "percentiles": {
+        "p0_1": 7,
+        "p1": 15,
+        "p10": 35,
+        "p25": 50,
+        "p5": 27,
+        "p50": 60,
+        "p75": 60,
+        "p90": 60,
+        "p95": 60,
+        "p99": 60,
+        "p99_9": 60
+      },
+      "real_hour_count": 48826
+    },
+    "reports_copy_path": "reports/phase9/btc_native_hourly_diagnostic.json",
+    "sdk_version": "0.43.5",
+    "size_bytes": 84853,
+    "source_path": "data/task8-authorized-2026-08-22-v2/btc_native_hourly_diagnostic.json",
+    "status": "pass"
+  },
+  "phase": 9,
+  "schema_version": 2,
+  "secrets_included": false,
+  "series": [
+    {
+      "adjustment": "none",
+      "aggregation_policy": "exclude_partial",
+      "content_sha256": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304",
+      "feed_or_venue": "us",
+      "first_bar": "2021-01-04T00:00:00Z",
+      "gap_summary": [
+        "synthetic-gap-v1:{\"disposition\":\"carry_forward_previous_close\",\"end\":\"2021-01-11T09:00:00+00:00\",\"fill_method\":\"zero_volume_flat_ohlc\",\"missing_count\":3,\"policy_hash\":\"d1a1996f8aef5f4b\",\"policy_id\":\"phase9-btc-gap-inventory-v1\",\"raw_timeframe\":\"1minute\",\"source\":\"alpaca\",\"start\":\"2021-01-11T06:00:00+00:00\",\"symbol\":\"BTC/USD\",\"target_timeframe\":\"1hour\"}",
+        "synthetic-gap-v1:{\"disposition\":\"carry_forward_previous_close\",\"end\":\"2021-06-22T09:00:00+00:00\",\"fill_method\":\"zero_volume_flat_ohlc\",\"missing_count\":7,\"policy_hash\":\"d1a1996f8aef5f4b\",\"policy_id\":\"phase9-btc-gap-inventory-v1\",\"raw_timeframe\":\"1minute\",\"source\":\"alpaca\",\"start\":\"2021-06-22T02:00:00+00:00\",\"symbol\":\"BTC/USD\",\"target_timeframe\":\"1hour\"}",
+        "synthetic-gap-v1:{\"disposition\":\"carry_forward_previous_close\",\"end\":\"2024-06-19T16:00:00+00:00\",\"fill_method\":\"zero_volume_flat_ohlc\",\"missing_count\":2,\"policy_hash\":\"d1a1996f8aef5f4b\",\"policy_id\":\"phase9-btc-gap-inventory-v1\",\"raw_timeframe\":\"1minute\",\"source\":\"alpaca\",\"start\":\"2024-06-19T14:00:00+00:00\",\"symbol\":\"BTC/USD\",\"target_timeframe\":\"1hour\"}",
+        "synthetic-gap-v1:{\"disposition\":\"carry_forward_previous_close\",\"end\":\"2025-06-28T13:00:00+00:00\",\"fill_method\":\"zero_volume_flat_ohlc\",\"missing_count\":1,\"policy_hash\":\"d1a1996f8aef5f4b\",\"policy_id\":\"phase9-btc-gap-inventory-v1\",\"raw_timeframe\":\"1minute\",\"source\":\"alpaca\",\"start\":\"2025-06-28T12:00:00+00:00\",\"symbol\":\"BTC/USD\",\"target_timeframe\":\"1hour\"}",
+        "synthetic-gap-v1:{\"disposition\":\"carry_forward_previous_close\",\"end\":\"2026-03-12T18:00:00+00:00\",\"fill_method\":\"zero_volume_flat_ohlc\",\"missing_count\":1,\"policy_hash\":\"d1a1996f8aef5f4b\",\"policy_id\":\"phase9-btc-gap-inventory-v1\",\"raw_timeframe\":\"1minute\",\"source\":\"alpaca\",\"start\":\"2026-03-12T17:00:00+00:00\",\"symbol\":\"BTC/USD\",\"target_timeframe\":\"1hour\"}"
+      ],
+      "last_bar": "2026-08-01T00:00:00Z",
+      "path": "series/btc_usd-1-hour-calendar-us.jsonl",
+      "row_count": 48840,
+      "source": "alpaca",
+      "symbol": "BTC/USD",
+      "timeframe": {
+        "amount": 1,
+        "anchor": "calendar",
+        "unit": "hour"
+      }
+    },
+    {
+      "adjustment": "all",
+      "aggregation_policy": "exclude_partial",
+      "content_sha256": "4d0650a0a6d36226e4d89cb87ea8124fda16ebe7dc78b1ab30feb4f13ac27b2b",
+      "feed_or_venue": "sip",
+      "first_bar": "2021-01-04T14:30:00Z",
+      "gap_summary": [],
+      "last_bar": "2026-07-31T20:00:00Z",
+      "path": "series/gld-4-hour-session_open-sip.jsonl",
+      "row_count": 2790,
+      "source": "alpaca",
+      "symbol": "GLD",
+      "timeframe": {
+        "amount": 4,
+        "anchor": "session_open",
+        "unit": "hour"
+      }
+    },
+    {
+      "adjustment": "all",
+      "aggregation_policy": "exclude_partial",
+      "content_sha256": "e24ab6fc27904f96eadfbd69c75c796e4469f141fb5e276ca845d5848d4867d2",
+      "feed_or_venue": "sip",
+      "first_bar": "2021-01-04T14:30:00Z",
+      "gap_summary": [],
+      "last_bar": "2026-07-31T20:00:00Z",
+      "path": "series/qqq-15-minute-session_open-sip.jsonl",
+      "row_count": 36280,
+      "source": "alpaca",
+      "symbol": "QQQ",
+      "timeframe": {
+        "amount": 15,
+        "anchor": "session_open",
+        "unit": "minute"
+      }
+    },
+    {
+      "adjustment": "all",
+      "aggregation_policy": "exclude_partial",
+      "content_sha256": "a8abef3464392ba5be0c52dbdbc609fb392bd511b742ad9dd46cc06b0c19b9ec",
+      "feed_or_venue": "sip",
+      "first_bar": "2021-01-04T14:30:00Z",
+      "gap_summary": [],
+      "last_bar": "2026-07-31T20:00:00Z",
+      "path": "series/spy-15-minute-session_open-sip.jsonl",
+      "row_count": 36280,
+      "source": "alpaca",
+      "symbol": "SPY",
+      "timeframe": {
+        "amount": 15,
+        "anchor": "session_open",
+        "unit": "minute"
+      }
+    },
+    {
+      "adjustment": "all",
+      "aggregation_policy": "exclude_partial",
+      "content_sha256": "2816247a36936c8ee799340bd13edce0f697467b2ef289e6682c5a18e4e7bb40",
+      "feed_or_venue": "sip",
+      "first_bar": "2021-01-04T14:30:00Z",
+      "gap_summary": [],
+      "last_bar": "2026-07-31T20:00:00Z",
+      "path": "series/uso-4-hour-session_open-sip.jsonl",
+      "row_count": 2790,
+      "source": "alpaca",
+      "symbol": "USO",
+      "timeframe": {
+        "amount": 4,
+        "anchor": "session_open",
+        "unit": "hour"
+      }
+    }
+  ],
+  "source_range": {
+    "end_exclusive": "2026-08-01T00:00:00Z",
+    "start": "2021-01-04T00:00:00Z"
+  },
+  "sparse_day_retrieval": {
+    "confirmation_protocol_id": "two-independent-retrievals-v1",
+    "policies": {
+      "crypto": {
+        "max_contiguous_gap_minutes": 480,
+        "min_coverage_ratio": 0.2,
+        "policy_id": "crypto-sparse-v3",
+        "token": "crypto-sparse-v3-4fdb4bd73418"
+      },
+      "equity": {
+        "max_contiguous_gap_minutes": 30,
+        "min_coverage_ratio": 0.85,
+        "policy_id": "equity-sparse-v3",
+        "token": "equity-sparse-v3-20f9e3717c46"
+      }
+    },
+    "rule": "A calendar day only qualifies as cache-complete/provider-complete under the sparse-minute policy after two independent, byte-identical raw-minute retrievals from the same endpoint agree exactly; a single qualifying fetch is never accepted as complete. Enforced by AlpacaHistoricalClient._confirm_sparse_days in src/tradebot/data/alpaca_historical.py.",
+    "source": "src/tradebot/data/alpaca_historical.py SparseCoveragePolicy / EQUITY_SPARSE_COVERAGE_POLICY / CRYPTO_SPARSE_COVERAGE_POLICY / _confirm_sparse_days"
+  },
+  "status": "acquisition_evidence_regenerated_pending_validation_v5",
+  "superseded_evidence": {
+    "note": "The following are historical/interrupted artifacts, not final evidence for this dataset. This document (v2-bound) is the current acquisition evidence.",
+    "prior_dataset_evidence": {
+      "path": "data/task8-authorized-2026-08-22/dataset_manifest.json",
+      "status": "superseded by data/task8-authorized-2026-08-22-v2/dataset_manifest.json (v1 dataset is not final evidence)"
+    },
+    "prior_validation_runs": [
+      {
+        "run": "v1",
+        "status": "superseded, not final evidence"
+      },
+      {
+        "run": "v2",
+        "status": "superseded, not final evidence"
+      },
+      {
+        "run": "v3",
+        "status": "superseded, not final evidence"
+      },
+      {
+        "run": "v4",
+        "status": "interrupted, not final evidence"
+      }
+    ]
+  },
+  "task": 8,
+  "validation_v5_status_note": "Validation v5 was in progress at the time this evidence was prepared. This document does not claim v5 success, Cowork approval, Gate A, or paper/live authorization. Those determinations are made separately once v5 completes and is independently reviewed."
+}

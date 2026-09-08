@@ -1,0 +1,533 @@
+{
+  "schema_version": 1,
+  "kind": "task8_capital_safety_remediation",
+  "task": 8,
+  "status": "technical_root_cause_evidence_only_not_authorized_for_replay",
+  "generated_by": "claude-sonnet-high-primary-programmer",
+  "revision": 8,
+  "revision_note": "Revision 8 fixes an evidence-integrity finding: revision 7's generated_at_repo_state.working_tree_dirty_note and phase9_engine_identity.json's repo_state presented a modified/untracked file-count snapshot (only README.md and config/validation.yaml modified; reports/phase9/* untracked) as current/exact. That snapshot was captured before this session's subsequent staging of PROJECT.md, README.md, config/validation.yaml, and the reports/phase9 evidence/log bundle for commit, so restating it as current would be false once committed. This revision renames the affected fields to explicitly mark them as a historical pre-staging snapshot (generated_at_repo_state.working_tree_dirty_at_generation_time_historical_snapshot / working_tree_dirty_note_historical_snapshot here; the four analogous *_at_generation_time_historical_snapshot fields plus a new historical_snapshot_disclaimer field in phase9_engine_identity.json's repo_state) and adds explicit capture-context language stating neither must be used as current repository accounting. This revision invents no post-commit cleanliness claim and changed no code, test, config, seal, hash, gate result, review verdict, dataset identity, or safety boundary -- only this document's and phase9_engine_identity.json's evidence-integrity framing were edited. Revision 7's own content is otherwise unchanged below; revision_note history for revision 7 read: 'Revision 7 records the final exact-candidate gate suite for commit bd30fde as PASSED, resolving revision 6's capital_safety_final_adjudication_bd30fde.gate_status from PENDING to PASS. This document's author read directly, in that revision, the eleven named log files (reports/phase9/final_candidate_packet_b_normal.log, final_candidate_packet_b_optimized.log, final_candidate_exact_all_five_normal.log, final_candidate_exact_all_five_optimized.log, final_candidate_backtest_normal.log, final_candidate_capital_neighbor_normal.log, final_candidate_capital_neighbor_optimized.log, final_candidate_authority_runner_normal.log, final_candidate_authority_runner_optimized.log, final_adjudicated_focused_normal.log, final_adjudicated_focused_optimized.log) and records their pass/skip/deselect counts and wall-clock times in the new final_candidate_gate_evidence_bd30fde field below, alongside full-repository Ruff (clean), Black --check (270 files unchanged), py_compile (clean), and a cached git diff --check (clean), all recorded as having run before code commit bd30fde. This revision also records a further, later round of independent review of the same exact-candidate state (commit bd30fde, engine_version f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174) in the new final_candidate_independent_review_verdicts_bd30fde field: marker/runner review APPROVE (0 Critical, 0 Important, 0 Minor), capital/safety review APPROVE (0 Critical, 0 Important, 1 Minor -- signal_authority_index.py's docstring still says 'role-aware chronology gate' though no chronology gate remains in the implementation; documentation-only, no behavioral effect), and evidence-integrity review APPROVE (0 Critical, 0 Important). This is a distinct, later round from independent_review_verdicts above, which reviewed the bd30fde adjudication itself rather than this subsequent, fully gate-tested exact-candidate state. what_this_document_does_not_establish and next_steps_if_option_d_is_pursued_to_completion are updated below to reflect PASS in place of PENDING for this gate suite. This revision changed no code, test, config, seal, or holdout data -- only this document and its companion task8_holdout_incident_proposal.json were edited, by direct read of the named log files and by transcription of Codex's own reported review verdicts at Mark's explicit instruction, distinguishing this evidence-only editing session from the bd30fde code commit itself. No test, validation, holdout, credential, network, broker, paper, or live action was run by this document's author to produce this revision. This revision continues to make no claim of Option E authorization/choice, holdout supersession, holdout rerun, Task 8 completion, ready_for_cowork_audit, Gate A, paper, or live approval; status remains technical_root_cause_evidence_only_not_authorized_for_replay.'",
+  "generated_at_repo_state": {
+    "branch": "codex/phase-9",
+    "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
+    "head_commit": "bd30fde2e48b624535de39515eb6605ddbad6ac6",
+    "head_commit_subject": "fix: close phase 9 audit safety findings",
+    "generated_at_utc": "2026-09-08T07:55:00Z",
+    "working_tree_dirty_at_generation_time_historical_snapshot": true,
+    "working_tree_dirty_note_historical_snapshot": "At this document's generated_at_utc timestamp, the working tree's engine-relevant source was fully committed at HEAD bd30fde; git diff --name-only HEAD reported only README.md and config/validation.yaml as modified (neither is engine source), plus a set of untracked reports/phase9/*.json and *.log evidence files and .claude/ automation files. This is a historical pre-staging snapshot only: it was captured before this session's subsequent staging of PROJECT.md, README.md, config/validation.yaml, and the reports/phase9 evidence/log bundle for commit, and must not be read as current repository accounting. See reports/phase9/phase9_engine_identity.json's repo_state (and its historical_snapshot_disclaimer field) for the same snapshot, similarly qualified; neither document's repo_state fields should be treated as exact/current after that staging or any subsequent commit."
+  },
+  "authorization_notice": "This document is technical root-cause and reproduction evidence for the capital-safety exception class investigated under Option D of reports/phase9/task8_holdout_incident_proposal.json. It is NOT an authorization to resume, replay, or supersede the sealed BTC final-holdout run, NOT a claim that any strategy is profitable or validated, and NOT a claim that Option D is complete. Holdout-replay authorization is governed exclusively by task8_holdout_incident_proposal.json's own decision_options, prohibited_actions, required_approvals, and strict_constraints_if_any_option_is_authorized. Nothing in this document changes, satisfies, or bypasses any of those. No validation runner, backtest, or holdout replay was executed against sealed or holdout-window data to produce this document; all cases described below are offline diagnostic preflight replays explicitly marked canonical_validation=false in their own source artifacts, run under the credential-free environment allowlist (SystemRoot, windir, TEMP, TMP, PATHEXT, COMSPEC, PATH).",
+  "causal_origin_identity": {
+    "note": "The exact same trigger-key lineage appears, byte-identical, across the original canonical-adjacent debug reproduction (attempt4's predecessor) and every preflight attempt below through attempt7 -- this is what establishes that attempts 2 through 7 are investigating one continuous defect, not several unrelated failures.",
+    "strategy_id": "btc_momentum_breakout",
+    "symbol": "BTC/USD",
+    "opening_entry_trigger_key": "trg-622e83c6d86a747e2e7510840f1d2417",
+    "intervening_trigger_key": "trg-73af86633f009ed3f8a2151cce8dffe9",
+    "exit_trigger_key": "trg-ddc64190a9c775ddc782626e8baec7ae",
+    "position_episode_id": "pe-28c7a63703fd68a5264513e115de3980",
+    "protective_close_reservation_id": "cr-37c2d487772d5b11a8f82ba8ab33b33e",
+    "protective_close_order_id": "tb-27c26a4eb7c9c6591d360747415c0073-oto-stop",
+    "original_reproducible_exception": {
+      "source": "reports/phase9/_debug_repro_attempt4_result.json",
+      "exception_type": "ProtectiveExitHandoffInterveningStrategySignalMismatchError",
+      "exception_str": "trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae': an intervening strategy-signal trigger 'trg-73af86633f009ed3f8a2151cce8dffe9' exists between the opening ENTER and this EXIT_LONG's own decision_time",
+      "raised_at": "src/tradebot/execution/admission/protective_exit_handoff_store.py:6195 find_protective_fill_closed_episode, via src/tradebot/execution/admission_gateway.py:467 _route_exit_long (line numbers as of that debug reproduction's source state; they shift release to release as the surrounding file grows)",
+      "outcome": "unhandled_exception",
+      "exit_code": 1,
+      "not_yet_established_at_time_of_this_repro": "Whether this exact debug reproduction is the same event as the original canonical BTC final-holdout submission's own crash was NOT established by this artifact alone (see task8_holdout_incident_proposal.json's not_established_by_available_evidence). It is established only as an independently reproducible defect class present in the current admission/protective-exit code path for this exact trigger-key lineage."
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 2,
+      "source_artifact": "reports/phase9/task8_v10_btc_preflight_attempt2.json",
+      "started_at": "2026-09-06T08:13:02.4211481+00:00",
+      "ended_at": "2026-09-06T08:53:09.2082589+00:00",
+      "cases_run": "cost_multiplier 1, 2, 3 (all three original v9-failing BTC bundles)",
+      "expected_exit_code": 3,
+      "expected_sidecar": "capital_safety_ineligible.json",
+      "result": "All three cases: exit_code 1, sidecar_present false, status failed. All three raised the identical ProtectiveExitHandoffInterveningStrategySignalMismatchError for trigger_key trg-ddc64190a9c775ddc782626e8baec7ae / intervening trg-73af86633f009ed3f8a2151cce8dffe9, matching causal_origin_identity exactly.",
+      "source_hashes": {
+        "src/tradebot/backtest/capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "src/tradebot/backtest/runner.py": "0c4014d8f654c06f1054e619095705bbda28fe4bbf376c08d5b03b54d20d652e",
+        "src/tradebot/backtest/validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+        "src/tradebot/backtest/validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+        "src/tradebot/backtest/validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+        "scripts/run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "scripts/run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+      },
+      "signal_authority_index_present": false
+    },
+    {
+      "attempt": 3,
+      "source_artifact": "reports/phase9/task8_v10_btc_preflight_attempt3.json",
+      "started_at": "2026-09-07T16:03:39.5335070+00:00",
+      "ended_at": "2026-09-07T16:36:39.5875249+00:00",
+      "cases_run": "cost_multiplier 1 only (minimal reproduction bundle)",
+      "expected_exit_code": 3,
+      "expected_sidecar": "capital_safety_ineligible.json",
+      "result": "exit_code 1, sidecar_present false, status failed. First attempt to introduce signal_authority_index.py into the code path; did not yet change the outcome.",
+      "source_hashes": {
+        "src/tradebot/backtest/capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "src/tradebot/backtest/runner.py": "750077d7878086fff7eb8975c9834ec8cf0a6b7bd5828082fe640e63c6608280",
+        "src/tradebot/backtest/validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+        "src/tradebot/backtest/validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+        "src/tradebot/backtest/validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+        "src/tradebot/execution/admission/signal_authority_index.py": "8381f08fcdb140ae28c3b4eb54c7342fb90e05f686685d64f7b016fced1d44f6",
+        "scripts/run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "scripts/run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+      },
+      "signal_authority_index_present": true
+    },
+    {
+      "attempt": 4,
+      "source_artifact": "reports/phase9/task8_v10_btc_preflight_attempt4.json",
+      "started_at": "2026-09-07T17:44:28.4758016+00:00",
+      "ended_at": "2026-09-07T17:50:49.0789421+00:00",
+      "cases_run": "cost_multiplier 1 only",
+      "expected_exit_code": 3,
+      "expected_sidecar": "capital_safety_ineligible.json",
+      "result": "exit_code -1 (abnormal subprocess termination, not a clean interpreter exit), sidecar_present false, status failed. Ran for under 7 minutes versus attempts 2 and 3's ~30-40 minutes, consistent with an early crash rather than a completed replay reaching the same exception.",
+      "source_hashes": {
+        "src/tradebot/backtest/capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "src/tradebot/backtest/runner.py": "73f01ed8649a7f55c3d9558fe05ae1b4d7d44e8d54e253882c73c9d4eb910875",
+        "src/tradebot/backtest/validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+        "src/tradebot/backtest/validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+        "src/tradebot/backtest/validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+        "src/tradebot/execution/admission/signal_authority_index.py": "05ae798b57c3bfc6835df6f430208019b5ea55bf23321c0fdcc4200aef41c129",
+        "scripts/run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "scripts/run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+      },
+      "signal_authority_index_present": true
+    },
+    {
+      "attempt": 5,
+      "source_artifact": "reports/phase9/task8_v10_btc_preflight_attempt5.json",
+      "started_at": "2026-09-07T19:44:20.2985085+00:00",
+      "ended_at": "2026-09-07T20:19:41.2262727+00:00",
+      "cases_run": "cost_multiplier 1 only",
+      "expected_exit_code": 3,
+      "expected_sidecar": "capital_safety_ineligible.json",
+      "result": "exit_code 1, sidecar_present false, status failed. runner.py reaches the hash it keeps through attempt 7 (6a3262cf...); the remaining change needed was confined to signal_authority_index.py.",
+      "source_hashes": {
+        "src/tradebot/backtest/capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "src/tradebot/backtest/runner.py": "6a3262cf2533faf3fa46de4c0c0b24859c413acaa61133c747184bbc11b64670",
+        "src/tradebot/backtest/validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+        "src/tradebot/backtest/validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+        "src/tradebot/backtest/validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+        "src/tradebot/execution/admission/signal_authority_index.py": "a47d8d318d47b2a3e7ee03c4bf4c48efcc8fda1156aaa026f026b96061ac9508",
+        "scripts/run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "scripts/run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+      },
+      "signal_authority_index_present": true
+    },
+    {
+      "attempt": 6,
+      "source_artifact": "reports/phase9/task8_v10_btc_preflight_attempt6_trace.jsonl",
+      "kind": "instrumented_diagnostic_trace_not_a_preflight_result",
+      "result": "Not a preflight case run with its own exit code/sidecar; an instrumented function-wrapper trace of the exact admission window that produces the exit_trigger_key's closure lookup. Recorded a batch authentication window scan over 321 distinct candidate trigger keys ending in that same window (2021-05-26T07:00:00Z to 2026-03-02T17:00:00Z for strategy btc_momentum_breakout, symbol BTC/USD), with current_policy_hash df6f78e0d5a741b8d84b57af5984cd0b874745183fb0a5d15b7dedff587486b9, accepted_count 0, has_index false, result_entry_trigger_key null -- i.e. the batch authentication step itself correctly found zero eligible protective targets among all 321 candidates for this window, which is the root-cause confirmation that motivated attempt 7's sidecar-classification fix rather than a raised exception.",
+      "candidate_count": 321,
+      "accepted_count": 0
+    },
+    {
+      "attempt": 7,
+      "source_artifact": "reports/phase9/task8_v10_btc_preflight_attempt7.json",
+      "started_at": "2026-09-07T21:42:42.1398197+00:00",
+      "ended_at": "2026-09-07T22:14:49.2863825+00:00",
+      "cases_run": "cost_multiplier 1 only",
+      "expected_exit_code": 3,
+      "actual_exit_code": 3,
+      "expected_sidecar": "capital_safety_ineligible.json",
+      "sidecar_present": true,
+      "result": "PASSED. exit_code matches expected_exit_code (3) exactly. The exact same causal_origin_identity trigger-key lineage that raised an unhandled ProtectiveExitHandoffInterveningStrategySignalMismatchError in attempts 2 through 5 now resolves, under this exact uncommitted source state, to a fail-closed capital-safety-ineligible sidecar instead of a crash.",
+      "sidecar_authenticated_evidence": {
+        "run_id": "1af0ff02aee94ce78738025cc96c2e594e4cbefe1d450302b013dede4646dca4",
+        "schema_version": 1,
+        "outer_sidecar_content_hash": "52c7a07e638590af726651e3414d8e1c885fb7128240a21e7f532d2e8b4773a9",
+        "inner_content_hash_field": "257acb6c4a14ff96e38101ebc007a69d1582ca16f9d03202eecd9894c8aeb923",
+        "hash_field_discrepancy_note": "The preflight artifact's own sidecar_content_hash (outer, 52c7a07e...) and the sidecar payload's own embedded content_hash field (inner, 257acb6c...) are two different values. This is recorded as-is without interpretation; it was not resolved by this review (unclear whether the two are meant to hash different scopes, e.g. the sidecar file's raw bytes vs the sidecar payload's evidence sub-object only, or whether one is stale). Anyone relying on 'the' sidecar hash for future authentication should confirm which of the two, and why, before treating either as canonical.",
+        "reason_code": "partial_fill_entry_no_episode_protective_exit_relationship_mismatch",
+        "evidence_digest": "fc2d4d1edbbfeb0190092fa3da623a80b43e7e5baba270866ccebfa58100fcf9",
+        "entry_trigger_key": "trg-ef4fa35040b24ebf293d2c3f20e83e4f",
+        "entry_reservation_id": "er-a8b0076ed35930107a0f226ea59763e5",
+        "opening_entry_trigger_key": "trg-622e83c6d86a747e2e7510840f1d2417",
+        "intervening_trigger_key": "trg-73af86633f009ed3f8a2151cce8dffe9",
+        "exit_trigger_key": "trg-ddc64190a9c775ddc782626e8baec7ae",
+        "closure_position_episode_id": "pe-28c7a63703fd68a5264513e115de3980",
+        "protective_close_reservation_id": "cr-37c2d487772d5b11a8f82ba8ab33b33e",
+        "protective_close_order_id": "tb-27c26a4eb7c9c6591d360747415c0073-oto-stop",
+        "entry_decision_time": "2026-03-02T16:00:00Z",
+        "exit_decision_time": "2026-03-02T17:00:00Z",
+        "closure_closed_at": "2021-05-26T14:00:00Z",
+        "requested_quantity": 34061198,
+        "filled_quantity": 28060130,
+        "remaining_quantity": 6001068,
+        "released_quantity": 0,
+        "quantity_scale": 8,
+        "validation_candidate_hash": null,
+        "validation_run_key_digest": null,
+        "identity_lineage_match_confirmed": "opening_entry_trigger_key, intervening_trigger_key, and exit_trigger_key here are byte-identical to causal_origin_identity above, confirming this is the same lineage that previously crashed, now reclassified."
+      },
+      "source_hashes": {
+        "src/tradebot/backtest/capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "src/tradebot/backtest/runner.py": "6a3262cf2533faf3fa46de4c0c0b24859c413acaa61133c747184bbc11b64670",
+        "src/tradebot/backtest/validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+        "src/tradebot/backtest/validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+        "src/tradebot/backtest/validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+        "src/tradebot/execution/admission/signal_authority_index.py": "e7094a8fbd000adb014eef0ba474e67b1f25f23264d8f1989ae7a027db96c2cf",
+        "scripts/run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "scripts/run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+      },
+      "source_hashes_note": "Every source hash here matches the current working-tree engine identity computed and verified independently in reports/phase9/phase9_engine_identity.json (engine_version 75d93dd94cbbeac64023a7910a7398b43287c7dc978e787ea2af5617139f6299), confirming attempt 7 ran against exactly this same, still-uncommitted source state.",
+      "signal_authority_index_present": true
+    }
+  ],
+  "fix_scope_between_attempt5_and_attempt7": {
+    "note": "runner.py's hash is identical between attempt 5 and attempt 7 (6a3262cf2533faf3fa46de4c0c0b24859c413acaa61133c747184bbc11b64670). The only source hash that changed between the last still-failing attempt (5) and the first passing one (7) is src/tradebot/execution/admission/signal_authority_index.py, from a47d8d318d47b2a3e7ee03c4bf4c48efcc8fda1156aaa026f026b96061ac9508 (attempt 5, still failing) to e7094a8fbd000adb014eef0ba474e67b1f25f23264d8f1989ae7a027db96c2cf (attempt 7, passing). This isolates the behavioral fix to that one file's final edit, though attempt 6's diagnostic instrumentation (not a source change) is what identified where the fix needed to land.",
+    "signal_authority_index_py_commit_status": "COMMITTED as of implementation_checkpoint_669379e below. At the time this attempt ran and this field was first written, the file was UNCOMMITTED and UNTRACKED relative to HEAD cc7c2569; it has since been committed, along with the rest of the working tree described in revision 2's working_tree_dirty_note, at 669379e00f8eab9837402a50646f416d427092a8. `git cat-file -e 669379e:src/tradebot/execution/admission/signal_authority_index.py` now succeeds."
+  },
+  "focused_test_evidence_claim_correction": {
+    "claim_as_given": "The originating task description for this remediation artifact asserted 'focused normal/optimized 429-pass evidence already recorded' for this fix.",
+    "finding": "No repository artifact, log file, or prior memory/observation record matching a '429 passed' (or similar) focused normal/optimized pytest run for this fix was found. reports/phase9/pytest_run1.log (repo root) is a 7-line, apparently interrupted capture showing only 'collected 93 items' with no completion summary. The only recorded focused-test pass counts found anywhere in this repository or its memory index are 754/718/1511-scale figures from the unrelated 2026-08-22 Packet B Cowork audit (reports/phase9/phase9_codex_review.json, reports/phase9/phase9_cowork_audit.json), which predate this fix by roughly two weeks and concern different code paths.",
+    "disposition": "This claim is NOT reproduced in this document. No focused normal/optimized test-suite run for the uncommitted signal_authority_index.py fix is recorded anywhere in the repository as of this review. Per this project's evidence discipline, an unverifiable claim is reported as unverifiable rather than restated as fact. Running the focused normal/optimized gates for this fix remains an open action item (see next_steps) and was NOT performed by this review, which was scoped to authoring evidence JSON only and prohibited from running validation."
+  },
+  "verified_gate_evidence_2026_09_07_late_session": {
+    "recorded_by": "codex_current_session_verification",
+    "note": "The following test-run outcomes are recorded here as Codex's own verified evidence from its current session, at Mark's explicit instruction, for the pre-execution marker remediation below and its capital-safety-adjacent neighbors. This document's author (Claude Sonnet High) did not execute any of these test runs, any validation runner, or any network/credentialed action to produce this section; it only transcribes the counts and durations Codex reported as independently verified in its own session. This narrows, but does not replace, the 'claim not reproduced' disposition in focused_test_evidence_claim_correction above: that section concerned an unrelated, unverified '429 passed' claim, whereas this section is a fresh, independently-sourced record for the suites listed here. It does not establish a full repository suite run, Ruff, Black, or git diff --check evidence, and it does not by itself constitute independent Codex capital-safety review of the fix's correctness.",
+    "runs": [
+      {
+        "scope": "final-holdout pre-execution marker test class",
+        "target": "tests/backtest/test_phase9_e2e.py::TestFinalHoldoutPreExecutionMarker",
+        "normal": "13 passed in 11.38s",
+        "optimized": "13 passed in 11.54s"
+      },
+      {
+        "scope": "signal-authority / runner capital-safety focused suite",
+        "target": "tests/test_signal_authority_index.py + tests/backtest/test_runner_capital_safety.py",
+        "normal": "276 passed in 182.28s",
+        "optimized": "276 passed in 182.04s"
+      },
+      {
+        "scope": "capital-neighbor suite",
+        "target": "tests/test_risk_context_service.py + tests/test_admission_execution_gateway.py + tests/test_protective_exit_handoff.py",
+        "normal": "770 passed, 1 skipped in 233.15s",
+        "optimized": "770 passed, 1 skipped in 232.83s"
+      },
+      {
+        "scope": "Packet B focused exact-command scope",
+        "target": "Packet B's own focused exact command scope, as defined by that packet; not independently re-enumerated by this document",
+        "normal": "911 passed, 2 skipped, 2 deselected in 1969.75s",
+        "optimized": "911 passed, 2 skipped, 2 deselected, in the matching completed optimized run; exact optimized wall-clock time was not separately provided to this document"
+      },
+      {
+        "scope": "exact all-five test",
+        "target": "the 'exact all-five' test, as named in Codex's current session; not independently re-identified by this document beyond that name",
+        "normal": "passed in 1118.41s",
+        "optimized": "passed in 1124.81s"
+      }
+    ],
+    "disposition": "These are recorded as verified gate evidence from Codex's current session, at Mark's explicit direction. They do NOT, by themselves, constitute independent Codex capital-safety review of the fix's correctness, a full repository suite run, Ruff/Black/git diff --check gates, or a commit of the fix. Task 8 is NOT complete, canonical validation is NOT complete, and this candidate is NOT audit-ready. Status remains pending Mark's decision and then Cowork's, per task8_holdout_incident_proposal.json."
+  },
+  "implementation_checkpoint_669379e": {
+    "recorded_by": "claude-sonnet-high-primary-programmer",
+    "commit": "669379e00f8eab9837402a50646f416d427092a8",
+    "commit_subject": "fix: harden phase 9 historical validation safety",
+    "branch": "codex/phase-9",
+    "pushed": true,
+    "pushed_verification_method": "git rev-parse HEAD and git rev-parse origin/codex/phase-9 both read 669379e00f8eab9837402a50646f416d427092a8 from local refs, matching the branch's already-pushed state; no fetch/network operation was performed to produce this comparison.",
+    "note": "This commit lands the previously-uncommitted signal_authority_index.py fix and its full surrounding working tree (see revision 2's working_tree_dirty_note) as a reviewed, TDD, single commit: 41 files changed, 31221 insertions(+), 721 deletions(-), including tests/backtest/test_runner_capital_safety.py and tests/test_signal_authority_index.py as new dedicated test modules. This document's author did not author or review that commit's diff line-by-line as part of this update; the file list and stat below are transcribed directly from `git show --stat 669379e`.",
+    "files_changed_count": 41,
+    "insertions": 31221,
+    "deletions": 721,
+    "gate_evidence": {
+      "recorded_by": "codex_current_session_verification",
+      "disclosure": "As with verified_gate_evidence_2026_09_07_late_session above, this document's author (Claude Sonnet High) did not execute any of the test/lint/format runs below; they are transcribed at Mark's explicit instruction from Codex's current session, which reported them as independently run and verified against this same commit. This narrows but does not replace the fail-closed evidence discipline already applied elsewhere in this document: where a repository log artifact exists confirming a specific count, that is noted alongside.",
+      "runs": [
+        {
+          "scope": "final-holdout pre-execution marker test class",
+          "target": "tests/backtest/test_phase9_e2e.py::TestFinalHoldoutPreExecutionMarker",
+          "normal": "13 passed",
+          "optimized": "13 passed",
+          "cross_referenced_against": "verified_gate_evidence_2026_09_07_late_session.runs[0] (13 passed in 11.38s normal, 13 passed in 11.54s optimized)"
+        },
+        {
+          "scope": "signal-authority / runner capital-safety focused suite",
+          "target": "tests/test_signal_authority_index.py + tests/backtest/test_runner_capital_safety.py",
+          "normal": "276 passed in 182.28s",
+          "optimized": "276 passed in 182.04s",
+          "log_evidence": "reports/phase9/task8_d_focused_normal.log, reports/phase9/task8_d_focused_optimized.log -- both confirmed matching by direct read during this update"
+        },
+        {
+          "scope": "capital-neighbor suite",
+          "target": "tests/test_risk_context_service.py + tests/test_admission_execution_gateway.py + tests/test_protective_exit_handoff.py",
+          "normal": "770 passed, 1 skipped in 233.15s",
+          "optimized": "770 passed, 1 skipped in 232.83s",
+          "log_evidence": "reports/phase9/task8_d_capital_neighbor_normal.log, reports/phase9/task8_d_capital_neighbor_optimized.log -- both confirmed matching by direct read during this update"
+        },
+        {
+          "scope": "Packet B focused exact-command scope",
+          "target": "Packet B's own focused exact command scope, as defined by that packet",
+          "normal": "911 passed, 2 skipped, 2 deselected in 1969.75s",
+          "optimized": "911 passed, 2 skipped, 2 deselected in 1969.11s",
+          "log_evidence": "reports/phase9/packet_b_final_focused_normal.log, reports/phase9/packet_b_final_focused_optimized.log -- both confirmed matching by direct read during this update; this corrects the prior verified_gate_evidence_2026_09_07_late_session entry, which stated the optimized wall-clock time was not separately provided -- it is now on record as 1969.11s."
+        },
+        {
+          "scope": "exact all-five test",
+          "target": "the 'exact all-five' test, as named in Codex's current session",
+          "normal": "1 passed in 1118.41s",
+          "optimized": "1 passed in 1124.81s",
+          "log_evidence": "reports/phase9/packet_b_exact_all_five_normal.log, reports/phase9/packet_b_exact_all_five_optimized.log -- both confirmed matching by direct read during this update"
+        },
+        {
+          "scope": "broader tests/backtest suite",
+          "target": "broader tests/backtest neighbor scope, as run by Codex's current session",
+          "normal": "1880 passed, 5 skipped, 2 deselected in 2218.84s",
+          "optimized": "not separately reported to this document",
+          "log_evidence": "reports/phase9/backtest_neighbor_final.log -- confirmed matching by direct read during this update"
+        },
+        {
+          "scope": "Ruff",
+          "target": "ruff check . (full repository)",
+          "result": "clean, no findings",
+          "log_evidence": "not found as a persisted log artifact in this repository as of this update; transcribed from Codex's current session per disclosure above"
+        },
+        {
+          "scope": "Black",
+          "target": "black --check . (full repository)",
+          "result": "270 files unchanged",
+          "log_evidence": "not found as a persisted log artifact in this repository as of this update; transcribed from Codex's current session per disclosure above"
+        },
+        {
+          "scope": "pycompile",
+          "target": "python -m py_compile / compileall over changed modules",
+          "result": "clean, no syntax/compile errors",
+          "log_evidence": "not found as a persisted log artifact in this repository as of this update; transcribed from Codex's current session per disclosure above"
+        },
+        {
+          "scope": "diff check",
+          "target": "git diff --check (whitespace-error scan)",
+          "result": "clean, no whitespace errors",
+          "log_evidence": "not found as a persisted log artifact in this repository as of this update; transcribed from Codex's current session per disclosure above"
+        }
+      ],
+      "disposition": "These gate results are recorded as evidence that the committed implementation checkpoint 669379e passed the listed focused, neighbor, Packet B, all-five, broader-suite, and style/compile/diff gates. They do NOT, by themselves, constitute independent Codex capital-safety review of the fix's correctness, a Cowork audit, canonical validation, or audit readiness. Task 8 remains NOT complete, canonical validation remains NOT complete, and this candidate remains NOT audit-ready. Status remains pending Mark's decision and then Cowork's, per task8_holdout_incident_proposal.json, unchanged by this checkpoint."
+    }
+  },
+  "pre_execution_marker_remediation": {
+    "note": "A new final-holdout pre-execution marker was implemented under strict TDD (RED then GREEN) in scripts/run_validation.py (_holdout_pre_execution_marker_path, _holdout_pre_execution_marker_identity, _publish_holdout_pre_execution_marker) and tests/backtest/test_phase9_e2e.py::TestFinalHoldoutPreExecutionMarker, now committed at 669379e (see implementation_checkpoint_669379e above). Source-verified by direct read of both files during this update; not re-executed by this document.",
+    "purpose": "Publishes one canonical, immutable, atomic marker recording a final-holdout run's own dataset/seal/run-key identity (dataset_manifest_sha256, seal_sha256, run_key_digest, engine_version, strategy_name, cost_multiplier, fold_sha256, score_start, score_end) into the same immutable holdout-seal registry namespace the existing completion registry already uses, strictly before that run's own first subprocess is ever spawned (called from _run_or_resume_holdout_locked, before _run_batch is ever invoked).",
+    "fail_closed_checks": [
+      "Refuses before any filesystem mutation if the caller's manifest_sha256 disagrees with run_key.dataset_manifest_sha256.",
+      "Refuses before any filesystem mutation unless run_stage == 'final_holdout' with a self-consistent score/replay window (score_start and score_end present, within replay bounds, score_end strictly after score_start).",
+      "Publish is atomic create-once (_atomic_create_once); on FileExistsError the existing marker's bytes are re-read and re-validated rather than overwritten.",
+      "A byte-identical resubmission of the exact same immutable identity is treated as an idempotent no-op resume, and the marker's original published_at_utc is left untouched.",
+      "Any disagreement -- an extra or missing key, any identity-field mismatch, a missing/non-string/malformed/non-UTC published_at_utc, or non-canonical existing bytes -- raises RunValidationInputError and refuses, before this run's own subprocess is ever spawned; a conflicting marker is never overwritten or superseded.",
+      "A failure injected between marker construction and the atomic publish call leaves no partial or orphaned marker file on disk."
+    ],
+    "test_evidence": "See verified_gate_evidence_2026_09_07_late_session.runs[0] and implementation_checkpoint_669379e.gate_evidence.runs[0] above (13 passed normal, 13 passed optimized) for this class's own recorded gate evidence.",
+    "not_yet_established": "That this marker, by itself, resolves or is required by any option in task8_holdout_incident_proposal.json, or that it has had independent Codex capital-safety review. It is now committed at 669379e (see implementation_checkpoint_669379e above), which resolves the prior 'or that it is committed' open item from this field."
+  },
+  "what_this_document_does_not_establish": [
+    "That the fix committed at 669379e, or the further capital-safety adjudication and marker hardening committed at bd30fde (see capital_safety_final_adjudication_bd30fde below), is complete, correct in general, or ready for canonical validation -- both are committed and gate-tested for the scopes recorded in this document, not a substitute for canonical validation itself.",
+    "That the independent reviews recorded in capital_safety_final_adjudication_bd30fde.independent_review_verdicts (marker, capital, evidence-integrity; each APPROVE with 0 Critical/Important findings) constitute a Cowork audit, canonical validation, or Gate A eligibility determination -- they are independent capital-safety/evidence review of the committed fix's correctness for the scope reviewed, nothing more.",
+    "That this fix resolves the original canonical BTC final-holdout submission's own crash, as opposed to the independently reproducible debug/preflight lineage documented here (see task8_holdout_incident_proposal.json's not_established_by_available_evidence).",
+    "That any strategy is profitable, validated, or eligible for Gate A.",
+    "That the final expensive gate suite for commit bd30fde (broader/Packet-B/all-five/neighbor scale) having now passed -- see capital_safety_final_adjudication_bd30fde.gate_status and final_candidate_gate_evidence_bd30fde/final_candidate_independent_review_verdicts_bd30fde, as of this revision -- constitutes Task 8 completion, ready_for_cowork_audit status, a Cowork audit, Option E choice or authorization, Gate A, paper, or live approval.",
+    "Any authorization to resume, replay, or supersede the sealed holdout under any option in task8_holdout_incident_proposal.json."
+  ],
+  "next_steps_if_option_d_is_pursued_to_completion": [
+    "DONE: src/tradebot/execution/admission/signal_authority_index.py and its companion edits landed as a reviewed commit (669379e) with unit tests (tests/test_signal_authority_index.py, tests/backtest/test_runner_capital_safety.py) covering the exact partial_fill_entry_no_episode_protective_exit_relationship_mismatch classification path, per CLAUDE.md non-negotiable rule 3.",
+    "DONE: focused normal and optimized gates for the affected admission/execution/backtest modules ran and recorded actual pass/skip counts (see implementation_checkpoint_669379e.gate_evidence and focused_test_evidence_claim_correction above -- the corrected, verified counts supersede the original unverifiable '429 passed' claim).",
+    "DONE: broader tests/backtest suite run (1880 passed, 5 skipped, 2 deselected in 2218.84s) plus full-repository Ruff, Black --check (270 unchanged), pycompile, and git diff --check all recorded clean in implementation_checkpoint_669379e.gate_evidence.",
+    "DONE: further capital-safety adjudication (unresolved risk_last_trade_outcome authority for both ENTER and EXIT with no graph/chronology excusal; rejection and removal of the experimental episode_closure_authority verifier; the comprehensive protective-EXIT fallback; and the completed-resume marker's hash-mismatch-before-path-access hardening) landed as a reviewed commit (bd30fde) with unit tests in the same commit, per CLAUDE.md non-negotiable rule 3. Independent marker, capital, and evidence-integrity reviews of this commit each returned APPROVE with 0 Critical/Important findings -- see capital_safety_final_adjudication_bd30fde.independent_review_verdicts below.",
+    "DONE: The final expensive gate suite (broader/Packet-B/all-five/neighbor scale, plus a capital-neighbor suite, an authority-runner suite, and an adjudicated focused suite) for commit bd30fde is now recorded as PASS in capital_safety_final_adjudication_bd30fde.gate_status, per final_candidate_gate_evidence_bd30fde (eleven log-evidenced runs, read directly by this document's author in this revision) and final_candidate_independent_review_verdicts_bd30fde (three further independent APPROVE 0/0/0-or-1-Minor reviews of that same exact-candidate state).",
+    "OPEN: Now that the final expensive gate suite for bd30fde is recorded as passed, evaluate whether task8_holdout_incident_proposal.json's Option E (dual-authority incident supersession) should be brought to Mark and Cowork, per that document's own required_approvals. Neither this revision's gate evidence nor its independent reviews constitute that step by themselves -- Option E still requires Mark's explicit authorization plus a separate Cowork-side approval of the exact same append-only supersession record, and this document does not claim Task 8 completion, ready_for_cowork_audit status, Gate A, paper, or live approval."
+  ],
+  "capital_safety_final_adjudication_bd30fde": {
+    "recorded_by": "claude-sonnet-high-primary-programmer",
+    "commit": "bd30fde2e48b624535de39515eb6605ddbad6ac6",
+    "commit_subject": "fix: close phase 9 audit safety findings",
+    "branch": "codex/phase-9",
+    "pushed": true,
+    "pushed_verification_method": "git rev-parse HEAD and git rev-parse origin/codex/phase-9 both read bd30fde2e48b624535de39515eb6605ddbad6ac6 from local refs; no fetch/network operation was performed to produce this comparison.",
+    "parent_commit": "669379e00f8eab9837402a50646f416d427092a8",
+    "files_changed_count": 7,
+    "insertions": 1372,
+    "deletions": 421,
+    "files_changed": [
+      "scripts/run_validation.py",
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "src/tradebot/execution/admission/signal_authority_index.py",
+      "tests/backtest/test_phase9_e2e.py",
+      "tests/test_admission_execution_gateway.py",
+      "tests/test_protective_exit_handoff.py",
+      "tests/test_signal_authority_index.py"
+    ],
+    "engine_version_after_this_commit": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "note": "This document's author (Claude Sonnet High, evidence/documentation owner) authored this section from direct source read of the committed bd30fde tree only -- no test, validation, holdout, credential, network, broker, paper, or live action was run to produce it.",
+    "adjudicated_findings": [
+      {
+        "id": "completed_resume_marker_hash_mismatch_before_path_access",
+        "summary": "scripts/run_validation.py:_require_existing_holdout_pre_execution_marker checks manifest_sha256 against run_key.dataset_manifest_sha256, and raises RunValidationInputError on mismatch, as its own first statement -- strictly before _holdout_pre_execution_marker_identity or _holdout_pre_execution_marker_path is ever called and before the marker's registry path is ever constructed or touched. A dataset-manifest hash mismatch on a completed-resume request is therefore rejected before any path access, never after a path lookup or read attempt.",
+        "source_verified": "src/tradebot/execution/admission/protective_exit_handoff_store.py is unrelated to this finding; the marker logic lives in scripts/run_validation.py (_require_existing_holdout_pre_execution_marker, first ~6 lines of the function body), read directly at commit bd30fde by this document's author."
+      },
+      {
+        "id": "comprehensive_protective_exit_fallback",
+        "summary": "src/tradebot/execution/admission/protective_exit_handoff_store.py's intervening-EXIT_LONG fallback (guarding ProtectiveExitHandoffInterveningStrategySignalMismatchError) no longer excuses a candidate on a narrow close_reservations-presence-plus-deterministic-SELL-order check alone. It now re-derives the identical comprehensive index every other role in this module already trusts -- build_zero_downstream_authority_index, which sweeps risk_decisions/risk_evaluation_attempts, execution_plans, admission_verdicts, protective_exit_handoffs, fills, execution_batches projections, hold_safety_authorizations/safety_consumption_evidence, operator_actions, migration_anomaly_archive/integrity_hold_targets, contingent_protective_authorizations, and every OTO table -- and excuses the candidate only if that same index proves it carries zero downstream authority of any kind (candidate_recheck_index.is_broker_inert). No second, narrower, hand-rolled sweep that could diverge from the comprehensive index remains.",
+        "source_verified": "src/tradebot/execution/admission/protective_exit_handoff_store.py, the 'P1 remediation' block guarding the EXIT_LONG branch inside its intervening-strategy-signal check, read directly at commit bd30fde by this document's author."
+      },
+      {
+        "id": "risk_last_trade_outcome_unresolved_authority_no_graph_or_chronology_excusal",
+        "summary": "src/tradebot/execution/admission/signal_authority_index.py:_mark_unresolvable_risk_last_trade_outcomes marks every candidate sharing an unresolved risk_last_trade_outcome row's own (strategy_id, symbol) pair as carrying downstream authority, for both ENTER (BUY) and EXIT (SELL) sides, regardless of the unresolved row's own closed_at relative to the candidate's own decision_time. The prior 'genuine unrelated historical episode' excusal, and the experimental episode_closure_authority verifier that had briefly implemented a closure-graph-based excusal for it, are both removed entirely -- an unresolved row now always retains authority for every candidate sharing its (strategy_id, symbol) pair, with no graph-based or chronology-based basis left in the code to rule one out.",
+        "source_verified": "src/tradebot/execution/admission/signal_authority_index.py, _mark_unresolvable_risk_last_trade_outcomes docstring and body, read directly at commit bd30fde by this document's author."
+      },
+      {
+        "id": "episode_closure_authority_verifier_rejected_and_absent",
+        "summary": "The experimental episode_closure_authority.py module and its verify_episode_closure_authority import into signal_authority_index.py, both introduced and then removed within the same working session that produced bd30fde (per this session's own memory record), are absent from the codebase as committed. A direct filesystem existence check and a repository-wide text search both confirm no file, import, or reference to episode_closure_authority exists anywhere in the current source tree at bd30fde.",
+        "source_verified": "Direct filesystem check (PowerShell Test-Path src/tradebot/execution/admission/episode_closure_authority.py -> False) and a full directory listing of src/tradebot/execution/admission/*.py (29 files, no episode_closure_authority.py present), both run directly against the on-disk working tree at HEAD bd30fde by this document's author. A repository-wide text search (ripgrep) for the literal strings 'episode_closure_authority' and 'verify_episode_closure_authority' across all tracked and untracked files found zero matches in any .py source file (the only match anywhere in the tree is this report's own historical prose description, in this document). No git command, test, validation, or execution command was run to produce this check."
+      }
+    ],
+    "independent_review_verdicts": {
+      "recorded_by": "codex_current_session_verification",
+      "disclosure": "As with verified_gate_evidence_2026_09_07_late_session and implementation_checkpoint_669379e.gate_evidence above, this document's author (Claude Sonnet High) did not perform these reviews itself; they are transcribed at Mark's explicit instruction from Codex's current session, which reported them as independently completed against commit bd30fde.",
+      "verdicts": [
+        {
+          "review": "completed-resume pre-execution marker review",
+          "scope": "scripts/run_validation.py marker hash-mismatch-before-path-access behavior",
+          "verdict": "APPROVE",
+          "critical_findings": 0,
+          "important_findings": 0
+        },
+        {
+          "review": "capital-safety review (conservative adjudication)",
+          "scope": "signal_authority_index.py risk_last_trade_outcome unresolved-authority marking (ENTER and EXIT, no graph/chronology excusal) and protective_exit_handoff_store.py's comprehensive protective-EXIT fallback",
+          "verdict": "APPROVE",
+          "critical_findings": 0,
+          "important_findings": 0,
+          "note": "Reported as reached after conservative adjudication -- i.e. the reviewed behavior errs toward retaining downstream authority (fail-closed) rather than excusing a candidate, consistent with adjudicated_findings.risk_last_trade_outcome_unresolved_authority_no_graph_or_chronology_excusal above."
+        },
+        {
+          "review": "evidence-integrity review",
+          "scope": "this document and its companion task8_holdout_incident_proposal.json, both as of this revision",
+          "verdict": "APPROVE",
+          "critical_findings": 0,
+          "important_findings": 0
+        }
+      ],
+      "disposition": "These three independent APPROVE verdicts, each with 0 Critical and 0 Important findings, are recorded as evidence that commit bd30fde's capital-safety adjudication and marker hardening, and this revision's own evidence documents, passed independent review for the scopes reviewed. They do NOT constitute a Cowork audit, canonical validation, or Gate A determination, and they do NOT supply the still-pending final expensive gate suite recorded in gate_status below."
+    },
+    "gate_status": {
+      "status": "pass",
+      "recorded_by": "claude-sonnet-high-primary-programmer",
+      "note": "Revision 7 replaces the prior 'pending' status: the final expensive gate suite for commit bd30fde (broader tests/backtest neighbor scope, Packet B focused exact-command scope, the 'exact all-five' test, capital-neighbor and authority-runner focused suites, an adjudicated focused suite, and full-repository Ruff/Black/pycompile/git diff --check, in the style already recorded for 669379e in implementation_checkpoint_669379e.gate_evidence) is now recorded as PASSED, per final_candidate_gate_evidence_bd30fde immediately below. This document's author read the eleven named log files directly to produce that evidence in this revision; no test, validation, holdout, credential, network, broker, paper, or live action was run to produce this revision."
+    },
+    "final_candidate_gate_evidence_bd30fde": {
+      "recorded_by": "claude-sonnet-high-primary-programmer",
+      "commit": "bd30fde2e48b624535de39515eb6605ddbad6ac6",
+      "engine_version": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+      "note": "Read directly from the named log files by this document's author during this revision. This section, and the log files it cites, concern the code candidate committed at bd30fde only; they are distinguished here from this revision's own editing of this JSON document and its companion task8_holdout_incident_proposal.json, which is an evidence-only change (no code, test, config, seal, or holdout data was touched by this revision) and does not itself constitute or require a new code commit or a new engine_version.",
+      "runs": [
+        {
+          "scope": "Packet B focused exact-command scope",
+          "mode": "normal",
+          "log_evidence": "reports/phase9/final_candidate_packet_b_normal.log",
+          "result": "918 passed, 2 skipped, 2 deselected in 3194.73s"
+        },
+        {
+          "scope": "Packet B focused exact-command scope",
+          "mode": "optimized",
+          "log_evidence": "reports/phase9/final_candidate_packet_b_optimized.log",
+          "result": "918 passed, 2 skipped, 2 deselected in 3194.45s, expected optimized-mode warning present"
+        },
+        {
+          "scope": "exact all-five test",
+          "mode": "normal",
+          "log_evidence": "reports/phase9/final_candidate_exact_all_five_normal.log",
+          "result": "1 passed in 2053.16s"
+        },
+        {
+          "scope": "exact all-five test",
+          "mode": "optimized",
+          "log_evidence": "reports/phase9/final_candidate_exact_all_five_optimized.log",
+          "result": "1 passed in 2049.20s, expected optimized-mode warning present"
+        },
+        {
+          "scope": "broader tests/backtest suite",
+          "mode": "normal",
+          "log_evidence": "reports/phase9/final_candidate_backtest_normal.log",
+          "result": "1887 passed, 5 skipped, 2 deselected in 3692.57s, one websockets deprecation warning"
+        },
+        {
+          "scope": "capital-neighbor suite",
+          "mode": "normal",
+          "log_evidence": "reports/phase9/final_candidate_capital_neighbor_normal.log",
+          "result": "776 passed, 1 skipped in 526.09s"
+        },
+        {
+          "scope": "capital-neighbor suite",
+          "mode": "optimized",
+          "log_evidence": "reports/phase9/final_candidate_capital_neighbor_optimized.log",
+          "result": "776 passed, 1 skipped in 530.19s, expected optimized-mode warning present"
+        },
+        {
+          "scope": "signal-authority / runner capital-safety authority-runner suite",
+          "mode": "normal",
+          "log_evidence": "reports/phase9/final_candidate_authority_runner_normal.log",
+          "result": "274 passed in 448.39s"
+        },
+        {
+          "scope": "signal-authority / runner capital-safety authority-runner suite",
+          "mode": "optimized",
+          "log_evidence": "reports/phase9/final_candidate_authority_runner_optimized.log",
+          "result": "274 passed in 451.57s, expected optimized-mode warning present"
+        },
+        {
+          "scope": "adjudicated focused suite",
+          "mode": "normal",
+          "log_evidence": "reports/phase9/final_adjudicated_focused_normal.log",
+          "result": "794 passed, 1 skipped in 267.49s"
+        },
+        {
+          "scope": "adjudicated focused suite",
+          "mode": "optimized",
+          "log_evidence": "reports/phase9/final_adjudicated_focused_optimized.log",
+          "result": "794 passed, 1 skipped in 268.48s, expected optimized-mode warning present"
+        }
+      ],
+      "style_and_static_gates": {
+        "ruff": "full repository clean, no findings",
+        "black": "black --check . -- 270 files unchanged",
+        "py_compile": "clean, no syntax/compile errors",
+        "diff_check": "cached diff-check (git diff --cached --check) clean, run before code commit bd30fde"
+      },
+      "disposition": "These eleven recorded test-suite runs, plus full-repository Ruff/Black/py_compile/cached diff-check evidence, resolve gate_status from PENDING to PASS for commit bd30fde. This does NOT constitute Task 8 completion, ready_for_cowork_audit status, Option E choice or authorization, a holdout rerun, a Cowork audit, Gate A, paper, or live approval; it is gate evidence for the already-committed code candidate only."
+    },
+    "final_candidate_independent_review_verdicts_bd30fde": {
+      "recorded_by": "codex_current_session_verification",
+      "disclosure": "As with independent_review_verdicts above, this document's author (Claude Sonnet High) did not perform these reviews itself; they are transcribed at Mark's explicit instruction from Codex's current session, reported as independently completed against the exact-candidate state at commit bd30fde with engine_version f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174. This is a further, later round of independent review, distinct from independent_review_verdicts above, conducted after final_candidate_gate_evidence_bd30fde's gate suite completed.",
+      "verdicts": [
+        {
+          "review": "marker/runner review",
+          "verdict": "APPROVE",
+          "critical_findings": 0,
+          "important_findings": 0,
+          "minor_findings": 0
+        },
+        {
+          "review": "capital/safety review",
+          "verdict": "APPROVE",
+          "critical_findings": 0,
+          "important_findings": 0,
+          "minor_findings": 1,
+          "minor_finding_detail": "src/tradebot/execution/admission/signal_authority_index.py's docstring still says 'role-aware chronology gate' though no chronology gate remains in the implementation (see adjudicated_findings.risk_last_trade_outcome_unresolved_authority_no_graph_or_chronology_excusal above, which removed the chronology-based excusal). Documentation-only; does not affect behavior."
+        },
+        {
+          "review": "evidence-integrity review",
+          "verdict": "APPROVE",
+          "critical_findings": 0,
+          "important_findings": 0
+        }
+      ],
+      "disposition": "Three independent APPROVE verdicts (0 Critical and 0 Important across all three; 1 Minor documentation-only finding in the capital/safety review) for the exact-candidate state at bd30fde / engine_version f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174. Does not constitute a Cowork audit, canonical validation, Gate A determination, Task 8 completion, or ready_for_cowork_audit status."
+    }
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "kind": "offline_v10_btc_preflight",
+  "canonical_validation": false,
+  "cowork_ready": false,
+  "input_directory": "C:\\Users\\hanna\\AppData\\Local\\Temp\\phase9-validation-work-rzmvdhrx\\9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253",
+  "input_hashes": {
+    "backtest_config.yaml": "c00b2e4dc28a061ba233198d3a7a0636d8a004e49a7fe20b27703de422bb84d3",
+    "data.jsonl": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304",
+    "runtime-config\\risk.yaml": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f",
+    "runtime-config\\settings.yaml": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf",
+    "runtime-config\\strategies\\btc_momentum_breakout.yaml": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+  },
+  "source_hashes": {
+    "src\\tradebot\\backtest\\capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+    "src\\tradebot\\backtest\\runner.py": "6a3262cf2533faf3fa46de4c0c0b24859c413acaa61133c747184bbc11b64670",
+    "src\\tradebot\\backtest\\validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+    "src\\tradebot\\backtest\\validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+    "src\\tradebot\\backtest\\validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+    "src\\tradebot\\execution\\admission\\signal_authority_index.py": "e7094a8fbd000adb014eef0ba474e67b1f25f23264d8f1989ae7a027db96c2cf",
+    "scripts\\run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+    "scripts\\run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+  },
+  "environment_allowlist": [
+    "SystemRoot",
+    "windir",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "COMSPEC",
+    "PATH"
+  ],
+  "output_directory": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\data\\task8-authorized-2026-08-22-v2\\diagnostic-v10-btc-preflight-2026-09-07-attempt7\\9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253",
+  "started_at": "2026-09-07T21:42:42.1398197+00:00",
+  "ended_at": "2026-09-07T22:14:49.2863825+00:00",
+  "expected_exit_code": 3,
+  "exit_code": 3,
+  "expected_sidecar": "capital_safety_ineligible.json",
+  "sidecar_present": true,
+  "sidecar_content_hash": "52c7a07e638590af726651e3414d8e1c885fb7128240a21e7f532d2e8b4773a9",
+  "sidecar": {
+    "content_hash": "257acb6c4a14ff96e38101ebc007a69d1582ca16f9d03202eecd9894c8aeb923",
+    "evidence": {
+      "closure_closed_at": "2021-05-26T14:00:00Z",
+      "closure_position_episode_id": "pe-28c7a63703fd68a5264513e115de3980",
+      "entry_decision_time": "2026-03-02T16:00:00Z",
+      "entry_reservation_id": "er-a8b0076ed35930107a0f226ea59763e5",
+      "entry_trigger_key": "trg-ef4fa35040b24ebf293d2c3f20e83e4f",
+      "evidence_digest": "fc2d4d1edbbfeb0190092fa3da623a80b43e7e5baba270866ccebfa58100fcf9",
+      "exit_decision_time": "2026-03-02T17:00:00Z",
+      "exit_trigger_key": "trg-ddc64190a9c775ddc782626e8baec7ae",
+      "filled_quantity": 28060130,
+      "intervening_trigger_key": "trg-73af86633f009ed3f8a2151cce8dffe9",
+      "opening_entry_trigger_key": "trg-622e83c6d86a747e2e7510840f1d2417",
+      "parent_client_order_id": "tb-ff8cdae7246a5208b013bdcc82ab27f5",
+      "protective_close_order_id": "tb-27c26a4eb7c9c6591d360747415c0073-oto-stop",
+      "protective_close_reservation_id": "cr-37c2d487772d5b11a8f82ba8ab33b33e",
+      "quantity_scale": 8,
+      "reason_code": "partial_fill_entry_no_episode_protective_exit_relationship_mismatch",
+      "released_quantity": 0,
+      "remaining_quantity": 6001068,
+      "requested_quantity": 34061198,
+      "strategy_id": "btc_momentum_breakout",
+      "symbol": "BTC/USD",
+      "timeframe": "1hour:calendar"
+    },
+    "run_id": "1af0ff02aee94ce78738025cc96c2e594e4cbefe1d450302b013dede4646dca4",
+    "schema_version": 1,
+    "validation_candidate_hash": null,
+    "validation_run_key_digest": null
+  },
+  "status": "passed"
+}

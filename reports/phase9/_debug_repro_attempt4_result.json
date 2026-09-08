@@ -1,0 +1,20 @@
+{
+  "db_path": "C:\\Users\\hanna\\AppData\\Local\\Temp\\tradebot-backtest-risk-vpyu5xm9\\risk_context.sqlite3",
+  "causal_origin": {
+    "exit_trigger_key": "trg-ddc64190a9c775ddc782626e8baec7ae",
+    "intervening_trigger_key": "trg-73af86633f009ed3f8a2151cce8dffe9",
+    "position_episode_id": "pe-28c7a63703fd68a5264513e115de3980",
+    "opening_entry_trigger_key": "trg-622e83c6d86a747e2e7510840f1d2417",
+    "protective_close_reservation_id": "cr-37c2d487772d5b11a8f82ba8ab33b33e",
+    "protective_close_order_id": "tb-27c26a4eb7c9c6591d360747415c0073-oto-stop",
+    "closure_event_at": "2021-05-26T14:00:00Z",
+    "exit_decision_time": "2026-03-02T17:00:00Z",
+    "reason_code": "INTERVENING_STRATEGY_SIGNAL_TRIGGER"
+  },
+  "evidence": null,
+  "outcome": "unhandled_exception",
+  "exit_code": 1,
+  "exception_type": "ProtectiveExitHandoffInterveningStrategySignalMismatchError",
+  "exception_str": "trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae': an intervening strategy-signal trigger 'trg-73af86633f009ed3f8a2151cce8dffe9' exists between the opening ENTER and this EXIT_LONG's own decision_time",
+  "traceback": "Traceback (most recent call last):\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 369, in _route_exit_long\n    resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 5332, in resolve_live_target_for_exit\n    raise ProtectiveExitHandoffNoLiveTargetError(\n        f\"no live eligible protective target found for trigger_key {trigger_key!r}\"\n    )\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffNoLiveTargetError: no live eligible protective target found for trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae'\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\reports\\phase9\\_debug_repro_attempt4.py\", line 48, in main\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\backtest\\runner.py\", line 2855, in run_backtest\n    directory (`output_dir/run_id`) on success; raises `RunBacktestError`\n                ~~~~~~~~~~^~\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 211, in run\n    self._dispatch_and_route(bar)\n    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 252, in _dispatch_and_route\n    route_receipt = self._gateway.route(\n        signal=signal,\n    ...<2 lines>...\n        ownership_token=ownership_token,\n    )\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 275, in route\n    return self._route_exit_long(\n           ~~~~~~~~~~~~~~~~~~~~~^\n        signal=signal, source_bar=source_bar, evaluated_at=evaluated_at, expiry=expiry\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 467, in _route_exit_long\n    store.find_protective_fill_closed_episode(\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^\n        trigger_key=trigger_key, source_bar=source_bar\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 6195, in find_protective_fill_closed_episode\n    raise ProtectiveExitHandoffInterveningStrategySignalMismatchError(\n    ...<13 lines>...\n    )\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffInterveningStrategySignalMismatchError: trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae': an intervening strategy-signal trigger 'trg-73af86633f009ed3f8a2151cce8dffe9' exists between the opening ENTER and this EXIT_LONG's own decision_time\n"
+}

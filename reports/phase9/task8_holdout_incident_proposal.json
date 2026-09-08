@@ -1,0 +1,426 @@
+{
+  "schema_version": 1,
+  "kind": "task8_holdout_incident_proposal",
+  "status": "pending_mark_and_cowork_decision",
+  "generated_by": "claude-sonnet-high-primary-programmer",
+  "revision": 8,
+  "revision_note": "Revision 8 records that the final expensive gate suite for commit bd30fde, which revision 7 stated was PENDING, has now been recorded as PASSED in the companion document reports/phase9/task8_capital_safety_remediation.json's capital_safety_final_adjudication_bd30fde.gate_status, per that document's new final_candidate_gate_evidence_bd30fde (eleven named log files, read directly, covering the Packet B focused exact-command scope, the 'exact all-five' test, the broader tests/backtest suite, a capital-neighbor suite, an authority-runner suite, and an adjudicated focused suite, plus full-repository Ruff/Black/pycompile/cached git diff --check, all clean) and final_candidate_independent_review_verdicts_bd30fde (three further independent reviews of that same exact-candidate state -- commit bd30fde, engine_version f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174 -- each APPROVE: marker/runner 0 Critical/0 Important/0 Minor, capital/safety 0 Critical/0 Important/1 Minor documentation-only docstring finding, evidence-integrity 0 Critical/0 Important). This revision updates recommended_option.rationale and related_artifacts.capital_safety_final_adjudication_bd30fde below to reflect PASS in place of PENDING for that gate suite. This is recorded as further Option D gate/review evidence for the already-committed code candidate bd30fde only; it is not a new code commit, does not change the engine_version, and does not by itself constitute Task 8 completion, ready_for_cowork_audit status, a Cowork audit, Option E choice or authorization, a holdout rerun, seal supersession, Gate A, paper, or live approval. This revision, like the companion remediation document's revision 7, is itself an evidence-only edit to these two report JSON files -- no code, test, config, seal, or holdout data was touched to produce it, and no test, validation, holdout, credential, network, broker, paper, or live action was run by this document's author. This revision independently re-verified, this session, that identity_facts.dataset_manifest_sha256 (both conventions) and all 15 entries of sealed_planned_run_key_enumeration are unchanged from revision 7 -- neither the dataset hashes nor the run keys are altered by this revision. No option, prohibition, immutability requirement, or approval gate from any earlier revision was removed or weakened by this revision. This document continues to make no claim of Option E authorization, holdout-replay execution, seal supersession, Task 8 completion, audit-ready status, Gate A, paper, or live approval; status remains pending_mark_and_cowork_decision.",
+  "generated_at_repo_state": {
+    "branch": "codex/phase-9",
+    "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
+    "head_commit": "bd30fde2e48b624535de39515eb6605ddbad6ac6",
+    "head_commit_subject": "fix: close phase 9 audit safety findings",
+    "head_commit_supplied_by": "supervisor-supplied exact candidate hash for this evidence-preparation task; not independently queried from git by this document's author.",
+    "head_commit_pushed": true,
+    "phase9_state_status": "human_required",
+    "phase9_state_next_task": "phase-9-task-8-historical-execution-and-evidence-sealing",
+    "phase9_state_path": "automation/claude/phase9-state.json",
+    "phase9_state_note": "automation/claude/phase9-state.json's own last_completed_head still reads a value predating this implementation checkpoint (c0247f31b35d2fb3512f6282ade63afafbe5c5e6); this document does not modify phase9-state.json, which is out of scope for this update."
+  },
+  "authorization_notice": "This document's decision_options below are a proposal only. It is NOT an authorization to run validation, replay the holdout, create a new dataset/policy identity, modify config/validation.yaml, or supersede the sealed final-holdout under Option E. Separately, and distinct from those options: Option D remediation work (root-causing and fixing the capital-safety authority-lineage defect class described in this proposal, and the further adjudication described in capital_safety_final_adjudication_bd30fde) has occurred and was committed at 669379e00f8eab9837402a50646f416d427092a8 and, for the further adjudication, at bd30fde2e48b624535de39515eb6605ddbad6ac6, both under Mark's standing implementation delegation for approved Phase 9 roadmap work (see related_implementation_checkpoint, below); this is ordinary remediation, not an Option E supersession, and it did not involve running validation, replaying the holdout, or touching the seal. No holdout rerun, seal supersession, or other Option E action has occurred or been authorized. Every option below (A, B, D's remaining final-expensive-gate-suite step, and E) still requires Mark's explicit decision and the required Cowork/Codex review before that specific option or step is implemented.",
+  "authorizations_already_on_record": "Mark has authorized Phase 9 Task 8 read-only Alpaca historical-data access using local credentials, BTC venue 'us', with Alpaca account, order, paper-trading, and live-trading endpoints explicitly prohibited. This authorization is already granted as of this proposal's writing. automation/claude/phase9-state.json's open_finding P9-I3 (cited in evidence, below) predates this authorization and should not be treated as still unmet for this specific read-only historical-data scope; it remains relevant only insofar as any future access must stay within that same scope.",
+  "incident_summary": "The BTC final-holdout run under dataset eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df (run_key digest 6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be, btc_momentum_breakout, fold_index 5, cost_multiplier 1) is recorded in the dataset's one-time immutable holdout seal (sealed engine_version 346272dab352a0f2b4b03c43418a8f6e227b56a426cfd3653d211e8a37e1be82) as a planned final-holdout run. No completion receipt exists for it anywhere in the seal's completion namespace. Canonical evidence establishes seal creation and the absence of a completion receipt; it does NOT conclusively establish whether the final-holdout subprocess ever began execution or consumed holdout data before failing -- later diagnostic replays explicitly do not prove an exact failed-key mapping back to the original canonical attempt. This incident must therefore be treated as a potentially-opened/consumed holdout under fail-closed governance treatment, not as a confirmed never-opened holdout. Separately, the current source engine identity (engine_version 75d93dd94cbbeac64023a7910a7398b43287c7dc978e787ea2af5617139f6299) differs from the sealed engine_version, and the currently committed config/validation.yaml (HEAD) does not reproduce the sealed validation_policy_sha256. run_validation.py's preflight therefore refuses to resume this holdout under the current branch state, citing a changed plan, and has done so before any validation runner execution or output mutation.",
+  "identity_facts": {
+    "dataset_manifest_sha256": "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df",
+    "dataset_manifest_sha256_convention": "canonical_json_reserialization",
+    "dataset_manifest_content_sha256_raw_bytes": "bd01cbe0ea85a61ab8aed94eaa3de06297de52cb7330473c1fcc723187d8e5bd",
+    "dataset_manifest_content_sha256_raw_bytes_convention": "raw_file_bytes",
+    "old_seal_engine_version_sha256": "346272dab352a0f2b4b03c43418a8f6e227b56a426cfd3653d211e8a37e1be82",
+    "current_source_engine_version_sha256": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "current_source_engine_version_sha256_prior_recorded_value": "75d93dd94cbbeac64023a7910a7398b43287c7dc978e787ea2af5617139f6299",
+    "current_source_engine_version_sha256_note": "Value updated in revision 7 to the engine_version bound to HEAD bd30fde (see reports/phase9/phase9_engine_identity.json), superseding the 669379e-bound value now preserved above as current_source_engine_version_sha256_prior_recorded_value. Both values remain DIFFERENT from old_seal_engine_version_sha256, so the 'changed plan' preflight-refusal condition described in incident_summary is unaffected by this update.",
+    "btc_final_holdout_run_key_digest": "6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be",
+    "sealed_validation_policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "seal_content_sha256_of_full_seal_payload": "2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629",
+    "holdout_score_window": "2025-08-01T00:00:00Z to 2026-08-01T00:00:00Z (final_holdout fold, fold_index 5)"
+  },
+  "evidence": [
+    {
+      "path": "data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.json",
+      "fact": "The immutable holdout seal for this exact dataset. Its own JSON body carries dataset_manifest_sha256=eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df and engine_version=346272dab352a0f2b4b03c43418a8f6e227b56a426cfd3653d211e8a37e1be82, both byte-exact matches to the given identity facts. Verified by direct read on 2026-09-07. No independently-certain seal creation date is asserted in this proposal; filesystem sidecar timestamps observed on this seal's family of files are inconsistent with each other and are not treated as authoritative."
+    },
+    {
+      "path": "data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.json",
+      "fact": "Under strategies.btc_momentum_breakout.planned_holdout_runs[0], run_key_digest=6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be, fold_index=5, cost_multiplier=1, run_stage=final_holdout, score_start=2025-08-01T00:00:00Z, score_end=2026-08-01T00:00:00Z. This is the exact planned run the incident concerns; it is a plan entry, not a completion record, and its presence does not by itself indicate whether the run was ever executed."
+    },
+    {
+      "path": "data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.completed/2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629/",
+      "fact": "Completion directory for this seal exists but is empty (0 entries) as of this review (2026-09-07). No completion receipt exists for run_key_digest 6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be or any other planned run under this seal. This proves the absence of a completion receipt; it does not by itself prove that the run subprocess never began or never consumed holdout data before crashing."
+    },
+    {
+      "path": "data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.lock",
+      "fact": "Lock sidecar file exists and is not currently held by a live process as of this review. No creation or seal-origination date is asserted from this file."
+    },
+    {
+      "path": "reports/phase9/task8_v10_canonical.log",
+      "fact": "Two identical lines: 'run_validation refused: final holdout for dataset eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df has a changed plan (policy, fold plan, cost model, or engine identity); refusing before any validation runner or output mutation.' This is the exact, current, unmodified refusal produced by scripts/run_validation.py's preflight (_preflight_existing_holdout_seal_locked)."
+    },
+    {
+      "path": "reports/phase9/task8_v9_last_wave_diagnostic.json",
+      "fact": "kind=offline_failed_wave_diagnostic, canonical_validation=false, cowork_ready=false, exact_failed_key_mapping_proven=false. original_failed_run_key=6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be. Explicitly documented as a non-canonical replay that exercises engine/admission trajectories only; exact_failed_key_mapping_proven=false means this artifact does NOT prove that its reproduced BTC failures are the same event as the original canonical crash. Its BTC cases (cost_multiplier 1, 2, 3) all show status=failed, exit_code=1; GLD/QQQ/SPY cases in the same run show status=passed."
+    },
+    {
+      "path": "reports/phase9/task8_v10_btc_preflight.json",
+      "fact": "kind=offline_v10_btc_preflight, canonical_validation=false, cowork_ready=false. All three BTC cases fail with exit_code 1: ModuleNotFoundError: No module named 'tradebot.backtest.capital_safety_protocol'. sidecar_present=false, validation_run_key_digest=null for every case. This is an environment/import-path preflight defect in this diagnostic harness, distinct from and not proven equivalent to the original canonical submission's own failure."
+    },
+    {
+      "path": "reports/phase9/_debug_repro_attempt4_result.json",
+      "fact": "A separate read-only debug reproduction (not the original canonical submission), retained as structured diagnostic JSON. outcome=unhandled_exception, exception_type=ProtectiveExitHandoffInterveningStrategySignalMismatchError, raised in src/tradebot/execution/admission/protective_exit_handoff_store.py line 6195 via src/tradebot/execution/admission_gateway.py line 467 (_route_exit_long). Message: intervening strategy-signal trigger trg-73af86633f009ed3f8a2151cce8dffe9 exists between the opening ENTER (trg-622e83c6d86a747e2e7510840f1d2417) and the EXIT_LONG's own decision_time for trigger_key trg-ddc64190a9c775ddc782626e8baec7ae. This shows a capital-safety authority-lineage defect class exists in the current admission/protective-exit code path; it is NOT proven to be the same event as the original canonical BTC final-holdout crash without further root-cause work."
+    },
+    {
+      "path": "config/validation.yaml",
+      "fact": "Currently has one uncommitted local change versus HEAD: 'worker_count: null' -> 'worker_count: 14'. Directly recomputing ValidationConfig's canonical policy hash (scripts/run_validation.py:_policy_sha256, i.e. hashlib.sha256 of json.dumps(model_dump(mode='json'), sort_keys=True, separators=(',',':'))) on 2026-09-07 gives: worker_count=14 (current working tree) -> 45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4, which is a byte-exact match to the seal's validation_policy_sha256. worker_count=null (current committed HEAD) -> 7332deff898f12cde3b02ababfc512b6aeea527bc4382a534f7c8d6c24c83980, which does NOT match the seal. This means the committed HEAD config, not just the engine, currently diverges from the exact frozen sealed plan; the uncommitted working-tree edit happens to restore byte-identity with the seal for the policy field specifically."
+    },
+    {
+      "path": "automation/claude/phase9-state.json",
+      "fact": "status=human_required, next_task=phase-9-task-8-historical-execution-and-evidence-sealing, remaining_roadmap includes phase-9-task-8-historical-execution-and-evidence-sealing, phase-9-task-9-documentation-and-exact-candidate-reseal, phase-9-consolidated-cowork-audit. open_findings still lists P9-I3 ('Task 8 historical execution and evidence sealing requires Mark's explicit read-only credential authorization and exact BTC venue selection') in this committed file, but per authorizations_already_on_record above, that specific authorization (read-only Alpaca historical data, local credentials, BTC venue 'us') has since been granted by Mark; this proposal does not treat P9-I3 as still unmet for that scope."
+    },
+    {
+      "path": "data/task8-authorized-2026-08-22 and data/task8-authorized-2026-08-22-v2",
+      "fact": "Both directories exist side by side in the repo, showing a prior dataset-identity migration (v1 -> v2). This precedent does not by itself sanction minting a further identity whose historical window overlaps the existing sealed final-holdout window; see prohibited_actions and decision_options C, below."
+    },
+    {
+      "path": "(repository-wide search, all files)",
+      "fact": "The string 75d93dd94cbbeac64023a7910a7398b43287c7dc978e787ea2af5617139f6299 (current engine identity, as supplied) was not found in any tracked or untracked file in this worktree as of this review. It is not persisted anywhere in the repository; it is a freshly computed, transitive-source-digest value, consistent with how scripts/run_validation.py derives engine_version at call time."
+    }
+  ],
+  "not_established_by_available_evidence": [
+    "Whether the original canonical BTC final-holdout run subprocess ever began execution.",
+    "Whether that subprocess consumed or read any holdout-window data before it crashed or was interrupted.",
+    "Whether the exception observed in the unrelated debug reproduction (reports/phase9/_debug_repro_attempt4_result.json) is the same failure as the one that struck the original canonical submission.",
+    "The exact wall-clock creation time of the seal itself (sidecar file timestamps in its family are inconsistent with each other and are not treated as authoritative in this proposal).",
+    "Whether the signal_authority_index.py-based fix and its bd30fde adjudication (see reports/phase9/task8_capital_safety_remediation.json; now committed, unit-tested, and independently reviewed with 0 Critical/0 Important findings across marker, capital-safety, and evidence-integrity scopes) generalizes correctly beyond the one exact trigger-key lineage it has been shown to reclassify; only that one lineage has been proven to now resolve to a fail-closed capital-safety-ineligible sidecar instead of crashing, and the final expensive gate suite for bd30fde remains PENDING."
+  ],
+  "root_cause_established_facts": [
+    "The dataset's final-holdout seal for eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df is immutable and present; it plans the BTC run at run_key digest 6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be, and no completion receipt exists for that digest anywhere in the seal's completion namespace.",
+    "The current committed policy (config/validation.yaml at HEAD, worker_count=null) does not reproduce the sealed validation_policy_sha256; the current source engine_version (75d93dd9...) does not match the sealed engine_version (346272da...). Both are 'changed plan' conditions that scripts/run_validation.py's preflight is designed to refuse before mutating any state.",
+    "A distinct capital-safety authority-lineage exception class (ProtectiveExitHandoffInterveningStrategySignalMismatchError) is reproducible in the current admission/protective-exit code path via an independent debug harness, but has not been proven to be the same event as the original canonical BTC final-holdout crash.",
+    "exact_failed_key_mapping_proven=false in reports/phase9/task8_v9_last_wave_diagnostic.json means no artifact in this repository conclusively maps any reproduced failure back to the specific original canonical crash. The absence of a completion receipt (fact 1) and the unproven failure mapping (this fact) together mean the holdout must be treated as potentially-opened/consumed, not as confirmed never-opened."
+  ],
+  "immutability_requirements": [
+    "The seal file data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.json must not be edited, deleted, or regenerated.",
+    "The (empty) completion directory data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.completed/2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629/ must not be populated, backfilled, or reinterpreted except via a genuine, successful, byte-identical resume or an explicitly and dually authorized supersession replay (see option E, below).",
+    "The core diagnostic evidence already in the repository -- reports/phase9/task8_v9_last_wave_diagnostic.json, reports/phase9/task8_v10_btc_preflight*.json, reports/phase9/_debug_repro_attempt4_result.json, and the refusal log reports/phase9/task8_v10_canonical.log -- must be preserved unmodified as the historical record of this incident, whichever option is chosen. Temporary/process-scoped artifacts such as reports/phase9/_debug_repro_attempt4_preserved.sqlite3 and reports/phase9/task8_v10_canonical.pid are NOT elevated to immutable governance evidence by this proposal; the structured JSON diagnostics and the refusal log are sufficient on their own, and retention of the SQLite/pid files is not required for governance purposes.",
+    "The original_failed_run_key value (6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be) must never be reassigned, reused for a different plan, or silently redefined.",
+    "The existing seal's bytes and its zero-completion-receipt state must never be altered, retroactively backfilled, or reinterpreted to imply a completion that did not occur in the historical record."
+  ],
+  "decision_options": [
+    {
+      "id": "A_resume_under_current_engine",
+      "description": "Attempt to resume the BTC final-holdout run under the current source engine_version (75d93dd9...) and current committed policy, with no other change.",
+      "assessment": "Not viable as-is: this is architecturally the exact condition run_validation.py's preflight is designed to refuse (engine_version and policy both diverge from the seal). It would require either bypassing the seal check (prohibited) or the seal itself accepting a non-identical plan (contradicts its own design intent of 'only the exact sealed plan may be resumed')."
+    },
+    {
+      "id": "B_restore_committed_policy_and_pin_engine_to_sealed_hash",
+      "description": "Commit the worker_count restoration (null -> 14) so HEAD's validation_policy_sha256 byte-matches the seal, and determine whether the exact sealed engine_version (346272da...) can still be reproduced from a historical commit or a pinned dependency/source snapshot, then attempt one byte-identical resume of the existing seal.",
+      "assessment": "Preserves the original seal's plan exactly. Requires confirming the 346272da... engine_version is reproducible from some specific, identifiable historical source state (not yet established) and that no capital-safety-relevant code fixed since then would need to be un-applied to reach it, which may be undesirable or unsafe on its own terms."
+    },
+    {
+      "id": "C_new_overlapping_window_identity",
+      "description": "Mint a new dataset/policy identity (following the existing v1 -> v2 directory-naming precedent) whose historical window is the same as, or substantially overlaps, the existing 2025-08-01 to 2026-08-01 final-holdout window, in order to obtain a fresh seal without directly confronting the original incident.",
+      "assessment": "PROHIBITED. Minting a new manifest hash over the same or substantially overlapping holdout window is identity laundering, not a fresh statistical holdout: the window has already been read, replayed, and diagnosed multiple times (task8_v9_last_wave_diagnostic.json, task8_v10_btc_preflight*.json), so any 'fresh' seal over it would not be a genuine out-of-sample holdout. A genuinely non-overlapping 12-month holdout window is not available until approximately August 2027, given the dataset's present history horizon. This option is rejected outright and is not offered as a real path."
+    },
+    {
+      "id": "D_root_cause_capital_safety_defect_first",
+      "description": "Before choosing among the remaining viable options, have engineering (TDD, with tests in the same commit per project policy on risk/execution changes) determine whether the ProtectiveExitHandoffInterveningStrategySignalMismatchError class surfaced by the debug repro is the same defect that crashed the original canonical BTC final-holdout run, and fix it if so.",
+      "assessment": "Addresses the risk that resubmitting under any other option reproduces the same crash. Does not by itself resolve the resume-vs-supersession question; it is a prerequisite investigation, not a standalone alternative."
+    },
+    {
+      "id": "E_dual_authority_incident_supersession",
+      "description": "An append-only, dual-authority Mark+Cowork incident-supersession record permitting exactly one hash-bound replay of the existing sealed plan under one specifically named and approved current engine_version. The replay must: (a) preserve the existing seal's bytes and all existing crash/diagnostic evidence completely unchanged; (b) mechanically reuse the exact selected candidates, validation policy (folds, required/diagnostic cost multipliers, risk-per-trade candidates, parameter spaces), and fold plan already recorded in the existing seal, with no parameter, policy, fold, or cost changes of any kind; (c) never change the ordinary fail-closed preflight behavior of run_validation.py for this or any other dataset going forward; and (d) itself be an append-only record -- it supersedes nothing merely by being written, and it can authorize nothing until both signatures exist.",
+      "assessment": "The fast, targeted option: it does not require reconstructing an unverified historical engine build (Option B), and it does not require waiting for a genuinely non-overlapping holdout window (~August 2027, since Option C is prohibited while the window overlaps). It directly resolves the current incident's ambiguity (potentially-opened/consumed holdout, changed engine identity) through an explicit, evidence-preserving, dually-approved exception rather than either silently resuming or laundering a new identity. This remains proposal-only: it cannot execute without BOTH Mark's explicit authorization and a separate Cowork-side approval of the exact same supersession record; neither approval alone is sufficient, and it does not bypass whatever root-cause work Option D is judged to require first."
+    }
+  ],
+  "recommended_option": {
+    "id": "D_then_E",
+    "rationale": "Root-cause the capital-safety authority-lineage exception first (Option D), since replaying BTC under any engine while that defect class is present risks reproducing a crash and would consume the one supersession replay this incident would authorize. Once the underlying admission/protective-exit defect is understood and, if applicable, fixed under normal risk/execution TDD and review requirements, pursue the dual-authority incident-supersession record (Option E) rather than attempting to reconstruct the exact historical engine_version 346272da... (Option B, unverified as reproducible and requiring reasoning about un-applying capital-safety hardening) or minting a new overlapping-window identity (Option C, prohibited as identity laundering). This path never touches the existing eebfb5cb... seal or its evidence, keeps both as permanent historical record, requires explicit sign-off from both Mark and Cowork on the same append-only record, and does not wait for a genuinely non-overlapping holdout window that will not exist until roughly August 2027. Since revision 2, Option D has produced concrete but preliminary evidence: the reproduced defect-class trigger-key lineage (entry_trigger_key trg-622e83c6d86a747e2e7510840f1d2417, intervening_trigger_key trg-73af86633f009ed3f8a2151cce8dffe9, exit_trigger_key trg-ddc64190a9c775ddc782626e8baec7ae) -- the same lineage documented across the debug reproduction and preflight attempts 2 through 7, with equivalence to the original canonical BTC final-holdout crash remaining not established -- now resolves, under the state committed at bd30fde, to a fail-closed capital_safety_ineligible.json sidecar (exit code 3) instead of an unhandled ProtectiveExitHandoffInterveningStrategySignalMismatchError (see reports/phase9/task8_capital_safety_remediation.json for the full attempt-by-attempt evidence). This is NOT treated as Option D being complete: as of revision 7, the fix IS committed (669379e00f8eab9837402a50646f416d427092a8) WITH the required risk/execution unit tests landed in that same commit, and a further round of capital-safety adjudication -- the completed-resume marker's hash-mismatch-before-path-access hardening, the comprehensive protective-EXIT fallback, unresolved risk_last_trade_outcome authority retained for both ENTER and EXIT with no graph/chronology excusal, and removal of the rejected experimental episode_closure_authority verifier -- IS also committed, with unit tests in the same commit, at bd30fde2e48b624535de39515eb6605ddbad6ac6. Three independent reviews of bd30fde (completed-resume marker behavior, capital-safety under conservative/fail-closed adjudication, and evidence-integrity of this document and its companion) each returned APPROVE with 0 Critical and 0 Important findings -- see reports/phase9/task8_capital_safety_remediation.json's capital_safety_final_adjudication_bd30fde.independent_review_verdicts -- which resolves revision 6's 'has NOT had independent Codex capital-safety review' outstanding item. As of revision 8, the final expensive gate suite for bd30fde itself (broader tests/backtest neighbor scope, Packet B focused exact-command scope, the 'exact all-five' test, a capital-neighbor suite, an authority-runner suite, an adjudicated focused suite, and full-repository Ruff/Black/pycompile/git diff --check, in the style already recorded for 669379e in implementation_checkpoint_669379e.gate_evidence) is recorded as PASSED -- see capital_safety_final_adjudication_bd30fde.gate_status and its final_candidate_gate_evidence_bd30fde/final_candidate_independent_review_verdicts_bd30fde detail, the latter recording a further, later round of three independent APPROVE reviews (marker/runner 0/0/0, capital/safety 0/0/1-Minor-documentation-only, evidence-integrity 0/0) of that same exact-candidate state. This is gate and review evidence for the already-committed code candidate only; it does not itself constitute Task 8 completion, ready_for_cowork_audit status, a Cowork audit, or Option E choice/authorization. D_then_E therefore still stands as the recommended path, with D now at 'root cause identified, fixed, committed, gate-tested for the one known lineage, and independently reviewed (APPROVE 0/0, plus 1 Minor documentation-only finding, across marker/capital/evidence scopes) across both the bd30fde adjudication and its subsequent final expensive gate suite' rather than 'pending the final expensive gate suite for bd30fde.'",
+    "not_an_authorization": true
+  },
+  "prohibited_actions": [
+    "Do not edit, delete, or regenerate the seal file for dataset eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.",
+    "Do not write into, delete, or backfill the seal's .completed directory except via a genuine successful resume, or an explicitly and dually authorized supersession replay under option E.",
+    "Do not delete or alter any existing crash/diagnostic evidence file listed under immutability_requirements.",
+    "Do not assert or imply, in any downstream document or code change, that the original holdout was never opened or never consumed data; canonical evidence does not establish this either way, and it must continue to be treated as potentially-opened/consumed.",
+    "Do not create a new dataset/policy identity whose historical window is the same as, or substantially overlaps, the existing 2025-08-01 to 2026-08-01 final-holdout window; doing so before a genuinely non-overlapping holdout window exists (approximately August 2027) is identity laundering, not a fresh statistical holdout, and is prohibited outright (option C).",
+    "Do not run scripts/run_validation.py or any validation/backtest runner against this dataset until Mark and the required Cowork/Codex review authorize a specific option.",
+    "Do not commit the current uncommitted config/validation.yaml worker_count change, or any other config change, without explicit authorization of the specific option chosen.",
+    "Do not access any Alpaca account, order, paper-trading, or live-trading endpoint, and do not read .env or any credential, under any option in this proposal. (Mark's already-granted authorization, per authorizations_already_on_record, is limited to read-only historical-data access via local credentials for BTC venue 'us' and does not extend to account/order/paper/live endpoints.)",
+    "Do not enable any strategy, authorize Gate A, or begin paper/live trading as part of resolving this incident."
+  ],
+  "required_approvals": [
+    "Mark's explicit decision among the offered options (A, B, D, E; option C is prohibited and is not offered), or an alternative he specifies.",
+    "If option E (dual-authority incident supersession) is pursued: BOTH Mark's explicit authorization AND a separate Cowork-side approval of the exact same append-only supersession record, before any replay execution. Neither approval alone is sufficient.",
+    "Independent Codex capital-safety review of whichever option is chosen, before it is implemented.",
+    "A Cowork audit of the resulting candidate before any Gate A consideration."
+  ],
+  "strict_constraints_if_any_option_is_authorized": [
+    "No changes to strategy parameters (candidate_hash / parameter_values) for any strategy.",
+    "No changes to the validation policy fields that participate in validation_policy_sha256, beyond the specific worker_count restoration already identified as necessary to byte-match the existing seal, and only if option B or option E is the one authorized.",
+    "No changes to the fold plan (fold boundaries, fold_sha256, walk-forward structure).",
+    "No changes to cost multipliers (required_cost_multipliers, diagnostic_cost_multipliers) or cost model logic.",
+    "No new dataset/policy identity may be created over a window overlapping the existing 2025-08-01 to 2026-08-01 holdout period (option C is prohibited under all circumstances described in this proposal).",
+    "If option E is authorized, the replay must mechanically reuse the exact selected candidates, validation policy, and fold plan already recorded in the existing seal; only the engine_version binding may differ, and only to the one specific current engine_version named in the dually-approved supersession record."
+  ],
+  "post_approval_gates": [
+    "Full test suite green (pytest) and ruff/black clean on any code change made as part of implementing the authorized option.",
+    "If option D surfaces a fix in risk/ or execution/, unit tests for that fix land in the same commit, per project policy.",
+    "Independent Codex capital-safety review of the implementation before any resubmission or replay is attempted.",
+    "Preflight against the existing seal must succeed with no 'changed plan' refusal before any validation runner executes (or, under option E, the dually-approved supersession record must explicitly account for and authorize the specific engine_version mismatch before that one replay executes).",
+    "A completion receipt and a valid performance report must both exist for the BTC final-holdout run before Task 8 is marked complete in phase9-state.json.",
+    "Any replay executed under option E is logged in the same append-only supersession record with its own outcome (success or a new, equally preserved failure), never overwriting prior entries.",
+    "Cowork audit of the resulting exact candidate commit.",
+    "Mark's explicit Gate A decision remains separate and is not implied by closing this incident."
+  ],
+  "related_artifacts": {
+    "capital_safety_remediation_evidence": "reports/phase9/task8_capital_safety_remediation.json",
+    "capital_safety_final_adjudication_bd30fde": "reports/phase9/task8_capital_safety_remediation.json:capital_safety_final_adjudication_bd30fde (marker mismatch refusal, comprehensive protective-EXIT fallback, unresolved risk_last_trade_outcome authority retained for ENTER and EXIT, rejected experimental verifier absent; three independent APPROVE 0/0 review verdicts; final expensive gate suite for bd30fde now recorded PASS per final_candidate_gate_evidence_bd30fde and final_candidate_independent_review_verdicts_bd30fde -- eleven log-evidenced test runs plus clean Ruff/Black/py_compile/cached-diff-check, and a further three independent APPROVE reviews, 0/0/0-or-1-Minor-documentation-only, of that same exact-candidate state)",
+    "engine_identity_evidence": "reports/phase9/phase9_engine_identity.json"
+  },
+  "engine_and_seal_verification_2026_09_07_late_session": {
+    "recorded_by": "codex_current_session_verification",
+    "note": "Codex independently verified, in its current session, that this document's own sealed_planned_run_key_enumeration (all 15 entries) equals the full set of run keys recorded in the immutable seal, that all 87 per-file SHA-256 digests composing the current working-tree engine_version's transitive-source-closure computation are byte-exact matches to the current on-disk bytes of their respective files, and that the live-recomputed engine_version equals 75d93dd94cbbeac64023a7910a7398b43287c7dc978e787ea2af5617139f6299 -- the same value already recorded in this document's identity_facts.current_source_engine_version_sha256 and generated_at_repo_state context. This document's author (Claude Sonnet High) did not re-run this verification; it is transcribed here as Codex's own recorded finding, at Mark's explicit instruction.",
+    "verified_claims": [
+      "proposal_enumeration_matches_seal: sealed_planned_run_key_enumeration's 15 entries equal the full set of planned_holdout_runs entries in the immutable seal data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.json -- no entry added, omitted, or altered.",
+      "engine_per_file_hashes_match: all 87 per-file SHA-256 digests composing the transitive-source-closure engine_version computation match the current on-disk bytes of their respective files.",
+      "live_engine_version_matches: the live-recomputed engine_version equals 75d93dd94cbbeac64023a7910a7398b43287c7dc978e787ea2af5617139f6299, consistent with identity_facts.current_source_engine_version_sha256 above."
+    ],
+    "disposition": "This is independent gate/identity verification evidence only. It does not authorize resuming, replaying, or superseding the sealed final-holdout, does not constitute Mark's decision among decision_options, and does not constitute the Cowork approval required for option E. Status remains pending_mark_and_cowork_decision."
+  },
+  "engine_reverification_2026_09_08_bd30fde_session": {
+    "recorded_by": "claude-sonnet-high-primary-programmer",
+    "note": "This entry is appended alongside engine_and_seal_verification_2026_09_07_late_session above, not a replacement for it; that entry remains the historical record for its own commit (669379e) and is preserved unchanged. In this session, against HEAD bd30fde, this document's author independently recomputed the engine_version by direct Python import of tradebot.backtest.validation_runner (no subprocess, no git, no validation/backtest execution) and obtained f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174 -- byte-exact match to reports/phase9/phase9_engine_identity.json's engine_version.value and to its independent_reverification_this_session entry. This value remains DIFFERENT from the sealed engine_version 346272da..., so the 'changed plan' preflight-refusal condition described in incident_summary is unaffected.",
+    "disposition": "Independent gate/identity verification evidence only, for HEAD bd30fde. Does not authorize resuming, replaying, or superseding the sealed final-holdout, does not constitute Mark's decision among decision_options, and does not constitute the Cowork approval required for option E. Status remains pending_mark_and_cowork_decision."
+  },
+  "related_verified_gate_evidence": {
+    "path": "reports/phase9/task8_capital_safety_remediation.json",
+    "fields": "verified_gate_evidence_2026_09_07_late_session, pre_execution_marker_remediation",
+    "summary": "Codex-session-verified pytest gate evidence: final-holdout pre-execution marker class (13 passed normal/optimized); signal-authority/runner focused suite (276 passed normal/optimized); capital-neighbor suite (770 passed/1 skipped normal/optimized); Packet B focused exact-command scope (911 passed/2 skipped/2 deselected); and the 'exact all-five' test (passed normal in 1118.41s, optimized in 1124.81s). None of this evidence changes this document's status, prohibited_actions, or required_approvals, and it does not by itself constitute independent Codex capital-safety review, a full repository suite run, or a commit of the fix."
+  },
+  "related_implementation_checkpoint": {
+    "path": "reports/phase9/task8_capital_safety_remediation.json",
+    "field": "implementation_checkpoint_669379e",
+    "summary": "The fix and evidence summarized in related_verified_gate_evidence above is now committed and pushed at 669379e00f8eab9837402a50646f416d427092a8 on codex/phase-9 (41 files changed, 31221 insertions(+), 721 deletions(-), including two new dedicated test modules). A broader gate set beyond related_verified_gate_evidence also passed against this exact commit: a broader tests/backtest suite (1880 passed, 5 skipped, 2 deselected in 2218.84s), Ruff (clean), Black --check (270 files unchanged), pycompile (clean), and git diff --check (clean). This resolves the specific 'uncommitted, unreviewed' qualifier this document previously attached to Option D's evidence with respect to commit status only -- it does NOT resolve the 'unreviewed' qualifier: independent Codex capital-safety review of the fix's correctness has not been recorded anywhere in this repository as of this revision, and remains required per required_approvals and post_approval_gates below before Option D can be treated as satisfied.",
+    "disposition": "Does not change this document's status (pending_mark_and_cowork_decision), recommended_option (D_then_E), prohibited_actions, immutability_requirements, required_approvals, or post_approval_gates. Does not authorize resuming, replaying, or superseding the sealed final-holdout under any option."
+  },
+  "codex_evidence_integrity_finding_closures_revision_6": {
+    "recorded_by": "claude-sonnet-high-primary-programmer",
+    "closures": [
+      {
+        "finding": "Revision 5 chronology contradiction: authorization_notice stated 'No action beyond producing this file has been taken' while revision_note described Option D's remediation fix as already implemented, committed, and gate-tested at 669379e00f8eab9837402a50646f416d427092a8.",
+        "resolution": "authorization_notice is corrected to state that Option D remediation work occurred and was committed under Mark's standing implementation delegation for approved Phase 9 roadmap work, distinct from and prior to any Option E decision. Option E supersession, holdout replay, and seal action remain unchosen and unauthorized; no holdout rerun or seal supersession has occurred."
+      },
+      {
+        "finding": "Overclaimed equivalence to the original canonical crash: recommended_option.rationale referred to 'the exact original crash trigger-key lineage'.",
+        "resolution": "That language is corrected to 'the reproduced defect-class trigger-key lineage', with an explicit note that equivalence to the original canonical BTC final-holdout crash remains not established, consistent with not_established_by_available_evidence and root_cause_established_facts above."
+      },
+      {
+        "finding": "The 1,880-test run (1880 passed, 5 skipped, 2 deselected in 2218.84s) was the broader tests/backtest suite, not a full-repository suite, and was ambiguously or incorrectly labeled in places.",
+        "resolution": "This document's own reference is clarified as the broader tests/backtest suite (see recommended_option.rationale, above). The companion document reports/phase9/task8_capital_safety_remediation.json's next_steps_if_option_d_is_pursued_to_completion entry, which read 'full repository/broader-suite run', is corrected there to 'broader tests/backtest suite run', separating it from the genuinely full-repository Ruff/Black --check/pycompile/git diff --check gates listed alongside it."
+      }
+    ]
+  },
+  "manifest_hash_conventions": {
+    "note": "The dataset manifest data/task8-authorized-2026-08-22-v2/dataset_manifest.json has two different, independently verified SHA-256 identities depending on hashing convention. Revision 2 named only the canonical-JSON one under identity_facts.dataset_manifest_sha256 without flagging that a second, equally legitimate convention exists and produces a different digest. Both are recorded here so neither can be mistaken for the other in a future review.",
+    "raw_bytes_convention": {
+      "sha256": "bd01cbe0ea85a61ab8aed94eaa3de06297de52cb7330473c1fcc723187d8e5bd",
+      "method": "hashlib.sha256(path.read_bytes()).hexdigest() over the manifest file's exact on-disk bytes",
+      "recorded_at": "reports/phase9/task8_acquisition_evidence.json:dataset_manifest_binding.content_sha256",
+      "used_by": "task8_acquisition_evidence.json's own file-integrity binding; NOT the holdout seal or any run_key"
+    },
+    "canonical_json_convention": {
+      "sha256": "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df",
+      "method": "json.loads() the manifest, then hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(',',':')).encode('utf-8')).hexdigest() -- the same convention scripts/run_validation.py's _manifest_sha256/_policy_sha256/_fold_sha256/_backtest_config_sha256 all use for every other hashed model in this pipeline",
+      "used_by": "the holdout seal filename and its own dataset_manifest_sha256 field, and every run_key/run_key_digest in strategies.*.planned_holdout_runs[].run_key.dataset_manifest_sha256, and this incident's own identity_facts.dataset_manifest_sha256"
+    },
+    "verification": {
+      "verified_on": "2026-09-07",
+      "method": "Both digests were independently recomputed in this review directly from data/task8-authorized-2026-08-22-v2/dataset_manifest.json's current on-disk bytes (5454 bytes) and matched byte-exact against both previously recorded values above. No manifest file content was altered by this verification.",
+      "size_bytes": 5454
+    }
+  },
+  "holdout_consumption_status": {
+    "status": "potentially_opened_or_consumed_fail_closed",
+    "determination": "This incident is governed under a fail-closed assumption: the original BTC final-holdout run (run_key_digest 6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be) is treated as POTENTIALLY opened and POTENTIALLY having consumed holdout-window data, never as confirmed never-opened. This status may not be downgraded to 'never opened' or 'not consumed' by any downstream document, code change, or replay -- only a dually authorized supersession record (option E) or a genuinely new, non-overlapping holdout window may resolve it.",
+    "basis": [
+      "No completion receipt exists in the seal's .completed directory for this run_key_digest (evidence #3).",
+      "exact_failed_key_mapping_proven=false in task8_v9_last_wave_diagnostic.json -- no artifact conclusively maps any reproduced failure back to the original canonical crash (root_cause_established_facts #4).",
+      "Sidecar/lock filesystem timestamps for the seal family are mutually inconsistent and are not treated as authoritative (not_established_by_available_evidence)."
+    ],
+    "may_be_asserted_never_opened_or_never_consumed": false
+  },
+  "identity_laundering_prohibition": {
+    "prohibited": true,
+    "scope": "Minting any new dataset/policy identity whose historical window is the same as, or overlaps, the existing final-holdout window 2025-08-01T00:00:00Z to 2026-08-01T00:00:00Z is prohibited outright (see decision_options.C_new_overlapping_window_identity and prohibited_actions). This applies regardless of directory-naming precedent (the existing task8-authorized-2026-08-22 -> -v2 migration) because that precedent changed dataset content/acquisition evidence, not the holdout window itself.",
+    "earliest_non_overlapping_window_available": "approximately 2027-08-01"
+  },
+  "current_working_tree_and_head_policy_state": {
+    "head_commit": "bd30fde2e48b624535de39515eb6605ddbad6ac6",
+    "head_commit_subject": "fix: close phase 9 audit safety findings",
+    "head_commit_note": "config/validation.yaml is not among bd30fde's changed files (bd30fde's files_changed list, per reports/phase9/task8_capital_safety_remediation.json's capital_safety_final_adjudication_bd30fde, is scripts/run_validation.py, src/tradebot/execution/admission/protective_exit_handoff_store.py, src/tradebot/execution/admission/signal_authority_index.py, and four test modules -- config/validation.yaml is not one of them). The committed-HEAD-vs-working-tree policy-hash split previously recorded here against 669379e is therefore unchanged in value; only the HEAD commit it is bound to has moved to bd30fde. This document's author did not run any git command to determine bd30fde's changed-file list; that list is read directly from the companion remediation document, which itself states it was authored by direct source read of the committed bd30fde tree.",
+    "head_committed_config_validation_policy_sha256": "7332deff898f12cde3b02ababfc512b6aeea527bc4382a534f7c8d6c24c83980",
+    "head_committed_worker_count": null,
+    "working_tree_uncommitted_config_validation_policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "working_tree_uncommitted_worker_count": 14,
+    "sealed_validation_policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "working_tree_matches_seal": true,
+    "head_matches_seal": false,
+    "recomputation_method": "_load_validation_config() -> ValidationConfig.model_dump(mode='json') -> json.dumps(sort_keys=True, separators=(',',':')) -> sha256, i.e. scripts/run_validation.py's own _policy_sha256. The working-tree value (worker_count=14, policy_sha256=45b87931...) was independently reproduced fresh in this session on 2026-09-08 by direct Python import of scripts/run_validation.py against the current on-disk config/validation.yaml -- no git command, subprocess, or validation runner was used. The head_committed_config_validation_policy_sha256 value (worker_count=null, policy_sha256=7332deff...) is carried forward unchanged from the 669379e-bound recording (originally obtained via `git show HEAD:config/validation.yaml` in an earlier session, before this session's no-git constraint); it was not independently re-derived by this session because reproducing a specific historical commit's file content without git is not possible by direct filesystem read, and head_commit_note above establishes, from the companion remediation document's own bd30fde tree read, that config/validation.yaml did not change between 669379e and bd30fde, so the value remains valid for HEAD bd30fde.",
+    "note": "The committed candidate (HEAD) that any Cowork audit would inspect does NOT byte-match the sealed validation policy; only the uncommitted working-tree edit (worker_count: null -> 14) restores byte-identity with the seal. No option in this proposal may be implemented by committing that worker_count change without the specific authorization already required in strict_constraints_if_any_option_is_authorized."
+  },
+  "sealed_planned_run_key_enumeration": {
+    "note": "Every planned_holdout_runs entry recorded in the immutable seal data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.json, not only the one BTC run this incident concerns. All 15 entries share fold_index 5 (run_stage final_holdout, score_start 2025-08-01T00:00:00Z, score_end 2026-08-01T00:00:00Z) and validation_policy_sha256 45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4. None of the other 14 have a completion receipt either; this proposal's immutability requirements and prohibited_actions apply to the whole seal, not only to the BTC entry.",
+    "total_count": 15,
+    "entries": [
+      {
+        "strategy_name": "btc_momentum_breakout",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be",
+        "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "btc_momentum_breakout",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "a6539567e1fe7eb8cbfd6d8ffde24b8e85df9e0e7475d264395f37da1788ccc0",
+        "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "btc_momentum_breakout",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "a5300136b93c0ea46c60c40c6d64dbac1051b25f8830dcad8c7605524c7d3999",
+        "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "gld_trend_following",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "2bb3f6076733f448d59cd171e921f4b6b2ed9fbdf177dd86658f5b2d7289407b",
+        "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "gld_trend_following",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "b835a0d6ade9d1bf50784d0929abb2a81fbf53cfe4a7b327688f32e222fcdd12",
+        "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "gld_trend_following",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "73267bd451f9f8a9012ca60b9b55674c0c39284753a4c70e2f6b0fbcc13dc187",
+        "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "qqq_mean_reversion",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "849a15321b93cdcee008100db33b6327d6e10afc27f122d8829d3333d70a1f1d",
+        "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "qqq_mean_reversion",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "e0573c2fd9edcc0395e52eab885a103065e751e7ea2c272db1f4cac580f951a1",
+        "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "qqq_mean_reversion",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "56ee00ff640e1f5580c6bb673cdaf71b6bb29c444aeaa4dfb4831faf7d0b6637",
+        "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "spy_mean_reversion",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "d10f7a1e15a1751b0d781bd94704cde34ea1b722e17844d8985cd5b9aff6f3a3",
+        "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "spy_mean_reversion",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "9dc7ffca737fd5b2df99b4ec3feb7fcde461b44d9269dcd98b4d11fbb519e691",
+        "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "spy_mean_reversion",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "acd35f9ea99ec64948129ba17d180eda63e7d697d34691aafe85ee0448cf7fdb",
+        "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "uso_trend_following",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "46b1ce6688df4e83c42a4299d87720521db996e9c47539f480a9452cd0df0832",
+        "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "uso_trend_following",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "445dd142b751bb04a16fee5b9fe59185d356bbd6ee0b84435fbda83debe6d318",
+        "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      },
+      {
+        "strategy_name": "uso_trend_following",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "run_key_digest": "fe8e7c892d69f64e4ef2970c2dd59ab91d4a1aa5e41c0398ca51a05ef6f7a237",
+        "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+        "score_start": "2025-08-01T00:00:00+00:00",
+        "score_end": "2026-08-01T00:00:00+00:00"
+      }
+    ]
+  }
+}

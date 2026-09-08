@@ -18,7 +18,7 @@ maximum_drawdown_pct: "10.0"
 required_cost_multipliers: [1, 2]
 diagnostic_cost_multipliers: [3]
 maximum_interaction_candidates_per_strategy: 32
-worker_count: null # min(5, max(1, logical_cpu_count // 2)) when null
+worker_count: 14 # Saturate this 16-logical-CPU audit host without changing validation semantics.
 risk_per_trade_pct_candidates: ["0.25", "0.5", "1.0"] # never above the committed 1.0% ceiling
 
 parameter_spaces:

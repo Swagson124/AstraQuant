@@ -8,9 +8,12 @@ through a broker abstraction. It covers SPY, QQQ, BTC/USD, GLD, and USO.
 Phase 8, the deterministic backtesting framework, is complete. The audited tag
 `phase-8-complete` points to `5d036f951f939801b6fdcce34221e776ccb16a92`; the post-audit head is
 `469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9 Packet A/B implementation is green on
-`codex/phase-9`, but the 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8's real
-historical execution and frozen evidence remain incomplete and require explicit read-only data
-authorization plus an exact BTC venue before Phase 9 can be resealed.
+`codex/phase-9`, but the 2026-08-22 consolidated Cowork audit rejected the handoff, and Task 8's
+real historical execution and frozen evidence remain incomplete. Since then, Option D capital-safety
+remediation is complete and pushed at exact commit `bd30fde2e48b624535de39515eb6605ddbad6ac6` (see
+`PROJECT.md` §84 for gates and reviews); Option E is not chosen or authorized. Phase 9 is not
+`ready_for_cowork_audit` — Mark must select a recovery option and Cowork must adjudicate before
+Phase 9 can be resealed.
 
 Gate A, paper trading, and live trading are **not authorized until Task 8 is complete and the Cowork audit is approved**.
 All committed strategies remain disabled. This repository is development software, not financial
@@ -68,8 +71,7 @@ black --check .
 ## Local deterministic backtest
 
 The backtest runner consumes local JSONL bar files and writes deterministic artifacts to a local
-directory. It must not contact Alpaca or any broker. The validation CLI will land in Phase 9;
-`scripts/run_validation.py` does not exist yet.
+directory. It must not contact Alpaca or any broker.
 
 ```text
 python scripts/run_backtest.py --config <backtest.yaml> --data <bars.jsonl> [more-bars.jsonl ...] --output <artifact-directory> [--runtime-config-dir <config-directory>]
@@ -78,6 +80,22 @@ python scripts/run_backtest.py --config <backtest.yaml> --data <bars.jsonl> [mor
 Use only local paths for `--config`, `--data`, `--output`, and the optional
 `--runtime-config-dir`. Paper and live command invocation is intentionally not documented because
 neither mode is authorized.
+
+## Local walk-forward validation (Phase 9)
+
+`scripts/run_validation.py` composes the implemented Phase 9 library (dataset/fold planning,
+asset-aware costs, the baseline-first optimizer, the resumable subprocess runner, and canonical
+report/verdict writers) into a thin, local-only CLI. It never acquires historical data, imports a
+broker SDK, reads `.env`, or accepts a paper/live flag; every input is a local path, and a
+URL-shaped value is refused before anything is opened.
+
+```text
+python scripts/run_validation.py --validation-config <validation.yaml> --dataset-manifest <dataset_manifest.json> --runtime-config-dir <config-directory> --backtest-config <backtest.yaml> --output <evidence-directory>
+```
+
+This tooling is implemented and unit/integration tested, but Task 8's real historical execution
+and evidence sealing are not complete (see "Status and safety boundary" above) — no committed
+`reports/phase9/` verdict represents a passed validation, and Phase 9 is not audit-ready.
 
 ## Repository map and docs index
 

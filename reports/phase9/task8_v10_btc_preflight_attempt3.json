@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "kind": "offline_v10_btc_preflight",
+  "canonical_validation": false,
+  "cowork_ready": false,
+  "input_directory": "C:\\Users\\hanna\\AppData\\Local\\Temp\\phase9-validation-work-rzmvdhrx\\9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253",
+  "input_hashes": {
+    "backtest_config.yaml": "c00b2e4dc28a061ba233198d3a7a0636d8a004e49a7fe20b27703de422bb84d3",
+    "data.jsonl": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304",
+    "runtime-config\\risk.yaml": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f",
+    "runtime-config\\settings.yaml": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf",
+    "runtime-config\\strategies\\btc_momentum_breakout.yaml": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+  },
+  "source_hashes": {
+    "src\\tradebot\\backtest\\capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+    "src\\tradebot\\backtest\\runner.py": "750077d7878086fff7eb8975c9834ec8cf0a6b7bd5828082fe640e63c6608280",
+    "src\\tradebot\\backtest\\validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+    "src\\tradebot\\backtest\\validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+    "src\\tradebot\\backtest\\validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+    "src\\tradebot\\execution\\admission\\signal_authority_index.py": "8381f08fcdb140ae28c3b4eb54c7342fb90e05f686685d64f7b016fced1d44f6",
+    "scripts\\run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+    "scripts\\run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+  },
+  "environment_allowlist": [
+    "SystemRoot",
+    "windir",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "COMSPEC",
+    "PATH"
+  ],
+  "output_directory": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\data\\task8-authorized-2026-08-22-v2\\diagnostic-v10-btc-preflight-2026-09-07-attempt3\\9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253",
+  "started_at": "2026-09-07T16:03:39.5335070+00:00",
+  "ended_at": "2026-09-07T16:36:39.5875249+00:00",
+  "expected_exit_code": 3,
+  "exit_code": 1,
+  "expected_sidecar": "capital_safety_ineligible.json",
+  "sidecar_present": false,
+  "sidecar_content_hash": null,
+  "sidecar": null,
+  "status": "failed"
+}

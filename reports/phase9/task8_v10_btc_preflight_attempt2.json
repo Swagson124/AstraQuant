@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "kind": "offline_v10_btc_preflight",
+  "canonical_validation": false,
+  "cowork_ready": false,
+  "note": "Replays the three BTC bundles that failed in v9 using a sanitized environment and explicit local source bootstrap. Preflight only.",
+  "source_v9_report": "reports/phase9/task8_v9_last_wave_diagnostic.json",
+  "prior_launcher_attempt": "reports/phase9/task8_v10_btc_preflight.json",
+  "original_failed_run_key": "6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be",
+  "environment_allowlist": [
+    "SystemRoot",
+    "windir",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "COMSPEC",
+    "PATH"
+  ],
+  "expected_exit_code": 3,
+  "expected_sidecar": "capital_safety_ineligible.json",
+  "source_hashes": {
+    "src\\tradebot\\backtest\\capital_safety_protocol.py": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+    "src\\tradebot\\backtest\\runner.py": "0c4014d8f654c06f1054e619095705bbda28fe4bbf376c08d5b03b54d20d652e",
+    "src\\tradebot\\backtest\\validation_models.py": "bd28460831cd40bfdfa74f3221c6819175204753b8b2b429271645633439dc0a",
+    "src\\tradebot\\backtest\\validation_runner.py": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+    "src\\tradebot\\backtest\\validation_report.py": "c359a4a203a462ad6cddcf934e2b2fa62e79e019ad618c45297dfac7d1835b21",
+    "scripts\\run_backtest.py": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+    "scripts\\run_validation.py": "f302e5f409f56faec789c9c60115fcf27d6aa8d6fe5f9d54b087d6f7e3fa6a5d"
+  },
+  "started_at": "2026-09-06T08:13:02.4211481+00:00",
+  "ended_at": "2026-09-06T08:53:09.2082589+00:00",
+  "cases": [
+    {
+      "symbol": "BTC",
+      "cost_multiplier": 1,
+      "bundle_key": "9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253",
+      "input_directory": "C:\\Users\\hanna\\AppData\\Local\\Temp\\phase9-validation-work-rzmvdhrx\\9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253",
+      "input_hashes": {
+        "backtest_config.yaml": "c00b2e4dc28a061ba233198d3a7a0636d8a004e49a7fe20b27703de422bb84d3",
+        "data.jsonl": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304",
+        "runtime-config\\risk.yaml": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f",
+        "runtime-config\\settings.yaml": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf",
+        "runtime-config\\strategies\\btc_momentum_breakout.yaml": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+      },
+      "output_directory": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\data\\task8-authorized-2026-08-22-v2\\diagnostic-v10-btc-preflight-2026-09-06-attempt2\\9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253",
+      "started_at": "2026-09-06T08:13:02.4801446+00:00",
+      "ended_at": "2026-09-06T08:53:09.1934782+00:00",
+      "exit_code": 1,
+      "status": "failed",
+      "sidecar_present": false,
+      "sidecar_content_hash": null,
+      "validation_run_key_digest": null,
+      "validation_candidate_hash": null,
+      "evidence_reason": null,
+      "stderr_tail": "Traceback (most recent call last):\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 352, in _route_exit_long\r\n    resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 4464, in resolve_live_target_for_exit\r\n    raise ProtectiveExitHandoffNoLiveTargetError(\r\n        f\"no live eligible protective target found for trigger_key {trigger_key!r}\"\r\n    )\r\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffNoLiveTargetError: no live eligible protective target found for trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae'\r\n\r\nDuring handling of the above exception, another exception occurred:\r\n\r\nTraceback (most recent call last):\r\n  File \"<string>\", line 1, in <module>\r\n    import sys,runpy;sys.path.insert(0,r'C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src');sys.argv=['scripts/run_backtest.py']+sys.argv[1:];runpy.run_path('scripts/run_backtest.py',run_name='__main__')\r\n                                                                                                                                           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n  File \"<frozen runpy>\", line 294, in run_path\r\n  File \"<frozen runpy>\", line 98, in _run_module_code\r\n  File \"<frozen runpy>\", line 88, in _run_code\r\n  File \"scripts/run_backtest.py\", line 327, in <module>\r\n    raise SystemExit(main())\r\n                     ~~~~^^\r\n  File \"scripts/run_backtest.py\", line 311, in main\r\n    result_dir = run_backtest(args.config, args.data, args.output, **kwargs)\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\backtest\\runner.py\", line 2541, in run_backtest\r\n    engine.run()\r\n    ~~~~~~~~~~^^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 211, in run\r\n    self._dispatch_and_route(bar)\r\n    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 252, in _dispatch_and_route\r\n    route_receipt = self._gateway.route(\r\n        signal=signal,\r\n    ...<2 lines>...\r\n        ownership_token=ownership_token,\r\n    )\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 258, in route\r\n    return self._route_exit_long(\r\n           ~~~~~~~~~~~~~~~~~~~~~^\r\n        signal=signal, source_bar=source_bar, evaluated_at=evaluated_at, expiry=expiry\r\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n    )\r\n    ^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 450, in _route_exit_long\r\n    store.find_protective_fill_closed_episode(\r\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^\r\n        trigger_key=trigger_key, source_bar=source_bar\r\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n    )\r\n    ^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 5325, in find_protective_fill_closed_episode\r\n    raise ProtectiveExitHandoffInterveningStrategySignalMismatchError(\r\n    ...<13 lines>...\r\n    )\r\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffInterveningStrategySignalMismatchError: trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae': an intervening strategy-signal trigger 'trg-73af86633f009ed3f8a2151cce8dffe9' exists between the opening ENTER and this EXIT_LONG's own decision_time\r\n"
+    },
+    {
+      "symbol": "BTC",
+      "cost_multiplier": 2,
+      "bundle_key": "cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d",
+      "input_directory": "C:\\Users\\hanna\\AppData\\Local\\Temp\\phase9-validation-work-rzmvdhrx\\cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d",
+      "input_hashes": {
+        "backtest_config.yaml": "994899ca3d8418a808a2242a5ae9eb8a3a3445a4d70fbaf91fae04fa4fe14b72",
+        "data.jsonl": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304",
+        "runtime-config\\risk.yaml": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f",
+        "runtime-config\\settings.yaml": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf",
+        "runtime-config\\strategies\\btc_momentum_breakout.yaml": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+      },
+      "output_directory": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\data\\task8-authorized-2026-08-22-v2\\diagnostic-v10-btc-preflight-2026-09-06-attempt2\\cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d",
+      "started_at": "2026-09-06T08:13:02.5242294+00:00",
+      "ended_at": "2026-09-06T08:53:09.2001705+00:00",
+      "exit_code": 1,
+      "status": "failed",
+      "sidecar_present": false,
+      "sidecar_content_hash": null,
+      "validation_run_key_digest": null,
+      "validation_candidate_hash": null,
+      "evidence_reason": null,
+      "stderr_tail": "Traceback (most recent call last):\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 352, in _route_exit_long\r\n    resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 4464, in resolve_live_target_for_exit\r\n    raise ProtectiveExitHandoffNoLiveTargetError(\r\n        f\"no live eligible protective target found for trigger_key {trigger_key!r}\"\r\n    )\r\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffNoLiveTargetError: no live eligible protective target found for trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae'\r\n\r\nDuring handling of the above exception, another exception occurred:\r\n\r\nTraceback (most recent call last):\r\n  File \"<string>\", line 1, in <module>\r\n    import sys,runpy;sys.path.insert(0,r'C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src');sys.argv=['scripts/run_backtest.py']+sys.argv[1:];runpy.run_path('scripts/run_backtest.py',run_name='__main__')\r\n                                                                                                                                           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n  File \"<frozen runpy>\", line 294, in run_path\r\n  File \"<frozen runpy>\", line 98, in _run_module_code\r\n  File \"<frozen runpy>\", line 88, in _run_code\r\n  File \"scripts/run_backtest.py\", line 327, in <module>\r\n    raise SystemExit(main())\r\n                     ~~~~^^\r\n  File \"scripts/run_backtest.py\", line 311, in main\r\n    result_dir = run_backtest(args.config, args.data, args.output, **kwargs)\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\backtest\\runner.py\", line 2541, in run_backtest\r\n    engine.run()\r\n    ~~~~~~~~~~^^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 211, in run\r\n    self._dispatch_and_route(bar)\r\n    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 252, in _dispatch_and_route\r\n    route_receipt = self._gateway.route(\r\n        signal=signal,\r\n    ...<2 lines>...\r\n        ownership_token=ownership_token,\r\n    )\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 258, in route\r\n    return self._route_exit_long(\r\n           ~~~~~~~~~~~~~~~~~~~~~^\r\n        signal=signal, source_bar=source_bar, evaluated_at=evaluated_at, expiry=expiry\r\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n    )\r\n    ^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 450, in _route_exit_long\r\n    store.find_protective_fill_closed_episode(\r\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^\r\n        trigger_key=trigger_key, source_bar=source_bar\r\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n    )\r\n    ^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 5325, in find_protective_fill_closed_episode\r\n    raise ProtectiveExitHandoffInterveningStrategySignalMismatchError(\r\n    ...<13 lines>...\r\n    )\r\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffInterveningStrategySignalMismatchError: trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae': an intervening strategy-signal trigger 'trg-73af86633f009ed3f8a2151cce8dffe9' exists between the opening ENTER and this EXIT_LONG's own decision_time\r\n"
+    },
+    {
+      "symbol": "BTC",
+      "cost_multiplier": 3,
+      "bundle_key": "501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec",
+      "input_directory": "C:\\Users\\hanna\\AppData\\Local\\Temp\\phase9-validation-work-rzmvdhrx\\501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec",
+      "input_hashes": {
+        "backtest_config.yaml": "a9a094987d3fac8fb0c58a6a823aa2c12f1dbc618dc367e0c06ce69b00899fee",
+        "data.jsonl": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304",
+        "runtime-config\\risk.yaml": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f",
+        "runtime-config\\settings.yaml": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf",
+        "runtime-config\\strategies\\btc_momentum_breakout.yaml": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+      },
+      "output_directory": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\data\\task8-authorized-2026-08-22-v2\\diagnostic-v10-btc-preflight-2026-09-06-attempt2\\501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec",
+      "started_at": "2026-09-06T08:13:02.5548372+00:00",
+      "ended_at": "2026-09-06T08:53:09.2035811+00:00",
+      "exit_code": 1,
+      "status": "failed",
+      "sidecar_present": false,
+      "sidecar_content_hash": null,
+      "validation_run_key_digest": null,
+      "validation_candidate_hash": null,
+      "evidence_reason": null,
+      "stderr_tail": "Traceback (most recent call last):\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 352, in _route_exit_long\r\n    resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 4464, in resolve_live_target_for_exit\r\n    raise ProtectiveExitHandoffNoLiveTargetError(\r\n        f\"no live eligible protective target found for trigger_key {trigger_key!r}\"\r\n    )\r\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffNoLiveTargetError: no live eligible protective target found for trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae'\r\n\r\nDuring handling of the above exception, another exception occurred:\r\n\r\nTraceback (most recent call last):\r\n  File \"<string>\", line 1, in <module>\r\n    import sys,runpy;sys.path.insert(0,r'C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src');sys.argv=['scripts/run_backtest.py']+sys.argv[1:];runpy.run_path('scripts/run_backtest.py',run_name='__main__')\r\n                                                                                                                                           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n  File \"<frozen runpy>\", line 294, in run_path\r\n  File \"<frozen runpy>\", line 98, in _run_module_code\r\n  File \"<frozen runpy>\", line 88, in _run_code\r\n  File \"scripts/run_backtest.py\", line 327, in <module>\r\n    raise SystemExit(main())\r\n                     ~~~~^^\r\n  File \"scripts/run_backtest.py\", line 311, in main\r\n    result_dir = run_backtest(args.config, args.data, args.output, **kwargs)\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\backtest\\runner.py\", line 2541, in run_backtest\r\n    engine.run()\r\n    ~~~~~~~~~~^^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 211, in run\r\n    self._dispatch_and_route(bar)\r\n    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\core\\engine.py\", line 252, in _dispatch_and_route\r\n    route_receipt = self._gateway.route(\r\n        signal=signal,\r\n    ...<2 lines>...\r\n        ownership_token=ownership_token,\r\n    )\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 258, in route\r\n    return self._route_exit_long(\r\n           ~~~~~~~~~~~~~~~~~~~~~^\r\n        signal=signal, source_bar=source_bar, evaluated_at=evaluated_at, expiry=expiry\r\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n    )\r\n    ^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py\", line 450, in _route_exit_long\r\n    store.find_protective_fill_closed_episode(\r\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^\r\n        trigger_key=trigger_key, source_bar=source_bar\r\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n    )\r\n    ^\r\n  File \"C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py\", line 5325, in find_protective_fill_closed_episode\r\n    raise ProtectiveExitHandoffInterveningStrategySignalMismatchError(\r\n    ...<13 lines>...\r\n    )\r\ntradebot.execution.admission.protective_exit_handoff_models.ProtectiveExitHandoffInterveningStrategySignalMismatchError: trigger_key 'trg-ddc64190a9c775ddc782626e8baec7ae': an intervening strategy-signal trigger 'trg-73af86633f009ed3f8a2151cce8dffe9' exists between the opening ENTER and this EXIT_LONG's own decision_time\r\n"
+    }
+  ],
+  "status": "failed"
+}

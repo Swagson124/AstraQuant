@@ -1,11 +1,11 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 is `human_required` after the 2026-08-22 Cowork rejection.** Packet A/B implementation is green, but Task 8 historical execution/evidence is incomplete and requires Mark's explicit read-only credential authorization plus an exact BTC venue. Gate A, paper, and live remain unauthorized.
-> **Last updated:** 2026-08-22 (Phase 9 Cowork rejection recorded; Task 8 human boundary restored.)
+> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 is NOT `ready_for_cowork_audit`.** Option D remediation is committed and pushed at exact commit `bd30fde2e48b624535de39515eb6605ddbad6ac6` (engine identity `f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174`); final gates, exact reviews, and a conservative risk-outcome adjudication are green (see §84). The sealed 15-run final-holdout plan remains fail-closed and unexecuted, and the original seal remains immutable. Recovery proposal revision 8 recommends `D_then_E`, but Option E is not chosen or authorized. Gate A, paper, and live remain unauthorized.
+> **Last updated:** 2026-09-08 (Option D remediation completion recorded; Mark's recovery-option decision and Cowork adjudication remain the next boundary — see §84.)
 
-> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Phase 9 Packet A/B code and all declared Packet B gates are green. The first consolidated audit was rejected because the audit target and state were not sealed together, evidence bookkeeping misreported the existing Cowork file, and Task 8's real historical execution was omitted. Explicit Phase 9 report tracking is being restored. Gate A remains a human boundary after completed Task 8 evidence and Cowork approval.
+> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Option D code is committed/pushed at `bd30fde2e48b624535de39515eb6605ddbad6ac6` with matching engine identity `f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174`. Final gates, exact reviews, and the conservative risk-outcome adjudication are recorded in §84. The sealed 15-run final-holdout plan remains fail-closed and unexecuted after remediation; the original seal remains immutable. Phase 9 is not `ready_for_cowork_audit`. The next genuine boundary is Mark selecting a recovery option (recovery proposal revision 8 recommends `D_then_E`; Option E is not authorized), after which Cowork must independently adjudicate before any supersession or holdout replay.
 
-> **Latest green checkpoint (2026-08-22):** Packet B gates remain green: focused normal **754 passed, 2 skipped, 2 deselected**; focused optimized **754 passed, 2 skipped, 2 deselected**; genuine all-five normal/optimized **1 passed** each; backtest neighbors **1,511 passed, 5 skipped, 2 deselected**; capital neighbors **718 passed, 1 skipped** under both modes. These are implementation gates, not Task 8 historical evidence. The Cowork audit verdict is **REJECTED** and Task 8 authorization/execution is next. No credential, broker, paper, or live endpoint was accessed.
+> **Latest green checkpoint (2026-09-08):** Final gates for Option D: Packet B **918 passed, 2 skipped, 2 deselected** in normal and optimized; exact all-five **1 passed** in both; broader tests/backtest **1,887 passed, 5 skipped, 2 deselected**; capital-neighbor **776 passed, 1 skipped** in both; authority/runner **274 passed** in both; static analysis clean. Exact reviews: marker 0 Critical/0 Important/0 Minor; capital 0 Critical/0 Important/1 documentation-only Minor; evidence-integrity 0 Critical/0 Important. These are implementation and remediation gates, not a new Cowork audit verdict or Task 8/holdout completion; Phase 9 remains not `ready_for_cowork_audit`.
 
 > **Historical checkpoint (2026-08-02, Phase 7B Slice 15):** Slice 15's pure position/gross-limit evaluator is complete after independent review and focused remediation of unsafe extra-field copies, hostile finite Decimal exponents, hostile-exponent zero totals, and Decimal-subclass bypasses. Raw top-level and nested money fields require exact `Decimal` runtime types and bounded representation before Pydantic reconstruction or core/local arithmetic. Final focused gates pass 99 tests under normal Python and 99 under `python -O`; scoped Ruff, Black, and `git diff --check` are clean. The earlier full repository gate passed 1,974 tests with 6 intentional skips before the final focused hardening. Phase 7B and Phase 7 remain incomplete.
 
@@ -2507,3 +2507,31 @@ occurred, and no credential, broker, paper, or live action occurred or is author
 validates infrastructure and evidence integrity only; it makes no profitability claim and does
 not authorize Gate A.
 Packet A v3 built validation infrastructure only.
+
+## 84. Phase 9 Option D remediation complete — capital-safety hardening (2026-09-08)
+
+Following the 2026-08-22 Cowork rejection and the reopening of Task 8 (§83), Claude Sonnet High
+implemented Option D: closed-scope capital-safety hardening of the historical/episode-closure
+authority path under strict TDD, without performing Task 8's real historical execution and without
+touching the sealed 15-run final-holdout plan. Option D is complete, committed, and pushed at exact
+commit `bd30fde2e48b624535de39515eb6605ddbad6ac6`; engine identity is
+`f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174`.
+
+Final gates at this commit: Packet B **918 passed, 2 skipped, 2 deselected** under both normal and
+optimized Python; genuine exact all-five strategy matrix **1 passed** under both; the broader
+tests/backtest suite **1,887 passed, 5 skipped, 2 deselected**; capital-neighbor suite **776
+passed, 1 skipped** under both modes; authority/runner suite **274 passed** under both modes;
+static analysis (Ruff/Black/diff) is clean.
+
+Three independent exact-candidate reviews returned: marker review 0 Critical/0 Important/0 Minor;
+capital review 0 Critical/0 Important/1 documentation-only Minor; evidence-integrity review 0
+Critical/0 Important. A conservative risk-outcome adjudication was applied throughout remediation —
+findings were treated as capital-safety-relevant and fixed under fail-closed TDD rather than argued
+away — and the sealed 15-run final-holdout plan was deliberately left fail-closed and unexecuted;
+the original seal remains immutable and was not replayed or superseded.
+
+Recovery proposal revision 8 recommends a `D_then_E` path, but Option E is neither chosen nor
+authorized by this entry. This entry does not claim Task 8 completion, Option E authorization, seal
+supersession, holdout replay, Cowork audit readiness, or Gate A/paper/live authorization. The next
+genuine boundary is Mark selecting a recovery option, after which Cowork must independently
+adjudicate before any supersession or holdout replay can proceed.

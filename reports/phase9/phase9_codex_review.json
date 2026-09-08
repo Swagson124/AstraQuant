@@ -1,75 +1,169 @@
 {
   "schema_version": 1,
-  "phase": 9,
-  "phase9_state": "ready_for_cowork_audit",
-  "candidate_commit": "a54d82cbb260d6458b6638c9d968631517b9b728",
-  "decision": "REVISE",
-  "reviewer": "Codex post-Cowork-rejection remediation assessment",
-  "critical_findings": [],
-  "important_findings": [
-    "Task 8 historical execution and frozen evidence were omitted.",
-    "The prior review and documentation audit falsely reported that no Cowork verdict file existed.",
-    "The branch HEAD and requested audit candidate were different commits."
-  ],
-  "minor_findings": [],
-  "status": "remediation_required",
-  "evidence": {
-    "documentation_audit": "reports/phase9/documentation_audit.json",
-    "state": "automation/claude/phase9-state.json",
-    "phase9_report_directory": "reports/phase9"
+  "review_kind": "phase9_option_d_exact_code_candidate",
+  "status": "approve_with_minor",
+  "candidate_commit": "bd30fde2e48b624535de39515eb6605ddbad6ac6",
+  "engine_version": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+  "scope": {
+    "base_commit": "669379e00f8eab9837402a50646f416d427092a8",
+    "purpose": "Phase 9 Task 8 Option D capital-safety remediation and pre-execution marker hardening",
+    "option_e_or_holdout_replay_reviewed": false
+  },
+  "verdict_counts": {
+    "critical": 0,
+    "important": 0,
+    "minor": 1
   },
   "findings": [
     {
-      "id": "P9-CODEX-1",
-      "severity": "important",
-      "status": "open",
-      "summary": "Complete Task 8 historical execution/evidence after explicit human authorization."
-    },
-    {
-      "id": "P9-CODEX-2",
-      "severity": "important",
-      "status": "open",
-      "summary": "Reseal one final audit candidate at branch HEAD and stop committing after it."
-    },
-    {
-      "id": "P9-CODEX-3",
-      "severity": "important",
-      "status": "resolved_in_remediation_checkpoint",
-      "summary": "Acknowledge the existing rejected Cowork verdict and explicitly track Phase 9 report artifacts."
+      "severity": "minor",
+      "id": "M-1",
+      "path": "src/tradebot/execution/admission/signal_authority_index.py",
+      "summary": "A docstring still mentions a role-aware chronology gate although the conservative implementation no longer applies a chronology excusal.",
+      "capital_or_behavioral_impact": "none",
+      "blocking": false
     }
   ],
-  "reviewed_at_utc": "2026-08-22",
-  "review_basis": [
-    "Fresh execution of every Packet B manifest gate on the exact candidate range.",
-    "Exact candidate diff, path scope, boundary, and controlled-subprocess environment review.",
-    "No broker SDK, network client, credential, paper, or live trading path in the Phase 9 production scope."
-  ],
-  "gates": {
-    "phase9_state_terminal": "ready_for_cowork_audit",
-    "cowork_verdict": {
-      "present": true,
-      "path": "reports/phase9/phase9_cowork_audit.json",
-      "decision": "REJECTED",
-      "audit_target": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6"
+  "independent_reviews": [
+    {
+      "reviewer": "marker_runner",
+      "verdict": "approve",
+      "critical": 0,
+      "important": 0,
+      "minor": 0,
+      "confirmed": [
+        "create-once pre-execution marker publication before holdout work",
+        "completed resume requires a valid pre-existing marker",
+        "dataset manifest argument is bound to the run key before path access",
+        "missing or conflicting markers are never backfilled"
+      ]
+    },
+    {
+      "reviewer": "capital_safety",
+      "verdict": "approve",
+      "critical": 0,
+      "important": 0,
+      "minor": 1,
+      "confirmed": [
+        "protective EXIT fallback uses the comprehensive downstream-authority index",
+        "all applicable unresolved same-pair risk outcomes retain authority for ENTER and EXIT",
+        "no graph-based or chronology-based unrelated-episode excusal remains",
+        "malformed and orphaned authority fails closed"
+      ]
+    },
+    {
+      "reviewer": "architecture_adjudication",
+      "verdict": "approve",
+      "critical": 0,
+      "important": 0,
+      "minor": 0,
+      "confirmed": [
+        "the rejected experimental episode-closure verifier is absent",
+        "the implemented disposition matches the conservative capital-safety adjudication"
+      ]
+    },
+    {
+      "reviewer": "evidence_integrity",
+      "verdict": "approve",
+      "critical": 0,
+      "important": 0,
+      "minor": 0
     }
+  ],
+  "deterministic_gates": [
+    {
+      "name": "packet_b_focused_normal",
+      "result": "pass",
+      "passed": 918,
+      "skipped": 2,
+      "deselected": 2,
+      "log": "reports/phase9/final_candidate_packet_b_normal.log"
+    },
+    {
+      "name": "packet_b_focused_optimized",
+      "result": "pass",
+      "passed": 918,
+      "skipped": 2,
+      "deselected": 2,
+      "log": "reports/phase9/final_candidate_packet_b_optimized.log"
+    },
+    {
+      "name": "exact_all_five_normal",
+      "result": "pass",
+      "passed": 1,
+      "log": "reports/phase9/final_candidate_exact_all_five_normal.log"
+    },
+    {
+      "name": "exact_all_five_optimized",
+      "result": "pass",
+      "passed": 1,
+      "log": "reports/phase9/final_candidate_exact_all_five_optimized.log"
+    },
+    {
+      "name": "backtest_broader_normal",
+      "result": "pass",
+      "passed": 1887,
+      "skipped": 5,
+      "deselected": 2,
+      "log": "reports/phase9/final_candidate_backtest_normal.log"
+    },
+    {
+      "name": "capital_neighbor_normal",
+      "result": "pass",
+      "passed": 776,
+      "skipped": 1,
+      "log": "reports/phase9/final_candidate_capital_neighbor_normal.log"
+    },
+    {
+      "name": "capital_neighbor_optimized",
+      "result": "pass",
+      "passed": 776,
+      "skipped": 1,
+      "log": "reports/phase9/final_candidate_capital_neighbor_optimized.log"
+    },
+    {
+      "name": "authority_runner_normal",
+      "result": "pass",
+      "passed": 274,
+      "log": "reports/phase9/final_candidate_authority_runner_normal.log"
+    },
+    {
+      "name": "authority_runner_optimized",
+      "result": "pass",
+      "passed": 274,
+      "log": "reports/phase9/final_candidate_authority_runner_optimized.log"
+    },
+    {
+      "name": "adjudicated_focused_normal",
+      "result": "pass",
+      "passed": 794,
+      "skipped": 1,
+      "log": "reports/phase9/final_adjudicated_focused_normal.log"
+    },
+    {
+      "name": "adjudicated_focused_optimized",
+      "result": "pass",
+      "passed": 794,
+      "skipped": 1,
+      "log": "reports/phase9/final_adjudicated_focused_optimized.log"
+    },
+    {
+      "name": "static",
+      "result": "pass",
+      "checks": [
+        "ruff",
+        "black_270_files",
+        "py_compile",
+        "git_diff_cached_check"
+      ]
+    }
+  ],
+  "safety_boundary": {
+    "holdout_replayed": false,
+    "option_e_authorized": false,
+    "gate_a_authorized": false,
+    "paper_trading_authorized": false,
+    "live_trading_authorized": false
   },
-  "fresh_gate_results": {
-    "packet_b_focused_normal": "754 passed, 2 skipped, 2 deselected in 1895.09s",
-    "packet_b_focused_optimized": "754 passed, 2 skipped, 2 deselected, 1 expected pytest -O warning in 1678.68s",
-    "packet_b_exact_all_five_normal": "1 passed in 1298.70s",
-    "packet_b_exact_all_five_optimized": "1 passed, 1 expected pytest -O warning in 1297.68s",
-    "backtest_neighbor": "1511 passed, 5 skipped, 2 deselected, 1 warning in 2044.85s",
-    "capital_neighbor_normal": "718 passed, 1 skipped in 248.73s",
-    "capital_neighbor_optimized": "718 passed, 1 skipped, 1 expected pytest -O warning in 248.08s",
-    "ruff": "PASS",
-    "black": "25 files unchanged",
-    "py_compile": "PASS",
-    "diff_check": "PASS"
-  },
-  "human_boundaries": [
-    "Cowork audit",
-    "Gate A",
-    "live trading authorization",
-    "broker endpoint and credentialed operations"
-  ]
+  "conclusion": "Option D code candidate is independently approved. This is not an Option E authorization, Task 8 completion, Phase 9 audit-ready declaration, Gate A approval, or paper/live trading approval."
 }
