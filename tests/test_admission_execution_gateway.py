@@ -54,6 +54,7 @@ from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCa
 from tradebot.execution.admission.protective_exit_handoff_models import (
     ProtectiveExitHandoffIncoherentBrokerEvidenceError,
     ProtectiveExitHandoffNoLiveTargetError,
+    ProtectiveExitHandoffRelationshipMismatchError,
     ProtectiveExitHandoffStateError,
 )
 from tradebot.execution.admission.protective_exit_handoff_store import ProtectiveExitHandoffStore
@@ -232,7 +233,11 @@ def _spy_signal(
 
 
 def _build_gateway(
-    tmp_path, strategy_name: str, *, daily_baseline_equity: Decimal = Decimal("100000")
+    tmp_path,
+    strategy_name: str,
+    *,
+    daily_baseline_equity: Decimal = Decimal("100000"),
+    gateway_config_dir=None,
 ):
     db_path = tmp_path / "gateway.sqlite3"
     RiskContextService._reset_for_testing()
@@ -255,7 +260,16 @@ def _build_gateway(
         {"SPY": 8},
         {"SPY": 2},
     )
-    gateway = AdmissionExecutionGateway(risk_context_service=service, handler=handler)
+    # Independent-review remediation (Finding 2, gateway-level closure):
+    # `gateway_config_dir` deliberately diverges from `service`'s own
+    # (always-default) config_dir when supplied -- this isolates and
+    # proves the gateway's own `config_dir` threading into `_route_exit_
+    # long`'s `ProtectiveExitHandoffStore` construction independently of
+    # the entry-admission leg, which `RiskContextService` alone governs.
+    gateway_kwargs = {} if gateway_config_dir is None else {"config_dir": gateway_config_dir}
+    gateway = AdmissionExecutionGateway(
+        risk_context_service=service, handler=handler, **gateway_kwargs
+    )
     return service, handler, gateway, db_path
 
 
@@ -573,9 +587,11 @@ def test_enter_long_replay_cannot_duplicate_a_position(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _admit_and_get_fill_setup(tmp_path):
+def _admit_and_get_fill_setup(tmp_path, *, gateway_config_dir=None):
     strategy, timeframe = _spy_strategy_and_timeframe()
-    service, handler, gateway, db_path = _build_gateway(tmp_path, strategy.name)
+    service, handler, gateway, db_path = _build_gateway(
+        tmp_path, strategy.name, gateway_config_dir=gateway_config_dir
+    )
     entry_bar = _spy_bar(
         timeframe=timeframe,
         start=EVALUATED_AT - timeframe.nominal_duration,
@@ -1229,6 +1245,69 @@ def test_exit_long_confirmed_end_to_end_sell(tmp_path):
     assert handler.list_open_orders() == []
 
 
+def test_exit_long_gateway_divergent_config_snapshot_resolves_genuinely_different_terms(
+    tmp_path,
+):
+    """Independent-review remediation (Finding 2, gateway-level closure):
+    proves `AdmissionExecutionGateway`'s own `config_dir` constructor
+    parameter is genuinely threaded, end-to-end through `route()`'s real
+    `_route_exit_long` path, into `ProtectiveExitHandoffStore`'s
+    `resolve_live_target_for_exit` -- not merely accepted as a parameter.
+    The entry leg is admitted through `RiskContextService`'s own
+    (always-default) config, so the real protective target durably
+    carries the committed default's own equity terms (STOP/DAY); a
+    gateway constructed with a config_dir that remaps SPY to crypto
+    resolves BTC/USD's own real production terms (STOP_LIMIT/GTC)
+    instead, so the identical real graph `test_exit_long_confirmed_end_
+    to_end_sell` proves resolves and completes cleanly under the
+    committed default must instead fail closed here."""
+    divergent_config_dir = tmp_path / "divergent_config"
+    divergent_config_dir.mkdir()
+    divergent_settings_yaml = (
+        "environment: paper\n"
+        "timezone: UTC\n"
+        "symbols:\n"
+        "  - symbol: SPY\n"
+        "    market_type: crypto\n"
+        "data:\n"
+        "  provider: alpaca\n"
+        "  feed_tier: iex\n"
+        "logging:\n"
+        "  level: INFO\n"
+        "execution:\n"
+        "  crypto_protective_stop_limit_buffer_bps: 50\n"
+    )
+    (divergent_config_dir / "settings.yaml").write_text(divergent_settings_yaml)
+
+    strategy, timeframe, _service, handler, gateway, _db, receipt, fill_bar, fill_end = (
+        _admit_and_get_fill_setup(tmp_path, gateway_config_dir=divergent_config_dir)
+    )
+    fill_advance_receipt = gateway.advance(fill_bar)
+    assert fill_advance_receipt.lifecycle_receipt is not None
+
+    parent = handler.get_order(receipt.parent_client_order_id)
+    assert parent.status.value == "filled"
+    # The real durable protective target still carries the committed
+    # default's own equity terms -- admission itself never consulted the
+    # gateway's own (divergent) config_dir.
+    protective_client_order_id = f"{receipt.parent_client_order_id}-oto-stop"
+    protective_stop = handler.get_order(protective_client_order_id)
+    assert protective_stop.order_type.value == "stop"
+    assert protective_stop.time_in_force.value == "day"
+
+    exit_bar_end = fill_end + timeframe.nominal_duration
+    exit_bar = _spy_bar(
+        timeframe=timeframe, start=fill_end, end=exit_bar_end, price=parent.limit_price
+    )
+    no_change_receipt = gateway.advance(exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    exit_signal = _spy_signal(strategy.name, timeframe, exit_bar_end, SignalAction.EXIT_LONG)
+
+    with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+        gateway.route(signal=exit_signal, source_bar=exit_bar, evaluated_at=exit_bar_end)
+
+
 def test_exit_long_returns_already_resolved_for_a_same_bar_protective_fill_closure(tmp_path):
     """Task 9 Critical remediation: `advance(bar)` always runs before that
     same bar's own strategy dispatch (`EventDrivenEngine`'s own
@@ -1379,6 +1458,196 @@ def test_exit_long_many_bars_after_a_protective_fill_closure_still_resolves(tmp_
 
     assert route_receipt.outcome == "ALREADY_RESOLVED"
     assert route_receipt.handoff_id is None
+
+
+def test_exit_long_second_distinct_stale_exit_with_no_fresh_reentry_still_raises(tmp_path):
+    """Codex Ultra remediation: reverts a prior unsafe patch that let a
+    second, distinct EXIT_LONG silently reuse the first EXIT_LONG's own
+    already-consumed protective-fill closure whenever that first EXIT_LONG
+    never itself claimed a `strategy_exit` close reservation. That reuse is
+    never safe -- the *only* sanctioned way a second, distinct EXIT_LONG for
+    the identical series ever resolves is a genuinely fresh ENTER_LONG
+    reactivation in between that was itself authentically REJECTED with
+    zero downstream descendants
+    (`ProtectiveExitHandoffStore.has_entry_never_admitted_for_exit`,
+    checked first per the reordered fallback below;
+    `TestFindProtectiveFillClosedEpisode.
+    test_second_distinct_exit_resolves_via_a_fresh_rejected_reentry_not_this_method`
+    proves that sanctioned path at the store level). With no such fresh
+    reentry -- the strategy's own stale local state simply dispatches a
+    second EXIT_LONG chasing the identical closure -- this must still
+    hard-fail exactly as it did before today's now-reverted patch, never
+    resolve as ALREADY_RESOLVED."""
+    strategy, timeframe, handler, gateway, exit_signal, stop_bar, stop_bar_end = (
+        _fill_and_close_via_protective_stop(tmp_path)
+    )
+
+    first_route_receipt = gateway.route(
+        signal=exit_signal, source_bar=stop_bar, evaluated_at=stop_bar_end
+    )
+    assert first_route_receipt.outcome == "ALREADY_RESOLVED"
+    assert first_route_receipt.handoff_id is None
+
+    # The strategy's own stale local state still believes it holds the
+    # position and, several bars later with no change (and no fresh
+    # ENTER_LONG reactivation) in between, dispatches a second, distinct
+    # EXIT_LONG chasing the identical closure.
+    stale_bar_end = stop_bar_end
+    for _ in range(2):
+        next_end = stale_bar_end + timeframe.nominal_duration
+        no_change_bar = _spy_bar(
+            timeframe=timeframe, start=stale_bar_end, end=next_end, price=stop_bar.close
+        )
+        no_change_receipt = gateway.advance(no_change_bar)
+        assert no_change_receipt.lifecycle_receipt is None
+        stale_bar_end = next_end
+
+    second_exit_signal = _spy_signal(
+        strategy.name, timeframe, stale_bar_end, SignalAction.EXIT_LONG
+    )
+    second_exit_bar = _spy_bar(
+        timeframe=timeframe,
+        start=stale_bar_end - timeframe.nominal_duration,
+        end=stale_bar_end,
+        price=stop_bar.close,
+    )
+
+    with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+        gateway.route(
+            signal=second_exit_signal, source_bar=second_exit_bar, evaluated_at=stale_bar_end
+        )
+
+
+def test_exit_long_full_series_rejected_reentry_resolves_entry_never_admitted_end_to_end(
+    tmp_path,
+):
+    """Coverage-only end-to-end regression for the real gateway's exact safe
+    sequence (production behavior already proven at the unit level by
+    `TestFindProtectiveFillClosedEpisode.
+    test_second_distinct_exit_resolves_via_a_fresh_rejected_reentry_not_this_method`
+    and, for a single bare-orphan entry, by
+    `test_exit_long_for_a_never_admitted_entry_soft_rejects_instead_of_raising`
+    below -- this closes the missing real-gateway, real-SQLite proof that
+    chains both together): ENTER1 admitted -> a real protective-stop fill
+    closes episode1 -> EXIT1 resolves ALREADY_RESOLVED -> a fresh ENTER2
+    reactivation for the identical strategy/symbol/timeframe is terminally
+    REJECTED by the real daily-loss guard with zero downstream descendants ->
+    EXIT2 resolves ENTRY_NEVER_ADMITTED through
+    `ProtectiveExitHandoffStore.has_entry_never_admitted_for_exit`, never a
+    hard failure, and a replay of that identical EXIT2 trigger resolves
+    identically (pure SELECT, idempotent under retry).
+
+    `require_entry_snapshot_authoritative` hard-fails any ENTER_LONG whose
+    `evaluated_at` is not within `MAX_BROKER_SNAPSHOT_AGE` (30s) of the
+    admitting `RiskContextService`'s own clock -- `_build_gateway` binds
+    that clock to the single fixed `EVALUATED_AT` instant for its entire
+    life, exactly as every other ENTER_LONG route() call in this file
+    relies on. ENTER2 must therefore be admitted through a second, freshly
+    bootstrapped `RiskContextService` (a real, later fixed instant of its
+    own -- representing a genuinely later session/trading day resuming
+    against the same durable SQLite store and the same in-memory handler),
+    never the first service's own already-elapsed clock. This is the same
+    real `RiskContextService.bootstrap`/`_seed_real_capital_anchors`-style
+    seeding `_build_gateway` itself already uses for day 1, just invoked a
+    second time for a genuinely new trading_day."""
+    strategy, timeframe, handler, gateway, exit_signal, stop_bar, stop_bar_end = (
+        _fill_and_close_via_protective_stop(tmp_path)
+    )
+
+    first_route_receipt = gateway.route(
+        signal=exit_signal, source_bar=stop_bar, evaluated_at=stop_bar_end
+    )
+    assert first_route_receipt.outcome == "ALREADY_RESOLVED"
+    assert first_route_receipt.handoff_id is None
+
+    # A later UTC trading day than EVALUATED_AT's own -- `trading_day`
+    # ordering inside `initialize_or_roll_daily_baseline` can only ever move
+    # forward against the durable series a prior call already committed.
+    day2_start = stop_bar_end.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    db_path = tmp_path / "gateway.sqlite3"
+
+    # Seed day 2's daily-loss baseline above the fixed $100,000 broker
+    # equity `_Broker.get_account()` always reports -- the same real
+    # production entry point `_seed_real_capital_anchors` already uses for
+    # day 1, called directly here (rather than through that helper) only
+    # because `_seed_real_capital_anchors` itself hardcodes day 1's
+    # `EVALUATED_AT` as both clock and snapshot time.
+    conn = open_connection(db_path)
+    try:
+        Phase7DCapitalControlStore(
+            conn, clock=lambda: day2_start
+        ).initialize_or_roll_daily_baseline(
+            snapshot_acquired_at=day2_start,
+            account_equity=Decimal("200000"),
+            money_scale=2,
+            account_snapshot_identity="gateway-test-anchor-day2",
+        )
+    finally:
+        conn.close()
+
+    # A second real `RiskContextService`, its own clock fixed to day 2's own
+    # instant, bound to the identical durable db_path and reusing the
+    # identical in-memory handler -- never a second, unrelated handler --
+    # so episode1's already-closed state and zero open orders/positions
+    # carry forward exactly as a genuine later session would see them.
+    RiskContextService._reset_for_testing()
+    service2 = RiskContextService.bootstrap(
+        db_path=db_path, broker=_Broker(), atr_provider=_AtrProvider(), clock=lambda: day2_start
+    )
+    gateway2 = AdmissionExecutionGateway(risk_context_service=service2, handler=handler)
+
+    day2_entry_bar = _spy_bar(
+        timeframe=timeframe,
+        start=day2_start - timeframe.nominal_duration,
+        end=day2_start,
+        price=stop_bar.close,
+    )
+    day2_advance_receipt = gateway2.advance(day2_entry_bar)
+    assert day2_advance_receipt.lifecycle_receipt is None
+
+    second_enter_signal = _spy_signal(strategy.name, timeframe, day2_start, SignalAction.ENTER_LONG)
+    second_enter_receipt = gateway2.route(
+        signal=second_enter_signal,
+        source_bar=day2_entry_bar,
+        evaluated_at=day2_start,
+        ownership_token="owner-second-series-rejected",
+    )
+    assert second_enter_receipt.outcome == "REJECTED"
+    assert second_enter_receipt.parent_client_order_id is None
+    assert handler.list_open_orders() == []
+    assert handler.get_positions() == []
+
+    second_exit_decision_time = day2_start + timeframe.nominal_duration
+    second_exit_bar = _spy_bar(
+        timeframe=timeframe, start=day2_start, end=second_exit_decision_time, price=stop_bar.close
+    )
+    no_change_receipt = gateway2.advance(second_exit_bar)
+    assert no_change_receipt.lifecycle_receipt is None
+
+    second_exit_signal = _spy_signal(
+        strategy.name, timeframe, second_exit_decision_time, SignalAction.EXIT_LONG
+    )
+
+    second_route_receipt = gateway2.route(
+        signal=second_exit_signal,
+        source_bar=second_exit_bar,
+        evaluated_at=second_exit_decision_time,
+    )
+
+    assert second_route_receipt.outcome == "ENTRY_NEVER_ADMITTED"
+    assert second_route_receipt.handoff_id is None
+    assert handler.list_open_orders() == []
+    assert handler.get_positions() == []
+
+    replay_receipt = gateway2.route(
+        signal=second_exit_signal,
+        source_bar=second_exit_bar,
+        evaluated_at=second_exit_decision_time,
+    )
+    assert replay_receipt.outcome == "ENTRY_NEVER_ADMITTED"
+    assert replay_receipt.handoff_id is None
+    assert handler.list_open_orders() == []
+    assert handler.get_positions() == []
 
 
 def test_exit_long_for_a_never_admitted_entry_soft_rejects_instead_of_raising(tmp_path):

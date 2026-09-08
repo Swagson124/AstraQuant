@@ -98,6 +98,7 @@ from tradebot.execution.admission.phase8_execution_schema import (
     InjectedPhase8ExecutionMigrationFailure,
     Phase8ExecutionSchemaConfigPolicyError,
     Phase8ExecutionSchemaDriftError,
+    Phase8ExecutionSchemaOrderTypeAuthorityError,
     Phase8ExecutionSchemaPrerequisiteError,
     Phase8ExecutionSchemaTimeInForceAuthorityError,
     Phase8ExecutionSchemaV2PrerequisiteError,
@@ -3633,15 +3634,43 @@ class TestProtectiveExitHandoffsFilledInsteadFillAuthority:
         finally:
             conn.close()
 
-    def test_rejects_nondivisible_weighted_average(self, tmp_path):
+    def test_accepts_nondivisible_weighted_average_matching_floor(self, tmp_path):
+        """33 + 33 + 34 = 100 total, and the weighted numerator (33*2000 +
+        33*2000 + 34*2001 = 200034) is not evenly divisible by 100 -- but
+        the deterministic floor (200034 // 100 = 2000, i.e. $20.00) is
+        exactly the order's own persisted `filled_avg_price`. A legitimate
+        multi-price fill sequence like this must still authorize
+        FILLED_INSTEAD: exact divisibility at price scale was never part of
+        the real broker fill-economics contract, only the deterministic
+        floor comparison against the persisted average is."""
         conn = _v4_prerequisite_connection(tmp_path)
         try:
             migrate_phase8_execution_schema_v4(conn)
             evidence, handoff_id = self._prepare(conn)
             self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.0)
-            # 33 + 33 + 34 = 100 total, but the weighted numerator
-            # (33*2000 + 33*2000 + 34*2001 = 200034) is not evenly
-            # divisible by 100.
+            self._insert_fill(conn, evidence, fill_suffix="1", quantity=33.0, price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="2", quantity=33.0, price=20.0)
+            self._insert_fill(conn, evidence, fill_suffix="3", quantity=34.0, price=20.01)
+            self._attempt_filled_instead(conn, handoff_id, self._reconciliation_json(evidence))
+            conn.commit()
+            row = conn.execute(
+                "SELECT state FROM protective_exit_handoffs WHERE handoff_id=?", (handoff_id,)
+            ).fetchone()
+            assert row["state"] == "FILLED_INSTEAD"
+        finally:
+            conn.close()
+
+    def test_rejects_persisted_average_one_unit_above_true_floor(self, tmp_path):
+        """Same nondivisible fills as the acceptance case above (true floor
+        200034 // 100 = 2000, i.e. $20.00), but the order's own persisted
+        `filled_avg_price` is tampered to $20.01 (2001 scaled) -- exactly
+        one price unit above the true floor. Strict equality against the
+        persisted average must still fail this closed."""
+        conn = _v4_prerequisite_connection(tmp_path)
+        try:
+            migrate_phase8_execution_schema_v4(conn)
+            evidence, handoff_id = self._prepare(conn)
+            self._mark_filled_instead_evidence_except_fills(conn, evidence, filled_avg_price=20.01)
             self._insert_fill(conn, evidence, fill_suffix="1", quantity=33.0, price=20.0)
             self._insert_fill(conn, evidence, fill_suffix="2", quantity=33.0, price=20.0)
             self._insert_fill(conn, evidence, fill_suffix="3", quantity=34.0, price=20.01)
@@ -3735,7 +3764,12 @@ class TestProtectiveExitHandoffsCloseReservationReleaseAuthority:
         try:
             migrate_phase8_execution_schema_v4(conn)
             evidence = _seed_protective_exit_handoff_evidence(
-                conn, suffix="1", target_order_type="stop_limit", target_limit_price=19.5
+                conn,
+                suffix="1",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_limit_price=19.5,
+                target_time_in_force="gtc",
             )
             handoff_id = _insert_matching_handoff(conn, evidence)
             conn.commit()
@@ -4080,7 +4114,12 @@ class TestProtectiveExitHandoffsPreparedEconomicsAndRelationships:
             migrate_phase8_execution_schema_v4(conn)
             conn.execute("BEGIN IMMEDIATE")
             evidence = _seed_protective_exit_handoff_evidence(
-                conn, suffix="1", target_order_type="stop_limit", target_limit_price=19.5
+                conn,
+                suffix="1",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_limit_price=19.5,
+                target_time_in_force="gtc",
             )
             handoff_id = _insert_matching_handoff(conn, evidence)
             conn.commit()
@@ -4097,7 +4136,12 @@ class TestProtectiveExitHandoffsPreparedEconomicsAndRelationships:
             migrate_phase8_execution_schema_v4(conn)
             conn.execute("BEGIN IMMEDIATE")
             evidence = _seed_protective_exit_handoff_evidence(
-                conn, suffix="1", target_order_type="stop_limit", target_limit_price=19.5
+                conn,
+                suffix="1",
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_limit_price=19.5,
+                target_time_in_force="gtc",
             )
             conn.execute(
                 "UPDATE orders SET limit_price=19.0 WHERE client_order_id=?",
@@ -6117,12 +6161,30 @@ class TestBuildProtectiveExitHandoffCanonicalContent:
 
     def test_accepts_stop_limit_shape(self):
         canonical_json, content_hash = build_protective_exit_handoff_canonical_content(
-            **self._kwargs(target_order_type="stop_limit", target_limit_price_scaled=1900)
+            **self._kwargs(
+                symbol="BTC/USD",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                target_limit_price_scaled=1900,
+            )
         )
         payload = json.loads(canonical_json)
         assert payload["target_order_type"] == "stop_limit"
         assert payload["target_limit_price_scaled"] == 1900
         assert len(content_hash) == 64
+
+    def test_rejects_stop_limit_target_order_type_for_equity_symbol(self):
+        """Independent-review remediation (Finding 1): the config-order-type
+        authority check must be bidirectional -- prior to this fix, only the
+        crypto-side ('gtc' + 'stop') direction was rejected, silently
+        accepting an equity ('day') symbol's target snapshot claiming
+        'stop_limit' (SPY's config-resolved market_type is 'equity' ->
+        expected 'stop') even though 'stop_limit' is otherwise a supported
+        value (for crypto)."""
+        with pytest.raises(Phase8ExecutionSchemaOrderTypeAuthorityError):
+            build_protective_exit_handoff_canonical_content(
+                **self._kwargs(target_order_type="stop_limit", target_limit_price_scaled=1900)
+            )
 
     def test_differs_when_target_stop_price_scaled_changes(self):
         baseline = build_protective_exit_handoff_canonical_content(**self._kwargs())

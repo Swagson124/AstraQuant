@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -14,7 +14,14 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from tradebot.backtest.runner import (
+    CapitalSafetyIneligibilityEvidence,
+    _capital_safety_evidence_digest,
+)
 from tradebot.backtest.validation_models import (
+    CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE,
+    CAPITAL_SAFETY_SIDECAR_FILENAME,
+    CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION,
     DEFAULT_CONFIG_DIR,
     DatasetFileEvidence,
     DatasetManifest,
@@ -24,11 +31,15 @@ from tradebot.backtest.validation_models import (
     StrategyTechnicalClassification,
     StrategyValidationVerdict,
     TrendFollowingParameterSpace,
+    ValidationCandidateIneligibility,
+    ValidationCandidateTerminalStatus,
     ValidationConfig,
     ValidationFold,
+    ValidationRunBatchResult,
     ValidationRunKey,
     ValidationRunReceipt,
     load_validation_config,
+    validation_candidate_scope_digest,
 )
 from tradebot.core.timeframe import Timeframe
 
@@ -125,14 +136,17 @@ def test_validation_config_loads_committed_policy() -> None:
     assert config.maximum_drawdown_pct == Decimal("10.0")
     assert config.canonical_anchor == datetime(2021, 1, 4, tzinfo=UTC)
     assert config.maximum_interaction_candidates_per_strategy == 32
-    assert config.worker_count is None
+    # config/validation.yaml intentionally sets worker_count=14 to saturate this
+    # audit host's 16 logical CPUs -- see that file's own inline comment; this is
+    # not the strategy-level None default `valid_policy()` uses below.
+    assert config.worker_count == 14
     assert config.risk_per_trade_pct_candidates == (Decimal("0.25"), Decimal("0.5"), Decimal("1.0"))
     assert config.parameter_spaces.mean_reversion.moving_average_period == (10, 15, 20, 30, 40)
     assert config.parameter_spaces.trend_following.slow_ema_period == (100, 150, 200, 250)
 
 
 def test_validation_config_direct_construction_matches_committed_policy() -> None:
-    config = ValidationConfig.model_validate(valid_policy())
+    config = ValidationConfig.model_validate(valid_policy() | {"worker_count": 14})
     assert config == load_validation_config(CONFIG_DIR)
 
 
@@ -740,6 +754,385 @@ def test_validation_run_receipt_revalidates_constructed_run_key() -> None:
                 "result_hash": _VALID_HASH,
             }
         )
+
+
+# --- ValidationCandidateIneligibility (capital-safety candidate falsification) ---
+
+
+def _capital_safety_evidence_fields(**overrides: object) -> dict:
+    entry_decision_time = datetime(2026, 1, 2, tzinfo=UTC)
+    fields = dict(
+        reason_code="partial_fill_entry_no_episode_protective_exit_relationship_mismatch",
+        strategy_id="spy_mean_reversion",
+        symbol="SPY",
+        timeframe="15minute:session_open",
+        exit_trigger_key="trg-exit",
+        exit_decision_time=entry_decision_time + timedelta(hours=2),
+        entry_trigger_key="trg-enter",
+        entry_reservation_id="er-1",
+        entry_decision_time=entry_decision_time,
+        parent_client_order_id="tb-1",
+        quantity_scale=8,
+        requested_quantity=100,
+        filled_quantity=20,
+        remaining_quantity=80,
+        released_quantity=0,
+        closure_position_episode_id="pe-1",
+        closure_closed_at=entry_decision_time - timedelta(hours=1),
+    )
+    fields.update(overrides)
+    return fields
+
+
+def _capital_safety_evidence(**overrides: object) -> CapitalSafetyIneligibilityEvidence:
+    fields = _capital_safety_evidence_fields(**overrides)
+    digest = _capital_safety_evidence_digest(
+        CapitalSafetyIneligibilityEvidence.model_construct(evidence_digest="0" * 64, **fields)
+    )
+    return CapitalSafetyIneligibilityEvidence(evidence_digest=digest, **fields)
+
+
+_INELIGIBILITY_CAPTURED_AT = datetime(2026, 1, 2, 2, tzinfo=UTC)
+
+
+def _ineligibility(**overrides: object) -> ValidationCandidateIneligibility:
+    run_key = overrides.pop("run_key", None) or ValidationRunKey.model_validate(_run_key())
+    evidence = overrides.pop("evidence", None) or _capital_safety_evidence()
+    fields: dict[str, object] = {
+        "schema_version": 1,
+        "status": ValidationCandidateTerminalStatus.CAPITAL_SAFETY_INELIGIBLE,
+        "run_key": run_key,
+        "candidate_hash": run_key.candidate_hash,
+        "triggering_run_digest": run_key.digest,
+        "run_id": "run-2026-01-02-abc123",
+        "reason_code": evidence.reason_code,
+        "sidecar_content_hash": "9" * 64,
+        "evidence_digest": evidence.evidence_digest,
+        "evidence": evidence,
+        "discarded_run_keys": (),
+        "terminal_authority_sha256": "f" * 64,
+        "captured_at": _INELIGIBILITY_CAPTURED_AT,
+        "canonical_hash": "0" * 64,
+    }
+    fields.update(overrides)
+    from tradebot.backtest.validation_models import _validation_candidate_ineligibility_hash
+
+    provisional = ValidationCandidateIneligibility.model_construct(**fields)
+    fields["canonical_hash"] = _validation_candidate_ineligibility_hash(provisional)
+    return ValidationCandidateIneligibility.model_validate(fields)
+
+
+def test_capital_safety_constants_are_stable_values() -> None:
+    assert CAPITAL_SAFETY_SIDECAR_FILENAME == "capital_safety_ineligible.json"
+    assert CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION == 1
+    assert CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE == 3
+
+
+def test_validation_candidate_ineligibility_round_trips() -> None:
+    ineligibility = _ineligibility()
+    assert ineligibility.status is ValidationCandidateTerminalStatus.CAPITAL_SAFETY_INELIGIBLE
+    assert ineligibility.candidate_hash == ineligibility.run_key.candidate_hash
+    assert ineligibility.triggering_run_digest == ineligibility.run_key.digest
+
+
+def test_validation_candidate_ineligibility_rejects_candidate_hash_disagreeing_with_run_key() -> (
+    None
+):
+    with pytest.raises(ValidationError):
+        _ineligibility(candidate_hash="e" * 64)
+
+
+def test_validation_candidate_ineligibility_rejects_triggering_digest_mismatch() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(triggering_run_digest="e" * 64)
+
+
+def test_validation_candidate_ineligibility_rejects_evidence_digest_mismatch() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(evidence_digest="e" * 64)
+
+
+def test_validation_candidate_ineligibility_rejects_reason_code_disagreeing_with_evidence() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(
+            reason_code="partial_fill_entry_no_episode_protective_exit_relationship_mismatch_x"
+        )
+
+
+def test_validation_candidate_ineligibility_rejects_tampered_canonical_hash() -> None:
+    valid = _ineligibility()
+    with pytest.raises(ValidationError):
+        ValidationCandidateIneligibility.model_validate(
+            {**valid.model_dump(mode="python"), "canonical_hash": "e" * 64}
+        )
+
+
+def test_validation_candidate_ineligibility_rejects_blank_run_id() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(run_id="   ")
+
+
+def test_validation_candidate_ineligibility_rejects_bad_sidecar_content_hash() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(sidecar_content_hash="not-a-hash")
+
+
+def test_validation_candidate_ineligibility_rejects_bad_terminal_authority_sha256() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(terminal_authority_sha256="not-a-hash")
+
+
+def test_validation_candidate_ineligibility_rejects_discarded_run_key_with_other_candidate() -> (
+    None
+):
+    other_run_key = ValidationRunKey.model_validate(_run_key(candidate_hash="e" * 64))
+    with pytest.raises(ValidationError):
+        _ineligibility(discarded_run_keys=(other_run_key,))
+
+
+def test_validation_candidate_ineligibility_rejects_discarded_run_key_with_other_scope() -> None:
+    """A discarded run_key sharing the identical `candidate_hash` but a
+    different campaign authority (e.g. `validation_policy_sha256`) is a
+    different `validation_candidate_scope_digest` -- must still be rejected,
+    even though the pre-remediation candidate_hash-only check would have
+    accepted it."""
+    other_scope_run_key = ValidationRunKey.model_validate(
+        _run_key(validation_policy_sha256="9" * 64)
+    )
+    with pytest.raises(ValidationError):
+        _ineligibility(discarded_run_keys=(other_scope_run_key,))
+
+
+def test_validation_candidate_ineligibility_rejects_triggering_run_in_discarded_run_keys() -> None:
+    run_key = ValidationRunKey.model_validate(_run_key())
+    with pytest.raises(ValidationError):
+        _ineligibility(run_key=run_key, discarded_run_keys=(run_key,))
+
+
+def test_validation_candidate_ineligibility_rejects_unsorted_discarded_run_keys() -> None:
+    run_key = ValidationRunKey.model_validate(_run_key())
+    first = ValidationRunKey.model_validate(_run_key(cost_multiplier=2))
+    second = ValidationRunKey.model_validate(_run_key(cost_multiplier=3))
+    ordered = tuple(sorted((first, second), key=lambda k: k.digest, reverse=True))
+    with pytest.raises(ValidationError):
+        _ineligibility(run_key=run_key, discarded_run_keys=ordered)
+
+
+def test_validation_candidate_ineligibility_rejects_duplicate_discarded_run_keys() -> None:
+    run_key = ValidationRunKey.model_validate(_run_key())
+    duplicate = ValidationRunKey.model_validate(_run_key(cost_multiplier=2))
+    with pytest.raises(ValidationError):
+        _ineligibility(run_key=run_key, discarded_run_keys=(duplicate, duplicate))
+
+
+def test_validation_candidate_ineligibility_accepts_sorted_discarded_run_keys() -> None:
+    run_key = ValidationRunKey.model_validate(_run_key())
+    first = ValidationRunKey.model_validate(_run_key(cost_multiplier=2))
+    second = ValidationRunKey.model_validate(_run_key(cost_multiplier=3))
+    ordered = tuple(sorted((first, second), key=lambda k: k.digest))
+    ineligibility = _ineligibility(run_key=run_key, discarded_run_keys=ordered)
+    assert ineligibility.discarded_run_keys == ordered
+
+
+def test_validation_candidate_ineligibility_revalidates_constructed_run_key() -> None:
+    valid_run_key = ValidationRunKey.model_validate(_run_key())
+    invalid_run_key = valid_run_key.model_copy(update={"cost_multiplier": 0})
+    with pytest.raises(ValidationError):
+        ValidationCandidateIneligibility.model_validate(
+            {**_ineligibility().model_dump(mode="python"), "run_key": invalid_run_key}
+        )
+
+
+def test_validation_candidate_ineligibility_rejects_invalid_status() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(status="park")
+
+
+def test_validation_candidate_ineligibility_rejects_unknown_field() -> None:
+    with pytest.raises(ValidationError):
+        ValidationCandidateIneligibility.model_validate(
+            {**_ineligibility().model_dump(mode="python"), "bogus": 1}
+        )
+
+
+def test_validation_candidate_ineligibility_frozen_rejects_mutation() -> None:
+    ineligibility = _ineligibility()
+    with pytest.raises(ValidationError):
+        ineligibility.run_id = "run-other"
+
+
+def test_validation_candidate_ineligibility_rejects_naive_captured_at() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(captured_at=datetime(2026, 1, 2, 2))
+
+
+def test_validation_candidate_ineligibility_rejects_non_utc_captured_at() -> None:
+    with pytest.raises(ValidationError):
+        _ineligibility(captured_at=datetime(2026, 1, 2, 2, tzinfo=timezone(timedelta(hours=5))))
+
+
+def test_build_validation_candidate_ineligibility_matches_direct_construction() -> None:
+    from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+    run_key = ValidationRunKey.model_validate(_run_key())
+    evidence = _capital_safety_evidence()
+    built = build_validation_candidate_ineligibility(
+        run_key=run_key,
+        run_id="run-2026-01-02-abc123",
+        sidecar_content_hash="9" * 64,
+        evidence=evidence,
+        captured_at=_INELIGIBILITY_CAPTURED_AT,
+        terminal_authority_sha256="f" * 64,
+    )
+    expected = _ineligibility(run_key=run_key, evidence=evidence)
+    assert built == expected
+    assert built.canonical_hash == expected.canonical_hash
+
+
+# --- validation_candidate_scope_digest (Task 8 aggregation seam) ---
+
+
+def test_candidate_scope_digest_deterministic_for_identical_inputs() -> None:
+    key_a = ValidationRunKey.model_validate(_run_key())
+    key_b = ValidationRunKey.model_validate(_run_key())
+    assert validation_candidate_scope_digest(key_a) == validation_candidate_scope_digest(key_b)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"fold_sha256": "9" * 64},
+        {"cost_multiplier": 2},
+        {"config_sha256": "9" * 64},
+        {"backtest_config_sha256": "9" * 64},
+        {"data_sha256": "9" * 64},
+        {
+            "run_stage": "outer_oos",
+            "score_start": _RUN_KEY_REPLAY_START,
+            "score_end": _RUN_KEY_REPLAY_END,
+        },
+    ],
+)
+def test_candidate_scope_digest_ignores_fold_and_run_specific_fields(overrides: dict) -> None:
+    base = ValidationRunKey.model_validate(_run_key())
+    varied = ValidationRunKey.model_validate(_run_key(**overrides))
+    assert base.digest != varied.digest
+    assert validation_candidate_scope_digest(base) == validation_candidate_scope_digest(varied)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"strategy_name": "spy_momentum_breakout"},
+        {"validation_policy_sha256": "9" * 64},
+        {"dataset_manifest_sha256": "9" * 64},
+        {"candidate_hash": "9" * 64},
+        {"runtime_config_sha256": "9" * 64},
+        {"engine_version": "phase8-engine-v2"},
+        {"provenance_version": "phase8-provenance-v2"},
+    ],
+)
+def test_candidate_scope_digest_changes_with_any_authority_field(overrides: dict) -> None:
+    base = ValidationRunKey.model_validate(_run_key())
+    varied = ValidationRunKey.model_validate(_run_key(**overrides))
+    assert validation_candidate_scope_digest(base) != validation_candidate_scope_digest(varied)
+
+
+def test_candidate_scope_digest_revalidates_constructed_run_key() -> None:
+    run_key = ValidationRunKey.model_validate(_run_key())
+    hostile = run_key.model_copy(update={"cost_multiplier": 0})
+    with pytest.raises(ValidationError):
+        validation_candidate_scope_digest(hostile)
+
+
+# --- ValidationRunBatchResult (Task 8 aggregation seam) ---
+
+
+def _receipt(run_key: ValidationRunKey) -> ValidationRunReceipt:
+    return ValidationRunReceipt(
+        run_key=run_key, run_dir=Path("runs") / run_key.digest, result_hash=_VALID_HASH
+    )
+
+
+def test_batch_result_accepts_sorted_receipts_and_ineligibilities() -> None:
+    receipt_a = _receipt(ValidationRunKey.model_validate(_run_key(cost_multiplier=1)))
+    receipt_b = _receipt(ValidationRunKey.model_validate(_run_key(cost_multiplier=2)))
+    ordered_receipts = tuple(sorted((receipt_a, receipt_b), key=lambda r: r.run_key.digest))
+    ineligibility_a = _ineligibility()
+    ineligibility_b = _ineligibility(
+        run_key=ValidationRunKey.model_validate(_run_key(candidate_hash="e" * 64))
+    )
+    ordered_ineligibilities = tuple(
+        sorted((ineligibility_a, ineligibility_b), key=lambda i: i.triggering_run_digest)
+    )
+    result = ValidationRunBatchResult(
+        receipts=ordered_receipts, ineligibilities=ordered_ineligibilities
+    )
+    assert result.receipts == ordered_receipts
+    assert result.ineligibilities == ordered_ineligibilities
+
+
+def test_batch_result_defaults_to_empty() -> None:
+    result = ValidationRunBatchResult()
+    assert result.receipts == ()
+    assert result.ineligibilities == ()
+
+
+def test_batch_result_iterates_and_lens_over_receipts_only() -> None:
+    """The one deliberate compatibility seam: an existing caller that only
+    ever consumed the old plain `tuple[ValidationRunReceipt, ...]` keeps
+    working unchanged against a `ValidationRunBatchResult`."""
+    receipt = _receipt(ValidationRunKey.model_validate(_run_key()))
+    result = ValidationRunBatchResult(receipts=(receipt,))
+    assert list(result) == [receipt]
+    assert len(result) == 1
+
+
+def test_batch_result_rejects_unsorted_receipts() -> None:
+    receipt_a = _receipt(ValidationRunKey.model_validate(_run_key(cost_multiplier=1)))
+    receipt_b = _receipt(ValidationRunKey.model_validate(_run_key(cost_multiplier=2)))
+    ordered = tuple(sorted((receipt_a, receipt_b), key=lambda r: r.run_key.digest, reverse=True))
+    with pytest.raises(ValidationError):
+        ValidationRunBatchResult(receipts=ordered)
+
+
+def test_batch_result_rejects_duplicate_receipt_digests() -> None:
+    receipt = _receipt(ValidationRunKey.model_validate(_run_key()))
+    with pytest.raises(ValidationError):
+        ValidationRunBatchResult(receipts=(receipt, receipt))
+
+
+def test_batch_result_rejects_unsorted_ineligibilities() -> None:
+    ineligibility_a = _ineligibility()
+    ineligibility_b = _ineligibility(
+        run_key=ValidationRunKey.model_validate(_run_key(candidate_hash="e" * 64))
+    )
+    ordered = tuple(
+        sorted(
+            (ineligibility_a, ineligibility_b),
+            key=lambda i: i.triggering_run_digest,
+            reverse=True,
+        )
+    )
+    with pytest.raises(ValidationError):
+        ValidationRunBatchResult(ineligibilities=ordered)
+
+
+def test_batch_result_rejects_duplicate_ineligibility_triggering_digests() -> None:
+    ineligibility = _ineligibility()
+    with pytest.raises(ValidationError):
+        ValidationRunBatchResult(ineligibilities=(ineligibility, ineligibility))
+
+
+def test_batch_result_frozen_rejects_mutation() -> None:
+    result = ValidationRunBatchResult()
+    with pytest.raises(ValidationError):
+        result.receipts = ()
+
+
+def test_batch_result_rejects_unknown_field() -> None:
+    with pytest.raises(ValidationError):
+        ValidationRunBatchResult(bogus=1)
 
 
 # --- StrategyValidationVerdict ---

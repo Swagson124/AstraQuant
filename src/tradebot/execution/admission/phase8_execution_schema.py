@@ -53,6 +53,19 @@ class Phase8ExecutionSchemaTimeInForceAuthorityError(Phase8ExecutionSchemaError,
     keep working unchanged."""
 
 
+class Phase8ExecutionSchemaOrderTypeAuthorityError(Phase8ExecutionSchemaError, ValueError):
+    """Raised when a PREPARED `protective_exit_handoffs` row's own
+    `target_order_type` disagrees with the committed `config/settings.yaml`
+    symbol -> market_type -> expected protective `target_order_type`
+    authority (equities: plain STOP; BTC/USD: STOP_LIMIT) -- independent-
+    review remediation (Finding 1): the prior check only rejected one
+    direction (a crypto 'gtc' target claiming plain 'stop'), silently
+    accepting the opposite divergence (an equity 'day' target claiming
+    'stop_limit'). Also a `ValueError` so existing `pytest.raises(
+    ValueError)` callers of `build_protective_exit_handoff_canonical_content`
+    keep working unchanged."""
+
+
 DROP_PREDECESSOR_TRIGGER_DDL = f"DROP TRIGGER {_TRIGGER_NAME}"
 _CREATED_AT_EPOCH_US_SQL = """(
     (CAST(strftime('%s', NEW.created_at) AS INTEGER) * 1000000)
@@ -634,13 +647,15 @@ class _ExactFillAuthorityAggregate:
     `SUM(quantity * price)` REAL promotion, or a fixed `2**53` shortcut),
     the Python-integer-accumulated aggregate scaled quantity equals both
     the immutable `replacement_quantity_scaled` and the target order's
-    own exactly-scaled full `filled_quantity`, the Python-integer
-    weighted numerator is exactly divisible by that aggregate quantity,
-    and the resulting exact scaled weighted average equals the target
+    own exactly-scaled full `filled_quantity`, and the deterministic
+    floor of the Python-integer weighted numerator divided by that
+    aggregate quantity (`weighted // total_quantity` -- the weighted
+    average need not divide exactly at price scale) equals the target
     order's own exactly-scaled positive `filled_avg_price`. At least one
     fill row is required; zero rows, one invalid/mismatched row hiding
     behind otherwise-valid rows, an aggregate underfill/overfill, or a
-    nondivisible/mismatched weighted average all finalize to `0`."""
+    floor average mismatched against the persisted order average all
+    finalize to `0`."""
 
     def __init__(self) -> None:
         self._invalid = False
@@ -706,8 +721,6 @@ class _ExactFillAuthorityAggregate:
         except ValueError:
             return 0
         if order_quantity_scaled != self._total_quantity:
-            return 0
-        if self._weighted % self._total_quantity:
             return 0
         return 1 if self._weighted // self._total_quantity == order_avg_price_scaled else 0
 
@@ -782,6 +795,71 @@ def resolve_expected_target_time_in_force(
             f"symbol {symbol!r} has no config/settings.yaml market_type mapping"
         )
     return time_in_force
+
+
+# Independent-review remediation (Finding 1): the same symbol -> market_type
+# authority `_MARKET_TYPE_TO_TARGET_TIME_IN_FORCE` resolves also determines
+# the one accepted protective `target_order_type` (equities: plain STOP;
+# BTC/USD: STOP_LIMIT -- Alpaca crypto has no plain STOP). Deliberately
+# duplicated here rather than imported, mirroring
+# `_MARKET_TYPE_TO_TARGET_TIME_IN_FORCE`'s own existing precedent, so this
+# v4-owned authority never silently drifts if a future edit to any other
+# module's own mapping changes without a matching, independently-reviewed
+# v4 change here.
+_MARKET_TYPE_TO_TARGET_ORDER_TYPE: dict[str, str] = {
+    "equity": "stop",
+    "crypto": "stop_limit",
+}
+
+
+def resolve_symbol_target_order_type_map(config_dir: Path = DEFAULT_CONFIG_DIR) -> dict[str, str]:
+    """The one authoritative, fail-closed symbol -> expected protective
+    `target_order_type` mapping, resolved once from the committed `config/
+    settings.yaml` at `config_dir` via `_MARKET_TYPE_TO_TARGET_ORDER_TYPE`.
+    Raises `Phase8ExecutionSchemaOrderTypeAuthorityError` fail-closed on a
+    config-load failure, a duplicated symbol entry, or a symbol resolving to
+    a `market_type` outside the closed equity/crypto vocabulary -- never
+    silently drops or overwrites a conflicting entry."""
+    try:
+        settings = load_settings(config_dir)
+    except Exception as exc:
+        raise Phase8ExecutionSchemaOrderTypeAuthorityError(
+            f"failed to load settings.yaml from {config_dir}: {exc}"
+        ) from exc
+    mapping: dict[str, str] = {}
+    for entry in settings.symbols:
+        if entry.symbol in mapping:
+            raise Phase8ExecutionSchemaOrderTypeAuthorityError(
+                f"config/settings.yaml symbol {entry.symbol!r} is duplicated"
+            )
+        order_type = _MARKET_TYPE_TO_TARGET_ORDER_TYPE.get(entry.market_type)
+        if order_type is None:
+            raise Phase8ExecutionSchemaOrderTypeAuthorityError(
+                f"symbol {entry.symbol!r} resolves to unsupported market_type "
+                f"{entry.market_type!r} in config/settings.yaml"
+            )
+        mapping[entry.symbol] = order_type
+    return mapping
+
+
+def resolve_expected_target_order_type(symbol: str, config_dir: Path = DEFAULT_CONFIG_DIR) -> str:
+    """Resolves the single authoritative expected protective
+    `target_order_type` for `symbol` from `resolve_symbol_target_order_type_
+    map`. Fails closed with `Phase8ExecutionSchemaOrderTypeAuthorityError`
+    for a non-`str` symbol or a symbol absent from `config/settings.yaml`,
+    exactly as `resolve_symbol_target_order_type_map` fails closed for every
+    other configuration defect."""
+    if type(symbol) is not str:
+        raise Phase8ExecutionSchemaOrderTypeAuthorityError(
+            f"symbol must be an exact str, got {symbol!r}"
+        )
+    mapping = resolve_symbol_target_order_type_map(config_dir)
+    order_type = mapping.get(symbol)
+    if order_type is None:
+        raise Phase8ExecutionSchemaOrderTypeAuthorityError(
+            f"symbol {symbol!r} has no config/settings.yaml market_type mapping"
+        )
+    return order_type
 
 
 def _make_sqlite_expected_time_in_force_for_symbol(symbol_map: dict[str, str]):
@@ -2506,13 +2584,16 @@ def build_protective_exit_handoff_canonical_content(
     re-verifies against, independent of the current, mutable `orders`/
     `protective_stops` rows. No SQLite. Task 5C1 v4 remediation
     (all-five-strategy time-in-force authority): `target_time_in_force`
-    must equal `resolve_expected_target_time_in_force(symbol, config_dir)`
-    -- the one committed `config/settings.yaml`-derived authority, never an
-    untrusted caller string alone -- which is the one I/O this function
-    performs (reading `config_dir`'s `settings.yaml`); a `gtc` (crypto)
-    resolution additionally requires `target_order_type == 'stop_limit'`
-    (Alpaca crypto has no plain STOP). Returns `(canonical_json,
-    content_hash)`."""
+    must equal `resolve_expected_target_time_in_force(symbol, config_dir)`,
+    and `target_order_type` must equal `resolve_expected_target_order_type(
+    symbol, config_dir)` -- the same committed `config/settings.yaml`-
+    derived authority, never an untrusted caller string alone (independent-
+    review remediation, Finding 1: this bidirectional order-type check
+    replaces a prior one-directional check that only rejected a crypto
+    ('gtc') target claiming plain 'stop', silently accepting the opposite
+    divergence of an equity ('day') target claiming 'stop_limit'). Reading
+    `config_dir`'s `settings.yaml` is the only I/O this function performs.
+    Returns `(canonical_json, content_hash)`."""
     for name, value in (
         ("handoff_id", handoff_id),
         ("strategy_exit_close_reservation_id", strategy_exit_close_reservation_id),
@@ -2552,10 +2633,11 @@ def build_protective_exit_handoff_canonical_content(
             "target_time_in_force must equal the config-resolved expected value "
             f"{expected_time_in_force!r} for symbol {symbol!r}, got {target_time_in_force!r}"
         )
-    if expected_time_in_force == "gtc" and target_order_type == "stop":
-        raise ValueError(
-            "target_order_type must be 'stop_limit' for a crypto ('gtc') "
-            f"target_time_in_force, got {target_order_type!r}"
+    expected_order_type = resolve_expected_target_order_type(symbol, config_dir)
+    if target_order_type != expected_order_type:
+        raise Phase8ExecutionSchemaOrderTypeAuthorityError(
+            "target_order_type must equal the config-resolved expected value "
+            f"{expected_order_type!r} for symbol {symbol!r}, got {target_order_type!r}"
         )
     _require_positive_int("target_stop_price_scaled", target_stop_price_scaled)
     if target_stop_price_scaled > _MAX_INJECTIVE_SCALED_REAL_INTEGER:

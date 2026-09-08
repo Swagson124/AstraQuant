@@ -86,7 +86,7 @@ import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -128,18 +128,23 @@ from tradebot.backtest.optimizer import (
     materialize_candidate_runtime_config,
     select_interaction_candidates,
 )
+from tradebot.backtest.runner import _timeframe_text
 from tradebot.backtest.validation_costs import build_cost_scenario
 from tradebot.backtest.validation_models import (
     DatasetManifest,
     InnerValidationEvidence,
     ParameterCandidate,
     StrategyValidationEvidence,
+    ValidationCandidateIneligibility,
     ValidationConfig,
     ValidationFold,
+    ValidationRunKey,
     ValidationRunReceipt,
     _exact_model_fields,
     _require_sha256,
+    _require_utc,
     _revalidate_validation_config,
+    validation_candidate_scope_digest,
 )
 from tradebot.backtest.validation_report import (
     _quantize_metric_decimal,
@@ -163,6 +168,7 @@ from tradebot.core.config import (
     load_settings,
     load_strategy_configs,
 )
+from tradebot.core.timeframe import Timeframe
 
 __all__ = ["RunValidationInputError", "main", "run_validation"]
 
@@ -1099,6 +1105,143 @@ def _publish_holdout_completion(path: Path, payload: Mapping[str, object]) -> No
         raise
 
 
+def _holdout_pre_execution_marker_path(
+    manifest_sha256: str, seal_sha256: str, run_key_digest: str
+) -> Path:
+    """The one deterministic registry path for one final-holdout run's own
+    pre-execution marker, beneath the fixed `_HOLDOUT_SEAL_REGISTRY_ROOT` --
+    the same immutable-registry namespace `_holdout_completion_path` already
+    uses, keyed by dataset canonical identity, the exact frozen seal that
+    authorized this run, and this run's own exact `run_key.digest`."""
+    for label, digest in (
+        ("manifest_sha256", manifest_sha256),
+        ("seal_sha256", seal_sha256),
+        ("run_key_digest", run_key_digest),
+    ):
+        _require_sha256(label, digest)
+    return (
+        _HOLDOUT_SEAL_REGISTRY_ROOT
+        / f"{manifest_sha256}.pre-execution"
+        / seal_sha256
+        / f"{run_key_digest}.json"
+    )
+
+
+def _holdout_pre_execution_marker_identity(
+    *, manifest_sha256: str, seal_sha256: str, run_key: ValidationRunKey
+) -> dict[str, object]:
+    """The immutable identity fields one pre-execution marker binds --
+    dataset canonical identity, the exact frozen seal, this run's own exact
+    `run_key_digest`, engine_version, strategy, cost multiplier, and fold/
+    window. Deliberately excludes `published_at_utc` (a wall-clock evidence
+    field, never part of this identity): two publish attempts for the exact
+    same run must always agree on this identity regardless of when each one
+    happened to run."""
+    return {
+        "schema_version": 1,
+        "dataset_manifest_sha256": manifest_sha256,
+        "seal_sha256": seal_sha256,
+        "run_key_digest": run_key.digest,
+        "engine_version": run_key.engine_version,
+        "strategy_name": run_key.strategy_name,
+        "cost_multiplier": run_key.cost_multiplier,
+        "fold_sha256": run_key.fold_sha256,
+        "score_start": run_key.score_start.isoformat() if run_key.score_start is not None else None,
+        "score_end": run_key.score_end.isoformat() if run_key.score_end is not None else None,
+    }
+
+
+def _publish_holdout_pre_execution_marker(
+    *, manifest_sha256: str, seal_sha256: str, run_key: ValidationRunKey
+) -> None:
+    """Atomically publishes one canonical, immutable pre-execution marker
+    for `run_key`'s own exact `run_key.digest`, immediately before this
+    process's own first final-holdout child/subprocess is ever allowed to
+    touch its first holdout bar -- called once per pending request, strictly
+    before `_run_batch` is ever invoked for it (`_run_or_resume_holdout_
+    locked`). A byte-identical resubmission of the exact same immutable
+    identity (`_holdout_pre_execution_marker_identity`) is an allowed
+    idempotent resume -- this call is then a no-op, and the marker's own
+    original `published_at_utc` is left untouched; any disagreement of any
+    kind in that identity refuses here, before this run's own subprocess is
+    ever spawned. Never a supersession/reseal -- exactly like the top-level
+    holdout seal and per-run completion registry entries this function's
+    own path sits alongside, a conflicting marker is refused, never
+    overwritten."""
+    if manifest_sha256 != run_key.dataset_manifest_sha256:
+        raise RunValidationInputError(
+            f"final-holdout pre-execution marker manifest_sha256 ({manifest_sha256!r}) disagrees "
+            f"with run_key.dataset_manifest_sha256 ({run_key.dataset_manifest_sha256!r}) -- "
+            "refusing before any filesystem mutation"
+        )
+    if (
+        run_key.run_stage != "final_holdout"
+        or run_key.score_start is None
+        or run_key.score_end is None
+        or run_key.score_start < run_key.replay_start
+        or run_key.score_end > run_key.replay_end
+        or run_key.score_end <= run_key.score_start
+    ):
+        raise RunValidationInputError(
+            "final-holdout pre-execution marker requires run_stage == 'final_holdout' with a "
+            f"consistent holdout score/replay window, got run_stage={run_key.run_stage!r} "
+            f"score_start={run_key.score_start!r} score_end={run_key.score_end!r} "
+            f"replay_start={run_key.replay_start!r} replay_end={run_key.replay_end!r} -- "
+            "refusing before any filesystem mutation"
+        )
+    identity = _holdout_pre_execution_marker_identity(
+        manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=run_key
+    )
+    path = _checked_registry_file_path(
+        _holdout_pre_execution_marker_path(manifest_sha256, seal_sha256, run_key.digest),
+        create_parents=True,
+    )
+    payload = dict(identity)
+    payload["published_at_utc"] = datetime.now(UTC).isoformat()
+    canonical_bytes = _canonical_json_bytes(payload)
+    try:
+        _atomic_create_once(path, canonical_bytes)
+        return
+    except FileExistsError:
+        pass
+    try:
+        existing_bytes = _read_checked_registry_bytes(path)
+    except OSError as exc:
+        raise RunValidationInputError(
+            f"{path}: unreadable holdout pre-execution marker: {exc}"
+        ) from exc
+    try:
+        existing_payload = json.loads(existing_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunValidationInputError(
+            f"{path}: corrupt holdout pre-execution marker: {exc}"
+        ) from exc
+    published_at_ok = False
+    if isinstance(existing_payload, dict):
+        published_at_raw = existing_payload.get("published_at_utc")
+        if isinstance(published_at_raw, str):
+            try:
+                parsed_published_at = datetime.fromisoformat(published_at_raw)
+                _require_utc("published_at_utc", parsed_published_at)
+            except ValueError:
+                published_at_ok = False
+            else:
+                published_at_ok = True
+    conflicting = (
+        not isinstance(existing_payload, dict)
+        or set(existing_payload) != set(identity) | {"published_at_utc"}
+        or any(existing_payload.get(key) != value for key, value in identity.items())
+        or not published_at_ok
+        or _canonical_json_bytes(existing_payload) != existing_bytes
+    )
+    if conflicting:
+        raise RunValidationInputError(
+            f"final-holdout pre-execution marker for run {run_key.digest} already exists with "
+            "conflicting immutable identity fields -- refusing before this run's own subprocess "
+            "execution"
+        )
+
+
 def _run_or_resume_holdout_locked(
     runner: ValidationRunner,
     output_dir: Path,
@@ -1106,7 +1249,11 @@ def _run_or_resume_holdout_locked(
     *,
     manifest_sha256: str,
     seal_sha256: str,
-) -> tuple[tuple[ValidationRunReceipt, ...], dict[str, dict[str, object]]]:
+) -> tuple[
+    tuple[ValidationRunReceipt, ...],
+    dict[str, dict[str, object]],
+    tuple[ValidationCandidateIneligibility, ...],
+]:
     receipts_by_digest: dict[str, ValidationRunReceipt] = {}
     summaries_by_digest: dict[str, dict[str, object]] = {}
     pending: list[ValidationRunRequest] = []
@@ -1129,8 +1276,15 @@ def _run_or_resume_holdout_locked(
         else:
             pending.append(request)
 
+    ineligibilities: tuple[ValidationCandidateIneligibility, ...] = ()
     if pending:
-        new_receipts, new_verified = _run_batch(runner, output_dir, tuple(pending))
+        for request in pending:
+            _publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256,
+                seal_sha256=seal_sha256,
+                run_key=request.run_key,
+            )
+        new_receipts, new_verified, ineligibilities = _run_batch(runner, output_dir, tuple(pending))
         for receipt in new_receipts:
             digest = receipt.run_key.digest
             verified = new_verified[digest]
@@ -1148,8 +1302,18 @@ def _run_or_resume_holdout_locked(
                 "has_control_activation": _has_control_activation(verified),
             }
 
-    ordered_receipts = tuple(receipts_by_digest[request.run_key.digest] for request in requests)
-    return ordered_receipts, summaries_by_digest
+    # Task 8: a request whose own candidate is candidate-wide capital-safety
+    # terminal (post-freeze -- this candidate was already sealed) never
+    # produces a receipt; its digest is simply absent here rather than
+    # raising -- the caller decides how a strategy missing one or more of
+    # its own sealed holdout receipts is reported (never unsealed,
+    # reselected, or substituted).
+    ordered_receipts = tuple(
+        receipts_by_digest[request.run_key.digest]
+        for request in requests
+        if request.run_key.digest in receipts_by_digest
+    )
+    return ordered_receipts, summaries_by_digest, ineligibilities
 
 
 def _run_or_resume_holdout(
@@ -1159,7 +1323,11 @@ def _run_or_resume_holdout(
     *,
     manifest_sha256: str,
     seal_sha256: str,
-) -> tuple[tuple[ValidationRunReceipt, ...], dict[str, dict[str, object]]]:
+) -> tuple[
+    tuple[ValidationRunReceipt, ...],
+    dict[str, dict[str, object]],
+    tuple[ValidationCandidateIneligibility, ...],
+]:
     with _dataset_registry_lock(manifest_sha256):
         return _run_or_resume_holdout_locked(
             runner,
@@ -1599,21 +1767,84 @@ def _build_request(
 
 def _run_batch(
     runner: ValidationRunner, output_dir: Path, requests: Sequence[ValidationRunRequest]
-) -> tuple[tuple[ValidationRunReceipt, ...], dict[str, VerifiedBacktestArtifacts]]:
+) -> tuple[
+    tuple[ValidationRunReceipt, ...],
+    dict[str, VerifiedBacktestArtifacts],
+    tuple[ValidationCandidateIneligibility, ...],
+]:
     """Runs every request in one batch (letting `ValidationRunner` dedupe
-    and parallelize them), and returns `(receipts, verified_by_digest)`,
-    where `verified_by_digest` maps each request's own `run_key.digest` to
-    its fully re-verified artifacts."""
-    receipts = runner.run(tuple(requests))
+    and parallelize them), and returns `(receipts, verified_by_digest,
+    ineligibilities)`, where `verified_by_digest` maps each request's own
+    `run_key.digest` to its fully re-verified artifacts.
+
+    Task 8: a request whose own candidate is (already, or newly this call)
+    candidate-wide capital-safety terminal never produces a receipt
+    (`ValidationRunner.run`'s own contract) -- its digest is simply absent
+    from both `receipts`/`verified_by_digest` here, never a `KeyError`.
+    `ineligibilities` carries every unique candidate-wide terminal
+    disqualification known after this call (`ValidationRunBatchResult`'s
+    own docstring); callers decide, per their own pre-freeze/post-freeze
+    position, how a missing digest changes their own selection/verdict.
+
+    Phase 9 P1-2 remediation: every one of `requests` is proven to have
+    exactly one disposition before this call ever returns -- an
+    authenticated receipt, or exact-scope terminal coverage, where "exact
+    scope" is `validation_candidate_scope_digest` (never fold/cost-
+    multiplier/run-stage-specific, matching that helper's own contract), of
+    either one of `ineligibilities`' own triggering `run_key` or one of its
+    own `discarded_run_keys`. A scope-based match (never a literal digest-
+    string/full-`ValidationRunKey` match) is required because a request
+    whose own candidate scope was already durably terminal *before* this
+    exact call (`ValidationRunner.run`'s own "Task 8 aggregation seam") is
+    silently skipped there -- its own digest never appears in any
+    `discarded_run_keys` recorded by an earlier call -- while the scope
+    itself is still correctly present in this call's own returned
+    `ineligibilities` (`ValidationRunner.run` always surfaces every already-
+    durable terminal record relevant to this exact batch's own requests).
+    A request digest that is simply missing (neither a receipt nor any
+    scope coverage -- a wrong-candidate/wrong-strategy/wrong-scope
+    disqualification never counts), or claimed by both a receipt and a
+    terminal-scope disposition (overlapping, never exactly one), is never
+    silently treated as an ordinary terminal absence -- `ValidationRunner`/
+    its own subprocess batch runner returning an incomplete or inconsistent
+    result is a fatal orchestration defect, raised here as
+    `ValidationRunError`, never downgraded to a partial report."""
+    batch_result = runner.run(tuple(requests))
+    receipts = batch_result.receipts
+    ineligibilities = batch_result.ineligibilities
     receipts_by_digest = {r.run_key.digest: r for r in receipts}
+
+    terminal_scope_digests: set[str] = set()
+    for ineligibility in ineligibilities:
+        for covering_key in (ineligibility.run_key, *ineligibility.discarded_run_keys):
+            terminal_scope_digests.add(validation_candidate_scope_digest(covering_key))
+
     verified_by_digest: dict[str, VerifiedBacktestArtifacts] = {}
     for request in requests:
         digest = request.run_key.digest
-        receipt = receipts_by_digest[digest]
-        verified_by_digest[digest] = read_verified_backtest_artifacts(
-            output_dir / "runs-store" / receipt.run_dir
+        receipt = receipts_by_digest.get(digest)
+        is_scope_covered = validation_candidate_scope_digest(request.run_key) in (
+            terminal_scope_digests
         )
-    return receipts, verified_by_digest
+        if receipt is not None and is_scope_covered:
+            raise ValidationRunError(
+                f"_run_batch: request {digest} carries both an authenticated receipt and a "
+                "terminal-scope disposition -- overlapping, never exactly one, fatal "
+                "orchestration defect"
+            )
+        if receipt is not None:
+            verified_by_digest[digest] = read_verified_backtest_artifacts(
+                output_dir / "runs-store" / receipt.run_dir
+            )
+            continue
+        if not is_scope_covered:
+            raise ValidationRunError(
+                f"_run_batch: request {digest} (strategy {request.run_key.strategy_name!r}, "
+                f"candidate {request.run_key.candidate_hash}) has neither an authenticated "
+                "receipt nor exact-scope terminal ineligibility coverage -- incomplete batch "
+                "disposition is a fatal orchestration defect"
+            )
+    return receipts, verified_by_digest, ineligibilities
 
 
 def _fold_scoped_metrics(
@@ -1775,6 +2006,7 @@ def _select_candidates_for_fold(
     baseline_requests_by_strategy: Mapping[str, tuple[ValidationRunRequest, ...]] | None = None,
     baseline_verified_by_digest: Mapping[str, VerifiedBacktestArtifacts] | None = None,
     baseline_receipts: tuple[ValidationRunReceipt, ...] = (),
+    baseline_ineligibilities: tuple[ValidationCandidateIneligibility, ...] = (),
 ) -> tuple[
     dict[
         str,
@@ -1787,6 +2019,8 @@ def _select_candidates_for_fold(
         ],
     ],
     tuple[ValidationRunReceipt, ...],
+    tuple[ValidationCandidateIneligibility, ...],
+    dict[str, ValidationRunKey],
 ]:
     """PROJECT.md §79 production baseline-first cross-strategy scheduler
     for one outer fold's own nested inner-validation candidate selection
@@ -1825,29 +2059,54 @@ def _select_candidates_for_fold(
     fold-scoped evaluated pool -- never another strategy's, never outer-
     OOS/holdout data.
 
-    Returns `(per_strategy, receipts)`: `per_strategy` maps each
-    `strategy.name` to `(candidate_pool, selected_candidate,
-    has_profitable_neighborhood, fold_trace, requests_by_digest)` (`fold_
-    trace` is this strategy's own durable inner-evidence/ranking trace, one
-    plain-dict entry per evaluated candidate, canonically sorted by
-    `candidate_hash`, carrying exactly the fields `_evidence_sort_key`
-    itself ranks on); `receipts` is every `ValidationRunReceipt` produced
-    across every wave this fold actually ran, in submission order --
-    returned once at the top level (never duplicated per strategy), since a
-    wave batch genuinely mixes requests from more than one strategy.
+    Returns `(per_strategy, receipts, ineligibilities, run_keys_by_digest)`:
+    `per_strategy` maps each `strategy.name` to `(candidate_pool,
+    selected_candidate, has_profitable_neighborhood, fold_trace,
+    requests_by_digest)` (`fold_trace` is this strategy's own durable
+    inner-evidence/ranking trace, one plain-dict entry per evaluated
+    candidate, canonically sorted by `candidate_hash`, carrying exactly the
+    fields `_evidence_sort_key` itself ranks on); `receipts` is every
+    `ValidationRunReceipt` produced across every wave this fold actually
+    ran, in submission order -- returned once at the top level (never
+    duplicated per strategy), since a wave batch genuinely mixes requests
+    from more than one strategy. `run_keys_by_digest` (Phase 9 P1-2
+    remediation) is every `ValidationRunKey` this fold's own waves ever
+    submitted, keyed by its own digest -- success or candidate-wide
+    terminal, and flattened across every strategy (viable or terminal), so
+    a terminal strategy's own baseline request (already dropped from
+    `per_strategy` entirely) is still present here. This is the
+    already-materialized submitted `ValidationRunKey` authority
+    `write_phase9_reports` requires to authenticate any ineligibility this
+    fold discovered, never trusted from the ineligibility record's own
+    say-so alone.
+
+    Task 8: a strategy whose own baseline candidate is (already, or newly
+    this call) candidate-wide capital-safety terminal is *omitted from
+    `per_strategy` entirely* for this fold -- baseline is the one mandatory
+    seed every later wave/selection step depends on, so a terminal baseline
+    leaves no candidate this fold could ever select for that strategy
+    (design doc: "if no candidate remains for a strategy, produce a
+    deterministic non-Gate-A terminal outcome for that strategy"). A
+    terminal *non-baseline* candidate is instead simply excluded from that
+    strategy's own evaluated pool (never selected, ranked, or contributing a
+    metric) while the strategy itself proceeds normally on its surviving
+    candidates. `ineligibilities` carries every unique candidate-wide
+    terminal disqualification discovered or already known during this
+    fold's own waves, plus `baseline_ineligibilities` verbatim.
 
     `baseline_requests_by_strategy`/`baseline_verified_by_digest`/
-    `baseline_receipts` are `_select_candidates_for_all_folds`'s own
-    already-submitted, already-verified baseline wave for *this* fold
-    (PROJECT.md §79 cross-fold baseline-first ordering: every outer fold's
-    own baseline wave is constructed/submitted/completed together, across
-    every fold, before any fold's own nonbaseline request is ever built).
-    When `baseline_requests_by_strategy` is `None` (every direct caller/
-    test that selects exactly one fold on its own), this fold's own
-    baseline wave is planned and submitted here exactly as before."""
+    `baseline_receipts`/`baseline_ineligibilities` are `_select_candidates_
+    for_all_folds`'s own already-submitted, already-verified baseline wave
+    for *this* fold (PROJECT.md §79 cross-fold baseline-first ordering:
+    every outer fold's own baseline wave is constructed/submitted/completed
+    together, across every fold, before any fold's own nonbaseline request
+    is ever built). When `baseline_requests_by_strategy` is `None` (every
+    direct caller/test that selects exactly one fold on its own), this
+    fold's own baseline wave is planned and submitted here exactly as
+    before."""
     strategy_by_name = {strategy.name: strategy for strategy in strategies}
     if not strategy_by_name:
-        return {}, ()
+        return {}, (), (), {}
 
     inner_folds = _plan_inner_folds(fold, policy)
     if not inner_folds:
@@ -1863,6 +2122,9 @@ def _select_candidates_for_fold(
         name: {} for name in strategy_by_name
     }
     verified_by_digest: dict[str, VerifiedBacktestArtifacts] = {}
+    fold_ineligibilities: dict[str, ValidationCandidateIneligibility] = {
+        item.triggering_run_digest: item for item in baseline_ineligibilities
+    }
 
     def _run_wave(wave: Mapping[str, Sequence[ParameterCandidate]]) -> None:
         """Submits every (strategy, candidate) pair in `wave` not already
@@ -1905,17 +2167,22 @@ def _select_candidates_for_fold(
                 ] = per_candidate_requests
         if not pending:
             return
-        batch_receipts, batch_verified = _run_batch(runner, output_dir, tuple(pending.values()))
+        batch_receipts, batch_verified, batch_ineligibilities = _run_batch(
+            runner, output_dir, tuple(pending.values())
+        )
         receipts.extend(batch_receipts)
         for strategy_name, by_hash in new_requests.items():
             requests_by_hash[strategy_name].update(
                 {digest: tuple(reqs) for digest, reqs in by_hash.items()}
             )
         verified_by_digest.update(batch_verified)
+        fold_ineligibilities.update(
+            {item.triggering_run_digest: item for item in batch_ineligibilities}
+        )
 
     def _inner_evidence(
         strategy: StrategyConfig, candidate: ParameterCandidate
-    ) -> InnerValidationEvidence:
+    ) -> InnerValidationEvidence | None:
         # Aggregates only across this candidate's own non-overlapping
         # inner-OOS windows (never inner-training portions, never another
         # outer fold's own inner history, never another strategy's own
@@ -1923,6 +2190,13 @@ def _select_candidates_for_fold(
         # min-profit-factor, max-drawdown aggregation `run_validation`'s
         # own outer-OOS/holdout aggregation already uses across multiple
         # folds.
+        #
+        # Task 8: `None` signals this exact candidate is candidate-wide
+        # capital-safety terminal -- one or more of its own non-overlapping
+        # inner-OOS windows never produced a receipt (`_run_batch` never
+        # raises for this; see its own docstring). Callers must never treat
+        # a `None` result as ordinary zero-evidence: it means "exclude this
+        # candidate from the evaluated pool entirely", never "score it".
         tunable_fields = _tunable_fields_for(strategy.strategy_type)
         baseline_values = _baseline_field_values(strategy, tunable_fields)
         requests = requests_by_hash[strategy.name][candidate.candidate_hash]
@@ -1931,7 +2205,9 @@ def _select_candidates_for_fold(
         profit_factors: list[Decimal] = []
         drawdowns: list[Decimal] = []
         for request in requests:
-            verified = verified_by_digest[request.run_key.digest]
+            verified = verified_by_digest.get(request.run_key.digest)
+            if verified is None:
+                return None
             window_net_profit, window_round_trips, window_pf, window_dd = _fold_scoped_metrics(
                 verified
             )
@@ -1972,10 +2248,19 @@ def _select_candidates_for_fold(
                 baseline_requests_by_strategy[name]
             )
         verified_by_digest.update(baseline_verified_by_digest or {})
-    baseline_evidence: dict[str, InnerValidationEvidence] = {
+    baseline_evidence: dict[str, InnerValidationEvidence | None] = {
         name: _inner_evidence(strategy_by_name[name], candidate)
         for name, candidate in baseline_wave
     }
+    # Task 8: a strategy whose own baseline candidate is candidate-wide
+    # capital-safety terminal has no candidate this fold could ever select
+    # for it (baseline is the mandatory seed every later wave depends on) --
+    # omitted from `per_strategy` below entirely, never planned into wave
+    # 2/3, never scored. `viable_strategy_names` is every other strategy.
+    viable_strategy_names = {
+        name for name, evidence in baseline_evidence.items() if evidence is not None
+    }
+
     # PROJECT.md §79 remediation: a real risk-control activation on any of
     # this baseline's own inner-validation requests (never an equity-curve
     # proxy, see `_has_control_activation`) must fail-close the baseline's
@@ -1987,12 +2272,14 @@ def _select_candidates_for_fold(
             for request in requests_by_hash[name][candidate.candidate_hash]
         )
         for name, candidate in baseline_wave
+        if name in viable_strategy_names
     }
     classification_by_strategy = {
         name: _classify_baseline_result(
             evidence, policy, has_control_activation=baseline_has_control_activation[name]
         )
         for name, evidence in baseline_evidence.items()
+        if evidence is not None
     }
 
     # ---- Wave 2: each strategy's own chosen second wave, branched only
@@ -2005,7 +2292,7 @@ def _select_candidates_for_fold(
             baseline_evidence[name],
             has_control_activation=baseline_has_control_activation[name],
         )
-        for name in strategy_by_name
+        for name in viable_strategy_names
     }
     _run_wave(second_wave)
 
@@ -2015,13 +2302,21 @@ def _select_candidates_for_fold(
     # grid. ----
     one_factor_evidence_by_strategy: dict[str, dict[str, InnerValidationEvidence]] = {}
     third_wave: dict[str, tuple[ParameterCandidate, ...]] = {}
-    for name, strategy in strategy_by_name.items():
-        if classification_by_strategy[name] != "borderline":
+    for name in viable_strategy_names:
+        strategy = strategy_by_name[name]
+        if classification_by_strategy.get(name) != "borderline":
             continue
         one_factor_candidates = build_one_factor_candidates(strategy, policy)
+        # Task 8: a terminal one-factor candidate is excluded from the
+        # interaction-wave's own evidence pool (never scored, never
+        # ranked) -- the baseline candidate is always present and non-None
+        # here (guaranteed by `viable_strategy_names`), so this mapping is
+        # never empty even when some other one-factor candidate is
+        # terminal.
         evidence_by_hash = {
-            candidate.candidate_hash: _inner_evidence(strategy, candidate)
+            candidate.candidate_hash: evidence
             for candidate in one_factor_candidates
+            if (evidence := _inner_evidence(strategy, candidate)) is not None
         }
         one_factor_evidence_by_strategy[name] = evidence_by_hash
         interaction_candidates = _plan_fold_interaction_wave(strategy, policy, evidence_by_hash)
@@ -2042,30 +2337,36 @@ def _select_candidates_for_fold(
             dict[str, ValidationRunRequest],
         ],
     ] = {}
-    for name, strategy in strategy_by_name.items():
+    for name in viable_strategy_names:
+        strategy = strategy_by_name[name]
         candidate_by_hash: dict[str, ParameterCandidate] = {}
         evidence_by_hash: dict[str, InnerValidationEvidence] = {}
 
+        # Task 8: baseline is guaranteed non-None here (that is exactly what
+        # `viable_strategy_names` means); every non-baseline candidate below
+        # is recorded only when it has real evidence -- a terminal candidate
+        # is simply never added to `candidate_by_hash`/`evidence_by_hash`,
+        # so it can never be ranked, selected, or contribute a metric.
         _record_candidate_evidence(
             candidate_by_hash, evidence_by_hash, baseline_by_strategy[name], baseline_evidence[name]
         )
         for candidate in second_wave[name]:
-            _record_candidate_evidence(
-                candidate_by_hash, evidence_by_hash, candidate, _inner_evidence(strategy, candidate)
-            )
+            evidence = _inner_evidence(strategy, candidate)
+            if evidence is None:
+                continue
+            _record_candidate_evidence(candidate_by_hash, evidence_by_hash, candidate, evidence)
         if name in one_factor_evidence_by_strategy:
             one_factor_evidence = one_factor_evidence_by_strategy[name]
             for candidate in build_one_factor_candidates(strategy, policy):
-                _record_candidate_evidence(
-                    candidate_by_hash,
-                    evidence_by_hash,
-                    candidate,
-                    one_factor_evidence[candidate.candidate_hash],
-                )
+                evidence = one_factor_evidence.get(candidate.candidate_hash)
+                if evidence is None:
+                    continue
+                _record_candidate_evidence(candidate_by_hash, evidence_by_hash, candidate, evidence)
         for candidate in third_wave.get(name, ()):
-            _record_candidate_evidence(
-                candidate_by_hash, evidence_by_hash, candidate, _inner_evidence(strategy, candidate)
-            )
+            evidence = _inner_evidence(strategy, candidate)
+            if evidence is None:
+                continue
+            _record_candidate_evidence(candidate_by_hash, evidence_by_hash, candidate, evidence)
 
         ordered_candidates = tuple(
             sorted(candidate_by_hash.values(), key=lambda c: c.candidate_hash)
@@ -2135,7 +2436,27 @@ def _select_candidates_for_fold(
             },
         )
 
-    return per_strategy, tuple(receipts)
+    # Task 8 P1-2 remediation: every request this fold's own waves ever
+    # submitted, success or terminal -- the "already-materialized submitted
+    # ValidationRunKey" authority `write_phase9_reports` now requires to
+    # authenticate any ineligibility discovered here (never trusted from the
+    # ineligibility record's own say-so alone). Flattened across every
+    # strategy (viable or candidate-wide terminal) and every candidate, so a
+    # terminal strategy's own baseline request -- dropped from `per_strategy`
+    # entirely above -- is still present here.
+    all_run_keys_by_digest: dict[str, ValidationRunKey] = {
+        request.run_key.digest: request.run_key
+        for by_hash in requests_by_hash.values()
+        for requests in by_hash.values()
+        for request in requests
+    }
+
+    return (
+        per_strategy,
+        tuple(receipts),
+        tuple(sorted(fold_ineligibilities.values(), key=lambda i: i.triggering_run_digest)),
+        all_run_keys_by_digest,
+    )
 
 
 def _plan_fold_baseline_requests(
@@ -2223,6 +2544,8 @@ def _select_candidates_for_all_folds(
         ],
     ],
     tuple[ValidationRunReceipt, ...],
+    tuple[ValidationCandidateIneligibility, ...],
+    dict[str, ValidationRunKey],
 ]:
     """PROJECT.md §79 baseline-first cross-fold scheduler: every outer
     fold's own baseline wave, across every configured strategy, is
@@ -2238,11 +2561,24 @@ def _select_candidates_for_all_folds(
     changes *when* each fold's own baseline wave is submitted, never which
     evidence feeds which fold's own selection.
 
-    Returns `(fold_results, receipts)`: `fold_results` maps each
-    `fold.index` to that fold's own `_select_candidates_for_fold`-shaped
-    `per_strategy` mapping; `receipts` is every `ValidationRunReceipt`
-    produced across every outer fold, combined baseline batch first, in
-    submission order."""
+    Returns `(fold_results, receipts, ineligibilities, run_keys_by_digest)`:
+    `fold_results` maps each `fold.index` to that fold's own `_select_
+    candidates_for_fold`-shaped `per_strategy` mapping (Task 8: a strategy
+    whose baseline is candidate-wide capital-safety terminal is omitted from
+    *every* fold's own `per_strategy`, since the shared baseline batch below
+    means a terminal baseline is discovered/known identically across every
+    fold); `receipts` is every `ValidationRunReceipt` produced across every
+    outer fold, combined baseline batch first, in submission order;
+    `ineligibilities` is every unique candidate-wide terminal
+    disqualification known after this call, from the combined baseline
+    batch and every fold's own later waves; `run_keys_by_digest` is every
+    `ValidationRunKey` ever submitted across every fold (the combined
+    baseline batch plus every fold's own `_select_candidates_for_fold`-own
+    `run_keys_by_digest`), keyed by its own digest -- success or
+    candidate-wide terminal, the same already-materialized submitted
+    `ValidationRunKey` authority `write_phase9_reports` requires to
+    authenticate any ineligibility discovered anywhere in this call, never
+    trusted from the ineligibility record's own say-so alone."""
     baseline_requests_by_fold: dict[int, dict[str, tuple[ValidationRunRequest, ...]]] = {}
     all_baseline_requests: dict[str, ValidationRunRequest] = {}
     for fold in outer_folds:
@@ -2262,7 +2598,7 @@ def _select_candidates_for_all_folds(
             for request in requests:
                 all_baseline_requests[request.run_key.digest] = request
 
-    baseline_receipts, baseline_verified_by_digest = _run_batch(
+    baseline_receipts, baseline_verified_by_digest, baseline_ineligibilities = _run_batch(
         runner, output_dir, tuple(all_baseline_requests.values())
     )
 
@@ -2273,6 +2609,12 @@ def _select_candidates_for_all_folds(
     # for_fold` itself) -- `receipts` starts empty here so that share is
     # counted exactly once, never once here and once per fold.
     receipts: list[ValidationRunReceipt] = []
+    all_ineligibilities: dict[str, ValidationCandidateIneligibility] = {
+        item.triggering_run_digest: item for item in baseline_ineligibilities
+    }
+    all_run_keys_by_digest: dict[str, ValidationRunKey] = {
+        request.run_key.digest: request.run_key for request in all_baseline_requests.values()
+    }
     for fold in outer_folds:
         fold_baseline_requests = baseline_requests_by_fold[fold.index]
         fold_baseline_digests = {
@@ -2285,7 +2627,12 @@ def _select_candidates_for_all_folds(
             for receipt in baseline_receipts
             if receipt.run_key.digest in fold_baseline_digests
         )
-        per_strategy, fold_receipts = _select_candidates_for_fold(
+        (
+            per_strategy,
+            fold_receipts,
+            fold_ineligibilities,
+            fold_run_keys_by_digest,
+        ) = _select_candidates_for_fold(
             strategies,
             policy,
             fold,
@@ -2300,11 +2647,21 @@ def _select_candidates_for_all_folds(
             baseline_requests_by_strategy=fold_baseline_requests,
             baseline_verified_by_digest=baseline_verified_by_digest,
             baseline_receipts=fold_baseline_receipts,
+            baseline_ineligibilities=baseline_ineligibilities,
         )
         fold_results[fold.index] = per_strategy
         receipts.extend(fold_receipts)
+        all_ineligibilities.update(
+            {item.triggering_run_digest: item for item in fold_ineligibilities}
+        )
+        all_run_keys_by_digest.update(fold_run_keys_by_digest)
 
-    return fold_results, tuple(receipts)
+    return (
+        fold_results,
+        tuple(receipts),
+        tuple(sorted(all_ineligibilities.values(), key=lambda i: i.triggering_run_digest)),
+        all_run_keys_by_digest,
+    )
 
 
 def _select_candidate_for_one_fold(
@@ -2335,8 +2692,11 @@ def _select_candidate_for_one_fold(
     one strategy's own waves (no other strategy's own request is ever mixed
     into the same batch when only one strategy is planned). Kept for
     callers/tests that select exactly one strategy's own winner for exactly
-    one outer fold."""
-    per_strategy, receipts = _select_candidates_for_fold(
+    one outer fold. Raises `RunValidationInputError` when this strategy's
+    own baseline candidate is candidate-wide capital-safety terminal for
+    this fold (no candidate to return) -- this thin test-only wrapper never
+    performs the multi-strategy continuation `run_validation` itself does."""
+    per_strategy, receipts, _ineligibilities, _run_keys_by_digest = _select_candidates_for_fold(
         (strategy,),
         policy,
         fold,
@@ -2349,6 +2709,11 @@ def _select_candidate_for_one_fold(
         runner=runner,
         output_dir=output_dir,
     )
+    if strategy.name not in per_strategy:
+        raise RunValidationInputError(
+            f"strategy {strategy.name!r}: baseline candidate is candidate-wide capital-safety "
+            f"terminal for fold {fold.index} -- no candidate remains to select"
+        )
     (
         candidate_pool,
         selected_candidate,
@@ -2630,7 +2995,12 @@ def run_validation(
     all_candidates_by_strategy: dict[str, dict[str, ParameterCandidate]] = {
         strategy.name: {} for strategy in strategies
     }
-    fold_results_by_index, pass_a1_receipts = _select_candidates_for_all_folds(
+    (
+        fold_results_by_index,
+        pass_a1_receipts,
+        pass_a1_ineligibilities,
+        pass_a1_run_keys_by_digest,
+    ) = _select_candidates_for_all_folds(
         strategies,
         policy,
         outer_folds,
@@ -2644,9 +3014,24 @@ def run_validation(
         output_dir=output_dir,
     )
     receipts.extend(pass_a1_receipts)
+    all_ineligibilities: dict[str, ValidationCandidateIneligibility] = {
+        item.triggering_run_digest: item for item in pass_a1_ineligibilities
+    }
+    # Task 8 P1-2 remediation: every request ever submitted by this whole
+    # run, success or terminal -- the authenticated "already-materialized
+    # submitted ValidationRunKey" `write_phase9_reports` requires for every
+    # ineligibility (see `_select_candidates_for_fold`'s own docstring).
+    all_run_keys_by_digest: dict[str, ValidationRunKey] = dict(pass_a1_run_keys_by_digest)
     for fold in outer_folds:
         fold_results = fold_results_by_index[fold.index]
         for strategy in strategies:
+            # Task 8: a strategy absent from this fold's own per_strategy is
+            # candidate-wide capital-safety terminal (its baseline candidate
+            # is unsafe) -- no candidate remains for it in any fold; handled
+            # below by `terminal_strategy_names` after this loop, never
+            # substituted with a fallback candidate here.
+            if strategy.name not in fold_results:
+                continue
             (
                 fold_candidate_pool,
                 fold_selected_candidate,
@@ -2663,6 +3048,74 @@ def run_validation(
             for candidate in fold_candidate_pool:
                 all_candidates_by_strategy[strategy.name][candidate.candidate_hash] = candidate
 
+    # Task 8: a strategy whose own per-fold winner is missing for at least
+    # one outer fold has no candidate this campaign could ever use for its
+    # outer-OOS replay or final holdout -- permanently terminal for the
+    # remainder of this run (never reselected, never substituted). Every
+    # later pass below skips a strategy already in this set, and adds to it
+    # when a later pass discovers its own (post-selection, pre- or
+    # post-freeze) capital-safety ineligibility.
+    terminal_strategy_names: set[str] = {
+        strategy.name
+        for strategy in strategies
+        if len(fold_candidates_by_strategy[strategy.name]) < len(outer_folds)
+    }
+
+    # ---- Task 8 P2-1 remediation: late cross-fold leakage purge. A strategy
+    # still present above (its own baseline survived every fold) can still
+    # carry a *nonbaseline* candidate that only proved capital-safety
+    # terminal in one fold's own wave 2/3 -- discovered independently of any
+    # other fold's own already-completed evaluation of the identical
+    # candidate. An earlier fold's own already-recorded real (now
+    # falsified) evidence for that exact candidate must never survive into
+    # the campaign catalog, that fold's own selection trace, or the
+    # accumulated Pass A1 receipts -- and if that exact candidate was an
+    # earlier fold's own selected *winner*, that whole strategy has no
+    # viable candidate left and becomes terminal too (never reselected or
+    # substituted, matching every other terminal-discovery path in this
+    # module). Other candidates for the same strategy, and every other
+    # strategy, are entirely unaffected. ----
+    nonbaseline_terminal_hashes_by_strategy: dict[str, set[str]] = {}
+    for ineligibility in all_ineligibilities.values():
+        name = ineligibility.run_key.strategy_name
+        if name in terminal_strategy_names:
+            continue
+        nonbaseline_terminal_hashes_by_strategy.setdefault(name, set()).add(
+            ineligibility.candidate_hash
+        )
+    for name, purged_hashes in nonbaseline_terminal_hashes_by_strategy.items():
+        for candidate_hash in purged_hashes:
+            all_candidates_by_strategy[name].pop(candidate_hash, None)
+        strategy_now_terminal = False
+        for fold in outer_folds:
+            winner = fold_candidates_by_strategy[name].get(fold.index)
+            if winner is not None and winner.candidate_hash in purged_hashes:
+                strategy_now_terminal = True
+            fold_traces_by_strategy[name][fold.index] = tuple(
+                entry
+                for entry in fold_traces_by_strategy[name][fold.index]
+                if entry["candidate_hash"] not in purged_hashes
+            )
+        if strategy_now_terminal:
+            terminal_strategy_names.add(name)
+    if nonbaseline_terminal_hashes_by_strategy:
+        purged_scopes = {
+            (name, candidate_hash)
+            for name, hashes in nonbaseline_terminal_hashes_by_strategy.items()
+            for candidate_hash in hashes
+        }
+        receipts = [
+            receipt
+            for receipt in receipts
+            if (receipt.run_key.strategy_name, receipt.run_key.candidate_hash) not in purged_scopes
+        ]
+        kept_digests = {receipt.run_key.digest for receipt in receipts}
+        requests_by_digest = {
+            digest: request
+            for digest, request in requests_by_digest.items()
+            if digest in kept_digests
+        }
+
     # ---- Pass A2: every strategy's own outer-OOS replay, driven by that
     # same strategy's own per-fold winners from Pass A1 above -- entirely
     # before the final-holdout seal below is ever built or enforced (Phase 9
@@ -2672,6 +3125,8 @@ def run_validation(
     per_strategy: dict[str, dict[str, object]] = {}
     selection_trace: list[dict[str, object]] = []
     for strategy in strategies:
+        if strategy.name in terminal_strategy_names:
+            continue
         fold_candidates = fold_candidates_by_strategy[strategy.name]
         fold_has_profitable_neighborhood = fold_has_profitable_neighborhood_by_strategy[
             strategy.name
@@ -2718,9 +3173,25 @@ def run_validation(
                     score_start=fold.score_start,
                     score_end=fold.score_end,
                 )
-        outer_batch_receipts, outer_verified = _run_batch(
+        all_run_keys_by_digest.update(
+            {request.run_key.digest: request.run_key for request in outer_requests.values()}
+        )
+        outer_batch_receipts, outer_verified, outer_ineligibilities = _run_batch(
             runner, output_dir, tuple(outer_requests.values())
         )
+        all_ineligibilities.update(
+            {item.triggering_run_digest: item for item in outer_ineligibilities}
+        )
+        # Task 8: pre-freeze -- this strategy's own already-selected
+        # per-fold candidate turned out capital-safety ineligible on its
+        # full outer-OOS replay. No candidate remains viable for this
+        # strategy (a substitute was never outer-OOS-tested); produce a
+        # deterministic non-Gate-A terminal outcome for it alone and
+        # continue every unrelated strategy.
+        if len(outer_batch_receipts) != len(outer_requests):
+            terminal_strategy_names.add(strategy.name)
+            candidates_by_strategy.pop(strategy.name, None)
+            continue
         receipts.extend(outer_batch_receipts)
         requests_by_digest.update(
             (request.run_key.digest, request) for request in outer_requests.values()
@@ -2780,6 +3251,8 @@ def run_validation(
     # immutable seal to the complete ValidationRunKey identity, not merely
     # to a looser set of planned window/config hints.
     for strategy in strategies:
+        if strategy.name not in per_strategy:
+            continue
         info = per_strategy[strategy.name]
         selected_candidate = info["selected_candidate"]
         holdout_requests: dict[tuple[int, int], ValidationRunRequest] = {}
@@ -2804,48 +3277,86 @@ def run_validation(
                     score_end=fold.score_end,
                 )
         info["holdout_requests"] = holdout_requests
+        all_run_keys_by_digest.update(
+            {request.run_key.digest: request.run_key for request in holdout_requests.values()}
+        )
 
     # ---- Final-holdout seal checkpoint: created/enforced only now, after
     # every strategy's own inner selection and outer-OOS replay above is
     # complete, and strictly before this process ever constructs its first
     # run_stage="final_holdout" request (Phase 9 Packet B remediation:
-    # durable content-addressed final-holdout seal). ----
-    seal_payload = _build_holdout_seal_payload(
-        policy=policy,
-        policy_sha256=policy_sha256,
-        manifest_sha256=manifest_sha256,
-        folds=folds,
-        engine_version=engine_version,
-        preflight_identities=preflight_identities,
-        strategy_seal_inputs={
-            name: {
-                "candidate": info["selected_candidate"],
-                "runtime_config_sha256": info["runtime_config_sha256"],
-                "provenance_version": info["provenance_version"],
-                "backtest_config_sha256_by_cost": info["backtest_config_sha256_by_cost"],
-                "holdout_requests": info["holdout_requests"],
-            }
-            for name, info in per_strategy.items()
-        },
-    )
-    _enforce_and_seal_holdout_plan(seal_payload)
-    seal_sha256 = hashlib.sha256(_canonical_json_bytes(seal_payload)).hexdigest()
+    # durable content-addressed final-holdout seal).
+    #
+    # Task 8 P1-3 remediation: if every configured strategy has already
+    # become candidate-wide capital-safety terminal before this checkpoint
+    # (`per_strategy` empty), never create/enforce a holdout seal at all --
+    # an immutable *empty* seal would permanently occupy this exact dataset
+    # identity's own one-time registry slot (`_seal_registry_path`, keyed
+    # only by `dataset_manifest_sha256`), forever refusing a later
+    # remediated run's own genuine non-empty seal for the identical dataset
+    # (`_enforce_and_seal_holdout_plan_locked` only ever accepts an exact
+    # byte-identical resubmission of an already-sealed plan). Pass B below
+    # is unreachable anyway when `per_strategy` is empty (its own loop
+    # already skips every strategy absent from `per_strategy`), so skipping
+    # the seal checkpoint here changes no downstream Pass B behavior --
+    # `seal_sha256` is simply `None`, matching `write_phase9_reports`'s own
+    # "holdout_seal_sha256 is not required when selection_trace is empty"
+    # contract for this fully-terminal, non-Gate-A outcome. ----
+    if per_strategy:
+        seal_payload = _build_holdout_seal_payload(
+            policy=policy,
+            policy_sha256=policy_sha256,
+            manifest_sha256=manifest_sha256,
+            folds=folds,
+            engine_version=engine_version,
+            preflight_identities=preflight_identities,
+            strategy_seal_inputs={
+                name: {
+                    "candidate": info["selected_candidate"],
+                    "runtime_config_sha256": info["runtime_config_sha256"],
+                    "provenance_version": info["provenance_version"],
+                    "backtest_config_sha256_by_cost": info["backtest_config_sha256_by_cost"],
+                    "holdout_requests": info["holdout_requests"],
+                }
+                for name, info in per_strategy.items()
+            },
+        )
+        _enforce_and_seal_holdout_plan(seal_payload)
+        seal_sha256 = hashlib.sha256(_canonical_json_bytes(seal_payload)).hexdigest()
+    else:
+        seal_sha256 = None
 
     # ---- Pass B: final-holdout replay -- only after the seal above
     # accepted this exact frozen plan. ----
     verdicts = []
     for strategy in strategies:
+        if strategy.name not in per_strategy:
+            continue
         info = per_strategy[strategy.name]
         selected_candidate = info["selected_candidate"]
 
         holdout_requests: dict[tuple[int, int], ValidationRunRequest] = info["holdout_requests"]
-        holdout_batch_receipts, holdout_summaries = _run_or_resume_holdout(
+        holdout_batch_receipts, holdout_summaries, holdout_ineligibilities = _run_or_resume_holdout(
             runner,
             output_dir,
             tuple(holdout_requests.values()),
             manifest_sha256=manifest_sha256,
             seal_sha256=seal_sha256,
         )
+        all_ineligibilities.update(
+            {item.triggering_run_digest: item for item in holdout_ineligibilities}
+        )
+        # Task 8: post-freeze -- the already-sealed finalist candidate
+        # turned out capital-safety ineligible on its own final-holdout
+        # replay. The seal itself is never unsealed, reselected, or
+        # substituted (design doc: "After freeze/holdout, never unseal,
+        # reselect, or silently substitute"); this strategy alone produces
+        # a deterministic non-Gate-A terminal outcome and every unrelated
+        # strategy continues.
+        if len(holdout_batch_receipts) != len(holdout_requests):
+            terminal_strategy_names.add(strategy.name)
+            candidates_by_strategy.pop(strategy.name, None)
+            continue
         receipts.extend(holdout_batch_receipts)
         requests_by_digest.update(
             (request.run_key.digest, request) for request in holdout_requests.values()
@@ -2936,18 +3447,88 @@ def run_validation(
             "reasons": list(verdict.reasons),
         }
 
+    # Task 8: a candidate-wide capital-safety terminal strategy contributes
+    # zero ordinary evidence to the report -- filtered out here regardless
+    # of exactly which pass discovered its own terminal condition, so it can
+    # never leak a receipt, a candidate, a verdict, or a selection-trace
+    # entry into the reviewable evidence set (design doc: "contributes no
+    # performance metrics, cannot be ranked, selected, used as fallback, or
+    # satisfy/reach Gate A"). Its own dedicated `ValidationCandidateIneligibility`
+    # record is the sole evidence of it in the written report.
+    final_receipts = tuple(
+        receipt
+        for receipt in receipts
+        if receipt.run_key.strategy_name not in terminal_strategy_names
+    )
+    final_receipt_digests = {receipt.run_key.digest for receipt in final_receipts}
+    final_requests_by_digest = {
+        digest: request
+        for digest, request in requests_by_digest.items()
+        if digest in final_receipt_digests
+    }
+    final_candidates_by_strategy = {
+        name: candidates
+        for name, candidates in candidates_by_strategy.items()
+        if name not in terminal_strategy_names
+    }
+    final_verdicts = tuple(
+        verdict for verdict in verdicts if verdict.strategy_name not in terminal_strategy_names
+    )
+    final_selection_trace = tuple(
+        entry for entry in selection_trace if entry["strategy_name"] not in terminal_strategy_names
+    )
+    final_source_strategy_configs = {
+        strategy.name: strategy
+        for strategy in strategies
+        if strategy.name not in terminal_strategy_names
+    }
+    # Phase 9 P1-1 remediation: every configured strategy's own enabled
+    # source configuration, regardless of terminal status -- deliberately
+    # never filtered by `terminal_strategy_names` the way
+    # `final_source_strategy_configs` is. `write_phase9_reports`' own
+    # ineligibility authentication authenticates a disqualified strategy's
+    # own evidence.symbol/timeframe against this exact orchestration-
+    # supplied roster, which must still carry that strategy's own entry.
+    enabled_strategy_configs = {strategy.name: strategy for strategy in strategies}
+    # Phase 9 P1 remediation: the exact full anchor-qualified canonical
+    # timeframe text for every enabled strategy, built the identical way
+    # `ValidationRunner`'s own sidecar verification derives it
+    # (`Timeframe.from_config` resolving each strategy's own configured
+    # `market_type`, then `runner._timeframe_text`) -- never a same-prefix
+    # stand-in this call's own orchestration never actually resolved.
+    symbol_market_types = {
+        symbol.symbol: symbol.market_type for symbol in source_provenance.settings.symbols
+    }
+    enabled_strategy_timeframes: dict[str, str] = {}
+    for strategy in strategies:
+        market_type = symbol_market_types.get(strategy.symbol)
+        if market_type is None:
+            raise RunValidationInputError(
+                f"strategy {strategy.name!r} trades {strategy.symbol!r}, which has no "
+                "market_type entry in the runtime config's own settings.yaml symbols list"
+            )
+        enabled_strategy_timeframes[strategy.name] = _timeframe_text(
+            Timeframe.from_config(strategy.timeframe, market_type)
+        )
+
     write_phase9_reports(
         output_dir,
         validation_config=policy,
         dataset_manifest=manifest,
         folds=folds,
-        candidates_by_strategy=candidates_by_strategy,
-        receipts=tuple(receipts),
-        verdicts=tuple(verdicts),
-        selection_trace=tuple(selection_trace),
-        requests_by_digest=requests_by_digest,
-        source_strategy_configs={strategy.name: strategy for strategy in strategies},
+        candidates_by_strategy=final_candidates_by_strategy,
+        receipts=final_receipts,
+        verdicts=final_verdicts,
+        selection_trace=final_selection_trace,
+        requests_by_digest=final_requests_by_digest,
+        source_strategy_configs=final_source_strategy_configs,
         holdout_seal_sha256=seal_sha256,
+        ineligibilities=tuple(
+            sorted(all_ineligibilities.values(), key=lambda item: item.triggering_run_digest)
+        ),
+        submitted_run_keys_by_digest=all_run_keys_by_digest,
+        enabled_strategy_configs=enabled_strategy_configs,
+        enabled_strategy_timeframes=enabled_strategy_timeframes,
     )
     return output_dir
 

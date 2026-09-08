@@ -975,11 +975,25 @@ def _stub_build_request(**kwargs):
     return SimpleNamespace(run_key=run_key)
 
 
-def _run_scheduler(monkeypatch, strategies, policy, fold, metrics_for):
+def _fake_ineligibility(triggering_run_digest: str) -> object:
+    """A tiny `SimpleNamespace` stand-in for `ValidationCandidateIneligibility`
+    -- matching `_fake_verified`/`_stub_build_request`'s own stand-in style
+    -- carrying only the field the scheduler itself ever reads off an
+    ineligibility (`triggering_run_digest`, used both as its own dedup key
+    and its own final sort key)."""
+    return SimpleNamespace(triggering_run_digest=triggering_run_digest)
+
+
+def _run_scheduler(monkeypatch, strategies, policy, fold, metrics_for, *, ineligibilities_for=None):
     """Runs the real `_select_candidates_for_fold` with `_run_batch`/
     `_build_request` stubbed out, and returns `(per_strategy, receipts,
-    calls)`, where `calls` is every batch of requests submitted to
-    `_run_batch`, in submission order (one entry per wave actually run)."""
+    ineligibilities, calls)`, where `calls` is every batch of requests
+    submitted to `_run_batch`, in submission order (one entry per wave
+    actually run). `ineligibilities_for(requests)` optionally supplies this
+    batch's own `ValidationCandidateIneligibility` tuple -- the stubbed
+    stand-in for `_run_batch`'s own third return value -- defaulting to none,
+    so a caller that never exercises capital-safety terminal candidates never
+    has to think about it."""
     calls: list[tuple] = []
 
     def _fake_run_batch(runner, output_dir, requests):
@@ -987,25 +1001,28 @@ def _run_scheduler(monkeypatch, strategies, policy, fold, metrics_for):
         verified = {
             request.run_key.digest: _fake_verified(**metrics_for(request)) for request in requests
         }
-        return (), verified
+        ineligibilities = () if ineligibilities_for is None else ineligibilities_for(requests)
+        return (), verified, ineligibilities
 
     monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch)
     monkeypatch.setattr(run_validation_module, "_build_request", _stub_build_request)
 
-    per_strategy, receipts = run_validation_module._select_candidates_for_fold(
-        tuple(strategies),
-        policy,
-        fold,
-        base_backtest_config=run_validation_module.BacktestConfig(),
-        dataset_manifest=None,
-        policy_sha256="a" * 64,
-        manifest_sha256="b" * 64,
-        source_config_dir=DEFAULT_CONFIG_DIR,
-        work_root=Path("unused-work-root"),
-        runner=None,
-        output_dir=Path("unused-output-dir"),
+    per_strategy, receipts, ineligibilities, _run_keys_by_digest = (
+        run_validation_module._select_candidates_for_fold(
+            tuple(strategies),
+            policy,
+            fold,
+            base_backtest_config=run_validation_module.BacktestConfig(),
+            dataset_manifest=None,
+            policy_sha256="a" * 64,
+            manifest_sha256="b" * 64,
+            source_config_dir=DEFAULT_CONFIG_DIR,
+            work_root=Path("unused-work-root"),
+            runner=None,
+            output_dir=Path("unused-output-dir"),
+        )
     )
-    return per_strategy, receipts, calls
+    return per_strategy, receipts, ineligibilities, calls
 
 
 def _one_factor_frequency_field_hashes(strategy, policy) -> set[str]:
@@ -1060,7 +1077,7 @@ class TestSelectCandidatesForFoldScheduler:
             if dict(c.parameter_values) == _QQQ_MEAN_REVERSION_BASELINE
         )
 
-        _per_strategy, _receipts, calls = _run_scheduler(
+        _per_strategy, _receipts, _ineligibilities, calls = _run_scheduler(
             monkeypatch, (spy, qqq), policy, fold, lambda request: _GOOD_METRICS
         )
 
@@ -1084,7 +1101,7 @@ class TestSelectCandidatesForFoldScheduler:
         strategy, baseline = _spy_baseline_candidate(policy)
         fold = _fold(0, policy)
 
-        per_strategy, _receipts, calls = _run_scheduler(
+        per_strategy, _receipts, _ineligibilities, calls = _run_scheduler(
             monkeypatch, (strategy,), policy, fold, lambda request: _GOOD_METRICS
         )
 
@@ -1125,7 +1142,7 @@ class TestSelectCandidatesForFoldScheduler:
                 return {**_GOOD_METRICS, "control_activations": ("drawdown_breach",)}
             return _GOOD_METRICS
 
-        _per_strategy, _receipts, calls = _run_scheduler(
+        _per_strategy, _receipts, _ineligibilities, calls = _run_scheduler(
             monkeypatch, (strategy,), policy, fold, _metrics_for
         )
 
@@ -1155,7 +1172,7 @@ class TestSelectCandidatesForFoldScheduler:
         fold = _fold(0, policy)
         metrics = {**_GOOD_METRICS, "trade_count": 5}  # 5 * 3 windows = 15 < minimum (100)
 
-        _per_strategy, _receipts, calls = _run_scheduler(
+        _per_strategy, _receipts, _ineligibilities, calls = _run_scheduler(
             monkeypatch, (strategy,), policy, fold, lambda request: metrics
         )
 
@@ -1181,7 +1198,7 @@ class TestSelectCandidatesForFoldScheduler:
             "drawdown_fraction": "0.05",
         }
 
-        _per_strategy, _receipts, calls = _run_scheduler(
+        _per_strategy, _receipts, _ineligibilities, calls = _run_scheduler(
             monkeypatch, (strategy,), policy, fold, lambda request: metrics
         )
 
@@ -1227,7 +1244,7 @@ class TestSelectCandidatesForFoldScheduler:
                 "drawdown_fraction": "0.05",
             }
 
-        per_strategy, _receipts, calls = _run_scheduler(
+        per_strategy, _receipts, _ineligibilities, calls = _run_scheduler(
             monkeypatch, (strategy,), policy, fold, _metrics_for
         )
 
@@ -1288,6 +1305,47 @@ class TestSelectCandidatesForFoldScheduler:
         ]
         assert favored.candidate_hash in {c.candidate_hash for c in candidate_pool}
         assert selected_candidate.candidate_hash in {c.candidate_hash for c in candidate_pool}
+
+
+class TestSelectCandidatesForFoldSchedulerIneligibilityPreservation:
+    """Phase 9 Task 8: `_select_candidates_for_fold`'s own docstring promises
+    its third return value carries every unique candidate-wide terminal
+    disqualification `_run_batch` discovers across every wave this fold
+    actually runs -- deduplicated by `triggering_run_digest`, canonically
+    sorted. A stale two-value stand-in for `_run_batch`'s real three-value
+    `(receipts, verified_by_digest, ineligibilities)` contract would violate
+    that contract and fail unpacking (`ValueError: not enough values to
+    unpack`) the moment the real scheduler tries to assign its own third
+    name -- so this proves the real, positive preservation behavior, not
+    just that unpacking succeeds."""
+
+    def test_ineligibilities_from_every_wave_are_merged_deduped_and_sorted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        policy = _policy()
+        strategy, baseline = _spy_baseline_candidate(policy)
+        fold = _fold(0, policy)
+        wave_digests = iter([("d" * 64,), ("d" * 64, "e" * 64)])
+
+        def _ineligibilities_for(requests):
+            return tuple(_fake_ineligibility(digest) for digest in next(wave_digests))
+
+        _per_strategy, _receipts, ineligibilities, calls = _run_scheduler(
+            monkeypatch,
+            (strategy,),
+            policy,
+            fold,
+            lambda request: _GOOD_METRICS,
+            ineligibilities_for=_ineligibilities_for,
+        )
+
+        assert (
+            len(calls) == 2
+        ), "fixture assumes a qualified baseline (baseline wave + one expansion wave)"
+        digests = [item.triggering_run_digest for item in ineligibilities]
+        assert set(digests) == {"d" * 64, "e" * 64}
+        assert len(digests) == 2, "the digest reported by both waves must be deduplicated"
+        assert digests == sorted(digests)
 
 
 def _fold_with_training_offset(index: int, policy, extra_months: int) -> object:
@@ -1367,23 +1425,25 @@ class TestSelectCandidatesForAllFoldsBaselineFirstOrdering:
             verified = {
                 request.run_key.digest: _fake_verified(**_GOOD_METRICS) for request in requests
             }
-            return (), verified
+            return (), verified, ()
 
         monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch)
         monkeypatch.setattr(run_validation_module, "_build_request", _stub_build_request)
 
-        fold_results, _receipts = run_validation_module._select_candidates_for_all_folds(
-            (spy, qqq),
-            policy,
-            (fold_a, fold_b),
-            base_backtest_config=run_validation_module.BacktestConfig(),
-            dataset_manifest=None,
-            policy_sha256="a" * 64,
-            manifest_sha256="b" * 64,
-            source_config_dir=DEFAULT_CONFIG_DIR,
-            work_root=Path("unused-work-root"),
-            runner=None,
-            output_dir=Path("unused-output-dir"),
+        fold_results, _receipts, _ineligibilities, _run_keys_by_digest = (
+            run_validation_module._select_candidates_for_all_folds(
+                (spy, qqq),
+                policy,
+                (fold_a, fold_b),
+                base_backtest_config=run_validation_module.BacktestConfig(),
+                dataset_manifest=None,
+                policy_sha256="a" * 64,
+                manifest_sha256="b" * 64,
+                source_config_dir=DEFAULT_CONFIG_DIR,
+                work_root=Path("unused-work-root"),
+                runner=None,
+                output_dir=Path("unused-output-dir"),
+            )
         )
 
         assert calls, "the scheduler must submit at least the combined baseline wave"
@@ -1420,3 +1480,66 @@ class TestSelectCandidatesForAllFoldsBaselineFirstOrdering:
                 assert selected_candidate.candidate_hash in {
                     c.candidate_hash for c in candidate_pool
                 }
+
+
+class TestSelectCandidatesForAllFoldsIneligibilityPreservation:
+    """Phase 9 Task 8: `_select_candidates_for_all_folds`'s own docstring
+    promises its third return value carries every unique candidate-wide
+    terminal disqualification known after the combined baseline batch and
+    every outer fold's own later waves -- deduplicated by `triggering_run_
+    digest`, canonically sorted. A stale two-value stand-in for `_run_
+    batch`'s real three-value `(receipts, verified_by_digest,
+    ineligibilities)` contract would violate that contract and fail
+    unpacking (`ValueError: not enough values to unpack`) the moment the
+    real scheduler tries to assign its own third name -- so this proves the
+    real, positive preservation behavior, not just that unpacking
+    succeeds."""
+
+    def test_ineligibilities_across_baseline_and_fold_waves_are_merged_deduped_sorted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        policy = _policy()
+        spy = _strategy("spy_mean_reversion")
+        qqq = _strategy("qqq_mean_reversion")
+        fold_a = _fold_with_training_offset(0, policy, 0)
+        fold_b = _fold_with_training_offset(1, policy, 6)
+
+        calls: list[tuple] = []
+        wave_digests = iter([("d" * 64,), (), ("d" * 64, "e" * 64)])
+
+        def _fake_run_batch(runner, output_dir, requests):
+            calls.append(tuple(requests))
+            verified = {
+                request.run_key.digest: _fake_verified(**_GOOD_METRICS) for request in requests
+            }
+            ineligibilities = tuple(
+                _fake_ineligibility(digest) for digest in next(wave_digests, ())
+            )
+            return (), verified, ineligibilities
+
+        monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch)
+        monkeypatch.setattr(run_validation_module, "_build_request", _stub_build_request)
+
+        _fold_results, _receipts, ineligibilities, _run_keys_by_digest = (
+            run_validation_module._select_candidates_for_all_folds(
+                (spy, qqq),
+                policy,
+                (fold_a, fold_b),
+                base_backtest_config=run_validation_module.BacktestConfig(),
+                dataset_manifest=None,
+                policy_sha256="a" * 64,
+                manifest_sha256="b" * 64,
+                source_config_dir=DEFAULT_CONFIG_DIR,
+                work_root=Path("unused-work-root"),
+                runner=None,
+                output_dir=Path("unused-output-dir"),
+            )
+        )
+
+        assert (
+            len(calls) == 3
+        ), "fixture assumes the combined baseline batch plus one qualified expansion wave per fold"
+        digests = [item.triggering_run_digest for item in ineligibilities]
+        assert set(digests) == {"d" * 64, "e" * 64}
+        assert len(digests) == 2, "the digest reported by more than one batch must be deduplicated"
+        assert digests == sorted(digests)

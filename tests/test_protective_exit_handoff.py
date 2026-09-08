@@ -73,6 +73,7 @@ from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
 from tradebot.execution.admission.phase7d_capital_control_store import Phase7DCapitalControlStore
 from tradebot.execution.admission.phase8_execution_schema import (
     Phase8ExecutionSchemaDriftError,
+    build_protective_exit_reconciliation_content,
     migrate_phase8_execution_schema,
     migrate_phase8_execution_schema_v2,
     migrate_phase8_execution_schema_v3,
@@ -90,7 +91,7 @@ from tradebot.execution.admission.risk_context_service import (
 from tradebot.execution.admission.schema import init_schema
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceAdapter
-from tradebot.execution.idempotency import generate_client_order_id
+from tradebot.execution.idempotency import build_canonical_identity, generate_client_order_id
 from tradebot.execution.replacement_models import (
     AmbiguityReconciliationResult,
     ReplacementOutcome,
@@ -111,10 +112,12 @@ from tradebot.risk.policy_authority import build_canonical_policy
 # for this packet, not a workaround that hides it.
 try:
     from tradebot.execution.admission.protective_exit_handoff_models import (
+        InterveningStrategySignalCausalOrigin,
         PreparedProtectiveExitHandoff,
         ProtectiveExitHandoffError,
         ProtectiveExitHandoffIncoherentBrokerEvidenceError,
         ProtectiveExitHandoffIntegrityError,
+        ProtectiveExitHandoffInterveningStrategySignalMismatchError,
         ProtectiveExitHandoffNotFoundError,
         ProtectiveExitHandoffRecord,
         ProtectiveExitHandoffRelationshipMismatchError,
@@ -125,9 +128,11 @@ try:
         ResolvedLiveTargetForExit,
     )
 except ImportError:
+    InterveningStrategySignalCausalOrigin = None
     PreparedProtectiveExitHandoff = None
     ProtectiveExitHandoffError = None
     ProtectiveExitHandoffIncoherentBrokerEvidenceError = None
+    ProtectiveExitHandoffInterveningStrategySignalMismatchError = None
     ProtectiveExitHandoffIntegrityError = None
     ProtectiveExitHandoffNotFoundError = None
     ProtectiveExitHandoffRecord = None
@@ -1983,6 +1988,75 @@ class TestStageConfirmedReplacement:
         finally:
             conn.close()
 
+    def test_rejects_coordinated_config_divergent_target_order_type(self, tmp_path):
+        """Independent-review remediation (Finding 1): `_verify_referenced_
+        graph_authority`'s PREPARED-state proof re-derives `target_time_
+        in_force` against the real config authority but, before this fix,
+        never did the same for `target_order_type`. A coordinated forgery
+        that mutates `protective_exit_handoffs.target_order_type`, the
+        target order's own `orders.order_type`, and its OTO expected-child
+        projection all together to the same wrong value stays internally
+        self-consistent -- every relationship-graph check that only compares
+        two rows *to each other* passes -- while genuinely disagreeing with
+        SPY's own real equity config-resolved 'stop'.
+        `stage_confirmed_replacement` never calls `_verify_handoff_row_
+        integrity` (unlike `get()`), so only this graph-authority
+        re-derivation can catch it here."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="stage-confirmed-order-type-forgery")
+            store = _store(conn, evidence=evidence)
+            prepared = store.prepare(**_prepare_kwargs(evidence))
+            evidence["replacement_client_order_id"] = prepared.record.replacement_client_order_id
+
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="target_order_type='stop_limit', target_limit_price_scaled=1950",
+                where_clause="handoff_id=?",
+                params=(prepared.record.handoff_id,),
+                bypass_check_constraints=True,
+            )
+            _mutate_immutable_field(
+                conn,
+                table="orders",
+                set_clause="order_type='stop_limit', limit_price=19.5",
+                where_clause="client_order_id=?",
+                params=(evidence["target_client_order_id"],),
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="order_type='stop_limit'",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+            )
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_child_protective_limits",
+                set_clause="protective_order_type='stop_limit', limit_price=1950",
+                where_clause="expected_child_spec_id = (SELECT identity_source_id FROM "
+                "close_reservations WHERE close_reservation_id = ?)",
+                params=(evidence["protective_close_reservation_id"],),
+                bypass_check_constraints=True,
+            )
+
+            forged_evidence = dict(
+                evidence, target_order_type="stop_limit", limit_price_scaled=1950
+            )
+            observed_at = EVALUATED_AT + timedelta(seconds=3)
+            result = _result(forged_evidence, ReplacementOutcome.CONFIRMED, observed_at=observed_at)
+
+            before = conn.total_changes
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.stage_confirmed_replacement(
+                    handoff_id=prepared.record.handoff_id, result=result
+                )
+            assert conn.total_changes == before
+        finally:
+            conn.close()
+
     def test_rejects_replay_with_disagreeing_result_without_dml(self, tmp_path):
         conn = _fully_migrated_connection(tmp_path)
         try:
@@ -2586,6 +2660,96 @@ class TestPreparePositive:
                     replacement=prepared.replacement,
                 )
             assert "must be an AdmittedOrderInstruction" not in str(excinfo.value)
+        finally:
+            conn.close()
+
+
+class TestPrepareAndGetConfigSnapshot:
+    """Independent-review remediation (Finding 1, fifth pass): proves
+    `config_dir` is genuinely threaded end-to-end through both `prepare()`
+    (`_prepare_on_connection`'s own `_resolve_time_in_force` call) and the
+    resulting PREPARED row's own `get()` re-verification (`_verify_
+    referenced_graph_authority`) -- never silently re-resolved against the
+    committed default at either step. A config_dir remapping SPY to
+    crypto resolves BTC/USD's own real production terms (STOP_LIMIT/GTC);
+    seeding the durable target/parent orders to already carry that exact
+    shape lets `prepare()` under the divergent config durably bind
+    'gtc'/'stop_limit' into the handoff row, which the same divergent
+    config's own `get()` call must still accept while the committed
+    default's `get()` call -- now resolving SPY's ordinary equity
+    'day'/'stop' terms -- must disagree with that exact durable snapshot."""
+
+    def test_prepare_and_get_use_the_same_explicit_divergent_config_snapshot(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            divergent_config_dir = tmp_path / "divergent_config"
+            divergent_config_dir.mkdir()
+            divergent_settings_yaml = (
+                "environment: paper\n"
+                "timezone: UTC\n"
+                "symbols:\n"
+                "  - symbol: SPY\n"
+                "    market_type: crypto\n"
+                "data:\n"
+                "  provider: alpaca\n"
+                "  feed_tier: iex\n"
+                "logging:\n"
+                "  level: INFO\n"
+                "execution:\n"
+                "  crypto_protective_stop_limit_buffer_bps: 50\n"
+            )
+            (divergent_config_dir / "settings.yaml").write_text(divergent_settings_yaml)
+
+            # `trg_protective_exit_handoffs_prepared_shape`'s own SQL-level
+            # authority (`phase8_expected_time_in_force_for_symbol`) is
+            # captured once per connection at registration time -- a real
+            # run always registers it against that exact run's own
+            # config_dir (see `tradebot.backtest.runner`'s own
+            # `register_phase8_execution_sql_functions` call) before ever
+            # calling `prepare()`; this test does the identical thing for
+            # its own divergent snapshot.
+            from tradebot.execution.admission.phase8_execution_schema import (
+                register_phase8_execution_sql_functions,
+            )
+
+            register_phase8_execution_sql_functions(conn, config_dir=divergent_config_dir)
+
+            # The target/parent orders' own durable shape already matches
+            # what SPY's real crypto-remapped config resolves to (STOP_
+            # LIMIT/GTC) -- exactly what a genuine prepare() under the
+            # divergent config itself requires the live target to already
+            # carry.
+            evidence = _seed_baseline(
+                conn,
+                suffix="prepare-get-config-snapshot",
+                symbol="SPY",
+                target_order_type="stop_limit",
+                target_time_in_force="gtc",
+                limit_price_scaled=1950,
+                parent_entry_time_in_force="gtc",
+            )
+            divergent_store = ProtectiveExitHandoffStore(
+                conn, _broker_for(evidence), config_dir=divergent_config_dir
+            )
+
+            prepared = divergent_store.prepare(**_prepare_kwargs(evidence))
+            assert prepared.record.target_time_in_force == "gtc"
+            assert prepared.record.target_order_type == "stop_limit"
+
+            # The identical divergent config still accepts this exact
+            # PREPARED row on a fresh get() call.
+            refetched = divergent_store.get(prepared.record.handoff_id)
+            assert refetched == prepared.record
+
+            # The committed default (SPY as equity: day/stop) now
+            # disagrees with this row's own durable gtc/stop_limit
+            # snapshot -- surfaced by `_verify_handoff_row_integrity`'s own
+            # canonical-content rebuild, which fails closed the instant the
+            # config-resolved expected time_in_force disagrees with the
+            # row's own immutable snapshot value.
+            default_store = ProtectiveExitHandoffStore(conn, _broker_for(evidence))
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                default_store.get(prepared.record.handoff_id)
         finally:
             conn.close()
 
@@ -7125,6 +7289,227 @@ class TestReconcileAmbiguity:
         finally:
             conn.close()
 
+    def test_get_rejects_corrupted_original_reconciliation_after_full_reconciliation(
+        self, tmp_path
+    ):
+        """Independent-review remediation (Finding 3): once a handoff has
+        been fully reconciled via `reconcile_ambiguity()`, `get()`'s
+        terminal proof binds against the *effective* (later, ambiguity-
+        reconciliation) pair -- but the original AMBIGUOUS-transition
+        `reconciliation_json`/`resolved_at` pair the row still durably
+        carries must remain independently authenticated too, exactly as
+        rigorously as a bare AMBIGUOUS row's own `reconciliation_json` is.
+        Corrupting only that original payload (post-reconciliation, with
+        the later `ambiguity_reconciliation_json` left byte-for-byte
+        intact) must still fail closed, never silently accepted merely
+        because the effective pair happens to still parse cleanly."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            suffix = "reconcile-corrupt-original-json"
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, suffix, ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            reconciliation = _ambiguity_result(
+                evidence,
+                ReplacementOutcome.CONFIRMED,
+                observed_at=reconciled_at - timedelta(milliseconds=1),
+            )
+            reconciled = store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id,
+                reconciliation=reconciliation,
+                reconciled_at=reconciled_at,
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = "
+                "replace(reconciliation_json, '\"reason\"', '\"reasonx\"')",
+                where_clause="handoff_id=?",
+                params=(reconciled.handoff_id,),
+            )
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.get(reconciled.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_canonical_but_misbound_original_reconciliation(self, tmp_path):
+        """Independent re-review remediation (P2, second pass): the prior
+        Finding 3 fix only proved the original AMBIGUOUS-transition
+        `reconciliation_json` is duplicate-key-safe, exact canonical
+        JSON -- it never bound that payload's own parsed fields to this
+        handoff's own immutable identity or to the sanctioned AMBIGUOUS-
+        shape status vocabulary. A *different*, still byte-for-byte
+        canonical payload -- built through the identical real
+        `build_protective_exit_reconciliation_content` writer, but naming
+        an unrelated `target_status` no genuine AMBIGUOUS transition could
+        ever have recorded ('rejected' is a valid `OrderStatus` value but
+        never one of the three sanctioned AMBIGUOUS profiles: submitted/
+        canceled/filled) -- must still fail closed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            suffix = "reconcile-misbound-original-json"
+            evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+                conn, suffix, ReplacementOutcome.CONFIRMED
+            )
+            reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+            reconciliation = _ambiguity_result(
+                evidence,
+                ReplacementOutcome.CONFIRMED,
+                observed_at=reconciled_at - timedelta(milliseconds=1),
+            )
+            reconciled = store.reconcile_ambiguity(
+                handoff_id=resolved.handoff_id,
+                reconciliation=reconciliation,
+                reconciled_at=reconciled_at,
+            )
+            forged_original_json = build_protective_exit_reconciliation_content(
+                reason="forged-but-canonical original observation",
+                target_client_order_id=evidence["target_client_order_id"],
+                target_status="rejected",
+                replacement_client_order_id=evidence["replacement_client_order_id"],
+                replacement_status="submitted",
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = ?",
+                where_clause="handoff_id=?",
+                params=(forged_original_json, reconciled.handoff_id),
+            )
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.get(reconciled.handoff_id)
+        finally:
+            conn.close()
+
+    def _misbind_later_ambiguity_payload(
+        self, conn, *, outcome: ReplacementOutcome, suffix: str, **forged_overrides
+    ) -> str:
+        """Reconciles a genuine AMBIGUOUS-derived ABORTED/FILLED_INSTEAD
+        handoff, then rewrites its own later `ambiguity_reconciliation_json`
+        to a *different*, still byte-for-byte canonical payload -- built
+        through the identical real `build_protective_exit_reconciliation_
+        content` writer, differing only in whichever field(s)
+        `forged_overrides` names. Returns the handoff_id."""
+        evidence, store, resolved, ambiguous_resolved_at = _seed_reconcile_fixture(
+            conn, suffix, outcome
+        )
+        reconciled_at = ambiguous_resolved_at + timedelta(seconds=1)
+        reconciliation = _ambiguity_result(
+            evidence,
+            outcome,
+            observed_at=reconciled_at - timedelta(milliseconds=1),
+            replacement_status=OrderStatus.CANCELED,
+        )
+        reconciled = store.reconcile_ambiguity(
+            handoff_id=resolved.handoff_id,
+            reconciliation=reconciliation,
+            reconciled_at=reconciled_at,
+        )
+        genuine = json.loads(
+            conn.execute(
+                "SELECT ambiguity_reconciliation_json FROM protective_exit_handoffs "
+                "WHERE handoff_id=?",
+                (reconciled.handoff_id,),
+            ).fetchone()["ambiguity_reconciliation_json"]
+        )
+        forged_fields = dict(genuine, **forged_overrides)
+        forged_later_json = build_protective_exit_reconciliation_content(
+            reason=forged_fields["reason"],
+            target_client_order_id=forged_fields["target_client_order_id"],
+            target_status=forged_fields["target_status"],
+            replacement_client_order_id=forged_fields["replacement_client_order_id"],
+            replacement_status=forged_fields["replacement_status"],
+        )
+        _mutate_immutable_field(
+            conn,
+            table="protective_exit_handoffs",
+            set_clause="ambiguity_reconciliation_json = ?",
+            where_clause="handoff_id=?",
+            params=(forged_later_json, reconciled.handoff_id),
+        )
+        return reconciled.handoff_id
+
+    def test_get_rejects_canonical_but_misbound_later_replacement_identity_aborted(self, tmp_path):
+        """Independent re-review remediation (P2, third pass): for an
+        AMBIGUOUS-derived ABORTED outcome, the later `ambiguity_
+        reconciliation_json`'s own `replacement_client_order_id`/
+        `replacement_status` were never bound to this handoff's own
+        identity or live replacement row -- only CONFIRMED's own branch
+        did. A different, still canonical payload naming an unrelated
+        replacement identity must still fail closed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            handoff_id = self._misbind_later_ambiguity_payload(
+                conn,
+                outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+                suffix="reconcile-misbound-later-replacement-identity-aborted",
+                replacement_client_order_id="tb-unrelated-replacement-forged",
+            )
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                _store(conn).get(handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_canonical_but_misbound_later_replacement_status_aborted(self, tmp_path):
+        """Independent re-review remediation (P2, third pass): a canonical
+        later payload naming a valid `OrderStatus` ('submitted') that no
+        genuine AMBIGUOUS-derived ABORTED reconciliation could ever record
+        (only the broker's own zero-fill terminal statuses -- canceled/
+        rejected/expired -- are ever sanctioned) must still fail closed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            handoff_id = self._misbind_later_ambiguity_payload(
+                conn,
+                outcome=ReplacementOutcome.REJECTED_NO_CHANGE,
+                suffix="reconcile-misbound-later-replacement-status-aborted",
+                replacement_status="submitted",
+            )
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                _store(conn).get(handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_canonical_but_misbound_later_replacement_identity_filled_instead(
+        self, tmp_path
+    ):
+        """Independent re-review remediation (P2, third pass): identical
+        gap for AMBIGUOUS-derived FILLED_INSTEAD -- a different, still
+        canonical later payload naming an unrelated replacement identity
+        must still fail closed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            handoff_id = self._misbind_later_ambiguity_payload(
+                conn,
+                outcome=ReplacementOutcome.FILLED_INSTEAD,
+                suffix="reconcile-misbound-later-replacement-identity-filled-instead",
+                replacement_client_order_id="tb-unrelated-replacement-forged",
+            )
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                _store(conn).get(handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_canonical_but_misbound_later_replacement_status_filled_instead(
+        self, tmp_path
+    ):
+        """Independent re-review remediation (P2, third pass): a canonical
+        later payload naming a valid `OrderStatus` ('submitted') no
+        genuine AMBIGUOUS-derived FILLED_INSTEAD reconciliation could ever
+        record must still fail closed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            handoff_id = self._misbind_later_ambiguity_payload(
+                conn,
+                outcome=ReplacementOutcome.FILLED_INSTEAD,
+                suffix="reconcile-misbound-later-replacement-status-filled-instead",
+                replacement_status="submitted",
+            )
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                _store(conn).get(handoff_id)
+        finally:
+            conn.close()
+
     def test_rejects_missing_handoff(self, tmp_path):
         conn = _fully_migrated_connection(tmp_path)
         try:
@@ -7834,6 +8219,55 @@ class TestResolveLiveTargetForExit:
             assert resolved.symbol == evidence["symbol"]
             assert resolved.existing_handoff is None
             assert type(resolved.target) is Order
+            assert resolved.target == _target_order(evidence)
+        finally:
+            conn.close()
+
+    def test_explicit_divergent_config_snapshot_resolves_genuinely_different_terms(self, tmp_path):
+        """Independent-review remediation (Finding 2, fourth pass): proves
+        `resolve_live_target_for_exit`'s own `expected_order_type`/
+        `expected_time_in_force` resolution (the fresh-OTO/live-target
+        path) genuinely consumes `ProtectiveExitHandoffStore`'s own
+        `config_dir` rather than silently re-resolving against the
+        committed default -- a config_dir remapping SPY to crypto resolves
+        BTC/USD's own real production terms (STOP_LIMIT/GTC) even though
+        this graph's own durable target order row still carries the
+        default equity terms (STOP/DAY), so the divergent snapshot must
+        disagree while the default snapshot still resolves cleanly."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="resolve-fresh-config-snapshot")
+
+            divergent_config_dir = tmp_path / "divergent_config"
+            divergent_config_dir.mkdir()
+            divergent_settings_yaml = (
+                "environment: paper\n"
+                "timezone: UTC\n"
+                "symbols:\n"
+                "  - symbol: SPY\n"
+                "    market_type: crypto\n"
+                "data:\n"
+                "  provider: alpaca\n"
+                "  feed_tier: iex\n"
+                "logging:\n"
+                "  level: INFO\n"
+                "execution:\n"
+                "  crypto_protective_stop_limit_buffer_bps: 50\n"
+            )
+            (divergent_config_dir / "settings.yaml").write_text(divergent_settings_yaml)
+
+            divergent_store = ProtectiveExitHandoffStore(
+                conn, _ExplodingBroker(), config_dir=divergent_config_dir
+            )
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                divergent_store.resolve_live_target_for_exit(
+                    trigger_key=evidence["exit_trigger_key"]
+                )
+
+            default_store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            resolved = default_store.resolve_live_target_for_exit(
+                trigger_key=evidence["exit_trigger_key"]
+            )
             assert resolved.target == _target_order(evidence)
         finally:
             conn.close()
@@ -8774,6 +9208,66 @@ class TestFindProtectiveFillClosedEpisode:
             ),
         )
 
+    @staticmethod
+    def _seed_strategy_exit_close_reservation(
+        conn,
+        *,
+        trigger_key: str,
+        position_episode_id: str,
+        strategy_id: str,
+        symbol: str,
+        created_at_iso: str,
+    ) -> str:
+        """A minimal, schema-valid `close_reservations` row in the exact
+        real initial shape `Phase7BCloseReservationStore`'s own INSERT
+        produces (phase7b_close_reservation_store.py) -- `trigger_key`
+        bound to the requesting EXIT's own trigger_key at creation, `state`
+        the real initial `RESERVED` -- fabricated directly for this exact
+        targeted regression rather than replaying the full prepare()/
+        replace_protection()/resolve() sequence this test has no
+        broker/handler evidence for. `parent_entry_reservation_id`/
+        `supersedes_close_reservation_id` are this episode's own real,
+        already-seeded rows (never fabricated IDs), so no foreign-key
+        reference is ever dangling. Returns the new close_reservation_id
+        so a caller may further transition it through the real
+        `Phase7BCloseReservationStore.release_close_reservation()` API --
+        never a further direct-SQL state mutation, since `close_
+        reservations` is governed by its own real state-transition
+        trigger this fixture must not attempt to bypass."""
+        parent_entry_reservation_id = conn.execute(
+            "SELECT opening_entry_reservation_id FROM position_episodes "
+            "WHERE position_episode_id = ?",
+            (position_episode_id,),
+        ).fetchone()["opening_entry_reservation_id"]
+        supersedes_close_reservation_id = conn.execute(
+            "SELECT close_reservation_id FROM close_reservations "
+            "WHERE position_episode_id = ? AND reservation_kind = 'protective_stop'",
+            (position_episode_id,),
+        ).fetchone()["close_reservation_id"]
+        close_reservation_id = f"cr-strategy-exit-{trigger_key}"
+        expires_at_iso = (datetime.fromisoformat(created_at_iso) + timedelta(days=1)).isoformat()
+        conn.execute(
+            "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+            "position_episode_id, parent_entry_reservation_id, reservation_kind, "
+            "strategy_id, symbol, quantity_scale, price_scale, requested_quantity, "
+            "granted_quantity, remaining_quantity, state, created_at, expires_at, "
+            "supersedes_close_reservation_id) "
+            "VALUES (?, ?, ?, ?, 'strategy_exit', ?, ?, 0, 2, 100, 100, 100, 'RESERVED', "
+            "?, ?, ?)",
+            (
+                close_reservation_id,
+                trigger_key,
+                position_episode_id,
+                parent_entry_reservation_id,
+                strategy_id,
+                symbol,
+                created_at_iso,
+                expires_at_iso,
+                supersedes_close_reservation_id,
+            ),
+        )
+        return close_reservation_id
+
     def test_one_bar_later_closure_is_returned(self, tmp_path):
         """The exact production defect an independent read-only
         investigator reproduced: the protective stop closes the episode on
@@ -8970,13 +9464,33 @@ class TestFindProtectiveFillClosedEpisode:
             conn.close()
 
     # -----------------------------------------------------------------
-    # Independent-review remediation (Critical 1): the current EXIT must be
-    # the first same-series EXIT after the opening ENTER/protective
-    # closure -- no intervening ENTER or EXIT strategy-signal envelope of
-    # any kind (including one whose own admission was later REJECTED,
-    # since the envelope itself is durably recorded at signal-intake time
-    # regardless of the eventual admission verdict), and no cross-
-    # timeframe or corrupted opening-ENTER envelope evidence.
+    # Independent-review remediation (Critical 1): no intervening ENTER
+    # strategy-signal envelope of any kind may exist between the opening
+    # ENTER/protective closure and the current EXIT (including one whose
+    # own admission was later REJECTED, since the envelope itself is
+    # durably recorded at signal-intake time regardless of the eventual
+    # admission verdict), and no cross-timeframe or corrupted opening-ENTER
+    # envelope evidence. An intervening EXIT strategy-signal envelope
+    # dispatched at or before this exact closure's own closure_event_at is
+    # equally a hard failure -- it could have been dispatched against a
+    # still-live episode. An intervening EXIT dispatched strictly after
+    # closure_event_at is skipped rather than hard-failed only once no
+    # close_reservations row exists at its own trigger_key (in any
+    # state/episode) and no orders row exists at its own deterministic
+    # SELL-side identity (Phase 9 remediation, real outer_oos production
+    # failure, hardened after an independent review found "timing alone"
+    # unsound: `position_episodes` has no one-OPEN-per-strategy/symbol
+    # constraint, so an earlier, independently-OPEN episode for the
+    # identical strategy/symbol can still be closed by a genuinely
+    # admitted such EXIT, invisible to the ENTER scan above -- see
+    # `test_intervening_persisted_close_reservation_in_overlapping_
+    # episode_still_raises`). This is a rejection of two specific,
+    # candidate-linked persisted records, never a claim of exhaustively
+    # proven historical inertness -- a candidate with neither record is a
+    # harmless stale
+    # duplicate of the exact same closure, never genuine competing
+    # evidence, and must not itself hard-fail a later, equally legitimate
+    # duplicate.
     # -----------------------------------------------------------------
 
     def test_intervening_rejected_enter_long_signal_raises(self, tmp_path):
@@ -9048,13 +9562,117 @@ class TestFindProtectiveFillClosedEpisode:
         finally:
             conn.close()
 
-    def test_second_distinct_exit_after_genuine_closure_raises(self, tmp_path):
-        """A distinct EXIT_LONG strategy-signal envelope already recorded
-        strictly between the opening ENTER and the current EXIT_LONG's own
-        decision_time has already consumed this closure's own evidence --
-        the current trigger is a second, distinct EXIT for the identical
-        series and must hard-fail, never silently resolve against
-        already-consumed evidence."""
+    def test_intervening_enter_long_signal_raises_typed_causal_origin(self, tmp_path):
+        """The exact intervening-strategy-signal-trigger branch (an
+        ENTER_LONG/EXIT_LONG candidate envelope found strictly between the
+        selected candidate closure's opening ENTER and this EXIT's own
+        decision_time) must raise the narrow
+        `ProtectiveExitHandoffInterveningStrategySignalMismatchError`
+        subtype, still catchable as the plain base
+        `ProtectiveExitHandoffRelationshipMismatchError`, carrying a
+        `causal_origin` with exact structured fields sufficient for later
+        causal binding without parsing the message, and a fixed
+        `reason_code`."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-intervening-typed-origin",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            later_decision_time = closed_bar.end + timedelta(days=1)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                later_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            intervening_decision_time = closed_bar.end + timedelta(hours=1)
+            intervening_bar = _exit_bar(symbol="SPY", decision_time=intervening_decision_time)
+            intervening_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "enter_long",
+                intervening_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=intervening_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=intervening_decision_time,
+                bar=intervening_bar,
+                action="enter_long",
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            expected_episode_id = closed_evidence["position_episode_id"]
+            expected_entry_trigger_key = closed_evidence["entry_trigger_key"]
+            expected_close_reservation_id = closed_evidence["protective_close_reservation_id"]
+            expected_target_client_order_id = closed_evidence["target_client_order_id"]
+
+            with pytest.raises(
+                ProtectiveExitHandoffInterveningStrategySignalMismatchError
+            ) as exc_info:
+                store.find_protective_fill_closed_episode(
+                    trigger_key=later_trigger_key, source_bar=later_bar
+                )
+
+            # Still catchable as the plain base type -- every existing
+            # caller that only knows about
+            # ProtectiveExitHandoffRelationshipMismatchError behaves
+            # identically.
+            assert isinstance(exc_info.value, ProtectiveExitHandoffRelationshipMismatchError)
+            assert str(exc_info.value) == (
+                f"trigger_key {later_trigger_key!r}: an intervening strategy-signal trigger "
+                f"{intervening_trigger_key!r} exists between the opening ENTER and this "
+                "EXIT_LONG's own decision_time"
+            )
+
+            origin = exc_info.value.causal_origin
+            assert isinstance(origin, InterveningStrategySignalCausalOrigin)
+            assert origin.exit_trigger_key == later_trigger_key
+            assert origin.intervening_trigger_key == intervening_trigger_key
+            assert origin.position_episode_id == expected_episode_id
+            assert origin.opening_entry_trigger_key == expected_entry_trigger_key
+            assert origin.protective_close_reservation_id == expected_close_reservation_id
+            assert origin.protective_close_order_id == expected_target_client_order_id
+            assert origin.closure_event_at == closed_bar.end
+            assert origin.exit_decision_time == later_decision_time
+            assert origin.reason_code == "INTERVENING_STRATEGY_SIGNAL_TRIGGER"
+        finally:
+            conn.close()
+
+    def test_repeated_post_closure_duplicate_exit_signals_still_resolve(self, tmp_path):
+        """Real outer_oos production regression: a strategy that re-emits
+        its own EXIT_LONG signal on every subsequent bar (a level-triggered
+        "I believe we should be flat" signal, rather than one fired only on
+        the edge) keeps dispatching fresh, distinct EXIT_LONG triggers for
+        several bars after a protective stop has already closed the
+        episode, before the caller's own broker-evidence check ever gets a
+        chance to short-circuit later bars. Every one of those triggers,
+        including the first, is dispatched *after* this exact closure's own
+        closure_event_at, so none of them could ever have found a live
+        target to admit against (this strategy/symbol can hold only one
+        OPEN position_episode at a time, and any admitted -- or rejected --
+        ENTER_LONG reactivation in between is still an unconditional hard
+        failure via the unchanged ENTER_LONG branch of this exact same
+        check). Each earlier duplicate is therefore provably inert, and the
+        latest EXIT_LONG must still resolve to the genuine closure -- the
+        exact production shape that previously raised
+        `ProtectiveExitHandoffRelationshipMismatchError` and crashed the
+        outer_oos backtest stage after 1,150 saved runs."""
         conn = _fully_migrated_connection(tmp_path)
         try:
             closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
@@ -9079,7 +9697,446 @@ class TestFindProtectiveFillClosedEpisode:
                 decision_time=first_exit_decision_time,
                 bar=first_exit_bar,
             )
-            second_exit_decision_time = closed_bar.end + timedelta(days=1)
+            second_exit_decision_time = closed_bar.end + timedelta(hours=2)
+            second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
+            second_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                second_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_exit_decision_time,
+                bar=second_exit_bar,
+            )
+            third_exit_decision_time = closed_bar.end + timedelta(days=1)
+            third_exit_bar = _exit_bar(symbol="SPY", decision_time=third_exit_decision_time)
+            third_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                third_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=third_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=third_exit_decision_time,
+                bar=third_exit_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            found = store.find_protective_fill_closed_episode(
+                trigger_key=third_exit_trigger_key, source_bar=third_exit_bar
+            )
+
+            assert found == closed_evidence["position_episode_id"]
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("intervening_offset", [timedelta(minutes=30), timedelta(hours=1)])
+    def test_intervening_exit_at_or_before_closure_still_raises(self, tmp_path, intervening_offset):
+        """An intervening EXIT_LONG dispatched at or before this exact
+        closure's own closure_event_at -- unlike the strictly-later
+        duplicates `test_repeated_post_closure_duplicate_exit_signals_
+        still_resolve` proves are harmless -- could genuinely have been
+        dispatched while the episode was still live and attempted to admit
+        against it. This exact boundary (never merely "any distinct EXIT
+        anywhere in the interval") must remain a hard failure: real
+        ambiguity, not a duplicate of already-settled evidence. Parametrized
+        over an intervening offset of 30 minutes (strictly before the 1-hour
+        closure) and exactly 1 hour (equal to the closure) to prove both the
+        before and at-closure boundaries still raise."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_time_iso = "2026-08-09T14:00:00+00:00"
+            entry_decision_time = datetime.fromisoformat(entry_decision_time_iso)
+            evidence = _seed_baseline(
+                conn,
+                suffix="ffc-pre-closure-intervening-exit",
+                decision_time_iso=entry_decision_time_iso,
+                parent_entry_decision_time_iso=entry_decision_time_iso,
+                exit_source_bar_identity=build_bar_identity(
+                    _exit_bar(symbol="SPY", decision_time=entry_decision_time)
+                ),
+                canonical_entry_envelope=True,
+                canonical_exit_envelope=True,
+            )
+            closure_bar = _exit_bar(
+                symbol="SPY", decision_time=entry_decision_time + timedelta(hours=1)
+            )
+            _close_episode_via_ingest(conn, evidence, bar=closure_bar)
+
+            intervening_decision_time = entry_decision_time + intervening_offset
+            intervening_bar = _exit_bar(symbol="SPY", decision_time=intervening_decision_time)
+            intervening_trigger_key = build_trigger_key_for_signal(
+                evidence["strategy_id"], evidence["symbol"], "exit_long", intervening_decision_time
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=intervening_trigger_key,
+                strategy_id=evidence["strategy_id"],
+                symbol=evidence["symbol"],
+                decision_time=intervening_decision_time,
+                bar=intervening_bar,
+            )
+
+            later_decision_time = closure_bar.end + timedelta(days=1)
+            later_bar = _exit_bar(symbol="SPY", decision_time=later_decision_time)
+            later_trigger_key = build_trigger_key_for_signal(
+                evidence["strategy_id"], evidence["symbol"], "exit_long", later_decision_time
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=later_trigger_key,
+                strategy_id=evidence["strategy_id"],
+                symbol=evidence["symbol"],
+                decision_time=later_decision_time,
+                bar=later_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=later_trigger_key, source_bar=later_bar
+                )
+        finally:
+            conn.close()
+
+    def _seed_concurrent_e1_and_protectively_closed_e2(self, conn):
+        """Codex Ultra remediation fixture: `position_episodes` carries
+        only `UNIQUE(symbol, strategy_id, opened_at)` (schema.py), never a
+        one-OPEN-per-strategy/symbol constraint. E1 opens first (t0) and
+        stays OPEN; E2, for the identical strategy/symbol, opens later
+        (t1 > t0) and is genuinely closed via a real protective-stop fill
+        (`_seed_and_close_via_ingest`, the same production
+        `ExecutionLifecycleStore.ingest_execution_batch` seam every
+        positive closure test in this module already uses). E2 becomes
+        this call's own selected candidate closure; E1's own opening ENTER
+        (t0) predates E2's own opening ENTER (t1), so it can never fall
+        inside the `(t1, y.decision_time]` intervening-ENTER scan. Returns
+        `(evidence_e1, evidence_e2, bar_e2)`."""
+        e1_decision_time_iso = "2026-08-09T13:00:00+00:00"
+        e1_decision_time = datetime.fromisoformat(e1_decision_time_iso)
+        evidence_e1 = _seed_baseline(
+            conn,
+            suffix="ffc-e1-concurrent",
+            decision_time_iso=e1_decision_time_iso,
+            exit_source_bar_identity=build_bar_identity(
+                _exit_bar(symbol="SPY", decision_time=e1_decision_time)
+            ),
+            canonical_entry_envelope=True,
+            canonical_exit_envelope=True,
+        )
+        e2_decision_time_iso = "2026-08-09T14:45:00+00:00"
+        evidence_e2, bar_e2 = _seed_and_close_via_ingest(
+            conn,
+            suffix="ffc-e2-concurrent",
+            decision_time_iso=e2_decision_time_iso,
+        )
+        return evidence_e1, evidence_e2, bar_e2
+
+    def _assert_intervening_persisted_close_reservation_blocks_y(
+        self, tmp_path, *, release_reservation
+    ):
+        """Models a persisted, candidate-linked `close_reservations` row
+        for `x` in an overlapping-episode fixture (E1 opened before E2,
+        stays OPEN while E2 opens/closes protectively) -- it never runs
+        `resolve_live_target_for_exit`, routes `x` through ordinary
+        admission, submits anything to a broker, or produces a fill for
+        `x`. The direct `position_episodes` CLOSED update below exists
+        solely to satisfy `y`'s own current-flat precondition (the
+        `open_row` guard in `find_protective_fill_closed_episode`) for
+        this call; it is not evidence of how `x` itself closed E1."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence_e1, _evidence_e2, bar_e2 = self._seed_concurrent_e1_and_protectively_closed_e2(
+                conn
+            )
+
+            x_decision_time = bar_e2.end + timedelta(hours=1)
+            x_bar = _exit_bar(symbol="SPY", decision_time=x_decision_time)
+            x_trigger_key = build_trigger_key_for_signal(
+                evidence_e1["strategy_id"], evidence_e1["symbol"], "exit_long", x_decision_time
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=x_trigger_key,
+                strategy_id=evidence_e1["strategy_id"],
+                symbol=evidence_e1["symbol"],
+                decision_time=x_decision_time,
+                bar=x_bar,
+            )
+            close_reservation_id = self._seed_strategy_exit_close_reservation(
+                conn,
+                trigger_key=x_trigger_key,
+                position_episode_id=evidence_e1["position_episode_id"],
+                strategy_id=evidence_e1["strategy_id"],
+                symbol=evidence_e1["symbol"],
+                created_at_iso=x_decision_time.isoformat(),
+            )
+            if release_reservation:
+                # The one sanctioned RESERVED->terminal transition a direct
+                # application caller may invoke at all
+                # (`Phase7BCloseReservationStore.release_close_reservation`,
+                # phase7b_close_reservation_store.py) -- committed first so
+                # this call's own `Phase7BUnitOfWork` opens a clean
+                # transaction on this exact connection, never one nested
+                # inside this fixture's own still-open write.
+                conn.commit()
+                Phase7BCloseReservationStore(conn, _ExplodingBroker()).release_close_reservation(
+                    close_reservation_id
+                )
+            # This direct update exists only to satisfy y's own
+            # current-flat precondition (the `open_row` guard in
+            # find_protective_fill_closed_episode) so the intervening scan
+            # below is actually reached -- it does not represent x being
+            # ordinarily admitted, routed, broker-submitted, or filled. E1
+            # is never itself eligible as a protective-fill candidate
+            # regardless (it was never closed via a protective stop, only
+            # via this direct update), mirroring `_corrupt_closure_via_
+            # sql`'s own direct-SQL convention for a state this module has
+            # no full prepare()/resolve()/broker replay evidence for.
+            conn.execute(
+                "UPDATE position_episodes SET state = 'CLOSED', closed_at = ? "
+                "WHERE position_episode_id = ?",
+                (x_decision_time.isoformat(), evidence_e1["position_episode_id"]),
+            )
+
+            y_decision_time = x_decision_time + timedelta(days=1)
+            y_bar = _exit_bar(symbol="SPY", decision_time=y_decision_time)
+            y_trigger_key = build_trigger_key_for_signal(
+                evidence_e1["strategy_id"], evidence_e1["symbol"], "exit_long", y_decision_time
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=y_trigger_key,
+                strategy_id=evidence_e1["strategy_id"],
+                symbol=evidence_e1["symbol"],
+                decision_time=y_decision_time,
+                bar=y_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=y_trigger_key, source_bar=y_bar
+                )
+        finally:
+            conn.close()
+
+    def test_intervening_persisted_close_reservation_in_overlapping_episode_still_raises(
+        self, tmp_path
+    ):
+        """Models persisted, candidate-linked close authority directly: a
+        `close_reservations` row (`trigger_key` bound to `x`, in its own
+        real initial `RESERVED` state) is seeded for an earlier,
+        independently-still-OPEN episode E1 in an overlapping-episode
+        fixture (E2, opened later for the identical strategy/symbol, is
+        the one genuinely closed via a real protective-stop fill and
+        becomes this call's own selected candidate closure). This does not
+        claim `x` was ordinarily admitted, routed to a broker, submitted,
+        or filled, nor that `resolve_live_target_for_exit` ever ran for it
+        -- only that a persisted `close_reservations` row exists at `x`'s
+        own trigger_key. The old "timing after this one closure alone is
+        enough" skip could never see this, since E1's own opening ENTER
+        predates E2's and so never falls inside the ENTER scan's own
+        interval. A later, distinct EXIT_LONG `y` must still hard-fail."""
+        self._assert_intervening_persisted_close_reservation_blocks_y(
+            tmp_path, release_reservation=False
+        )
+
+    def test_intervening_released_close_reservation_in_overlapping_episode_still_raises(
+        self, tmp_path
+    ):
+        """The identical fixture as
+        `test_intervening_persisted_close_reservation_in_overlapping_
+        episode_still_raises`, except `x`'s own close_reservations row has
+        already reached the terminal `RELEASED` state through the one
+        sanctioned RESERVED->RELEASED transition a direct caller may
+        invoke (`Phase7BCloseReservationStore.release_close_reservation`,
+        `release_reason='operator_abandonment'`) -- proving the presence
+        check still blocks even a reservation that was itself later
+        abandoned, never scoped to only 'live'/unclaimed states."""
+        self._assert_intervening_persisted_close_reservation_blocks_y(
+            tmp_path, release_reservation=True
+        )
+
+    def test_intervening_stray_sell_identity_order_still_raises(self, tmp_path):
+        """Isolated proof of the direct-SELL-order check on its own,
+        independent of any close_reservations row: a stray `orders` row at
+        this exact candidate's own deterministic SELL-side
+        `canonical_identity`, modeling an incomplete/corrupt graph (an
+        order present with no matching close_reservations row at all) --
+        constructed directly via the same `INSERT INTO orders
+        (client_order_id, canonical_identity, strategy_id, symbol, side,
+        ...)` column shape `Phase7BCloseReservationStore`'s own claim step
+        uses (phase7b_close_reservation_store.py), never a claim that this
+        order was legitimately admitted, claimed, routed, or executed.
+        Still blocks the timing skip even though this candidate has no
+        close_reservations row of its own at all, proving the check does
+        not depend solely on close_reservations -- a stray order at a
+        candidate's own identity can never evade detection merely because
+        its own reservation row is absent."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-stray-order-no-reservation",
+                decision_time_iso=closed_decision_time_iso,
+            )
+
+            z_decision_time = closed_bar.end + timedelta(hours=1)
+            z_bar = _exit_bar(symbol="SPY", decision_time=z_decision_time)
+            z_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                z_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=z_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=z_decision_time,
+                bar=z_bar,
+            )
+            z_canonical_identity = build_canonical_identity(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                OrderSide.SELL,
+                z_decision_time,
+            )
+            conn.execute(
+                """
+                INSERT INTO orders (
+                    client_order_id, canonical_identity, strategy_id, symbol, side,
+                    quantity, order_type, time_in_force, status, limit_price, stop_price,
+                    broker_order_id, filled_quantity, filled_avg_price, submitted_at,
+                    updated_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'market', ?, 'pending_submit', NULL, NULL, NULL, 0,
+                          NULL, NULL, ?, ?)
+                """,
+                (
+                    f"tb-stray-{z_trigger_key}",
+                    z_canonical_identity,
+                    closed_evidence["strategy_id"],
+                    closed_evidence["symbol"],
+                    OrderSide.SELL.value,
+                    100.0,
+                    "day",
+                    z_decision_time.isoformat(),
+                    z_decision_time.isoformat(),
+                ),
+            )
+
+            y_decision_time = z_decision_time + timedelta(days=1)
+            y_bar = _exit_bar(symbol="SPY", decision_time=y_decision_time)
+            y_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                y_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=y_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=y_decision_time,
+                bar=y_bar,
+            )
+            conn.commit()
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=y_trigger_key, source_bar=y_bar
+                )
+        finally:
+            conn.close()
+
+    def test_second_distinct_exit_resolves_via_a_fresh_rejected_reentry_not_this_method(
+        self, tmp_path
+    ):
+        """Codex Ultra remediation: the actual safe sequence for a strategy
+        that tracks signal-only episode state and never consumes execution
+        outcomes is never "reuse the first EXIT_LONG's own already-consumed
+        protective-fill closure" (the prior, now-reverted unsafe patch) --
+        it is a *fresh* ENTER_LONG reactivation that is itself genuinely
+        REJECTED with zero downstream descendants. This method must
+        continue to hard-fail on the second, distinct EXIT_LONG exactly as
+        `test_second_distinct_exit_after_genuine_closure_raises` proves,
+        even once that fresh REJECTED reentry exists between the first and
+        second EXIT_LONG -- `AdmissionExecutionGateway._route_exit_long`
+        never resolves the second EXIT_LONG through this method at all in
+        that case; it resolves through `ProtectiveExitHandoffStore.
+        has_entry_never_admitted_for_exit` instead (checked first, Codex
+        Ultra remediation), which correctly finds the fresh ENTER_LONG as
+        the single latest prior signal and returns `True` for the identical
+        trigger_key this method still hard-fails on."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            closed_decision_time_iso = "2026-08-09T14:45:00+00:00"
+            closed_evidence, closed_bar = _seed_and_close_via_ingest(
+                conn,
+                suffix="ffc-second-exit-fresh-reentry",
+                decision_time_iso=closed_decision_time_iso,
+            )
+            first_exit_decision_time = closed_bar.end + timedelta(hours=1)
+            first_exit_bar = _exit_bar(symbol="SPY", decision_time=first_exit_decision_time)
+            first_exit_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "exit_long",
+                first_exit_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=first_exit_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=first_exit_decision_time,
+                bar=first_exit_bar,
+            )
+
+            second_entry_decision_time = closed_bar.end + timedelta(hours=2)
+            second_entry_bar = _exit_bar(symbol="SPY", decision_time=second_entry_decision_time)
+            second_entry_trigger_key = build_trigger_key_for_signal(
+                closed_evidence["strategy_id"],
+                closed_evidence["symbol"],
+                "enter_long",
+                second_entry_decision_time,
+            )
+            self._insert_canonical_exit_envelope(
+                conn,
+                trigger_key=second_entry_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                decision_time=second_entry_decision_time,
+                bar=second_entry_bar,
+                action="enter_long",
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=second_entry_trigger_key,
+                strategy_id=closed_evidence["strategy_id"],
+                symbol=closed_evidence["symbol"],
+                outcome="REJECTED",
+                evaluated_at_iso=second_entry_decision_time.isoformat(),
+            )
+
+            second_exit_decision_time = closed_bar.end + timedelta(hours=3)
             second_exit_bar = _exit_bar(symbol="SPY", decision_time=second_exit_decision_time)
             second_exit_trigger_key = build_trigger_key_for_signal(
                 closed_evidence["strategy_id"],
@@ -9102,6 +10159,10 @@ class TestFindProtectiveFillClosedEpisode:
                 store.find_protective_fill_closed_episode(
                     trigger_key=second_exit_trigger_key, source_bar=second_exit_bar
                 )
+
+            assert (
+                store.has_entry_never_admitted_for_exit(trigger_key=second_exit_trigger_key) is True
+            )
         finally:
             conn.close()
 
@@ -10179,7 +11240,12 @@ class TestFindProtectiveFillClosedEpisode:
         """A `source_bar` whose `.end` matches the envelope's own
         decision_time but whose own OHLCV content -- and therefore its own
         `build_bar_identity(...)` -- disagrees with the envelope's
-        persisted `source_bar_identity` must never be silently accepted."""
+        persisted `source_bar_identity` must never be silently accepted.
+        This is a distinct relationship-mismatch branch from the
+        intervening-strategy-signal-trigger one, so it must stay the plain
+        base `ProtectiveExitHandoffRelationshipMismatchError` -- never the
+        narrow `ProtectiveExitHandoffInterveningStrategySignalMismatchError`
+        subtype."""
         conn = _fully_migrated_connection(tmp_path)
         try:
             decision_time = datetime.fromisoformat(DECISION_TIME_ISO)
@@ -10194,10 +11260,13 @@ class TestFindProtectiveFillClosedEpisode:
             assert build_bar_identity(wrong_bar) != build_bar_identity(seeded_bar)
             store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
 
-            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError) as exc_info:
                 store.find_protective_fill_closed_episode(
                     trigger_key=evidence["exit_trigger_key"], source_bar=wrong_bar
                 )
+            assert not isinstance(
+                exc_info.value, ProtectiveExitHandoffInterveningStrategySignalMismatchError
+            )
         finally:
             conn.close()
 
@@ -11592,6 +12661,541 @@ def _seed_contradicting_risk_decision(conn, *, trigger_key: str, updated_at_iso:
     conn.commit()
 
 
+class TestFindProtectiveFillClosedEpisodeCompanionLinkageTampering:
+    """Independent-review remediation (unresolved concern #2, fourth pass):
+    direct store-level proof that `_verify_protective_fill_closure_graph_
+    authority`'s companion re-authentication (CPA/OEC/v6/OTO-child) is
+    actually load-bearing rather than merely joined and ignored. Each test
+    starts from one genuine `_seed_and_close_via_ingest` closure -- never a
+    hand-rolled approximation -- and tampers exactly one already-linked
+    companion row's own content in place via `_mutate_immutable_field`, so
+    the forged row stays fully self-consistent (every foreign key still
+    resolves, every join still matches) and only a real semantic/economic
+    disagreement -- never a broken hash or a missing row -- is what fails
+    the graph closed."""
+
+    def test_companion_cpa_activated_quantity_tampering_fails_closed(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="ffc-cpa-tamper")
+            _mutate_immutable_field(
+                conn,
+                table="contingent_protective_authorizations",
+                set_clause="activated_quantity = activated_quantity - 1",
+                where_clause="contingent_authorization_id = ?",
+                params=(evidence["contingent_authorization_id"],),
+                bypass_check_constraints=True,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=evidence["exit_trigger_key"], source_bar=bar
+                )
+        finally:
+            conn.close()
+
+    def test_companion_oec_time_in_force_tampering_fails_closed(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="ffc-oec-tamper")
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_children",
+                set_clause="time_in_force = 'gtc'",
+                where_clause="expected_child_spec_id = ?",
+                params=("oec-ffc-oec-tamper",),
+                bypass_check_constraints=True,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=evidence["exit_trigger_key"], source_bar=bar
+                )
+        finally:
+            conn.close()
+
+    def test_companion_v6_protective_order_type_tampering_fails_closed(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="ffc-v6-tamper")
+            _mutate_immutable_field(
+                conn,
+                table="oto_expected_child_protective_limits",
+                set_clause="protective_order_type = 'stop_limit'",
+                where_clause="expected_child_spec_id = ?",
+                params=("oec-ffc-v6-tamper",),
+                bypass_check_constraints=True,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=evidence["exit_trigger_key"], source_bar=bar
+                )
+        finally:
+            conn.close()
+
+    def test_companion_oto_child_reconciliation_evidence_tampering_fails_closed(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="ffc-oto-tamper")
+            _mutate_immutable_field(
+                conn,
+                table="oto_children",
+                set_clause="reconciliation_evidence_json = ''",
+                where_clause="expected_child_spec_id = ?",
+                params=("oec-ffc-oto-tamper",),
+                bypass_check_constraints=True,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.find_protective_fill_closed_episode(
+                    trigger_key=evidence["exit_trigger_key"], source_bar=bar
+                )
+        finally:
+            conn.close()
+
+
+class TestVerifyProtectiveFillClosureGraphAuthorityReceipt:
+    """Independent-review remediation (Finding 1, fourth pass):
+    `_verify_protective_fill_closure_graph_authority` is the one shared
+    authority `find_protective_fill_closed_episode` *and*
+    `tradebot.backtest.runner._authenticate_origin_closure_graph` (the
+    stale-protective-fill exception path) both depend on -- but only
+    `find_protective_fill_closed_episode`'s own caller-side pre-check
+    (its own `newly_applied_fill_ids` membership scan, run *before* this
+    function is ever reached) previously defended against an unreceipted
+    closing fill; a caller that reaches this function directly, exactly
+    like the runner's own exception path does, got no such protection.
+    Every target-order closing fill must instead carry its own genuine,
+    globally unique newly-applied `execution_batches` receipt
+    (`execution_lifecycle_store.find_unique_application_receipt`), proven
+    by this function itself, so every caller gets full coverage with no
+    separate pre-check required."""
+
+    def test_direct_call_rejects_closing_fill_with_no_genuine_receipt(self, tmp_path):
+        from tradebot.execution.admission.protective_exit_handoff_store import (
+            _verify_protective_fill_closure_graph_authority,
+        )
+
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="vpfcga-receipt-tamper")
+            target = evidence["target_client_order_id"]
+            genuine_fill_id = f"fill-protective-{target}"
+            row = conn.execute(
+                "SELECT quantity, price, filled_at FROM fills WHERE fill_id = ?",
+                (genuine_fill_id,),
+            ).fetchone()
+            # The order's own filled_quantity/filled_avg_price stay exactly
+            # as genuinely ingested -- only the underlying fill row's own
+            # identity is swapped for one no `execution_batches` row has
+            # ever accepted or newly-applied, so aggregate economics and
+            # chronology both still agree while the receipt itself is fake.
+            conn.execute("DELETE FROM fills WHERE fill_id = ?", (genuine_fill_id,))
+            conn.execute(
+                "INSERT INTO fills (fill_id, client_order_id, symbol, side, quantity, price, "
+                "filled_at) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
+                (
+                    f"fill-unreceipted-{target}",
+                    target,
+                    evidence["symbol"],
+                    row["quantity"],
+                    row["price"],
+                    row["filled_at"],
+                ),
+            )
+            conn.commit()
+            decision_time = datetime.fromisoformat(DECISION_TIME_ISO)
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                _verify_protective_fill_closure_graph_authority(
+                    conn,
+                    trigger_key=evidence["exit_trigger_key"],
+                    strategy_id=evidence["strategy_id"],
+                    symbol=evidence["symbol"],
+                    quantity_scale=evidence["quantity_scale"],
+                    price_scale=evidence["price_scale"],
+                    episode_id=evidence["position_episode_id"],
+                    close_reservation_id=evidence["protective_close_reservation_id"],
+                    protective_stop_id=evidence["protective_stop_id"],
+                    target_client_order_id=target,
+                    granted_quantity=evidence["quantity"],
+                    decision_time=decision_time,
+                    closed_at=bar.end,
+                )
+        finally:
+            conn.close()
+
+    def test_direct_call_accepts_genuinely_receipted_closing_fill(self, tmp_path):
+        """Control: the identical genuine closure, untampered, must still
+        pass this same direct call -- proving the receipt check above is
+        actually load-bearing rather than an unconditional rejection."""
+        from tradebot.execution.admission.protective_exit_handoff_store import (
+            _verify_protective_fill_closure_graph_authority,
+        )
+
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="vpfcga-receipt-genuine")
+            decision_time = datetime.fromisoformat(DECISION_TIME_ISO)
+
+            _verify_protective_fill_closure_graph_authority(
+                conn,
+                trigger_key=evidence["exit_trigger_key"],
+                strategy_id=evidence["strategy_id"],
+                symbol=evidence["symbol"],
+                quantity_scale=evidence["quantity_scale"],
+                price_scale=evidence["price_scale"],
+                episode_id=evidence["position_episode_id"],
+                close_reservation_id=evidence["protective_close_reservation_id"],
+                protective_stop_id=evidence["protective_stop_id"],
+                target_client_order_id=evidence["target_client_order_id"],
+                granted_quantity=evidence["quantity"],
+                decision_time=decision_time,
+                closed_at=bar.end,
+            )
+        finally:
+            conn.close()
+
+    def test_direct_call_rejects_split_application_batch_and_closure_batch_forgery(self, tmp_path):
+        """Independent-review remediation (Finding 4, central authority
+        cohesion): moves the identical split-batch invariant `_verify_
+        terminal_graph_authority` already proves for a replacement fill
+        into this centralized, non-mutating authority itself. `find_
+        protective_fill_closed_episode`'s own discovery query separately
+        binds its own candidate batch to both `accepted_order_ids`/
+        `closed_episode_ids` via its own SQL JOIN, but a caller reaching
+        this function directly -- exactly like `tradebot.backtest.runner.
+        _authenticate_origin_closure_graph`'s stale-protective-fill
+        exception path does -- got no equivalent protection before this
+        fix: a target order that genuinely fills across two real, distinct
+        `execution_batches` -- an initial partial fill (batch A, never
+        itself closing the episode) followed by the completing fill
+        (batch B, which does close the episode) -- must still fail closed,
+        because fill A's own genuinely-unique application receipt is never
+        bound to a batch that closed this episode."""
+        from tradebot.execution.admission.protective_exit_handoff_store import (
+            _verify_protective_fill_closure_graph_authority,
+        )
+
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="vpfcga-split-batch-forgery")
+            entry_decision_time = datetime.fromisoformat(DECISION_TIME_ISO)
+            half_quantity = evidence["quantity_units"] / 2
+            price = evidence["stop_price_scaled"] / (10 ** evidence["price_scale"])
+            limit_price = (
+                None
+                if evidence["limit_price_scaled"] is None
+                else evidence["limit_price_scaled"] / (10 ** evidence["price_scale"])
+            )
+
+            first_fill_at = entry_decision_time + timedelta(minutes=5)
+            partial_order = Order(
+                client_order_id=evidence["target_client_order_id"],
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=evidence["quantity_units"],
+                order_type=OrderType(evidence["target_order_type"]),
+                time_in_force=TimeInForce(evidence["target_time_in_force"]),
+                status=OrderStatus.PARTIALLY_FILLED,
+                stop_price=evidence["stop_price_scaled"] / (10 ** evidence["price_scale"]),
+                limit_price=limit_price,
+                broker_order_id=evidence["target_broker_order_id"],
+                filled_quantity=half_quantity,
+                filled_avg_price=price,
+                submitted_at=entry_decision_time,
+                updated_at=first_fill_at,
+            )
+            first_fill = Fill(
+                fill_id=f"fill-a-{evidence['target_client_order_id']}",
+                client_order_id=evidence["target_client_order_id"],
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=half_quantity,
+                price=price,
+                filled_at=first_fill_at,
+            )
+            # Batch A: genuine, uniquely-receipted partial fill -- never
+            # itself closes the episode.
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(partial_order,),
+                fills=(first_fill,),
+                event_at=first_fill_at,
+                protection_expires_at=first_fill_at + timedelta(days=1),
+            )
+
+            second_fill_at = first_fill_at + timedelta(minutes=5)
+            completing_order = partial_order.model_copy(
+                update={
+                    "status": OrderStatus.FILLED,
+                    "filled_quantity": evidence["quantity_units"],
+                    "updated_at": second_fill_at,
+                }
+            )
+            second_fill = Fill(
+                fill_id=f"fill-b-{evidence['target_client_order_id']}",
+                client_order_id=evidence["target_client_order_id"],
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=half_quantity,
+                price=price,
+                filled_at=second_fill_at,
+            )
+            # Batch B: the completing fill, which genuinely closes the
+            # episode -- this is the one batch the raw-SQL accepted_
+            # order_ids/closed_episode_ids EXISTS query itself finds.
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(completing_order,),
+                fills=(second_fill,),
+                event_at=second_fill_at,
+                protection_expires_at=second_fill_at + timedelta(days=1),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                _verify_protective_fill_closure_graph_authority(
+                    conn,
+                    trigger_key=evidence["exit_trigger_key"],
+                    strategy_id=evidence["strategy_id"],
+                    symbol=evidence["symbol"],
+                    quantity_scale=evidence["quantity_scale"],
+                    price_scale=evidence["price_scale"],
+                    episode_id=evidence["position_episode_id"],
+                    close_reservation_id=evidence["protective_close_reservation_id"],
+                    protective_stop_id=evidence["protective_stop_id"],
+                    target_client_order_id=evidence["target_client_order_id"],
+                    granted_quantity=evidence["quantity"],
+                    decision_time=second_fill_at,
+                    closed_at=second_fill_at,
+                )
+        finally:
+            conn.close()
+
+    def test_direct_call_rejects_earlier_batch_rehashed_to_falsely_claim_closure(self, tmp_path):
+        """Independent re-review remediation (P2, second pass): a genuinely
+        unique, in-bounds receipt whose own `closed_episode_ids` merely
+        happens to *list* this episode is not sufficient -- before this
+        fix, an earlier, real `execution_batches` row (batch A, which
+        never actually closed the episode: its own `event_at` disagrees
+        with `position_episodes.closed_at`) rewritten/rehashed at rest to
+        falsely include this episode in its own `closed_episode_ids_json`
+        (recomputing `canonical_json`/`batch_id` to stay internally self-
+        consistent) would still satisfy `episode_id in receipt.
+        closed_episode_ids` alone. The centralized authority must instead
+        derive the one real closing batch (`event_at` exactly matching the
+        episode's own already-authenticated `closed_at`) and require every
+        closing fill's own receipt to carry *that exact* `batch_id` --
+        never merely any batch whose own (possibly forged) `closed_
+        episode_ids_json` happens to name the episode."""
+        from tradebot.execution.admission.protective_exit_handoff_store import (
+            _verify_protective_fill_closure_graph_authority,
+        )
+
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence = _seed_baseline(conn, suffix="vpfcga-earlier-batch-rehash-forgery")
+            entry_decision_time = datetime.fromisoformat(DECISION_TIME_ISO)
+            half_quantity = evidence["quantity_units"] / 2
+            price = evidence["stop_price_scaled"] / (10 ** evidence["price_scale"])
+            limit_price = (
+                None
+                if evidence["limit_price_scaled"] is None
+                else evidence["limit_price_scaled"] / (10 ** evidence["price_scale"])
+            )
+
+            first_fill_at = entry_decision_time + timedelta(minutes=5)
+            partial_order = Order(
+                client_order_id=evidence["target_client_order_id"],
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=evidence["quantity_units"],
+                order_type=OrderType(evidence["target_order_type"]),
+                time_in_force=TimeInForce(evidence["target_time_in_force"]),
+                status=OrderStatus.PARTIALLY_FILLED,
+                stop_price=evidence["stop_price_scaled"] / (10 ** evidence["price_scale"]),
+                limit_price=limit_price,
+                broker_order_id=evidence["target_broker_order_id"],
+                filled_quantity=half_quantity,
+                filled_avg_price=price,
+                submitted_at=entry_decision_time,
+                updated_at=first_fill_at,
+            )
+            first_fill = Fill(
+                fill_id=f"fill-a-{evidence['target_client_order_id']}",
+                client_order_id=evidence["target_client_order_id"],
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=half_quantity,
+                price=price,
+                filled_at=first_fill_at,
+            )
+            # Batch A: genuine, uniquely-receipted partial fill -- never
+            # itself closes the episode.
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(partial_order,),
+                fills=(first_fill,),
+                event_at=first_fill_at,
+                protection_expires_at=first_fill_at + timedelta(days=1),
+            )
+
+            second_fill_at = first_fill_at + timedelta(minutes=5)
+            completing_order = partial_order.model_copy(
+                update={
+                    "status": OrderStatus.FILLED,
+                    "filled_quantity": evidence["quantity_units"],
+                    "updated_at": second_fill_at,
+                }
+            )
+            second_fill = Fill(
+                fill_id=f"fill-b-{evidence['target_client_order_id']}",
+                client_order_id=evidence["target_client_order_id"],
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=half_quantity,
+                price=price,
+                filled_at=second_fill_at,
+            )
+            # Batch B: the completing fill, which genuinely closes the
+            # episode.
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(completing_order,),
+                fills=(second_fill,),
+                event_at=second_fill_at,
+                protection_expires_at=second_fill_at + timedelta(days=1),
+            )
+
+            # Coordinated forgery: batch A (the earlier, non-closing batch)
+            # is rewritten at rest to falsely list this episode in its own
+            # closed_episode_ids_json -- canonical_json/batch_id are
+            # recomputed identically to `_receipt_from_row`'s own rebuild
+            # so the forged row stays internally self-consistent (still a
+            # genuine, uniquely-receiptable row by every check that only
+            # reproduces a row's own hash).
+            batch_a_row = conn.execute(
+                "SELECT * FROM execution_batches WHERE event_at = ?", (first_fill_at.isoformat(),)
+            ).fetchone()
+            forged_closed_episode_ids = sorted(
+                set(json.loads(batch_a_row["closed_episode_ids_json"]))
+                | {evidence["position_episode_id"]}
+            )
+            forged_canonical_json = json.dumps(
+                {
+                    "accepted_fill_ids": json.loads(batch_a_row["accepted_fill_ids_json"]),
+                    "accepted_order_ids": json.loads(batch_a_row["accepted_order_ids_json"]),
+                    "closed_episode_ids": forged_closed_episode_ids,
+                    "created_at": batch_a_row["created_at"],
+                    "event_at": batch_a_row["event_at"],
+                    "input_fingerprint": batch_a_row["input_fingerprint"],
+                    "materialized_episode_ids": json.loads(
+                        batch_a_row["materialized_episode_ids_json"]
+                    ),
+                    "materialized_protective_stop_ids": json.loads(
+                        batch_a_row["materialized_protective_stop_ids_json"]
+                    ),
+                    "newly_applied_fill_ids": json.loads(
+                        batch_a_row["newly_applied_fill_ids_json"]
+                    ),
+                    "protection_expires_at": batch_a_row["protection_expires_at"],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            forged_batch_id = hashlib.sha256(forged_canonical_json.encode()).hexdigest()
+            _mutate_immutable_field(
+                conn,
+                table="execution_batches",
+                set_clause="batch_id = ?, canonical_json = ?, closed_episode_ids_json = ?",
+                where_clause="batch_id = ?",
+                params=(
+                    forged_batch_id,
+                    forged_canonical_json,
+                    json.dumps(forged_closed_episode_ids, separators=(",", ":")),
+                    batch_a_row["batch_id"],
+                ),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                _verify_protective_fill_closure_graph_authority(
+                    conn,
+                    trigger_key=evidence["exit_trigger_key"],
+                    strategy_id=evidence["strategy_id"],
+                    symbol=evidence["symbol"],
+                    quantity_scale=evidence["quantity_scale"],
+                    price_scale=evidence["price_scale"],
+                    episode_id=evidence["position_episode_id"],
+                    close_reservation_id=evidence["protective_close_reservation_id"],
+                    protective_stop_id=evidence["protective_stop_id"],
+                    target_client_order_id=evidence["target_client_order_id"],
+                    granted_quantity=evidence["quantity"],
+                    decision_time=second_fill_at,
+                    closed_at=second_fill_at,
+                )
+        finally:
+            conn.close()
+
+
+class TestFindProtectiveFillClosedEpisodeConfigSnapshot:
+    """Independent-review remediation (unresolved concern #1 companion,
+    fourth pass): proves the `config_dir` parameter now threaded through
+    `ProtectiveExitHandoffStore.__init__` into `_verify_protective_fill_
+    closure_graph_authority` is genuinely consumed rather than silently
+    re-resolved against the committed default. An explicit snapshot whose
+    own `symbols` mapping disagrees with the market_type this real graph
+    was actually closed under must fail the same closure closed, while the
+    committed default snapshot (which does agree) must still accept it --
+    demonstrating the explicit snapshot always wins over ambient defaults."""
+
+    def test_explicit_divergent_config_snapshot_fails_closed_default_still_accepts(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, bar = _seed_and_close_via_ingest(conn, suffix="ffc-config-snapshot")
+
+            # SPY genuinely closed above under the committed default's
+            # equity mapping (target_time_in_force="day"/order_type="stop").
+            # This alternate snapshot remaps SPY to "crypto" instead
+            # (expected_target_time_in_force="gtc"/order_type="stop_limit"),
+            # so authenticating the identical real graph against it must
+            # disagree with the target order's own durable "day"/"stop"
+            # fields.
+            divergent_config_dir = tmp_path / "divergent_config"
+            divergent_config_dir.mkdir()
+            divergent_settings_yaml = (
+                "environment: paper\n"
+                "timezone: UTC\n"
+                "symbols:\n"
+                "  - symbol: SPY\n"
+                "    market_type: crypto\n"
+                "data:\n"
+                "  provider: alpaca\n"
+                "  feed_tier: iex\n"
+                "logging:\n"
+                "  level: INFO\n"
+                "execution:\n"
+                "  crypto_protective_stop_limit_buffer_bps: 50\n"
+            )
+            (divergent_config_dir / "settings.yaml").write_text(divergent_settings_yaml)
+
+            divergent_store = ProtectiveExitHandoffStore(
+                conn, _ExplodingBroker(), config_dir=divergent_config_dir
+            )
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                divergent_store.find_protective_fill_closed_episode(
+                    trigger_key=evidence["exit_trigger_key"], source_bar=bar
+                )
+
+            default_store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+            found = default_store.find_protective_fill_closed_episode(
+                trigger_key=evidence["exit_trigger_key"], source_bar=bar
+            )
+            assert found == evidence["position_episode_id"]
+        finally:
+            conn.close()
+
+
 class TestHasEntryNeverAdmittedForExit:
     # -----------------------------------------------------------------
     # Structural validation.
@@ -11787,6 +13391,83 @@ class TestHasEntryNeverAdmittedForExit:
             store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
 
             assert store.has_entry_never_admitted_for_exit(trigger_key=trigger_key) is False
+        finally:
+            conn.close()
+
+    def test_orphaned_later_intervening_trigger_disguised_as_non_strategy_family_still_hard_fails(
+        self, tmp_path
+    ):
+        """Codex Ultra remediation (Finding 3): the candidate-discovery
+        query must never prefilter on raw `trigger_signal_envelopes.action`/
+        `triggers.trigger_type` columns before authentication. A stale,
+        genuinely REJECTED ENTER_LONG at T1 would make this method return
+        `True` if it were (incorrectly) treated as the latest prior signal
+        -- but a real EXIT_LONG genuinely intervened later, at T2, and had
+        its own envelope deleted and its `triggers.trigger_type` relabeled
+        to a disguised non-strategy family with a planted-but-unresolvable
+        `control_epoch_id` (the same disguise
+        `test_orphaned_intervening_trigger_disguised_as_non_strategy_family_still_hard_fails`
+        proves against `find_protective_fill_closed_episode`). A raw-
+        column-prefiltered query would silently exclude this disguised
+        orphan entirely, letting the stale T1 ENTER_LONG be mistaken for
+        the latest signal; the hardened full-universe scan must instead
+        discover it, fail to positively reconstruct it as a genuine
+        non-strategy trigger, and hard-fail rather than silently resolving
+        against stale evidence."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            entry_decision_iso = "2026-08-09T13:00:00+00:00"
+            entry_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="disguise-stale-entry",
+                action="enter_long",
+                decision_time_iso=entry_decision_iso,
+            )
+            _seed_admission_verdict(
+                conn,
+                trigger_key=entry_trigger_key,
+                strategy_id="spy_mean_reversion",
+                symbol="SPY",
+                outcome="REJECTED",
+                evaluated_at_iso=entry_decision_iso,
+            )
+            intervening_trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="disguise-intervening-exit",
+                action="exit_long",
+                decision_time_iso="2026-08-09T14:00:00+00:00",
+            )
+            conn.execute(
+                "DELETE FROM trigger_signal_envelopes WHERE trigger_key = ?",
+                (intervening_trigger_key,),
+            )
+            conn.commit()
+            # Disguise: relabel the surviving orphaned trigger as a
+            # non-strategy family and plant a real, already-existing
+            # trigger_key (the stale ENTER's own) in control_epoch_id -- a
+            # value that will never resolve against control_epochs' own
+            # real evidence. control_epoch_id is a real foreign key, so it
+            # must be toggled off (only between commits -- SQLite ignores
+            # the pragma mid-transaction) to plant a value with no genuine
+            # control_epochs row behind it at all.
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute(
+                "UPDATE triggers SET trigger_type = ?, control_epoch_id = ? "
+                "WHERE trigger_key = ?",
+                ("kill_switch", entry_trigger_key, intervening_trigger_key),
+            )
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON")
+            trigger_key = _seed_signal_trigger(
+                conn,
+                suffix="disguise-final-exit",
+                action="exit_long",
+                decision_time_iso=DECISION_TIME_ISO,
+            )
+            store = ProtectiveExitHandoffStore(conn, _ExplodingBroker())
+
+            with pytest.raises(ProtectiveExitHandoffIntegrityError):
+                store.has_entry_never_admitted_for_exit(trigger_key=trigger_key)
         finally:
             conn.close()
 
@@ -12925,5 +14606,504 @@ class TestHasEntryNeverAdmittedForExit:
                 for statement in statements
                 if statement.lstrip().upper().startswith(dml_prefixes)
             ] == []
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Third-pass architectural remediation: a CONFIRMED handoff's own replacement
+# order is sanctioned to have since genuinely, independently filled through
+# ordinary broker execution -- get()'s own terminal-graph proof must accept
+# that real progression, never permanently pin the replacement to its own
+# just-submitted, zero-fill CONFIRMED-instant snapshot forever, while the
+# reconciliation snapshot itself still requires the exact historical
+# "submitted" fact frozen at CONFIRMED-recording time. `verify_and_read_
+# protective_exit_handoff` is the new non-mutating, broker-free module-level
+# entry point `tradebot.backtest.runner` now consumes instead of
+# reimplementing this graph -- proven here to agree exactly with `get()`.
+# ---------------------------------------------------------------------------
+
+
+class TestConfirmedReplacementLaterFillsAndFreeFunctionEntryPoint:
+    @staticmethod
+    def _genuinely_fill_replacement(conn, evidence: dict, prepared, *, fill_event_at: datetime):
+        """Independent-review remediation (Finding 3, fourth pass): drives
+        the replacement's later, independent fill through the real
+        production seam (`ExecutionLifecycleStore.ingest_execution_batch`)
+        -- the identical path `AdmissionExecutionGateway.advance()` itself
+        uses -- rather than hand-written `UPDATE` statements against
+        `orders`/`close_reservations`/`position_episodes`. Produces a
+        genuine `fills` row and a genuine, receipted `execution_batches`
+        entry, and lets the real close-accounting/episode-closure
+        materializer close the episode exactly as it would in production."""
+        replacement_order = Order(
+            client_order_id=prepared.record.replacement_client_order_id,
+            symbol=evidence["symbol"],
+            side=OrderSide.SELL,
+            quantity=evidence["quantity_units"],
+            order_type=OrderType.MARKET,
+            time_in_force=TimeInForce(evidence["target_time_in_force"]),
+            status=OrderStatus.FILLED,
+            broker_order_id="broker-replacement",
+            filled_quantity=evidence["quantity_units"],
+            filled_avg_price=20.0,
+            submitted_at=EVALUATED_AT,
+            updated_at=fill_event_at,
+        )
+        fill = Fill(
+            fill_id=f"fill-{prepared.record.replacement_client_order_id}",
+            client_order_id=prepared.record.replacement_client_order_id,
+            symbol=evidence["symbol"],
+            side=OrderSide.SELL,
+            quantity=evidence["quantity_units"],
+            price=20.0,
+            filled_at=fill_event_at,
+        )
+        ExecutionLifecycleStore(conn).ingest_execution_batch(
+            orders=(replacement_order,),
+            fills=(fill,),
+            event_at=fill_event_at,
+            protection_expires_at=fill_event_at + timedelta(days=1),
+        )
+
+    def test_get_accepts_confirmed_handoff_whose_replacement_has_since_filled(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-replacement-later-fills", ReplacementOutcome.CONFIRMED
+            )
+            assert resolved.state == "CONFIRMED"
+            fill_event_at = EVALUATED_AT + timedelta(seconds=10)
+            self._genuinely_fill_replacement(conn, evidence, prepared, fill_event_at=fill_event_at)
+
+            record = store.get(prepared.record.handoff_id)
+            assert record.state == "CONFIRMED"
+
+            # The new non-mutating, broker-free free-function entry point
+            # must agree exactly with the instance method it now backs.
+            from tradebot.execution.admission.protective_exit_handoff_store import (
+                verify_and_read_protective_exit_handoff,
+            )
+
+            via_free_function = verify_and_read_protective_exit_handoff(
+                conn, prepared.record.handoff_id
+            )
+            assert via_free_function == record
+        finally:
+            conn.close()
+
+    def test_get_rejects_confirmed_handoff_whose_later_fill_is_never_genuinely_receipted(
+        self, tmp_path
+    ):
+        """Independent-review remediation (Finding 3, fourth pass): a raw-SQL
+        fabricated "the replacement has since filled" projection -- genuine
+        `fills`/`execution_batches` evidence never actually recorded -- must
+        now fail closed. Before this remediation, `_verify_terminal_graph_
+        authority`'s CONFIRMED-with-later-live-state-drift branch only
+        checked `orders`/`close_reservations`/`position_episodes` columns,
+        never `fills`/`execution_batches`, so this exact forged projection
+        would have silently passed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-replacement-forged-later-fill", ReplacementOutcome.CONFIRMED
+            )
+            assert resolved.state == "CONFIRMED"
+            conn.execute(
+                "UPDATE orders SET status='filled', filled_quantity=?, filled_avg_price=20.0 "
+                "WHERE client_order_id=?",
+                (evidence["quantity_units"], prepared.record.replacement_client_order_id),
+            )
+            conn.execute(
+                "UPDATE close_reservations SET state='FILLED', "
+                "filled_quantity=granted_quantity, remaining_quantity=0 "
+                "WHERE close_reservation_id=?",
+                (prepared.record.strategy_exit_close_reservation_id,),
+            )
+            conn.execute(
+                "UPDATE position_episodes SET state='CLOSED', closed_at=? "
+                "WHERE position_episode_id=?",
+                (
+                    (EVALUATED_AT + timedelta(seconds=10)).isoformat(),
+                    evidence["position_episode_id"],
+                ),
+            )
+            conn.commit()
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_split_application_batch_and_closure_batch_forgery(self, tmp_path):
+        """Independent-review remediation (Finding 2, fifth pass): a
+        replacement that genuinely fills across two real, distinct
+        `execution_batches` -- an initial partial fill (batch A, never
+        itself closing the episode) followed by the completing fill
+        (batch B, which does close the episode) -- must still fail closed,
+        because a fill's own genuinely-unique application receipt (batch
+        A) is never bound to the same batch this closure's own episode-
+        closure linkage names (batch B). Before this remediation, `_verify_
+        terminal_graph_authority` only checked `find_unique_application_
+        receipt(...) is not None` per fill -- never that the returned
+        receipt's own `batch_id`/`closed_episode_ids` actually tie back to
+        the one closing batch `batch_rows[0]` names -- so this exact split
+        would have silently passed."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-replacement-split-batch-forgery", ReplacementOutcome.CONFIRMED
+            )
+            assert resolved.state == "CONFIRMED"
+            half_quantity = evidence["quantity_units"] / 2
+
+            first_fill_at = EVALUATED_AT + timedelta(seconds=10)
+            partial_order = Order(
+                client_order_id=prepared.record.replacement_client_order_id,
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=evidence["quantity_units"],
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce(evidence["target_time_in_force"]),
+                status=OrderStatus.PARTIALLY_FILLED,
+                broker_order_id="broker-replacement",
+                filled_quantity=half_quantity,
+                filled_avg_price=20.0,
+                submitted_at=EVALUATED_AT,
+                updated_at=first_fill_at,
+            )
+            first_fill = Fill(
+                fill_id=f"fill-a-{prepared.record.replacement_client_order_id}",
+                client_order_id=prepared.record.replacement_client_order_id,
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=half_quantity,
+                price=20.0,
+                filled_at=first_fill_at,
+            )
+            # Batch A: genuine, uniquely-receipted partial fill -- never
+            # itself closes the episode (the reservation only reaches
+            # FILLED, and the episode only closes, once the second,
+            # completing fill lands).
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(partial_order,),
+                fills=(first_fill,),
+                event_at=first_fill_at,
+                protection_expires_at=first_fill_at + timedelta(days=1),
+            )
+
+            second_fill_at = first_fill_at + timedelta(seconds=10)
+            completing_order = Order(
+                client_order_id=prepared.record.replacement_client_order_id,
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=evidence["quantity_units"],
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce(evidence["target_time_in_force"]),
+                status=OrderStatus.FILLED,
+                broker_order_id="broker-replacement",
+                filled_quantity=evidence["quantity_units"],
+                filled_avg_price=20.0,
+                submitted_at=EVALUATED_AT,
+                updated_at=second_fill_at,
+            )
+            second_fill = Fill(
+                fill_id=f"fill-b-{prepared.record.replacement_client_order_id}",
+                client_order_id=prepared.record.replacement_client_order_id,
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=half_quantity,
+                price=20.0,
+                filled_at=second_fill_at,
+            )
+            # Batch B: the completing fill, which genuinely closes the
+            # episode -- this is the one batch the raw-SQL accepted_
+            # order_ids/closed_episode_ids EXISTS query itself finds.
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(completing_order,),
+                fills=(second_fill,),
+                event_at=second_fill_at,
+                protection_expires_at=second_fill_at + timedelta(days=1),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_replacement_fill_predating_its_own_submission(self, tmp_path):
+        """Independent-review remediation (Finding 3, fifth pass): a
+        genuinely-receipted, otherwise in-bounds replacement fill whose own
+        `filled_at` nonetheless predates the replacement order's own
+        durable `submitted_at` -- a fill can never predate the order that
+        produced it -- must fail closed. Before this remediation, only the
+        upper bound (fill at or before the closing batch's own event_at)
+        was ever checked."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-replacement-pre-submission-fill", ReplacementOutcome.CONFIRMED
+            )
+            assert resolved.state == "CONFIRMED"
+            # `ExecutionLifecycleStore.ingest_execution_batch`'s own
+            # `_validate_models` only bounds `Fill.filled_at` and
+            # `Order.submitted_at` independently against `event_at` --
+            # never against each other -- so a genuinely-ingested,
+            # uniquely-receipted fill whose own `filled_at` predates the
+            # very order's own `submitted_at` is constructible directly at
+            # ingestion time, with no at-rest tampering required.
+            event_at = EVALUATED_AT + timedelta(seconds=10)
+            fill_at = EVALUATED_AT + timedelta(seconds=1)
+            backdated_submitted_at = EVALUATED_AT + timedelta(seconds=5)
+            replacement_order = Order(
+                client_order_id=prepared.record.replacement_client_order_id,
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=evidence["quantity_units"],
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce(evidence["target_time_in_force"]),
+                status=OrderStatus.FILLED,
+                broker_order_id="broker-replacement",
+                filled_quantity=evidence["quantity_units"],
+                filled_avg_price=20.0,
+                submitted_at=backdated_submitted_at,
+                updated_at=event_at,
+            )
+            fill = Fill(
+                fill_id=f"fill-{prepared.record.replacement_client_order_id}",
+                client_order_id=prepared.record.replacement_client_order_id,
+                symbol=evidence["symbol"],
+                side=OrderSide.SELL,
+                quantity=evidence["quantity_units"],
+                price=20.0,
+                filled_at=fill_at,
+            )
+            ExecutionLifecycleStore(conn).ingest_execution_batch(
+                orders=(replacement_order,),
+                fills=(fill,),
+                event_at=event_at,
+                protection_expires_at=event_at + timedelta(days=1),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffRelationshipMismatchError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_still_rejects_confirmed_reconciliation_snapshot_claiming_filled(self, tmp_path):
+        """The reconciliation snapshot's own frozen historical fact must
+        still show "submitted" exactly -- a persisted snapshot that instead
+        claims "filled" (as if the fill were already known at the
+        CONFIRMED-recording instant, which it never legitimately can be)
+        must fail closed even though the live replacement order has, by
+        coincidence, also since reached "filled"."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-reconciliation-claims-filled", ReplacementOutcome.CONFIRMED
+            )
+            tampered = json.dumps(
+                {
+                    "reason": "confirmed-observed",
+                    "target_client_order_id": evidence["target_client_order_id"],
+                    "target_status": "canceled",
+                    "replacement_client_order_id": prepared.record.replacement_client_order_id,
+                    "replacement_status": "filled",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = ?",
+                where_clause="handoff_id = ?",
+                params=(tampered, prepared.record.handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_confirmed_reconciliation_with_alternate_whitespace(self, tmp_path):
+        """Independent-review remediation (Finding 5, fourth pass): a
+        reconciliation string that parses to the identical field values as
+        the real canonical content but was rewritten with pretty-printed
+        whitespace instead of `build_protective_exit_reconciliation_
+        content`'s own compact canonical separators must fail closed --
+        field equivalence alone is never sufficient."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-reconciliation-whitespace", ReplacementOutcome.CONFIRMED
+            )
+            pretty = json.dumps(
+                {
+                    "reason": "confirmed-observed",
+                    "target_client_order_id": evidence["target_client_order_id"],
+                    "target_status": "canceled",
+                    "replacement_client_order_id": prepared.record.replacement_client_order_id,
+                    "replacement_status": "submitted",
+                },
+                sort_keys=True,
+                indent=2,
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = ?",
+                where_clause="handoff_id = ?",
+                params=(pretty, prepared.record.handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_confirmed_reconciliation_with_noncanonical_key_order(self, tmp_path):
+        """Same fields, same compact separators, but keys written out of
+        sorted order -- still not byte-exact canonical content, and must
+        fail closed on the terminal path."""
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-reconciliation-key-order", ReplacementOutcome.CONFIRMED
+            )
+            reordered = (
+                '{"target_status":"canceled","reason":"confirmed-observed",'
+                f'"target_client_order_id":"{evidence["target_client_order_id"]}",'
+                '"replacement_status":"submitted",'
+                f'"replacement_client_order_id":"{prepared.record.replacement_client_order_id}"}}'
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = ?",
+                where_clause="handoff_id = ?",
+                params=(reordered, prepared.record.handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_ambiguous_reconciliation_with_duplicate_key(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = _seed_prepare_and_stage_ambiguous(
+                conn, "ambiguous-reconciliation-duplicate-key", "submitted"
+            )
+            resolved_at = EVALUATED_AT + timedelta(seconds=1)
+            result = _result(
+                evidence,
+                ReplacementOutcome.AMBIGUOUS,
+                observed_at=resolved_at,
+                target_status=OrderStatus.SUBMITTED,
+            )
+            store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+            )
+            duplicated_raw = (
+                '{"reason": "ambiguous-observed", '
+                f'"target_client_order_id": "{evidence["target_client_order_id"]}", '
+                '"target_status": "submitted", '
+                f'"replacement_client_order_id": '
+                f'"{prepared.record.replacement_client_order_id}", '
+                '"replacement_status": "submitted", '
+                '"reason": "injected-duplicate"}'
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = ?",
+                where_clause="handoff_id = ?",
+                params=(duplicated_raw, prepared.record.handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+    def test_get_rejects_ambiguous_reconciliation_with_noncanonical_key_order(self, tmp_path):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared = _seed_prepare_and_stage_ambiguous(
+                conn, "ambiguous-reconciliation-key-order", "submitted"
+            )
+            resolved_at = EVALUATED_AT + timedelta(seconds=1)
+            result = _result(
+                evidence,
+                ReplacementOutcome.AMBIGUOUS,
+                observed_at=resolved_at,
+                target_status=OrderStatus.SUBMITTED,
+            )
+            store.resolve(
+                handoff_id=prepared.record.handoff_id, result=result, resolved_at=resolved_at
+            )
+            reordered = (
+                '{"target_status":"submitted","reason":"ambiguous-observed",'
+                f'"target_client_order_id":"{evidence["target_client_order_id"]}",'
+                '"replacement_status":"submitted",'
+                f'"replacement_client_order_id":"{prepared.record.replacement_client_order_id}"}}'
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = ?",
+                where_clause="handoff_id = ?",
+                params=(reordered, prepared.record.handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
+        finally:
+            conn.close()
+
+
+class TestReconciliationRejectsDuplicateJsonKeys:
+    def test_duplicate_top_level_key_is_rejected(self):
+        from tradebot.execution.admission.protective_exit_handoff_store import (
+            _reject_duplicate_json_object_keys,
+        )
+
+        raw = (
+            '{"reason": "a", "target_client_order_id": "tb-1", "target_status": "canceled", '
+            '"replacement_client_order_id": "tb-2", "replacement_status": "submitted", '
+            '"reason": "b"}'
+        )
+        with pytest.raises(ValueError, match="duplicate key"):
+            json.loads(raw, object_pairs_hook=_reject_duplicate_json_object_keys)
+
+    def test_get_rejects_a_confirmed_handoff_whose_reconciliation_has_a_duplicate_key(
+        self, tmp_path
+    ):
+        conn = _fully_migrated_connection(tmp_path)
+        try:
+            evidence, store, prepared, resolved = TestGetTerminalGraphAuthority._seed_and_resolve(
+                conn, "confirmed-reconciliation-duplicate-key", ReplacementOutcome.CONFIRMED
+            )
+            duplicated_raw = (
+                '{"reason": "confirmed-observed", '
+                f'"target_client_order_id": "{evidence["target_client_order_id"]}", '
+                '"target_status": "canceled", '
+                f'"replacement_client_order_id": '
+                f'"{prepared.record.replacement_client_order_id}", '
+                '"replacement_status": "submitted", '
+                '"reason": "injected-duplicate"}'
+            )
+            _mutate_immutable_field(
+                conn,
+                table="protective_exit_handoffs",
+                set_clause="reconciliation_json = ?",
+                where_clause="handoff_id = ?",
+                params=(duplicated_raw, prepared.record.handoff_id),
+            )
+
+            with pytest.raises(ProtectiveExitHandoffError):
+                store.get(prepared.record.handoff_id)
         finally:
             conn.close()

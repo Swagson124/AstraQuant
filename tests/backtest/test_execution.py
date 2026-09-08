@@ -27,11 +27,20 @@ from tradebot.backtest.costs import (
     CommissionSchedule,
     CompositeCostModel,
 )
-from tradebot.backtest.execution import SimulatedExecutionHandler, _reference_price
+from tradebot.backtest.execution import (
+    SimulatedExecutionHandler,
+    _bar_volume_capacity_units,
+    _reference_price,
+)
 from tradebot.backtest.models import AdmittedOrderInstruction
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.core.models import Bar, OrderSide, OrderStatus, OrderType, TimeInForce
-from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
+from tradebot.core.scaled_decimal import (
+    MAX_SUPPORTED_SCALE,
+    RoundingDirection,
+    from_scaled_int,
+    to_scaled_int,
+)
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission.models import ResolvedChildEvidence
 from tradebot.execution.broker_evidence_adapter import BrokerEvidenceSource
@@ -297,6 +306,45 @@ def test_buy_stop_fills_at_max_stop_open():
 # --- volume-aware FIFO partial fills ---
 
 
+def test_bar_volume_capacity_units_floors_at_the_given_symbol_scale():
+    # Real Alpaca BTC/USD hourly bar volume (Task 8 acquisition evidence)
+    # -- nine fractional digits, floored to a plausible crypto
+    # quantity_scale of 8 (scaled_decimal module docstring: "crypto
+    # quantity, 1e-8").
+    assert _bar_volume_capacity_units("bar.volume", 165.837483211, 8) == 16583748321
+
+
+def test_bar_volume_capacity_units_use_the_symbols_own_scale_not_a_global_one():
+    # The exact same literal volume floors differently at SPY's coarser
+    # quantity_scale (6) -- proof this is symbol-scale-aware, never a
+    # hardcoded MAX_SUPPORTED_SCALE.
+    assert _bar_volume_capacity_units("bar.volume", 165.837483211, 6) == 165837483
+
+
+def test_bar_volume_capacity_units_never_scales_up_a_sub_unit_volume():
+    assert _bar_volume_capacity_units("bar.volume", 0.000000009, 6) == 0
+
+
+def test_bar_volume_capacity_units_rejects_a_nan_value():
+    with pytest.raises(ValueError):
+        _bar_volume_capacity_units("bar.volume", float("nan"), 6)
+
+
+def test_bar_volume_capacity_units_rejects_an_infinite_value():
+    with pytest.raises(ValueError):
+        _bar_volume_capacity_units("bar.volume", float("inf"), 6)
+
+
+def test_bar_volume_capacity_units_rejects_a_negative_value():
+    with pytest.raises(ValueError):
+        _bar_volume_capacity_units("bar.volume", -0.000001, 6)
+
+
+def test_bar_volume_capacity_units_rejects_overflowing_magnitude():
+    with pytest.raises(ValueError):
+        _bar_volume_capacity_units("bar.volume", 1e12, 8)
+
+
 def test_zero_volume_bar_produces_no_fill():
     handler = _handler()
     handler.submit(_instruction(source_bar_end=T0))
@@ -333,6 +381,105 @@ def test_volume_consumed_fifo_across_orders_in_submission_order():
     assert first.filled_quantity == pytest.approx(6.0)
     assert second.status == OrderStatus.PARTIALLY_FILLED
     assert second.filled_quantity == pytest.approx(2.0)
+
+
+def test_on_bar_fills_up_to_the_literal_alpaca_btc_hourly_volume_floored_at_symbol_scale():
+    handler = _handler(
+        ledger=_ledger("10000000000"),
+        quantity_scales={"BTC/USD": 8},
+        price_scales={"BTC/USD": 2},
+    )
+    handler.submit(_instruction(symbol="BTC/USD", quantity=165.83748322, source_bar_end=T0))
+    handler.on_bar(
+        _bar(
+            symbol="BTC/USD",
+            start=T0,
+            end=T1,
+            open_=22000.0,
+            high=22200.0,
+            low=21900.0,
+            close=22136.884881415,
+            volume=165.837483211,
+        )
+    )
+    order = handler.get_order("instr-1")
+    # Capacity floors to 165.83748321 (the ninth digit is dropped, never
+    # rounded up) -- one hundred-millionth short of the order's own
+    # 165.83748322, so it stays partially filled at exactly the floored
+    # capacity.
+    assert order.status == OrderStatus.PARTIALLY_FILLED
+    assert order.filled_quantity == pytest.approx(165.83748321)
+
+
+def test_on_bar_volume_capacity_uses_the_bar_symbols_own_scale_not_a_global_one():
+    handler = _handler()  # SPY, quantity_scale=6
+    handler.submit(_instruction(quantity=165.837483, source_bar_end=T0))
+    handler.on_bar(
+        _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=165.837483211)
+    )
+    order = handler.get_order("instr-1")
+    assert order.status == OrderStatus.FILLED
+    assert order.filled_quantity == pytest.approx(165.837483)
+
+
+def test_on_bar_never_scales_a_sub_unit_volume_up_to_grant_any_fill():
+    handler = _handler()  # SPY, quantity_scale=6
+    handler.submit(_instruction(quantity=1.0, source_bar_end=T0))
+    handler.on_bar(
+        _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=0.0000009)
+    )
+    order = handler.get_order("instr-1")
+    assert order.status == OrderStatus.SUBMITTED
+    assert order.filled_quantity == 0.0
+
+
+def test_fifo_never_exceeds_the_integer_volume_budget_across_orders():
+    handler = _handler(quantity_scales={SYMBOL: 2}, price_scales={SYMBOL: 2})
+    handler.submit(_instruction(instruction_id="first", quantity=5.0, source_bar_end=T0))
+    handler.submit(_instruction(instruction_id="second", quantity=5.0, source_bar_end=T0))
+
+    # 7.129 floors to a 7.12-unit budget at quantity_scale=2 -- FIFO must
+    # never allocate more than that exact integer-unit total, regardless
+    # of the volume float's own finer precision.
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=7.129))
+
+    first = handler.get_order("first")
+    second = handler.get_order("second")
+    assert first.status == OrderStatus.FILLED
+    assert first.filled_quantity == pytest.approx(5.0)
+    assert second.status == OrderStatus.PARTIALLY_FILLED
+    assert second.filled_quantity == pytest.approx(2.12)
+    assert first.filled_quantity + second.filled_quantity == pytest.approx(7.12)
+
+
+def test_on_bar_rejects_missing_quantity_scale_evidence_before_any_mutation():
+    # SPY itself is never submitted -- submit() now enforces its own
+    # symbol-scale evidence requirement (Phase 9 REVISE), so a submitted
+    # order can no longer be the source of a missing-SPY-evidence case.
+    # QQQ has evidence and fills normally; this proves on_bar's own
+    # independent check still runs for the bar's own symbol regardless of
+    # whether any order was ever submitted for it.
+    handler = _handler(quantity_scales={"QQQ": 6}, price_scales={SYMBOL: 2, "QQQ": 2})
+    handler.submit(_instruction(symbol="QQQ", source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    bar = _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1000)
+    with pytest.raises(ValueError):
+        handler.on_bar(bar)
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+def test_on_bar_rejects_volume_capacity_overflow_before_any_mutation():
+    handler = _handler(quantity_scales={SYMBOL: 8}, price_scales={SYMBOL: 2})
+    handler.submit(_instruction(source_bar_end=T0))
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    bar = _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=1e12)
+    with pytest.raises(ValueError):
+        handler.on_bar(bar)
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
 
 
 # --- stable, hash-derived fill IDs ---
@@ -435,10 +582,58 @@ def test_reference_price_returns_uniform_price_activated_tuple_for_every_support
     ):
         instruction = _instruction(order_type=order_type, side=side, **kwargs)
         order = _handler().submit(instruction)
-        result = _reference_price(order, bar)
+        result = _reference_price(order, bar, 2)
         assert isinstance(result, tuple)
         assert len(result) == 2
         assert isinstance(result[1], bool)
+
+
+# --- Task 8 acquisition evidence: real Alpaca OHLC precision (accepted,
+# quantized pessimistically to price_scale only at reference/fill time) ---
+
+
+def test_reference_price_accepts_the_literal_alpaca_btc_close_and_ceils_it_for_a_buy():
+    # Alpaca BTC/USD hourly close, real observed data: nine fractional
+    # digits, used here as the bar's own open (a BUY's reference price) --
+    # never rejected, and quantized UP (worse for the buyer) to price_scale.
+    order = _handler().submit(_instruction(order_type=OrderType.MARKET))
+    bar = _bar(
+        start=T0,
+        end=T1,
+        open_=22136.884881415,
+        high=22200.0,
+        low=22100.0,
+        close=22150.0,
+        volume=1000.0,
+    )
+    reference_price, activated = _reference_price(order, bar, 2)
+    assert reference_price == Decimal("22136.89")
+    assert activated is False
+
+
+def test_reference_price_accepts_the_literal_alpaca_btc_close_and_floors_it_for_a_sell():
+    order = _handler().submit(
+        _instruction(
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_LIMIT,
+            stop_price=22150.0,
+            limit_price=22100.0,
+        )
+    )
+    bar = _bar(
+        start=T0,
+        end=T1,
+        open_=22200.0,
+        high=22250.0,
+        low=22130.0,
+        close=22136.884881415,
+        volume=1000.0,
+    )
+    reference_price, activated = _reference_price(order, bar, 2)
+    # A SELL may never fill better than the true market -- the real
+    # 22136.884881415 close rounds DOWN to price_scale, never up.
+    assert reference_price == Decimal("22136.88")
+    assert activated is True
 
 
 def test_stop_limit_activates_same_bar_when_open_below_stop_fills_above_limit():
@@ -1313,6 +1508,198 @@ def test_replace_protection_rejects_replacement_with_mismatched_time_in_force():
     assert handler.get_order("exit-1") is None
 
 
+# --- Codex Ultra follow-up: replace_protection's own OTO fill-bookkeeping
+# verifier (_validated_execution_bookkeeping) must never compare a target's
+# stored *raw* (uncapped, unquantized) cumulative commission against
+# CompositeCostModel.commission(filled, avg_price) -- that recomputation is
+# minimum-applied, CEIL-quantized to MAX_SUPPORTED_SCALE, and driven by a
+# lossy floored *average* fill price, so it can diverge from the exact raw
+# accumulator whenever the order's minimum floor binds, the raw total
+# carries digits past the eighth decimal place, or the order filled at more
+# than one price -- rejecting a perfectly legitimate protective replacement.
+# ---
+
+
+def _stop_replacement_cost_model(
+    *,
+    per_order: str = "2.00",
+    per_unit: str = "0.01",
+    minimum: str = "1.00",
+    bps: str = "36.9876",
+) -> CompositeCostModel:
+    return CompositeCostModel(
+        cost_models=(),
+        commission_schedule=CommissionSchedule(
+            per_order=Decimal(per_order),
+            per_unit=Decimal(per_unit),
+            minimum=Decimal(minimum),
+            commission_bps=Decimal(bps),
+        ),
+    )
+
+
+def _open_protective_stop_with_multi_price_parent_fills(
+    handler: SimulatedExecutionHandler,
+    prices_and_quantities: list[tuple[float, float]],
+    *,
+    parent_id: str = "entry",
+    stop_price: float = 90.0,
+) -> str:
+    """Open a long position whose *parent* BUY LIMIT order itself fills
+    across more than one bar at more than one price before its protective
+    SELL STOP child activates. `replace_protection` validates the OTO
+    parent's own fill bookkeeping on every call
+    (`_validated_execution_bookkeeping(parent_id, parent)`), independent of
+    the child target's own fill state -- so a parent that filled at more
+    than one price exercises the same commission-evidence check a
+    partially-filled child would, without landing on the
+    replaceable-only-while-untouched child restriction (`target.status is
+    not SUBMITTED` -> `REJECTED_NO_CHANGE`)."""
+    quantity = sum(qty for _price, qty in prices_and_quantities)
+    result = handler.submit_oto(
+        client_order_id=parent_id,
+        symbol=SYMBOL,
+        quantity=quantity,
+        limit_price=100.0,
+        time_in_force="day",
+        stop_price=stop_price,
+        child_order_type="stop",
+        child_limit_price=None,
+    )
+    start = T0
+    for price, qty in prices_and_quantities:
+        end = start + ONE_MIN.nominal_duration
+        handler.on_bar(
+            _bar(
+                start=start,
+                end=end,
+                open_=price,
+                high=price + 1,
+                low=price - 1,
+                close=price,
+                volume=qty,
+            )
+        )
+        start = end
+    assert handler.get_order(parent_id).status == OrderStatus.FILLED
+    child_id = result.child.child_client_order_id
+    assert handler.get_order(child_id).status == OrderStatus.SUBMITTED
+    return child_id
+
+
+def test_replace_protection_confirms_when_oto_parent_filled_at_rising_prices():
+    handler = _handler(cost_model=_stop_replacement_cost_model())
+    target_id = _open_protective_stop_with_multi_price_parent_fills(
+        handler, [(79.42, 4.0), (83.17, 6.0)]
+    )
+
+    result = handler.replace_protection(
+        target_client_order_id=target_id,
+        replacement=_replacement_instruction(source_bar_end=T2),
+    )
+
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert handler.get_order(target_id).status == OrderStatus.CANCELED
+    assert handler.get_order("exit-1").status == OrderStatus.SUBMITTED
+
+
+def test_replace_protection_confirms_when_oto_parent_filled_at_falling_prices():
+    handler = _handler(cost_model=_stop_replacement_cost_model())
+    target_id = _open_protective_stop_with_multi_price_parent_fills(
+        handler, [(83.17, 6.0), (79.42, 4.0)]
+    )
+
+    result = handler.replace_protection(
+        target_client_order_id=target_id,
+        replacement=_replacement_instruction(source_bar_end=T2),
+    )
+
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert handler.get_order(target_id).status == OrderStatus.CANCELED
+    assert handler.get_order("exit-1").status == OrderStatus.SUBMITTED
+
+
+def test_replace_protection_confirms_when_final_raw_commission_stays_below_the_minimum_floor():
+    cost_model = _stop_replacement_cost_model(minimum="50.00")
+    handler = _handler(cost_model=cost_model)
+    # A single small fill whose exact raw commission never approaches the
+    # 50.00 minimum -- CompositeCostModel.commission would floor its own
+    # recomputation up to the minimum, but the stored raw accumulator must
+    # never be compared against that floored value.
+    target_id = _open_protective_stop(handler, quantity=1.0)
+
+    result = handler.replace_protection(
+        target_client_order_id=target_id, replacement=_replacement_instruction(quantity=1.0)
+    )
+
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert handler.get_order(target_id).status == OrderStatus.CANCELED
+    assert handler.get_order("exit-1").status == OrderStatus.SUBMITTED
+
+
+def test_replace_protection_confirms_when_raw_commission_crosses_above_the_minimum_floor():
+    cost_model = _stop_replacement_cost_model(
+        per_order="0", per_unit="0", minimum="5.00", bps="100.0001"
+    )
+    handler = _handler(cost_model=cost_model)
+    # The first fill's own raw commission alone sits just below the 5.00
+    # minimum; only the second (different-priced) fill's contribution
+    # pushes the parent order's cumulative raw commission above it -- and
+    # that second price also makes the reconstructed average price lossy,
+    # so a recomputation from it disagrees with the exact raw accumulator.
+    target_id = _open_protective_stop_with_multi_price_parent_fills(
+        handler, [(83.13, 6.0), (79.87, 4.0)]
+    )
+
+    result = handler.replace_protection(
+        target_client_order_id=target_id,
+        replacement=_replacement_instruction(source_bar_end=T2),
+    )
+
+    assert result.outcome is ReplacementOutcome.CONFIRMED
+    assert handler.get_order(target_id).status == OrderStatus.CANCELED
+    assert handler.get_order("exit-1").status == OrderStatus.SUBMITTED
+
+
+def test_replace_protection_confirms_with_sub_eight_place_commission_residue():
+    # commission_bps itself carries fractional basis points, so this single
+    # fill's raw bps component (831.70 * 36.9876 / 10_000) does not
+    # terminate at MAX_SUPPORTED_SCALE (8) places -- CompositeCostModel.
+    # commission would CEIL-quantize its own recomputation there, but the
+    # stored raw accumulator must stay exact and never be compared against
+    # that rounded value.
+    cost_model = _stop_replacement_cost_model(bps="36.9876")
+    handler = _handler(cost_model=cost_model)
+    target_id = _open_protective_stop(handler)
+    handler.on_bar(_bar(start=T1, end=T2, open_=83.17, high=91, low=80, close=83.0, volume=10.0))
+    assert handler.get_order(target_id).status == OrderStatus.FILLED
+
+    result = handler.replace_protection(
+        target_client_order_id=target_id, replacement=_replacement_instruction()
+    )
+
+    assert result.outcome is ReplacementOutcome.FILLED_INSTEAD
+    assert handler.get_order("exit-1") is None
+
+
+def test_replace_protection_replay_is_idempotent_when_oto_parent_filled_at_multiple_prices():
+    handler = _handler(cost_model=_stop_replacement_cost_model())
+    target_id = _open_protective_stop_with_multi_price_parent_fills(
+        handler, [(79.42, 4.0), (83.17, 6.0)]
+    )
+    replacement = _replacement_instruction(source_bar_end=T2)
+
+    first = handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+    before = _handler_public_snapshot(handler, (target_id, "exit-1"))
+
+    second = handler.replace_protection(target_client_order_id=target_id, replacement=replacement)
+
+    assert second.outcome is ReplacementOutcome.CONFIRMED
+    assert second.target_order == first.target_order
+    assert second.replacement_order == first.replacement_order
+    assert _handler_public_snapshot(handler, (target_id, "exit-1")) == before
+
+
 # --- exactly-once portfolio accounting / cost application ---
 
 
@@ -1662,6 +2049,43 @@ def test_execution_price_and_fill_are_identical_under_every_hostile_rounding_mod
     assert hostile == baseline
 
 
+@pytest.mark.parametrize("rounding", _ALL_ROUNDING_MODES)
+def test_volume_capacity_and_price_are_stable_under_hostile_rounding_modes(
+    rounding,
+):
+    def _run() -> tuple[str, float, float]:
+        handler = _handler(quantity_scales={"BTC/USD": 8}, price_scales={"BTC/USD": 2})
+        handler.submit(
+            _instruction(
+                symbol="BTC/USD", order_type=OrderType.MARKET, quantity=1.0, source_bar_end=T0
+            )
+        )
+        handler.on_bar(
+            _bar(
+                symbol="BTC/USD",
+                start=T0,
+                end=T1,
+                open_=22136.884881415,
+                high=22200.0,
+                low=21900.0,
+                close=22136.884881415,
+                volume=165.837483211,
+            )
+        )
+        order = handler.get_order("instr-1")
+        return order.status, order.filled_quantity, order.filled_avg_price
+
+    baseline = _run()
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = rounding
+        ctx.traps[decimal.Inexact] = True
+        ctx.traps[decimal.Rounded] = True
+        hostile = _run()
+
+    assert hostile == baseline
+
+
 # --- Finding 1: commission is charged per order, not per partial fill ---
 
 
@@ -1709,6 +2133,153 @@ def test_zero_cost_schedule_never_charges_commission_across_partial_fills():
     handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=4))
     handler.on_bar(_bar(start=T1, end=T2, open_=100, high=101, low=99, close=100.5, volume=1000))
     assert all(result.commission == Decimal("0") for result in handler.execution_results)
+
+
+# --- Phase 9 remediation: a partial fill's commission is charged at its own
+# fill price, never by repricing an earlier fill's already-charged quantity
+# at a later fill's price. Each fill charges exactly: per_order once (first
+# fill of the order only) + per_unit * that fill's own quantity +
+# commission_bps/10_000 * that fill's own quantity * that fill's own price.
+# ---
+
+
+def _bps_cost_model(
+    bps: str, *, per_order: str = "2.00", per_unit: str = "0.01", minimum: str = "0.01"
+) -> CompositeCostModel:
+    return CompositeCostModel(
+        cost_models=(),
+        commission_schedule=CommissionSchedule(
+            per_order=Decimal(per_order),
+            per_unit=Decimal(per_unit),
+            minimum=Decimal(minimum),
+            commission_bps=Decimal(bps),
+        ),
+    )
+
+
+def _expected_fill_commission(
+    schedule: CommissionSchedule, *, is_first_fill: bool, quantity: str, price: str
+) -> Decimal:
+    quantity_decimal = Decimal(quantity)
+    price_decimal = Decimal(price)
+    per_order_component = schedule.per_order if is_first_fill else Decimal("0")
+    per_unit_component = schedule.per_unit * quantity_decimal
+    bps_component = (quantity_decimal * price_decimal * schedule.commission_bps) / Decimal("10000")
+    return per_order_component + per_unit_component + bps_component
+
+
+def _run_two_bar_commission_split(
+    cost_model: CompositeCostModel, *, first_price: float, second_price: float
+) -> tuple[Decimal, Decimal]:
+    handler = _handler(cost_model=cost_model)
+    handler.submit(_instruction(order_type=OrderType.MARKET, quantity=100.0, source_bar_end=T0))
+    handler.on_bar(
+        _bar(
+            start=T0,
+            end=T1,
+            open_=first_price,
+            high=first_price,
+            low=first_price,
+            close=first_price,
+            volume=60,
+        )
+    )
+    handler.on_bar(
+        _bar(
+            start=T1,
+            end=T2,
+            open_=second_price,
+            high=second_price,
+            low=second_price,
+            close=second_price,
+            volume=1000,
+        )
+    )
+    results = handler.execution_results
+    assert len(results) == 2
+    assert results[0].fill.quantity == pytest.approx(60.0)
+    assert results[1].fill.quantity == pytest.approx(40.0)
+    assert results[0].fill.price == pytest.approx(first_price)
+    assert results[1].fill.price == pytest.approx(second_price)
+    return results[0].commission, results[1].commission
+
+
+def test_commission_charges_each_fill_at_its_own_price_rising():
+    cost_model = _bps_cost_model("100")
+    schedule = cost_model.commission_schedule
+
+    first_commission, second_commission = _run_two_bar_commission_split(
+        cost_model, first_price=10.0, second_price=20.0
+    )
+
+    expected_first = _expected_fill_commission(
+        schedule, is_first_fill=True, quantity="60", price="10"
+    )
+    expected_second = _expected_fill_commission(
+        schedule, is_first_fill=False, quantity="40", price="20"
+    )
+    assert first_commission == expected_first
+    assert second_commission == expected_second
+    assert first_commission + second_commission == Decimal("17.00")
+
+
+def test_commission_charges_each_fill_at_its_own_price_falling():
+    cost_model = _bps_cost_model("100")
+    schedule = cost_model.commission_schedule
+
+    first_commission, second_commission = _run_two_bar_commission_split(
+        cost_model, first_price=20.0, second_price=10.0
+    )
+
+    expected_first = _expected_fill_commission(
+        schedule, is_first_fill=True, quantity="60", price="20"
+    )
+    expected_second = _expected_fill_commission(
+        schedule, is_first_fill=False, quantity="40", price="10"
+    )
+    assert first_commission == expected_first
+    assert second_commission == expected_second
+    assert first_commission + second_commission == Decimal("19.00")
+
+
+def test_commission_bps_zero_still_charges_per_order_and_per_unit_across_price_changes():
+    cost_model = _bps_cost_model("0")
+    schedule = cost_model.commission_schedule
+
+    first_commission, second_commission = _run_two_bar_commission_split(
+        cost_model, first_price=10.0, second_price=20.0
+    )
+
+    expected_first = _expected_fill_commission(
+        schedule, is_first_fill=True, quantity="60", price="10"
+    )
+    expected_second = _expected_fill_commission(
+        schedule, is_first_fill=False, quantity="40", price="20"
+    )
+    assert first_commission == expected_first
+    assert second_commission == expected_second
+    assert first_commission == Decimal("2.60")
+    assert second_commission == Decimal("0.40")
+
+
+@pytest.mark.parametrize("rounding", _ALL_ROUNDING_MODES)
+def test_commission_split_across_different_prices_is_stable_under_hostile_rounding_modes(
+    rounding,
+):
+    def _run() -> tuple[Decimal, Decimal]:
+        return _run_two_bar_commission_split(
+            _bps_cost_model("100"), first_price=10.0, second_price=20.0
+        )
+
+    baseline = _run()
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1
+        ctx.rounding = rounding
+        ctx.traps[decimal.Inexact] = True
+        ctx.traps[decimal.Rounded] = True
+        hostile = _run()
+
+    assert hostile == baseline
 
 
 # --- Finding 2: a next-bar fill's timestamp is bar.start, never bar.end ---
@@ -2053,6 +2624,61 @@ def test_submit_oto_rejects_quantity_not_exact_at_the_injected_quantity_scale():
     assert handler.get_order("parent-1") is None
 
 
+# --- Phase 9 REVISE: ordinary submit() enforces the identical symbol-scale
+# discipline submit_oto already enforces above -- exact quantity_scale/
+# price_scale, evidence required, all before any state mutation ---
+
+
+def test_submit_rejects_quantity_not_exact_at_the_injected_quantity_scale():
+    handler = _handler(quantity_scales={SYMBOL: 0})
+    with pytest.raises(ValueError):
+        handler.submit(_instruction(quantity=10.5))
+    assert handler.get_order("instr-1") is None
+    assert handler.list_open_orders() == []
+
+
+def test_submit_rejects_limit_price_not_exact_at_the_injected_price_scale():
+    handler = _handler(price_scales={SYMBOL: 2})
+    with pytest.raises(ValueError):
+        handler.submit(_instruction(order_type=OrderType.LIMIT, limit_price=100.001))
+    assert handler.get_order("instr-1") is None
+    assert handler.list_open_orders() == []
+
+
+def test_submit_rejects_stop_price_not_exact_at_the_injected_price_scale():
+    handler = _handler(price_scales={SYMBOL: 2})
+    with pytest.raises(ValueError):
+        handler.submit(_instruction(order_type=OrderType.STOP, stop_price=100.001))
+    assert handler.get_order("instr-1") is None
+    assert handler.list_open_orders() == []
+
+
+def test_submit_missing_quantity_scale_evidence_fails_closed():
+    handler = _handler(quantity_scales={}, price_scales={SYMBOL: 2})
+    with pytest.raises(ValueError):
+        handler.submit(_instruction())
+    assert handler.get_order("instr-1") is None
+    assert handler.list_open_orders() == []
+
+
+def test_submit_missing_price_scale_evidence_for_a_limit_order_fails_closed():
+    handler = _handler(quantity_scales={SYMBOL: 6}, price_scales={})
+    with pytest.raises(ValueError):
+        handler.submit(_instruction(order_type=OrderType.LIMIT, limit_price=100.0))
+    assert handler.get_order("instr-1") is None
+    assert handler.list_open_orders() == []
+
+
+def test_submit_accepts_a_market_order_with_only_quantity_scale_evidence_present():
+    # A MARKET order carries neither limit_price nor stop_price, so
+    # price_scale evidence is never required for it at submission -- only
+    # quantity_scale is (mirrors the symbol-scale requirement's own scope:
+    # never broader than the fields actually present on this instruction).
+    handler = _handler(quantity_scales={SYMBOL: 6}, price_scales={})
+    order = handler.submit(_instruction())
+    assert order.status == OrderStatus.SUBMITTED
+
+
 def test_recover_oto_rejects_a_noncanonical_client_order_id_and_creates_no_state():
     handler = _handler()
     with pytest.raises(ValueError):
@@ -2206,16 +2832,18 @@ def _handler_public_snapshot(handler: SimulatedExecutionHandler, client_order_id
     )
 
 
-def test_nine_place_close_leaves_every_public_surface_unchanged():
+def test_nine_place_close_is_accepted_and_leaves_the_bar_itself_unmutated():
     handler = _handler()
     handler.submit(_instruction(source_bar_end=T0))
-    before = _handler_public_snapshot(handler, ("instr-1",))
 
     bar = _bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.123456789, volume=1000)
-    with pytest.raises(ValueError):
-        handler.on_bar(bar)
+    handler.on_bar(bar)
 
-    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+    # Bar market observations must remain unchanged -- on_bar never
+    # rounds or otherwise mutates the caller's own Bar.
+    assert bar.close == 100.123456789
+    order = handler.get_order("instr-1")
+    assert order.status == OrderStatus.FILLED
 
 
 def test_prospective_equity_overflow_after_fill_leaves_every_public_surface_unchanged():
@@ -2233,6 +2861,146 @@ def test_prospective_equity_overflow_after_fill_leaves_every_public_surface_unch
         handler.on_bar(bar)
 
     assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+# --- Phase 9 REVISE: on_bar's own `ledger_bar` (a MAX_SUPPORTED_SCALE-
+# floored copy of `bar`'s close, built solely for PortfolioLedger's own
+# exact-scale boundary) must never leak into trigger/reference decisions,
+# and must be the one, consistent value both PortfolioLedger.preflight_bar
+# and PortfolioLedger.mark actually receive ---
+
+
+def test_on_bar_retains_the_bars_own_unfloored_close_for_future_trigger_state():
+    handler = _handler()
+    handler.submit(_instruction(source_bar_end=T0))
+
+    # Nine fractional digits (Task 8 acquisition evidence shape) -- far
+    # finer than MAX_SUPPORTED_SCALE(8) itself would preserve if
+    # `ledger_bar` were mistakenly retained here instead of `bar`.
+    raw_close = 100.123456789
+    bar = _bar(start=T0, end=T1, open_=100.0, high=101.0, low=99.0, close=raw_close, volume=1000)
+    handler.on_bar(bar)
+
+    # `_last_bar_by_symbol` is the same `bar` object every subsequent
+    # trigger/monotonicity decision reads (see `on_bar`'s own `prior`
+    # lookup) -- it must be the caller's full-precision bar, never the
+    # ledger-only floored copy.
+    assert handler._last_bar_by_symbol[SYMBOL].close == raw_close
+
+
+def test_on_bar_mark_receives_exactly_the_floor_converted_close():
+    handler = _handler()
+    handler.submit(_instruction(source_bar_end=T0))
+
+    # 100.123456789 floors (never rounds nearest/up) to 100.12345678 at
+    # MAX_SUPPORTED_SCALE(8) -- the ninth digit is simply dropped.
+    bar = _bar(
+        start=T0, end=T1, open_=100.0, high=101.0, low=99.0, close=100.123456789, volume=1000
+    )
+    handler.on_bar(bar)
+
+    expected_units = to_scaled_int(
+        Decimal("100.12345678"), MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR
+    )
+    assert handler._ledger._marks[SYMBOL] == expected_units
+
+
+def test_on_bar_preflight_and_committed_mark_receive_the_identical_ledger_bar(monkeypatch):
+    handler = _handler()
+    handler.submit(_instruction(source_bar_end=T0))
+
+    recorded_preflight_bar = {}
+    recorded_mark_bar = {}
+    original_preflight_bar = PortfolioLedger.preflight_bar
+    original_mark = PortfolioLedger.mark
+
+    def _spy_preflight_bar(self, fills, bar):
+        recorded_preflight_bar["bar"] = bar
+        return original_preflight_bar(self, fills, bar)
+
+    def _spy_mark(self, bar):
+        recorded_mark_bar["bar"] = bar
+        return original_mark(self, bar)
+
+    monkeypatch.setattr(PortfolioLedger, "preflight_bar", _spy_preflight_bar)
+    monkeypatch.setattr(PortfolioLedger, "mark", _spy_mark)
+
+    raw_close = 100.123456789
+    bar = _bar(start=T0, end=T1, open_=100.0, high=101.0, low=99.0, close=raw_close, volume=1000)
+    handler.on_bar(bar)
+
+    assert recorded_preflight_bar["bar"].close == recorded_mark_bar["bar"].close
+    assert recorded_preflight_bar["bar"].close == pytest.approx(100.12345678)
+    # Neither ledger call ever saw the caller's own raw, too-precise bar.
+    assert recorded_preflight_bar["bar"].close != raw_close
+
+
+def test_a_failing_high_precision_mark_leaves_the_handler_and_ledger_unchanged():
+    # Isolates a mark-only failure (no new fill this bar -- the order
+    # already filled in full on the prior bar) so the ninth-fractional-
+    # digit close alone is what pushes total equity past the signed-64-bit
+    # domain once floored and applied to the existing position.
+    handler = _handler(ledger=_ledger("10000000000"))
+    handler.submit(_instruction(quantity=9_000_000_000.0, source_bar_end=T0))
+    handler.on_bar(
+        _bar(start=T0, end=T1, open_=1.0, high=1.0, low=1.0, close=1.0, volume=20_000_000_000.0)
+    )
+    assert handler.get_order("instr-1").status == OrderStatus.FILLED
+    before = _handler_public_snapshot(handler, ("instr-1",))
+
+    bar2 = _bar(
+        start=T1, end=T2, open_=1.0, high=12.123456789, low=1.0, close=11.123456789, volume=1.0
+    )
+    with pytest.raises(ValueError):
+        handler.on_bar(bar2)
+
+    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+
+
+def test_on_bar_accepts_a_bar_whose_close_floors_to_below_its_full_precision_low():
+    # Exact regression shape for the Phase 9 v6 candidate rejection:
+    # "Bar.low (26208.609473252) must be <= open/close/high". `close` and
+    # `low` share the same nine-fractional-digit provider value (a
+    # legitimate bar that closes exactly at its low) -- FLOOR-converting
+    # only `close` to MAX_SUPPORTED_SCALE(8) drops its ninth digit and
+    # pushes the ledger copy's `close` (26208.60947325) below the still
+    # full-precision `low` (26208.609473252). `ledger_bar`'s own eventual
+    # `Bar.model_validate` then rejects a bar that was always valid at the
+    # caller's own full precision.
+    handler = _handler()
+    price = 26208.609473252
+    bar = _bar(start=T0, end=T1, open_=price, high=price, low=price, close=price, volume=1000)
+
+    handler.on_bar(bar)  # must not raise
+
+    expected_units = to_scaled_int(
+        Decimal(str(price)), MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR
+    )
+    assert handler._ledger._marks[SYMBOL] == expected_units
+    # The caller's own bar (used for every trigger/reference decision) must
+    # remain untouched at full precision.
+    assert handler._last_bar_by_symbol[SYMBOL].low == price
+    assert handler._last_bar_by_symbol[SYMBOL].close == price
+
+
+@pytest.mark.parametrize("boundary_field", ("low", "high"))
+def test_on_bar_accepts_ohlc_boundary_field_equal_to_close_at_full_precision(boundary_field):
+    # Property case: whichever field sits exactly on the OHLC boundary
+    # (low == close, or high == close) at full provider precision must
+    # never be pushed out of order purely by `ledger_bar`'s internal
+    # MAX_SUPPORTED_SCALE conversion, in either direction.
+    handler = _handler()
+    close = 100.123456789
+    kwargs = dict(start=T0, end=T1, open_=close, high=close, low=close, close=close, volume=1000)
+    kwargs[boundary_field] = close
+    bar = _bar(**kwargs)
+
+    handler.on_bar(bar)  # must not raise
+
+    expected_units = to_scaled_int(
+        Decimal(str(close)), MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR
+    )
+    assert handler._ledger._marks[SYMBOL] == expected_units
 
 
 # --- Review remediation 3: complete fail-closed order/bar/lifecycle
@@ -2355,53 +3123,62 @@ def test_submit_oto_rejects_a_noncanonical_client_order_id_with_surrounding_whit
     assert handler.list_open_orders() == []
 
 
-def test_on_bar_rejects_an_over_scale_low_trigger_value_before_any_mutation():
+def test_on_bar_accepts_a_high_precision_low_trigger_value_and_fills():
     handler = _handler()
     handler.submit(_instruction(order_type=OrderType.LIMIT, limit_price=100.0, source_bar_end=T0))
-    before = _handler_public_snapshot(handler, ("instr-1",))
 
     bar = _bar(start=T0, end=T1, open_=100.5, high=101, low=99.999999999, close=100.5, volume=1000)
-    with pytest.raises(ValueError):
-        handler.on_bar(bar)
+    handler.on_bar(bar)
 
-    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+    order = handler.get_order("instr-1")
+    assert order.status == OrderStatus.FILLED
+    assert handler.execution_results[0].fill.price == pytest.approx(100.0)
 
 
 @pytest.mark.parametrize(
     "field",
     ("open_", "high", "low", "close"),
 )
-def test_on_bar_rejects_any_over_scale_ohlc_field_before_any_mutation(field):
+def test_on_bar_accepts_any_high_precision_ohlc_field_without_mutating_the_bar(field):
     handler = _handler()
     handler.submit(_instruction(source_bar_end=T0))
-    before = _handler_public_snapshot(handler, ("instr-1",))
 
     kwargs = dict(start=T0, end=T1, open_=100.0, high=105.0, low=95.0, close=100.5, volume=1000)
-    over_scale_values = {
+    high_precision_values = {
         "open_": 100.000000001,
         "high": 105.000000001,
         "low": 95.000000001,
         "close": 100.500000001,
     }
-    kwargs[field] = over_scale_values[field]
-    with pytest.raises(ValueError):
-        handler.on_bar(_bar(**kwargs))
+    kwargs[field] = high_precision_values[field]
+    bar = _bar(**kwargs)
 
-    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+    handler.on_bar(bar)
+
+    bar_field = "open" if field == "open_" else field
+    assert getattr(bar, bar_field) == high_precision_values[field]
 
 
-def test_on_bar_rejects_an_over_scale_volume_before_any_mutation():
-    handler = _handler()
-    handler.submit(_instruction(source_bar_end=T0))
-    before = _handler_public_snapshot(handler, ("instr-1",))
+def test_on_bar_accepts_volume_precision_finer_than_quantity_scale_and_floors_capacity():
+    handler = _handler()  # SPY, quantity_scale=6
+    # The order's own quantity must itself be exact at SPY's quantity_scale
+    # (6) -- submit() now rejects off-scale dust (Phase 9 REVISE) -- but
+    # the bar's own observed volume is independent market data, still
+    # accepted at full provider precision (nine fractional digits here) and
+    # floored only for capacity purposes.
+    handler.submit(_instruction(quantity=1000.000001, source_bar_end=T0))
 
     bar = _bar(
         start=T0, end=T1, open_=100.0, high=101.0, low=99.0, close=100.5, volume=1000.000000001
     )
-    with pytest.raises(ValueError):
-        handler.on_bar(bar)
+    handler.on_bar(bar)
 
-    assert _handler_public_snapshot(handler, ("instr-1",)) == before
+    order = handler.get_order("instr-1")
+    # Capacity floors to 1000.0 (quantity_scale=6), while the order's own
+    # submitted precision (1000.000001) is preserved untouched -- so this
+    # stays capacity-bound, filling only the floored amount.
+    assert order.status == OrderStatus.PARTIALLY_FILLED
+    assert order.filled_quantity == pytest.approx(1000.0)
 
 
 def test_submit_rejects_a_new_child_of_an_already_canceled_parent():

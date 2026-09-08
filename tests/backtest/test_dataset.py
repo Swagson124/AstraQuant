@@ -12,10 +12,15 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from tradebot.backtest.dataset import (
+    AUTHORIZED_BTC_GAP_WINDOWS,
+    BTC_GAP_POLICY_HASH,
+    BTC_GAP_POLICY_ID,
     DatasetFileMetadata,
     DatasetIntegrityError,
     DatasetMetadata,
+    SyntheticGapRecord,
     build_dataset_manifest,
+    required_btc_gap_windows,
     verify_dataset_manifest,
 )
 from tradebot.backtest.validation_models import DatasetManifest
@@ -151,17 +156,25 @@ def _session_rows(
     return rows
 
 
-def _btc_rows(cutoff: datetime) -> list[dict]:
+def _btc_rows(
+    cutoff: datetime,
+    gap: SyntheticGapRecord | None = None,
+    extra_gaps: tuple[SyntheticGapRecord, ...] = (),
+) -> list[dict]:
+    gaps = tuple(g for g in (gap, *extra_gaps) if g is not None)
     rows: list[dict] = []
     bar_start = datetime(2021, 1, 4, tzinfo=UTC)
     while bar_start < cutoff:
-        rows.append(
-            {
-                **_bar_row(0),
-                "start": bar_start.isoformat(),
-                "end": (bar_start + timedelta(hours=1)).isoformat(),
-            }
-        )
+        row = {
+            **_bar_row(0),
+            "start": bar_start.isoformat(),
+            "end": (bar_start + timedelta(hours=1)).isoformat(),
+        }
+        if any(g.start <= bar_start < g.end for g in gaps):
+            # _bar_row(0)'s own close (100.5) doubles as the flat
+            # previous-close value carried forward across the gap.
+            row.update(open=100.5, high=100.5, low=100.5, close=100.5, volume=0.0)
+        rows.append(row)
         bar_start += timedelta(hours=1)
     return rows
 
@@ -172,7 +185,20 @@ def _build_authoritative_manifest(
     cutoff: datetime = datetime(2021, 2, 1, tzinfo=UTC),
     data_names: dict[str, str] | None = None,
     calendar_name: str = "2021.json",
+    btc_gap: SyntheticGapRecord | None = None,
+    extra_btc_gaps: tuple[SyntheticGapRecord, ...] = (),
 ) -> DatasetManifest:
+    if btc_gap is None and not extra_btc_gaps:
+        # "Authoritative" means complete: when the caller hasn't opted into
+        # a deliberately partial/tampered declaration, genuinely fill and
+        # declare every authorized window this manifest's own range
+        # requires, so this fixture stays valid under
+        # `verify_dataset_manifest`'s unconditional required-vs-declared
+        # BTC/USD gap check.
+        required = sorted(required_btc_gap_windows(datetime(2021, 1, 4, tzinfo=UTC), cutoff))
+        if required:
+            btc_gap = _gap_record_for_window(required[0])
+            extra_btc_gaps = tuple(_gap_record_for_window(window) for window in required[1:])
     sessions = _frozen_sessions()
     calendar_path = tmp_path / calendar_name
     _write_frozen_calendar(calendar_path, sessions)
@@ -194,12 +220,17 @@ def _build_authoritative_manifest(
             if session[0] < cutoff
         }
         rows = (
-            _btc_rows(cutoff)
+            _btc_rows(cutoff, btc_gap, extra_btc_gaps)
             if symbol == "BTC/USD"
             else _session_rows(symbol, timeframe, included_sessions)
         )
         _write_jsonl(path, rows)
         paths.append(path)
+        gap_summary = (
+            tuple(sorted(gap.to_canonical_string() for gap in (btc_gap, *extra_btc_gaps) if gap))
+            if symbol == "BTC/USD"
+            else ()
+        )
         metadata_files.append(
             DatasetFileMetadata(
                 source="alpaca",
@@ -207,6 +238,7 @@ def _build_authoritative_manifest(
                 adjustment=adjustment,
                 symbol=symbol,
                 timeframe=timeframe,
+                gap_summary=gap_summary,
                 aggregation_policy="exclude_partial",
             )
         )
@@ -232,6 +264,34 @@ def test_build_dataset_manifest_computes_structural_fields(tmp_path: Path) -> No
     assert manifest.creation_boundary == evidence.last_bar
     assert evidence.symbol == "BTC/USD"
     assert evidence.source == "alpaca"
+
+
+def test_build_dataset_manifest_preserves_declared_gap_normalization_evidence(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "btc_usd_1hour.jsonl"
+    _write_jsonl(path, [_bar_row(h) for h in range(3)])
+    gap_summary = (
+        "carry_forward_zero_volume:2021-01-11T06:00:00+00:00/" "2021-01-11T09:00:00+00:00:3",
+    )
+    metadata = DatasetMetadata(
+        local_root=tmp_path,
+        files=(
+            DatasetFileMetadata(
+                source="alpaca",
+                feed_or_venue="us",
+                adjustment="none",
+                symbol="BTC/USD",
+                timeframe=_TIMEFRAME,
+                gap_summary=gap_summary,
+                aggregation_policy="exclude_partial",
+            ),
+        ),
+    )
+
+    manifest = build_dataset_manifest((path,), metadata)
+
+    assert manifest.files[0].gap_summary == gap_summary
 
 
 def test_build_dataset_manifest_rejects_mismatched_paths_and_metadata_lengths(
@@ -333,6 +393,342 @@ def test_build_dataset_manifest_sorts_files_canonically(tmp_path: Path) -> None:
 def test_verify_dataset_manifest_accepts_untouched_manifest(tmp_path: Path) -> None:
     manifest = _build_authoritative_manifest(tmp_path)
     verify_dataset_manifest(manifest)  # must not raise
+
+
+# --- verify_dataset_manifest: structured synthetic-gap correspondence ---
+
+
+def _gap_record_for_window(
+    window: tuple[datetime, datetime], **overrides: object
+) -> SyntheticGapRecord:
+    window_start, window_end = window
+    fields = {
+        "source": "alpaca",
+        "symbol": "BTC/USD",
+        "start": window_start,
+        "end": window_end,
+        "raw_timeframe": "1minute",
+        "target_timeframe": "1hour",
+        "missing_count": int((window_end - window_start) / timedelta(hours=1)),
+        "disposition": "carry_forward_previous_close",
+        "fill_method": "zero_volume_flat_ohlc",
+        "policy_id": BTC_GAP_POLICY_ID,
+        "policy_hash": BTC_GAP_POLICY_HASH,
+    }
+    fields.update(overrides)
+    return SyntheticGapRecord(**fields)
+
+
+def _authorized_test_gap(window_index: int = 0, **overrides: object) -> SyntheticGapRecord:
+    return _gap_record_for_window(AUTHORIZED_BTC_GAP_WINDOWS[window_index], **overrides)
+
+
+def test_verify_dataset_manifest_accepts_a_declared_synthetic_gap_matching_actual_bars(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_authoritative_manifest(tmp_path, btc_gap=_authorized_test_gap())
+    verify_dataset_manifest(manifest)  # must not raise
+
+
+def test_verify_dataset_manifest_rejects_a_declared_gap_wider_than_the_actual_bars(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    actual_gap = _authorized_test_gap()
+    manifest = _build_authoritative_manifest(tmp_path, btc_gap=actual_gap)
+    inflated = replace(actual_gap, missing_count=4, end=actual_gap.end + timedelta(hours=1))
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    hostile_btc = btc.model_copy(update={"gap_summary": (inflated.to_canonical_string(),)})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+    with pytest.raises(DatasetIntegrityError, match="not a zero-volume flat previous-close"):
+        verify_dataset_manifest(hostile)
+
+
+def test_verify_dataset_manifest_accepts_a_genuine_non_flat_zero_volume_bar(
+    tmp_path: Path,
+) -> None:
+    """Regression guard: real Alpaca crypto bars occasionally report zero
+    volume for an otherwise ordinary, price-moving hour (observed directly
+    in the frozen Task 8 BTC/USD series -- ~970 such hours, none of them
+    carry-forward fills). Zero volume alone must never be treated as
+    synthetic evidence; only a bar that is ALSO flat and matches the
+    immediately preceding bar's close is "undeclared synthetic-looking"."""
+    manifest = _build_authoritative_manifest(tmp_path)
+    btc_path = manifest.local_root / next(f.path for f in manifest.files if f.symbol == "BTC/USD")
+    rows = [json.loads(line) for line in btc_path.read_text(encoding="utf-8").splitlines()]
+    rows[5].update(open=100.1, high=100.9, low=99.8, close=100.4, volume=0.0)
+    _write_jsonl(btc_path, rows)
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    content_sha256 = hashlib.sha256(btc_path.read_bytes()).hexdigest()
+    hostile_btc = btc.model_copy(update={"content_sha256": content_sha256})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+
+    verify_dataset_manifest(hostile)  # must not raise
+
+
+def test_verify_dataset_manifest_rejects_an_undeclared_synthetic_bar(tmp_path: Path) -> None:
+    manifest = _build_authoritative_manifest(tmp_path, btc_gap=_authorized_test_gap())
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    hostile_btc = btc.model_copy(update={"gap_summary": ()})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+    with pytest.raises(DatasetIntegrityError, match="undeclared approved synthetic timestamp"):
+        verify_dataset_manifest(hostile)
+
+
+def test_verify_dataset_manifest_accepts_a_genuine_flat_zero_volume_bar_outside_approved_windows(
+    tmp_path: Path,
+) -> None:
+    """Regression guard for the fixed flaw: a flat, zero-volume, previous-
+    close-matching bar OUTSIDE the five authorized Task 8 BTC/USD gap
+    windows must never be treated as synthetic provenance -- provenance is
+    decided by the exact approved timestamp inventory, never inferred from
+    OHLC shape alone."""
+    manifest = _build_authoritative_manifest(tmp_path)
+    btc_path = manifest.local_root / next(f.path for f in manifest.files if f.symbol == "BTC/USD")
+    rows = [json.loads(line) for line in btc_path.read_text(encoding="utf-8").splitlines()]
+    previous_close = rows[4]["close"]
+    rows[5].update(
+        open=previous_close,
+        high=previous_close,
+        low=previous_close,
+        close=previous_close,
+        volume=0.0,
+    )
+    _write_jsonl(btc_path, rows)
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    content_sha256 = hashlib.sha256(btc_path.read_bytes()).hexdigest()
+    hostile_btc = btc.model_copy(update={"content_sha256": content_sha256})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+
+    verify_dataset_manifest(hostile)  # must not raise: row 5 is not in an approved window
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("raw_timeframe", "5minute"),
+        ("disposition", "carry_forward_next_close"),
+        ("fill_method", "flat_ohlc_no_volume"),
+        ("policy_id", "tampered-policy-v1"),
+        ("policy_hash", "0" * 16),
+    ],
+)
+def test_verify_dataset_manifest_rejects_tampered_gap_record_fields(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    tampered_gap = _authorized_test_gap(**{field: value})
+    manifest = _build_authoritative_manifest(tmp_path, btc_gap=tampered_gap)
+    with pytest.raises(DatasetIntegrityError):
+        verify_dataset_manifest(manifest)
+
+
+def test_verify_dataset_manifest_rejects_overlapping_declared_gap_windows(tmp_path: Path) -> None:
+    window_start, window_end = AUTHORIZED_BTC_GAP_WINDOWS[0]
+    current_gap = _authorized_test_gap()
+    legacy_gap = f"carry_forward_zero_volume:{window_start.isoformat()}/{window_end.isoformat()}:3"
+    manifest = _build_authoritative_manifest(tmp_path, btc_gap=current_gap)
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    hostile_btc = btc.model_copy(
+        update={"gap_summary": tuple(sorted((current_gap.to_canonical_string(), legacy_gap)))}
+    )
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+    with pytest.raises(DatasetIntegrityError, match="overlaps"):
+        verify_dataset_manifest(hostile)
+
+
+def test_verify_dataset_manifest_rejects_a_legacy_window_outside_the_authorized_inventory(
+    tmp_path: Path,
+) -> None:
+    unauthorized_start = datetime(2023, 3, 1, tzinfo=UTC)
+    unauthorized_end = datetime(2023, 3, 1, 2, tzinfo=UTC)
+    legacy_gap = (
+        f"carry_forward_zero_volume:{unauthorized_start.isoformat()}/"
+        f"{unauthorized_end.isoformat()}:2"
+    )
+    manifest = _build_authoritative_manifest(tmp_path)
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    hostile_btc = btc.model_copy(update={"gap_summary": (legacy_gap,)})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+    with pytest.raises(DatasetIntegrityError, match="not part of the five authorized"):
+        verify_dataset_manifest(hostile)
+
+
+_TWO_WINDOW_CUTOFF = datetime(2021, 7, 1, tzinfo=UTC)  # spans windows 0 (Jan) and 1 (Jun 22)
+
+
+def test_verify_dataset_manifest_accepts_every_authorized_window_intersecting_its_own_range(
+    tmp_path: Path,
+) -> None:
+    """A manifest's own `[first_bar, creation_boundary)` range can require
+    more than one authorized window -- both windows 0 and 1 fall inside
+    2021-01-04..2021-07-01. Declaring, and genuinely filling, exactly that
+    two-window inventory is the complete, correct reproduction."""
+    window0 = _authorized_test_gap(0)
+    window1 = _authorized_test_gap(1)
+    manifest = _build_authoritative_manifest(
+        tmp_path, cutoff=_TWO_WINDOW_CUTOFF, btc_gap=window0, extra_btc_gaps=(window1,)
+    )
+    verify_dataset_manifest(manifest)  # must not raise
+
+
+def test_verify_dataset_manifest_rejects_a_partial_btc_gap_declaration_for_a_multi_window_range(
+    tmp_path: Path,
+) -> None:
+    """TDD guard: independently of `_verify_synthetic_gap_correspondence`'s
+    per-record checks, `verify_dataset_manifest` must bind BTC/USD's
+    declared gap_summary to exactly the authorized windows its own
+    `[first_bar, creation_boundary)` interval requires
+    (`required_btc_gap_windows`) -- declaring only window 0 while the range
+    also requires window 1 is a partial reproduction, never accepted."""
+    window0 = _authorized_test_gap(0)
+    manifest = _build_authoritative_manifest(tmp_path, cutoff=_TWO_WINDOW_CUTOFF, btc_gap=window0)
+    with pytest.raises(DatasetIntegrityError, match="does not match the authorized Task 8 gap"):
+        verify_dataset_manifest(manifest)
+
+
+def test_required_btc_gap_windows_is_empty_for_a_range_outside_the_authorized_inventory() -> None:
+    """`verify_dataset_manifest`'s required-vs-declared BTC/USD comparison
+    must not raise when neither side has anything to declare -- a range
+    that overlaps none of the five authorized Task 8 gap windows correctly
+    requires an empty inventory, and an empty declared `gap_summary` for
+    such a range is a match, not a violation."""
+    result = required_btc_gap_windows(
+        datetime(2022, 1, 1, tzinfo=UTC), datetime(2022, 2, 1, tzinfo=UTC)
+    )
+    assert result == frozenset()
+
+
+def test_verify_dataset_manifest_rejects_tampered_synthetic_bars_with_a_cleared_gap_summary(
+    tmp_path: Path,
+) -> None:
+    """TDD guard closing the tamper-resistance gap: an attacker can
+    overwrite every authorized synthetic bar with fabricated non-flat,
+    non-zero-volume OHLCV (so `_verify_synthetic_gap_correspondence`'s
+    shape scan no longer recognizes it as synthetic), clear `gap_summary`,
+    and recompute `content_sha256` so every other check passes. Because the
+    prior code only compared declared-vs-required when something was
+    declared (`if declared_btc_windows:`), an emptied `gap_summary` skipped
+    the comparison entirely. `verify_dataset_manifest` must instead bind
+    BTC/USD's declared inventory (now empty) to the range's required
+    inventory (still non-empty, unconditionally computed) and reject the
+    mismatch."""
+    window0 = _authorized_test_gap(0)
+    manifest = _build_authoritative_manifest(tmp_path, btc_gap=window0)
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    btc_path = manifest.local_root / btc.path
+    rows = [json.loads(line) for line in btc_path.read_text(encoding="utf-8").splitlines()]
+    window_start, window_end = AUTHORIZED_BTC_GAP_WINDOWS[0]
+    tampered = 0
+    for row in rows:
+        start = datetime.fromisoformat(row["start"])
+        if window_start <= start < window_end:
+            row.update(open=123.45, high=130.0, low=120.0, close=127.5, volume=42.0)
+            tampered += 1
+    assert tampered == window0.missing_count  # sanity: every authorized hour was overwritten
+    _write_jsonl(btc_path, rows)
+    content_sha256 = hashlib.sha256(btc_path.read_bytes()).hexdigest()
+    hostile_btc = btc.model_copy(update={"gap_summary": (), "content_sha256": content_sha256})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+    with pytest.raises(DatasetIntegrityError, match="does not match the authorized Task 8 gap"):
+        verify_dataset_manifest(hostile)
+
+
+def test_verify_dataset_manifest_rejects_a_malformed_gap_summary_record(tmp_path: Path) -> None:
+    manifest = _build_authoritative_manifest(tmp_path)
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    hostile_btc = btc.model_copy(update={"gap_summary": ("not-a-real-record",)})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+    with pytest.raises(DatasetIntegrityError, match="unrecognized gap_summary record"):
+        verify_dataset_manifest(hostile)
+
+
+def test_verify_dataset_manifest_rejects_a_gap_record_missing_its_preceding_bar(
+    tmp_path: Path,
+) -> None:
+    leading_gap = _authorized_test_gap(
+        start=datetime(2021, 1, 4, tzinfo=UTC),
+        end=datetime(2021, 1, 4, 2, tzinfo=UTC),
+        missing_count=2,
+    )
+    manifest = _build_authoritative_manifest(tmp_path)
+    btc = next(item for item in manifest.files if item.symbol == "BTC/USD")
+    hostile_btc = btc.model_copy(update={"gap_summary": (leading_gap.to_canonical_string(),)})
+    hostile = manifest.model_copy(
+        update={
+            "files": tuple(
+                hostile_btc if item.symbol == "BTC/USD" else item for item in manifest.files
+            )
+        }
+    )
+    with pytest.raises(DatasetIntegrityError, match="no preceding real bar"):
+        verify_dataset_manifest(hostile)
+
+
+def test_synthetic_gap_record_round_trips_through_canonical_string() -> None:
+    record = _authorized_test_gap()
+    assert SyntheticGapRecord.from_canonical_string(record.to_canonical_string()) == record
+
+
+def test_synthetic_gap_record_rejects_a_tampered_extra_field() -> None:
+    import json
+
+    record = _authorized_test_gap()
+    canonical = record.to_canonical_string()
+    prefix, payload = canonical.split(":", 1)
+    tampered = json.loads(payload)
+    tampered["extra"] = "smuggled"
+    hostile = f"{prefix}:{json.dumps(tampered, sort_keys=True, separators=(',', ':'))}"
+    with pytest.raises(DatasetIntegrityError, match="non-canonical"):
+        SyntheticGapRecord.from_canonical_string(hostile)
 
 
 def test_checksum_drift_fails_before_fold_planning(tmp_path: Path) -> None:

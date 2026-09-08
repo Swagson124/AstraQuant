@@ -62,22 +62,25 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+from tradebot.backtest import dataset as _dataset
 from tradebot.backtest.artifacts import _atomic_write, _canonical_json_bytes
 from tradebot.backtest.dataset import (
     DatasetFileMetadata,
     DatasetIntegrityError,
     DatasetMetadata,
+    SyntheticGapRecord,
     _checked_file,
     _checked_root,
     _is_reparse_point,
     _is_unc_path,
     build_dataset_manifest,
+    timeframe_token,
     verify_dataset_manifest,
 )
 from tradebot.backtest.validation_models import ALPACA_CRYPTO_LOCS, DatasetManifest
 from tradebot.core.calendar import AlpacaCalendarBackend, MarketCalendar
 from tradebot.core.models import Bar
-from tradebot.core.timeframe import Timeframe
+from tradebot.core.timeframe import AnchorMode, Timeframe
 from tradebot.data.aggregation import aggregate
 from tradebot.data.alpaca_historical import AlpacaFetchError, AlpacaHistoricalClient
 from tradebot.data.cache import DEFAULT_CACHE_DIR, BarCache
@@ -104,6 +107,22 @@ _EQUITY_SYMBOL_TIMEFRAMES: tuple[tuple[str, str], ...] = (
     ("GLD", "4hour"),
     ("USO", "4hour"),
 )
+_RAW_MINUTE_TOKEN = "1minute"
+_GAP_DISPOSITION_CARRY_FORWARD = "carry_forward_previous_close"
+_GAP_FILL_METHOD_ZERO_VOLUME_FLAT = "zero_volume_flat_ohlc"
+
+# The exact, closed inventory of genuine BTC/USD raw-data provider outages
+# Task 8's evidentiary acquisition run observed (reports/phase9/
+# task8_acquisition_evidence.json): five runs, 14 total hours, longest 7
+# contiguous hours. A rebuild's carry-forward filling is bound to precisely
+# this inventory -- any added, shifted, leading, trailing, missing, or excess
+# gap fails closed rather than silently fabricating unverified history.
+# Sourced from `tradebot.backtest.dataset` rather than redefined here, so
+# this build-time gate and that module's independent manifest-verification
+# gate can never drift apart.
+_AUTHORIZED_BTC_GAP_WINDOWS = _dataset.AUTHORIZED_BTC_GAP_WINDOWS
+_BTC_GAP_POLICY_ID = _dataset.BTC_GAP_POLICY_ID
+_BTC_GAP_POLICY_HASH = _dataset.BTC_GAP_POLICY_HASH
 
 
 class BuildPhase9DatasetError(Exception):
@@ -329,6 +348,174 @@ def _fetch_btc_bars(
     return tuple(sorted(aggregated, key=lambda bar: bar.start))
 
 
+def _fill_calendar_gaps(
+    bars: Sequence[Bar],
+    *,
+    symbol: str,
+    timeframe: Timeframe,
+    start: datetime,
+    end_exclusive: datetime,
+    raw_timeframe: str,
+    policy_id: str,
+    policy_hash: str,
+) -> tuple[tuple[Bar, ...], tuple[SyntheticGapRecord, ...]]:
+    """Fill absent calendar buckets with disclosed zero-volume bars.
+
+    Purely mechanical: carries the previous close forward and records one
+    structured `SyntheticGapRecord` per contiguous run of filled buckets.
+    This function has no knowledge of which gaps are authorized -- callers
+    that must bound the result to a known-good inventory (BTC/USD's real
+    acquisition history) do so separately, e.g. via
+    `_require_authorized_btc_gap_inventory`.
+    """
+    if timeframe.anchor is not AnchorMode.CALENDAR:
+        raise BuildPhase9DatasetError("calendar gap filling requires a calendar-anchored timeframe")
+    ordered = tuple(sorted(bars, key=lambda bar: bar.start))
+    by_start = {bar.start: bar for bar in ordered}
+    if len(by_start) != len(ordered):
+        raise BuildPhase9DatasetError(f"cannot fill duplicate {symbol} target buckets")
+    if any(moment < start or moment >= end_exclusive for moment in by_start):
+        raise BuildPhase9DatasetError(f"cannot fill out-of-range {symbol} target buckets")
+
+    target_token = timeframe_token(timeframe)
+    output: list[Bar] = []
+    records: list[SyntheticGapRecord] = []
+    previous_close: float | None = None
+    gap_start: datetime | None = None
+    gap_count = 0
+
+    def _record(gap_end: datetime) -> SyntheticGapRecord:
+        return SyntheticGapRecord(
+            source="alpaca",
+            symbol=symbol,
+            start=gap_start,
+            end=gap_end,
+            raw_timeframe=raw_timeframe,
+            target_timeframe=target_token,
+            missing_count=gap_count,
+            disposition=_GAP_DISPOSITION_CARRY_FORWARD,
+            fill_method=_GAP_FILL_METHOD_ZERO_VOLUME_FLAT,
+            policy_id=policy_id,
+            policy_hash=policy_hash,
+        )
+
+    moment = start
+    while moment < end_exclusive:
+        bar = by_start.get(moment)
+        if bar is None:
+            if previous_close is None:
+                raise BuildPhase9DatasetError(
+                    f"cannot fill initial {symbol} bucket at {moment.isoformat()} without a price"
+                )
+            if gap_start is None:
+                gap_start = moment
+            gap_count += 1
+            bar = Bar(
+                symbol=symbol,
+                timeframe=timeframe,
+                start=moment,
+                end=moment + timeframe.nominal_duration,
+                open=previous_close,
+                high=previous_close,
+                low=previous_close,
+                close=previous_close,
+                volume=0.0,
+            )
+        elif gap_start is not None:
+            records.append(_record(moment))
+            gap_start = None
+            gap_count = 0
+        output.append(bar)
+        previous_close = bar.close
+        moment += timeframe.nominal_duration
+    if gap_start is not None:
+        records.append(_record(end_exclusive))
+    return tuple(output), tuple(records)
+
+
+def _require_authorized_btc_gap_inventory(
+    records: Sequence[SyntheticGapRecord],
+    *,
+    start: datetime,
+    end_exclusive: datetime,
+) -> None:
+    """Bind BTC/USD continuity filling to exactly the authorized Task 8
+    windows (`_dataset.required_btc_gap_windows`) that overlap the
+    requested `[start, end_exclusive)` range -- never the full fixed
+    five-window inventory regardless of what was actually requested. A
+    range with no intersecting authorized window legitimately requires zero
+    records; the full canonical Task 8 range (2021-01-04 through exclusive
+    2026-08-01) requires the complete five-window/14-hour/7-hour-max
+    inventory; any range that DOES intersect one or more authorized windows
+    must reproduce every one of them exactly -- none missing, none reused,
+    none foreign to this request -- and every record's policy_id/
+    policy_hash must match the exact versioned Task 8 policy this builder
+    uses. A partial reproduction of what the requested range requires is
+    never accepted, including an empty one."""
+    required_windows = _dataset.required_btc_gap_windows(start, end_exclusive)
+    seen_windows: dict[tuple[datetime, datetime], SyntheticGapRecord] = {}
+    for record in records:
+        window = (record.start, record.end)
+        if window not in required_windows:
+            if window in _AUTHORIZED_BTC_GAP_WINDOWS:
+                raise BuildPhase9DatasetError(
+                    f"BTC/USD carry-forward window {record.start.isoformat()}/"
+                    f"{record.end.isoformat()} is outside the requested "
+                    f"[{start.isoformat()}, {end_exclusive.isoformat()}) range"
+                )
+            raise BuildPhase9DatasetError(
+                f"BTC/USD carry-forward window {record.start.isoformat()}/"
+                f"{record.end.isoformat()} is not part of the authorized Task 8 gap inventory"
+            )
+        if window in seen_windows:
+            raise BuildPhase9DatasetError(
+                f"BTC/USD carry-forward window {record.start.isoformat()}/"
+                f"{record.end.isoformat()} is authorized only once"
+            )
+        if record.policy_id != _BTC_GAP_POLICY_ID or record.policy_hash != _BTC_GAP_POLICY_HASH:
+            raise BuildPhase9DatasetError(
+                f"BTC/USD carry-forward window {record.start.isoformat()}/"
+                f"{record.end.isoformat()} does not carry the versioned Task 8 gap policy "
+                f"id/hash this builder uses"
+            )
+        seen_windows[window] = record
+    missing = required_windows - set(seen_windows)
+    if missing:
+        raise BuildPhase9DatasetError(
+            f"BTC/USD carry-forward inventory is missing {len(missing)} of the "
+            f"{len(required_windows)} authorized Task 8 gap windows required for "
+            f"[{start.isoformat()}, {end_exclusive.isoformat()}) -- a reproduction over this "
+            "range must be the exact required inventory, not a subset"
+        )
+    if not required_windows:
+        return
+    total_hours = sum(record.missing_count for record in records)
+    expected_total_hours = sum(
+        int((window_end - window_start) / timedelta(hours=1))
+        for window_start, window_end in required_windows
+    )
+    if total_hours != expected_total_hours:
+        raise BuildPhase9DatasetError(
+            f"BTC/USD carry-forward totals {total_hours} hours, the authorized Task 8 gap "
+            f"inventory for [{start.isoformat()}, {end_exclusive.isoformat()}) requires "
+            f"exactly {expected_total_hours}"
+        )
+    max_contiguous = max((record.missing_count for record in records), default=0)
+    expected_max_contiguous = max(
+        (
+            int((window_end - window_start) / timedelta(hours=1))
+            for window_start, window_end in required_windows
+        ),
+        default=0,
+    )
+    if max_contiguous != expected_max_contiguous:
+        raise BuildPhase9DatasetError(
+            f"BTC/USD carry-forward has a {max_contiguous}-hour max contiguous run, the "
+            f"authorized Task 8 gap inventory for [{start.isoformat()}, "
+            f"{end_exclusive.isoformat()}) requires exactly {expected_max_contiguous}"
+        )
+
+
 def _write_bar_jsonl(path: Path, bars: Sequence[Bar]) -> None:
     lines = [json.dumps(bar.model_dump(mode="json"), sort_keys=True) for bar in bars]
     body = ("\n".join(lines) + "\n") if lines else ""
@@ -434,6 +621,9 @@ def run_build(
             adjustment=_EQUITY_ADJUSTMENT,
             crypto_loc=parsed.btc_loc,
             require_complete_dates=True,
+            equity_regular_session_only=True,
+            allow_sparse_equity_minutes=True,
+            allow_sparse_crypto_minutes=True,
         )
 
         series_dir = scratch_root / "series"
@@ -461,6 +651,20 @@ def run_build(
 
         btc_timeframe = Timeframe.from_config(_BTC_TIMEFRAME_CONFIG, "crypto")
         btc_bars = _fetch_btc_bars(historical_client, btc_timeframe, parsed.start, parsed.end)
+        btc_bars, btc_gap_records = _fill_calendar_gaps(
+            btc_bars,
+            symbol="BTC/USD",
+            timeframe=btc_timeframe,
+            start=parsed.start,
+            end_exclusive=parsed.end,
+            raw_timeframe=_RAW_MINUTE_TOKEN,
+            policy_id=_BTC_GAP_POLICY_ID,
+            policy_hash=_BTC_GAP_POLICY_HASH,
+        )
+        _require_authorized_btc_gap_inventory(
+            btc_gap_records, start=parsed.start, end_exclusive=parsed.end
+        )
+        btc_gap_summary = tuple(sorted(record.to_canonical_string() for record in btc_gap_records))
         btc_path = series_dir / "btc_usd.jsonl"
         _write_bar_jsonl(btc_path, btc_bars)
         paths.append(btc_path)
@@ -471,6 +675,7 @@ def run_build(
                 adjustment=_BTC_ADJUSTMENT,
                 symbol="BTC/USD",
                 timeframe=btc_timeframe,
+                gap_summary=btc_gap_summary,
                 aggregation_policy="exclude_partial",
             )
         )
@@ -497,6 +702,7 @@ def _summarize(manifest: DatasetManifest, output_root: Path) -> dict:
                 "first_bar": f.first_bar.isoformat(),
                 "last_bar": f.last_bar.isoformat(),
                 "content_sha256": f.content_sha256,
+                "gap_summary": list(f.gap_summary),
             }
             for f in manifest.files
         ],

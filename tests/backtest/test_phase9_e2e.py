@@ -29,10 +29,15 @@ import yaml
 
 from scripts.run_validation import RunValidationInputError, main, run_validation
 from tradebot.backtest.dataset import (
+    BTC_GAP_POLICY_HASH,
+    BTC_GAP_POLICY_ID,
     DatasetFileMetadata,
     DatasetMetadata,
+    SyntheticGapRecord,
     _expected_session_bars,
     build_dataset_manifest,
+    required_btc_gap_windows,
+    timeframe_token,
 )
 from tradebot.backtest.validation_models import (
     StrategyTechnicalClassification,
@@ -478,15 +483,70 @@ def _btc_bars() -> list[dict]:
         boundaries.append((current, current + step, False))
         current += step
     ohlc_series = _synthetic_ohlc_series(len(boundaries), base=40000.0, amplitude=800.0)
-    return [
+    rows = [
         _bar_dict("BTC/USD", timeframe, start, end, is_partial, ohlc)
         for (start, end, is_partial), ohlc in zip(boundaries, ohlc_series, strict=True)
     ]
+    _apply_authorized_btc_gaps(rows, start=_ANCHOR, end_exclusive=_CREATION_BOUNDARY)
+    return rows
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> Path:
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     return path
+
+
+def _gap_records_for_range(start: datetime, end_exclusive: datetime) -> tuple[str, ...]:
+    """The exact canonical `gap_summary` entries `verify_dataset_manifest`'s
+    unconditional required-vs-declared BTC/USD gap check requires for a
+    BTC/USD file spanning `[start, end_exclusive)` -- one `SyntheticGapRecord`
+    per authorized window `required_btc_gap_windows` returns, matching the
+    real flat/zero-volume bars `_apply_authorized_btc_gaps` carries forward
+    over that same window."""
+    crypto_1hour = Timeframe.from_config("1hour", "crypto")
+    return tuple(
+        sorted(
+            SyntheticGapRecord(
+                source="alpaca",
+                symbol="BTC/USD",
+                start=window_start,
+                end=window_end,
+                raw_timeframe="1minute",
+                target_timeframe=timeframe_token(crypto_1hour),
+                missing_count=int((window_end - window_start) / timedelta(hours=1)),
+                disposition="carry_forward_previous_close",
+                fill_method="zero_volume_flat_ohlc",
+                policy_id=BTC_GAP_POLICY_ID,
+                policy_hash=BTC_GAP_POLICY_HASH,
+            ).to_canonical_string()
+            for window_start, window_end in required_btc_gap_windows(start, end_exclusive)
+        )
+    )
+
+
+def _apply_authorized_btc_gaps(
+    rows: list[dict], *, start: datetime, end_exclusive: datetime
+) -> None:
+    """Overwrites every bar inside an authorized Task 8 BTC/USD gap window
+    intersecting `[start, end_exclusive)` with the flat, zero-volume,
+    carried-forward-previous-close shape `verify_dataset_manifest` requires
+    to match `_gap_records_for_range`'s own declared inventory -- mutates
+    `rows` (already in chronological file order) in place."""
+    windows = required_btc_gap_windows(start, end_exclusive)
+    previous_close: float | None = None
+    for row in rows:
+        bar_start = datetime.fromisoformat(row["start"])
+        if previous_close is not None and any(
+            window_start <= bar_start < window_end for window_start, window_end in windows
+        ):
+            row.update(
+                open=previous_close,
+                high=previous_close,
+                low=previous_close,
+                close=previous_close,
+                volume=0.0,
+            )
+        previous_close = row["close"]
 
 
 def _build_all_five_dataset_manifest(tmp_path: Path) -> Path:
@@ -519,6 +579,7 @@ def _build_all_five_dataset_manifest(tmp_path: Path) -> Path:
             adjustment="none",
             symbol="BTC/USD",
             timeframe=crypto_1hour,
+            gap_summary=_gap_records_for_range(_ANCHOR, _CREATION_BOUNDARY),
             aggregation_policy="exclude_partial",
         ),
         DatasetFileMetadata(
@@ -1199,7 +1260,9 @@ def _build_item6_dataset_manifest(tmp_path: Path) -> Path:
     uso_path = _write_jsonl(
         root / "uso.jsonl", _item6_equity_rows("USO", equity_4hour, _uso_park_drawdown_ohlc)
     )
-    btc_path = _write_jsonl(root / "btc.jsonl", _btc_eligible_bars())
+    item6_btc_rows = _btc_eligible_bars()
+    _apply_authorized_btc_gaps(item6_btc_rows, start=_ANCHOR, end_exclusive=_CREATION_BOUNDARY)
+    btc_path = _write_jsonl(root / "btc.jsonl", item6_btc_rows)
 
     paths = (btc_path, gld_path, qqq_path, spy_path, uso_path)
     files = (
@@ -1209,6 +1272,7 @@ def _build_item6_dataset_manifest(tmp_path: Path) -> Path:
             adjustment="none",
             symbol="BTC/USD",
             timeframe=crypto_1hour,
+            gap_summary=_gap_records_for_range(_ANCHOR, _CREATION_BOUNDARY),
             aggregation_policy="exclude_partial",
         ),
         DatasetFileMetadata(
@@ -2722,7 +2786,7 @@ class TestIndependentPerFoldSelection:
                     profit_factor="1.5",
                     drawdown_fraction="0.02",
                 )
-            return receipts, verified
+            return receipts, verified, ()
 
         monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch)
 
@@ -2887,7 +2951,7 @@ def _fake_run_batch_using_real_keys(runner, output_dir, requests):
         )
         for request in requests
     }
-    return receipts, verified
+    return receipts, verified, ()
 
 
 class TestFinalHoldoutSealAdversarial:
@@ -3374,3 +3438,1465 @@ class TestFinalHoldoutSealAdversarial:
             )
         registry_root = run_validation_module._HOLDOUT_SEAL_REGISTRY_ROOT
         assert not registry_root.exists() or not list(registry_root.glob("*.json"))
+
+
+# ---------------------------------------------------------------------------
+# Task 8: candidate-wide capital-safety terminal disqualification
+# orchestration -- fast, `_run_batch`-faked full-pipeline proofs (the real
+# subprocess-isolated engine proof of the underlying defect/evidence lives
+# in tests/backtest/test_runner_capital_safety.py). `_run_batch` is faked at
+# the exact seam every real call site (baseline/wave/outer-OOS/holdout
+# batches) already shares, so poisoning one strategy's own requests
+# exercises the real production orchestration in `scripts/run_validation.py`
+# end to end.
+# ---------------------------------------------------------------------------
+
+
+def _two_strategy_runtime_config_dir(tmp_path: Path) -> Path:
+    config_dir = tmp_path / "runtime-config-two"
+    (config_dir / "strategies").mkdir(parents=True)
+    (config_dir / "settings.yaml").write_text(
+        (DEFAULT_CONFIG_DIR / "settings.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (config_dir / "risk.yaml").write_text(
+        (DEFAULT_CONFIG_DIR / "risk.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    for name in ("spy_mean_reversion", "btc_momentum_breakout"):
+        (config_dir / "strategies" / f"{name}.yaml").write_text(
+            (DEFAULT_CONFIG_DIR / "strategies" / f"{name}.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    return config_dir
+
+
+# Phase 9 P1-1 remediation: the exact real (symbol, canonical timeframe
+# text) `write_phase9_reports` authenticates a strategy's own ineligibility
+# evidence against -- genuine `config/strategies/*.yaml` content, never a
+# fixed SPY-shaped stand-in that would silently fail a wrong-strategy
+# ineligibility's own real symbol/timeframe authentication.
+_REAL_STRATEGY_SYMBOL_AND_TIMEFRAME = {
+    "spy_mean_reversion": ("SPY", "15minute:session_open"),
+    "btc_momentum_breakout": ("BTC/USD", "1hour:calendar"),
+}
+
+
+def _build_ineligibility_for_run_key(run_key: ValidationRunKey):
+    from datetime import UTC, datetime, timedelta
+
+    from tradebot.backtest.capital_safety_protocol import (
+        CapitalSafetyIneligibilityEvidence,
+        _capital_safety_evidence_digest,
+    )
+    from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+    from tradebot.backtest.validation_runner import validation_terminal_authority_sha256
+
+    symbol, timeframe = _REAL_STRATEGY_SYMBOL_AND_TIMEFRAME.get(
+        run_key.strategy_name, ("SPY", "15minute:session_open")
+    )
+    entry_decision_time = datetime(2026, 1, 2, tzinfo=UTC)
+    fields = dict(
+        reason_code="partial_fill_entry_no_episode_protective_exit_relationship_mismatch",
+        strategy_id=run_key.strategy_name,
+        symbol=symbol,
+        timeframe=timeframe,
+        exit_trigger_key="trg-exit",
+        exit_decision_time=entry_decision_time + timedelta(hours=2),
+        entry_trigger_key="trg-enter",
+        entry_reservation_id="er-1",
+        entry_decision_time=entry_decision_time,
+        parent_client_order_id="tb-1",
+        quantity_scale=8,
+        requested_quantity=100,
+        filled_quantity=20,
+        remaining_quantity=80,
+        released_quantity=0,
+        closure_position_episode_id="pe-1",
+        closure_closed_at=entry_decision_time - timedelta(hours=1),
+    )
+    digest = _capital_safety_evidence_digest(
+        CapitalSafetyIneligibilityEvidence.model_construct(evidence_digest="0" * 64, **fields)
+    )
+    evidence = CapitalSafetyIneligibilityEvidence(evidence_digest=digest, **fields)
+    return build_validation_candidate_ineligibility(
+        run_key=run_key,
+        run_id="run-1",
+        sidecar_content_hash="a" * 64,
+        evidence=evidence,
+        captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+        terminal_authority_sha256=validation_terminal_authority_sha256(),
+    )
+
+
+def _fake_run_batch_poisoning_strategy(poisoned_strategy_name: str):
+    def _fake(runner, output_dir, requests):
+        receipts = []
+        verified = {}
+        ineligibilities = []
+        for request in requests:
+            if request.run_key.strategy_name == poisoned_strategy_name:
+                ineligibilities.append(_build_ineligibility_for_run_key(request.run_key))
+                continue
+            receipts.append(
+                ValidationRunReceipt(
+                    run_key=request.run_key,
+                    run_dir=Path("runs") / request.run_key.digest,
+                    result_hash="f" * 64,
+                )
+            )
+            verified[request.run_key.digest] = _fake_verified_artifacts(
+                net_profit="1000", trade_count=20, profit_factor="1.5", drawdown_fraction="0.02"
+            )
+        return tuple(receipts), verified, tuple(ineligibilities)
+
+    return _fake
+
+
+class TestCapitalSafetyIneligibilityOrchestration:
+    def test_pre_freeze_all_ineligible_strategy_terminates_alone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Task 8, pre-freeze: a strategy whose own baseline candidate is
+        candidate-wide capital-safety ineligible has no candidate left to
+        select -- it must produce a deterministic non-Gate-A terminal
+        outcome (never a verdict, never a receipt, never a candidate-catalog
+        entry) while the unrelated strategy proceeds to an ordinary verdict."""
+        import scripts.run_validation as run_validation_module
+
+        captured: dict[str, object] = {}
+
+        def _recording_write_phase9_reports(output_dir, **kwargs):
+            captured.update(kwargs)
+            return ()
+
+        monkeypatch.setattr(
+            run_validation_module,
+            "_run_batch",
+            _fake_run_batch_poisoning_strategy("spy_mean_reversion"),
+        )
+        monkeypatch.setattr(
+            run_validation_module, "write_phase9_reports", _recording_write_phase9_reports
+        )
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        run_validation_module.run_validation(
+            validation_config_path=policy_path,
+            dataset_manifest_path=manifest_path,
+            runtime_config_dir=runtime_config_dir,
+            backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+            output_dir=tmp_path / "out",
+        )
+
+        verdict_names = {v.strategy_name for v in captured["verdicts"]}
+        assert "spy_mean_reversion" not in verdict_names
+        assert "btc_momentum_breakout" in verdict_names
+        assert "spy_mean_reversion" not in captured["candidates_by_strategy"]
+        assert "btc_momentum_breakout" in captured["candidates_by_strategy"]
+        assert all(r.run_key.strategy_name != "spy_mean_reversion" for r in captured["receipts"])
+        assert all(
+            entry["strategy_name"] != "spy_mean_reversion" for entry in captured["selection_trace"]
+        )
+        ineligibilities = captured["ineligibilities"]
+        assert ineligibilities
+        assert {i.run_key.strategy_name for i in ineligibilities} == {"spy_mean_reversion"}
+
+    def test_post_freeze_ineligible_strategy_terminates_alone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Task 8, post-freeze: the already-sealed finalist candidate turns
+        out capital-safety ineligible only once the real final-holdout
+        replay runs -- the seal is never unsealed/reselected/substituted,
+        this one strategy alone terminates, and the unrelated strategy still
+        reaches an ordinary verdict."""
+        import scripts.run_validation as run_validation_module
+
+        def _fake_run_batch_poisoning_holdout_only(runner, output_dir, requests):
+            receipts = []
+            verified = {}
+            ineligibilities = []
+            for request in requests:
+                if (
+                    request.run_key.strategy_name == "spy_mean_reversion"
+                    and request.run_key.run_stage == "final_holdout"
+                ):
+                    ineligibilities.append(_build_ineligibility_for_run_key(request.run_key))
+                    continue
+                receipts.append(
+                    ValidationRunReceipt(
+                        run_key=request.run_key,
+                        run_dir=Path("runs") / request.run_key.digest,
+                        result_hash="f" * 64,
+                    )
+                )
+                verified[request.run_key.digest] = _fake_verified_artifacts(
+                    net_profit="1000", trade_count=20, profit_factor="1.5", drawdown_fraction="0.02"
+                )
+            return tuple(receipts), verified, tuple(ineligibilities)
+
+        captured: dict[str, object] = {}
+
+        def _recording_write_phase9_reports(output_dir, **kwargs):
+            captured.update(kwargs)
+            return ()
+
+        monkeypatch.setattr(
+            run_validation_module, "_run_batch", _fake_run_batch_poisoning_holdout_only
+        )
+        monkeypatch.setattr(
+            run_validation_module, "write_phase9_reports", _recording_write_phase9_reports
+        )
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        run_validation_module.run_validation(
+            validation_config_path=policy_path,
+            dataset_manifest_path=manifest_path,
+            runtime_config_dir=runtime_config_dir,
+            backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+            output_dir=tmp_path / "out",
+        )
+
+        verdict_names = {v.strategy_name for v in captured["verdicts"]}
+        assert "spy_mean_reversion" not in verdict_names
+        assert "btc_momentum_breakout" in verdict_names
+        assert "spy_mean_reversion" not in captured["candidates_by_strategy"]
+        assert all(r.run_key.strategy_name != "spy_mean_reversion" for r in captured["receipts"])
+        ineligibilities = captured["ineligibilities"]
+        assert ineligibilities
+        assert {i.run_key.strategy_name for i in ineligibilities} == {"spy_mean_reversion"}
+        assert all(i.run_key.run_stage == "final_holdout" for i in ineligibilities)
+        # The seal itself is untouched -- a genuine registry entry was
+        # created (Pass A2/seal construction ran normally for both
+        # strategies; only the later holdout replay discovered the defect).
+        registry_root = run_validation_module._HOLDOUT_SEAL_REGISTRY_ROOT
+        assert registry_root.exists() and list(registry_root.glob("*.json"))
+
+    def test_all_strategies_terminal_pre_freeze_skips_holdout_seal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Task 8 P1-3 remediation: when *every* configured strategy becomes
+        candidate-wide capital-safety terminal before the final-holdout seal
+        checkpoint, `run_validation` must never create/enforce an immutable
+        *empty* holdout seal for this dataset identity -- that would
+        permanently occupy this dataset's one-time seal-registry slot and
+        refuse a later, genuinely remediated run's own non-empty seal. It
+        must instead produce a deterministic terminal-only, non-Gate-A
+        report and return cleanly."""
+        import scripts.run_validation as run_validation_module
+
+        def _fake_run_batch_poisoning_every_request(runner, output_dir, requests):
+            return (
+                (),
+                {},
+                tuple(_build_ineligibility_for_run_key(request.run_key) for request in requests),
+            )
+
+        captured: dict[str, object] = {}
+
+        def _recording_write_phase9_reports(output_dir, **kwargs):
+            captured.update(kwargs)
+            return ()
+
+        monkeypatch.setattr(
+            run_validation_module, "_run_batch", _fake_run_batch_poisoning_every_request
+        )
+        monkeypatch.setattr(
+            run_validation_module, "write_phase9_reports", _recording_write_phase9_reports
+        )
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        result = run_validation_module.run_validation(
+            validation_config_path=policy_path,
+            dataset_manifest_path=manifest_path,
+            runtime_config_dir=runtime_config_dir,
+            backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+            output_dir=tmp_path / "out",
+        )
+
+        assert result == tmp_path / "out"
+        assert captured["verdicts"] == ()
+        assert captured["candidates_by_strategy"] == {}
+        assert captured["receipts"] == ()
+        assert captured["selection_trace"] == ()
+        assert captured["holdout_seal_sha256"] is None
+        ineligibilities = captured["ineligibilities"]
+        assert ineligibilities
+        assert {i.run_key.strategy_name for i in ineligibilities} == {
+            "spy_mean_reversion",
+            "btc_momentum_breakout",
+        }
+
+        # No immutable seal was ever created for this dataset -- a later
+        # remediated run against the identical dataset must remain free to
+        # seal its own genuine, non-empty selection-policy bundle.
+        registry_root = run_validation_module._HOLDOUT_SEAL_REGISTRY_ROOT
+        assert not registry_root.exists() or not list(registry_root.glob("*.json"))
+
+    def test_all_strategies_terminal_real_writer_proves_no_empty_seal_and_no_metrics(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Phase 9 P2-1 remediation: the sibling
+        `test_all_strategies_terminal_pre_freeze_skips_holdout_seal` above
+        monkeypatches `write_phase9_reports` itself with a bare recorder --
+        it never exercises the real authentication/publication boundary at
+        all. This test leaves `write_phase9_reports` untouched: only
+        `_run_batch` is faked (to avoid a real subprocess replay), so the
+        genuine `write_phase9_reports` authenticates and publishes the
+        all-strategies-terminal pre-freeze outcome for real. Proves no
+        empty holdout seal is ever created, no strategy carries a
+        classification/ranking/Gate-A-eligible outcome, and the resulting
+        terminal-only report is byte-identical across two independent
+        output directories for the identical dataset/policy."""
+        import scripts.run_validation as run_validation_module
+
+        def _fake_run_batch_poisoning_every_request(runner, output_dir, requests):
+            # The real ValidationRunner always creates its own runs-store
+            # directory before its first real subprocess submission -- this
+            # fake never calls the real runner at all, and the genuine
+            # write_phase9_reports (deliberately not monkeypatched by this
+            # test) requires runs-store to already exist.
+            (output_dir / "runs-store").mkdir(parents=True, exist_ok=True)
+            return (
+                (),
+                {},
+                tuple(_build_ineligibility_for_run_key(request.run_key) for request in requests),
+            )
+
+        monkeypatch.setattr(
+            run_validation_module, "_run_batch", _fake_run_batch_poisoning_every_request
+        )
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        output_dir_a = tmp_path / "out_a"
+        result_a = run_validation_module.run_validation(
+            validation_config_path=policy_path,
+            dataset_manifest_path=manifest_path,
+            runtime_config_dir=runtime_config_dir,
+            backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+            output_dir=output_dir_a,
+        )
+        assert result_a == output_dir_a
+
+        report_names = (
+            "phase9_verification_summary.json",
+            "capital_safety_ineligible.jsonl",
+            "candidate_catalog.json",
+            "run_receipts.jsonl",
+            "selection_trace.jsonl",
+            "dataset_manifest.json",
+            "fold_plan.json",
+            "validation_protocol.json",
+        )
+        for name in report_names:
+            assert (output_dir_a / name).is_file()
+
+        summary = json.loads(
+            (output_dir_a / "phase9_verification_summary.json").read_text(encoding="utf-8")
+        )
+        # No metrics/ranking/Gate-A eligibility of any kind survives an
+        # all-terminal pre-freeze outcome.
+        assert summary["strategy_count"] == 0
+        assert summary["classifications"] == {}
+        assert summary["eligible_strategy_names"] == []
+        assert summary["capital_safety_ineligible_count"] > 0
+        assert set(summary["capital_safety_ineligible_strategy_names"]) == {
+            "spy_mean_reversion",
+            "btc_momentum_breakout",
+        }
+        assert (output_dir_a / "run_receipts.jsonl").read_text(encoding="utf-8") == ""
+        assert (output_dir_a / "selection_trace.jsonl").read_text(encoding="utf-8") == ""
+        assert (output_dir_a / "candidate_catalog.json").read_text(encoding="utf-8") == "{}\n"
+
+        # No immutable holdout seal was ever created for this dataset
+        # identity -- an all-terminal pre-freeze outcome never reaches the
+        # final-holdout seal checkpoint.
+        registry_root = run_validation_module._HOLDOUT_SEAL_REGISTRY_ROOT
+        assert not registry_root.exists() or not list(registry_root.glob("*.json"))
+
+        # Deterministic: an independent second output directory for the
+        # identical dataset/policy produces byte-identical terminal
+        # evidence.
+        output_dir_b = tmp_path / "out_b"
+        run_validation_module.run_validation(
+            validation_config_path=policy_path,
+            dataset_manifest_path=manifest_path,
+            runtime_config_dir=runtime_config_dir,
+            backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+            output_dir=output_dir_b,
+        )
+        for name in report_names:
+            assert (output_dir_a / name).read_bytes() == (output_dir_b / name).read_bytes()
+
+    def test_late_fold_nonbaseline_terminal_purges_earlier_fold_evidence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Task 8 P2-1 remediation: a nonbaseline candidate that earned real
+        (never-selected-as-winner) inner-validation evidence in an earlier
+        outer fold, but only proves candidate-wide capital-safety terminal
+        in a later fold's own independent wave-2 evaluation of the identical
+        candidate, must never leave that earlier fold's own now-falsified
+        evidence behind in the campaign catalog, that fold's own selection
+        trace, or the accumulated receipts -- while the strategy itself
+        (its own baseline survives every fold) still reaches an ordinary
+        verdict, and the unrelated strategy is untouched."""
+        import scripts.run_validation as run_validation_module
+        from tradebot.backtest.validation_models import (
+            ParameterCandidate,
+            ValidationFold,
+            _parameter_candidate_hash,
+        )
+
+        anchor = datetime(2021, 1, 4, tzinfo=UTC)
+
+        def _shift(months: int) -> datetime:
+            return run_validation_module._shift_months(anchor, months)
+
+        fold0 = ValidationFold(
+            index=0,
+            kind="outer_oos",
+            train_start=anchor,
+            train_end=_shift(2),
+            score_start=_shift(2),
+            score_end=_shift(3),
+        )
+        fold1 = ValidationFold(
+            index=1,
+            kind="outer_oos",
+            train_start=anchor,
+            train_end=_shift(3),
+            score_start=_shift(3),
+            score_end=_shift(4),
+        )
+        holdout = ValidationFold(
+            index=2,
+            kind="final_holdout",
+            train_start=anchor,
+            train_end=_shift(4),
+            score_start=_shift(4),
+            score_end=_shift(4) + timedelta(days=5),
+        )
+        fixed_folds = (fold0, fold1, holdout)
+        monkeypatch.setattr(
+            run_validation_module,
+            "plan_walk_forward_folds",
+            lambda manifest, policy: fixed_folds,
+        )
+
+        target_parameter_values = (
+            ("entry_threshold_sigma", "1.6"),
+            ("moving_average_period", "20"),
+            ("stop_atr_multiple", "2.0"),
+            ("stop_atr_period", "14"),
+        )
+        target_candidate = ParameterCandidate(
+            strategy_type="mean_reversion",
+            parameter_values=target_parameter_values,
+            candidate_hash=_parameter_candidate_hash("mean_reversion", target_parameter_values),
+        )
+
+        real_plan_fold_expansion_wave = run_validation_module._plan_fold_expansion_wave
+
+        def _fake_plan_fold_expansion_wave(
+            strategy, policy, baseline_evidence, *, has_control_activation=False
+        ):
+            if strategy.name == "spy_mean_reversion":
+                return (target_candidate,)
+            return real_plan_fold_expansion_wave(
+                strategy, policy, baseline_evidence, has_control_activation=has_control_activation
+            )
+
+        monkeypatch.setattr(
+            run_validation_module, "_plan_fold_expansion_wave", _fake_plan_fold_expansion_wave
+        )
+
+        fold1_sha = run_validation_module._fold_sha256(fold1)
+
+        def _fake_run_batch(runner, output_dir, requests):
+            receipts = []
+            verified = {}
+            ineligibilities = []
+            for request in requests:
+                key = request.run_key
+                if (
+                    key.strategy_name == "spy_mean_reversion"
+                    and key.candidate_hash == target_candidate.candidate_hash
+                    and key.fold_sha256 == fold1_sha
+                ):
+                    ineligibilities.append(_build_ineligibility_for_run_key(key))
+                    continue
+                receipts.append(
+                    ValidationRunReceipt(
+                        run_key=key, run_dir=Path("runs") / key.digest, result_hash="f" * 64
+                    )
+                )
+                if key.candidate_hash == target_candidate.candidate_hash:
+                    # Real, but strictly weaker than baseline -- never a
+                    # fold's own selected winner.
+                    verified[key.digest] = _fake_verified_artifacts(
+                        net_profit="10",
+                        trade_count=5,
+                        profit_factor="1.05",
+                        drawdown_fraction="0.05",
+                    )
+                else:
+                    verified[key.digest] = _fake_verified_artifacts(
+                        net_profit="1000",
+                        trade_count=20,
+                        profit_factor="1.5",
+                        drawdown_fraction="0.02",
+                    )
+            return tuple(receipts), verified, tuple(ineligibilities)
+
+        captured: dict[str, object] = {}
+
+        def _recording_write_phase9_reports(output_dir, **kwargs):
+            captured.update(kwargs)
+            return ()
+
+        monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch)
+        monkeypatch.setattr(
+            run_validation_module, "write_phase9_reports", _recording_write_phase9_reports
+        )
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        run_validation_module.run_validation(
+            validation_config_path=policy_path,
+            dataset_manifest_path=manifest_path,
+            runtime_config_dir=runtime_config_dir,
+            backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+            output_dir=tmp_path / "out",
+        )
+
+        # The strategy itself survives (its own baseline was never
+        # affected) -- it still reaches an ordinary verdict.
+        verdict_names = {v.strategy_name for v in captured["verdicts"]}
+        assert "spy_mean_reversion" in verdict_names
+        assert "btc_momentum_breakout" in verdict_names
+
+        # The purged candidate never appears in the campaign catalog.
+        spy_candidates = captured["candidates_by_strategy"]["spy_mean_reversion"]
+        assert target_candidate.candidate_hash not in {c.candidate_hash for c in spy_candidates}
+
+        # Nor in any accumulated receipt for this strategy (fold 0's own
+        # real, now-falsified inner-validation receipt is purged too).
+        assert all(
+            r.run_key.candidate_hash != target_candidate.candidate_hash
+            for r in captured["receipts"]
+            if r.run_key.strategy_name == "spy_mean_reversion"
+        )
+
+        # Nor in fold 0's own selection trace (the earlier fold that
+        # genuinely evaluated it before the defect was known).
+        spy_trace = next(
+            entry
+            for entry in captured["selection_trace"]
+            if entry["strategy_name"] == "spy_mean_reversion"
+        )
+        for fold_entry in spy_trace["outer_folds"]:
+            assert all(
+                candidate["candidate_hash"] != target_candidate.candidate_hash
+                for candidate in fold_entry["candidates"]
+            )
+
+        # The unrelated strategy's own candidates/receipts are untouched.
+        assert "btc_momentum_breakout" in captured["candidates_by_strategy"]
+
+        # The late-discovered ineligibility itself is still reported.
+        ineligibilities = captured["ineligibilities"]
+        assert any(
+            i.run_key.strategy_name == "spy_mean_reversion"
+            and i.candidate_hash == target_candidate.candidate_hash
+            for i in ineligibilities
+        )
+
+    def test_late_fold_prior_winner_terminal_disqualifies_the_whole_strategy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Phase 9 P2-2 remediation: unlike the sibling test above (a
+        candidate that never won any fold), this candidate genuinely wins
+        fold 0's own inner-validation selection -- it is fold 0's own real
+        `selected_candidate_hash` -- and only proves candidate-wide
+        capital-safety terminal later, in fold 1's own independent
+        evaluation of the identical candidate. The entire strategy must
+        become terminal (never reselected onto a substitute winner for fold
+        0, never silently kept alive with a different candidate); the
+        unrelated strategy still reaches an ordinary verdict."""
+        import scripts.run_validation as run_validation_module
+        from tradebot.backtest.validation_models import (
+            ParameterCandidate,
+            ValidationFold,
+            _parameter_candidate_hash,
+        )
+
+        anchor = datetime(2021, 1, 4, tzinfo=UTC)
+
+        def _shift(months: int) -> datetime:
+            return run_validation_module._shift_months(anchor, months)
+
+        fold0 = ValidationFold(
+            index=0,
+            kind="outer_oos",
+            train_start=anchor,
+            train_end=_shift(2),
+            score_start=_shift(2),
+            score_end=_shift(3),
+        )
+        fold1 = ValidationFold(
+            index=1,
+            kind="outer_oos",
+            train_start=anchor,
+            train_end=_shift(3),
+            score_start=_shift(3),
+            score_end=_shift(4),
+        )
+        holdout = ValidationFold(
+            index=2,
+            kind="final_holdout",
+            train_start=anchor,
+            train_end=_shift(4),
+            score_start=_shift(4),
+            score_end=_shift(4) + timedelta(days=5),
+        )
+        fixed_folds = (fold0, fold1, holdout)
+        monkeypatch.setattr(
+            run_validation_module,
+            "plan_walk_forward_folds",
+            lambda manifest, policy: fixed_folds,
+        )
+
+        target_parameter_values = (
+            ("entry_threshold_sigma", "1.6"),
+            ("moving_average_period", "20"),
+            ("stop_atr_multiple", "2.0"),
+            ("stop_atr_period", "14"),
+        )
+        target_candidate = ParameterCandidate(
+            strategy_type="mean_reversion",
+            parameter_values=target_parameter_values,
+            candidate_hash=_parameter_candidate_hash("mean_reversion", target_parameter_values),
+        )
+
+        real_plan_fold_expansion_wave = run_validation_module._plan_fold_expansion_wave
+
+        def _fake_plan_fold_expansion_wave(
+            strategy, policy, baseline_evidence, *, has_control_activation=False
+        ):
+            if strategy.name == "spy_mean_reversion":
+                return (target_candidate,)
+            return real_plan_fold_expansion_wave(
+                strategy, policy, baseline_evidence, has_control_activation=has_control_activation
+            )
+
+        monkeypatch.setattr(
+            run_validation_module, "_plan_fold_expansion_wave", _fake_plan_fold_expansion_wave
+        )
+
+        fold1_sha = run_validation_module._fold_sha256(fold1)
+
+        def _fake_run_batch(runner, output_dir, requests):
+            receipts = []
+            verified = {}
+            ineligibilities = []
+            for request in requests:
+                key = request.run_key
+                if (
+                    key.strategy_name == "spy_mean_reversion"
+                    and key.candidate_hash == target_candidate.candidate_hash
+                    and key.fold_sha256 == fold1_sha
+                ):
+                    ineligibilities.append(_build_ineligibility_for_run_key(key))
+                    continue
+                receipts.append(
+                    ValidationRunReceipt(
+                        run_key=key, run_dir=Path("runs") / key.digest, result_hash="f" * 64
+                    )
+                )
+                if key.candidate_hash == target_candidate.candidate_hash:
+                    # Real, and strictly stronger than baseline -- this is
+                    # fold 0's own genuine selected winner.
+                    verified[key.digest] = _fake_verified_artifacts(
+                        net_profit="2000",
+                        trade_count=30,
+                        profit_factor="2.0",
+                        drawdown_fraction="0.01",
+                    )
+                else:
+                    verified[key.digest] = _fake_verified_artifacts(
+                        net_profit="1000",
+                        trade_count=20,
+                        profit_factor="1.5",
+                        drawdown_fraction="0.02",
+                    )
+            return tuple(receipts), verified, tuple(ineligibilities)
+
+        captured: dict[str, object] = {}
+
+        def _recording_write_phase9_reports(output_dir, **kwargs):
+            captured.update(kwargs)
+            return ()
+
+        monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch)
+        monkeypatch.setattr(
+            run_validation_module, "write_phase9_reports", _recording_write_phase9_reports
+        )
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        run_validation_module.run_validation(
+            validation_config_path=policy_path,
+            dataset_manifest_path=manifest_path,
+            runtime_config_dir=runtime_config_dir,
+            backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+            output_dir=tmp_path / "out",
+        )
+
+        # The entire strategy is terminal -- fold 0's own real winner is now
+        # disqualified, so no substitute candidate is ever silently
+        # reselected in its place, and this strategy carries no verdict.
+        verdict_names = {v.strategy_name for v in captured["verdicts"]}
+        assert "spy_mean_reversion" not in verdict_names
+        assert "spy_mean_reversion" not in captured["candidates_by_strategy"]
+        assert all(r.run_key.strategy_name != "spy_mean_reversion" for r in captured["receipts"])
+        assert all(
+            entry["strategy_name"] != "spy_mean_reversion" for entry in captured["selection_trace"]
+        )
+
+        # The unrelated strategy is entirely untouched and still reaches an
+        # ordinary verdict.
+        assert "btc_momentum_breakout" in verdict_names
+        assert "btc_momentum_breakout" in captured["candidates_by_strategy"]
+
+        # The late-discovered ineligibility itself is still reported, bound
+        # to the exact prior-fold winner it disqualifies.
+        ineligibilities = captured["ineligibilities"]
+        assert any(
+            i.run_key.strategy_name == "spy_mean_reversion"
+            and i.candidate_hash == target_candidate.candidate_hash
+            for i in ineligibilities
+        )
+
+    def test_generic_batch_error_is_whole_validation_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Safety: a generic/malformed/timeout error surfaced by the
+        underlying batch runner is never caught, downgraded to a partial
+        terminal outcome, or silently absorbed anywhere in this
+        orchestration -- it must propagate uncaught out of `run_validation`,
+        exactly like every other unexpected exception this module never
+        wraps in a broad `except`."""
+        import scripts.run_validation as run_validation_module
+        from tradebot.backtest.validation_runner import ValidationRunError
+
+        def _fake_run_batch_raising(runner, output_dir, requests):
+            raise ValidationRunError("simulated subprocess timeout during batch execution")
+
+        monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch_raising)
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        with pytest.raises(ValidationRunError, match="simulated subprocess timeout"):
+            run_validation_module.run_validation(
+                validation_config_path=policy_path,
+                dataset_manifest_path=manifest_path,
+                runtime_config_dir=runtime_config_dir,
+                backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+                output_dir=tmp_path / "out",
+            )
+        assert not (tmp_path / "out" / "phase9_verification_summary.json").exists()
+
+    def test_generic_non_validation_run_exception_from_batch_is_whole_validation_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Phase 9 P3 remediation: the sibling test above only proves a
+        `ValidationRunError` carrying timeout-shaped text propagates fatally
+        -- this proves an entirely generic, non-`ValidationRunError`
+        exception (a genuine bug, an `OSError`, anything unexpected) from
+        the underlying batch runner is equally never caught, downgraded, or
+        silently absorbed anywhere in this orchestration."""
+        import scripts.run_validation as run_validation_module
+
+        def _fake_run_batch_raising(runner, output_dir, requests):
+            raise RuntimeError("simulated generic non-ValidationRunError batch failure")
+
+        monkeypatch.setattr(run_validation_module, "_run_batch", _fake_run_batch_raising)
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        with pytest.raises(RuntimeError, match="simulated generic non-ValidationRunError"):
+            run_validation_module.run_validation(
+                validation_config_path=policy_path,
+                dataset_manifest_path=manifest_path,
+                runtime_config_dir=runtime_config_dir,
+                backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+                output_dir=tmp_path / "out",
+            )
+        assert not (tmp_path / "out" / "phase9_verification_summary.json").exists()
+
+    def test_incomplete_batch_disposition_from_the_real_run_batch_is_whole_validation_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Phase 9 P1-2/P3 remediation: exercises the REAL `_run_batch`
+        (never monkeypatched away) against an underlying `ValidationRunner.
+        run` that returns a malformed/incomplete `ValidationRunBatchResult`
+        -- empty receipts and empty ineligibilities for a real, non-empty
+        request set. `_run_batch`'s own exact-disposition proof (every
+        request has exactly one of an authenticated receipt or exact-scope
+        terminal ineligibility coverage) must catch this immediately and
+        raise `ValidationRunError`, which must propagate uncaught out of
+        `run_validation` -- never silently treated as "every request is
+        terminal" or absorbed into a partial report."""
+        import scripts.run_validation as run_validation_module
+        from tradebot.backtest.validation_models import ValidationRunBatchResult
+        from tradebot.backtest.validation_runner import ValidationRunError, ValidationRunner
+
+        def _fake_run(self, requests):
+            return ValidationRunBatchResult()
+
+        monkeypatch.setattr(ValidationRunner, "run", _fake_run)
+
+        manifest_path = _build_all_five_dataset_manifest(tmp_path)
+        runtime_config_dir = _two_strategy_runtime_config_dir(tmp_path)
+        policy_path = tmp_path / "validation.yaml"
+        policy_path.write_text(_lean_validation_policy_yaml(), encoding="utf-8")
+
+        with pytest.raises(ValidationRunError, match="incomplete batch disposition"):
+            run_validation_module.run_validation(
+                validation_config_path=policy_path,
+                dataset_manifest_path=manifest_path,
+                runtime_config_dir=runtime_config_dir,
+                backtest_config_path=DEFAULT_CONFIG_DIR / "backtest.yaml",
+                output_dir=tmp_path / "out",
+            )
+        assert not (tmp_path / "out" / "phase9_verification_summary.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Phase 9 P1-2/P2 remediation: direct, deterministic unit tests of `_run_
+# batch`'s own exact-disposition proof itself -- a stub `runner.run(...)`
+# (never a real `ValidationRunner`/subprocess) driving `_run_batch` for one
+# request at a time, so every disposition combination (durable pre-existing
+# scope coverage, wrong scope coverage, and overlapping receipt+coverage) is
+# exercised directly and fast, without a full `run_validation()` pass. The
+# "missing coverage is fatal" case itself is already proven end to end by
+# `test_incomplete_batch_disposition_from_the_real_run_batch_is_whole_
+# validation_fatal` above.
+# ---------------------------------------------------------------------------
+
+
+def _direct_batch_request(
+    tmp_path: Path,
+    *,
+    name_suffix: str,
+    strategy_name: str = "spy_mean_reversion",
+    validation_policy_sha256: str = "a" * 64,
+    dataset_manifest_sha256: str = "b" * 64,
+    fold_sha256: str = "c" * 64,
+    candidate_hash: str = "d" * 64,
+    cost_multiplier: int = 1,
+    run_stage: str = "training",
+    score_start: datetime | None = None,
+    score_end: datetime | None = None,
+):
+    """One genuinely valid, self-consistent `ValidationRunRequest` for a
+    direct `_run_batch` unit test -- never launched as a real subprocess (no
+    test here ever calls `runner.run` for real), so its own config/data/
+    runtime-config content only needs to be genuinely hashable and
+    `BacktestConfig`/`BacktestRunProvenance`-loadable, not realistically
+    tradeable."""
+    from tradebot.backtest.artifacts import BacktestRunProvenance
+    from tradebot.backtest.config import BacktestConfig
+    from tradebot.backtest.validation_runner import (
+        ValidationRunRequest,
+        build_validation_run_key,
+        hash_config_file,
+        hash_materialized_data,
+        hash_runtime_config_dir,
+    )
+    from tradebot.core.config import load_risk_config, load_settings
+
+    inputs_dir = tmp_path / f"inputs-{name_suffix}"
+    inputs_dir.mkdir()
+    config_path = inputs_dir / "config.yaml"
+    config_path.write_text(yaml.safe_dump({"starting_cash": "10000.00"}), encoding="utf-8")
+    data_path = inputs_dir / "data.jsonl"
+    data_path.write_text("{}\n", encoding="utf-8")
+    runtime_dir = inputs_dir / "runtime-config"
+    (runtime_dir / "strategies").mkdir(parents=True)
+    (runtime_dir / "settings.yaml").write_text(
+        (DEFAULT_CONFIG_DIR / "settings.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (runtime_dir / "risk.yaml").write_text(
+        (DEFAULT_CONFIG_DIR / "risk.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    provenance = BacktestRunProvenance(
+        settings=load_settings(DEFAULT_CONFIG_DIR),
+        risk_config=load_risk_config(DEFAULT_CONFIG_DIR),
+        strategy_configs=(),
+    )
+    run_key = build_validation_run_key(
+        strategy_name=strategy_name,
+        validation_policy_sha256=validation_policy_sha256,
+        dataset_manifest_sha256=dataset_manifest_sha256,
+        fold_sha256=fold_sha256,
+        candidate_hash=candidate_hash,
+        backtest_config=BacktestConfig.model_validate(
+            yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        ),
+        config_sha256=hash_config_file(config_path),
+        data_sha256=hash_materialized_data((data_path,)),
+        runtime_config_sha256=hash_runtime_config_dir(runtime_dir),
+        cost_multiplier=cost_multiplier,
+        provenance=provenance,
+        run_stage=run_stage,
+        replay_start=_ANCHOR,
+        replay_end=_ANCHOR + timedelta(days=2),
+        score_start=score_start,
+        score_end=score_end,
+    )
+    return ValidationRunRequest(
+        run_key=run_key,
+        config_path=config_path,
+        data_paths=(data_path,),
+        runtime_config_dir=runtime_dir,
+        score_start=score_start,
+        score_end=score_end,
+    )
+
+
+class TestRunBatchDirectDispositionCoverage:
+    """Phase 9 P1-2/P2 remediation: direct, deterministic proofs of
+    `_run_batch`'s own exact-disposition contract, one scenario at a time,
+    driven by a stub `runner.run(...)` -- never a real `ValidationRunner`."""
+
+    def test_durable_pre_existing_scope_covers_a_newly_skipped_request(
+        self, tmp_path: Path
+    ) -> None:
+        """A candidate already durably terminal *before* this exact call
+        (`ValidationRunner.run`'s own "Task 8 aggregation seam") is silently
+        skipped there -- its own digest never appears in any receipt -- while
+        the identical candidate's own scope is still present in this call's
+        own returned `ineligibilities`, bound to a *different* triggering
+        run_key (an earlier fold's own replay of the identical candidate).
+        `_run_batch` must recognize this as complete, scope-based coverage,
+        never as a missing disposition."""
+        import scripts.run_validation as run_validation_module
+
+        request = _direct_batch_request(tmp_path, name_suffix="new", fold_sha256="c" * 64)
+        prior_terminal_request = _direct_batch_request(
+            tmp_path, name_suffix="prior", fold_sha256="9" * 64
+        )
+        ineligibility = _build_ineligibility_for_run_key(prior_terminal_request.run_key)
+
+        class _StubRunner:
+            def run(self, requests):
+                from tradebot.backtest.validation_models import ValidationRunBatchResult
+
+                return ValidationRunBatchResult(receipts=(), ineligibilities=(ineligibility,))
+
+        receipts, verified_by_digest, ineligibilities = run_validation_module._run_batch(
+            _StubRunner(), tmp_path / "out", (request,)
+        )
+        assert receipts == ()
+        assert request.run_key.digest not in verified_by_digest
+        assert ineligibilities == (ineligibility,)
+
+    def test_wrong_terminal_scope_is_fatal(self, tmp_path: Path) -> None:
+        """An ineligibility present in the batch result, but scoped to a
+        genuinely different candidate (a different `candidate_hash`, every
+        other scope field identical), must never be treated as covering an
+        unrelated request -- a request left with neither a receipt nor its
+        own exact-scope coverage is always a fatal incomplete disposition,
+        even when some other candidate's own terminal record is present."""
+        import scripts.run_validation as run_validation_module
+        from tradebot.backtest.validation_runner import ValidationRunError
+
+        request = _direct_batch_request(tmp_path, name_suffix="new", candidate_hash="d" * 64)
+        wrong_scope_request = _direct_batch_request(
+            tmp_path, name_suffix="wrong-scope", candidate_hash="e" * 64
+        )
+        ineligibility = _build_ineligibility_for_run_key(wrong_scope_request.run_key)
+
+        class _StubRunner:
+            def run(self, requests):
+                from tradebot.backtest.validation_models import ValidationRunBatchResult
+
+                return ValidationRunBatchResult(receipts=(), ineligibilities=(ineligibility,))
+
+        with pytest.raises(ValidationRunError, match="incomplete batch disposition"):
+            run_validation_module._run_batch(_StubRunner(), tmp_path / "out", (request,))
+
+    def test_request_with_both_receipt_and_terminal_coverage_is_fatal(self, tmp_path: Path) -> None:
+        """A request digest that is claimed by both an authenticated receipt
+        and a terminal-scope disqualification is an overlapping, never-
+        exactly-one disposition -- `_run_batch` must refuse it as a fatal
+        orchestration defect, never silently prefer the receipt or the
+        disqualification."""
+        import scripts.run_validation as run_validation_module
+        from tradebot.backtest.validation_runner import ValidationRunError
+
+        request = _direct_batch_request(tmp_path, name_suffix="new", fold_sha256="c" * 64)
+        same_scope_other_fold = _direct_batch_request(
+            tmp_path, name_suffix="same-scope-other-fold", fold_sha256="9" * 64
+        )
+        ineligibility = _build_ineligibility_for_run_key(same_scope_other_fold.run_key)
+        receipt = ValidationRunReceipt(
+            run_key=request.run_key,
+            run_dir=Path("runs") / request.run_key.digest,
+            result_hash="f" * 64,
+        )
+
+        class _StubRunner:
+            def run(self, requests):
+                from tradebot.backtest.validation_models import ValidationRunBatchResult
+
+                return ValidationRunBatchResult(
+                    receipts=(receipt,), ineligibilities=(ineligibility,)
+                )
+
+        with pytest.raises(ValidationRunError, match="both an authenticated receipt"):
+            run_validation_module._run_batch(_StubRunner(), tmp_path / "out", (request,))
+
+
+# ---------------------------------------------------------------------------
+# Final-holdout pre-execution marker: immediately before the first final-
+# holdout child/subprocess can touch its first holdout bar, a canonical
+# immutable marker must be atomically published under the existing holdout
+# registry namespace, bound to dataset canonical identity, seal SHA-256,
+# exact run_key_digest, engine_version, strategy, cost multiplier, fold/
+# window, and a UTC timestamp. An identical-immutable-field resubmission is
+# an idempotent resume; a conflicting marker refuses before any runner call.
+# ---------------------------------------------------------------------------
+
+
+def _direct_final_holdout_request(tmp_path: Path, *, name_suffix: str, **overrides):
+    overrides.setdefault("run_stage", "final_holdout")
+    overrides.setdefault("score_start", _ANCHOR + timedelta(hours=1))
+    overrides.setdefault("score_end", _ANCHOR + timedelta(days=1))
+    return _direct_batch_request(tmp_path, name_suffix=name_suffix, **overrides)
+
+
+class TestFinalHoldoutPreExecutionMarker:
+    def test_marker_path_is_deterministic_and_nested_under_manifest_and_seal(self) -> None:
+        import scripts.run_validation as run_validation_module
+
+        path_a = run_validation_module._holdout_pre_execution_marker_path(
+            "a" * 64, "b" * 64, "c" * 64
+        )
+        path_b = run_validation_module._holdout_pre_execution_marker_path(
+            "a" * 64, "b" * 64, "c" * 64
+        )
+        assert path_a == path_b
+        assert path_a.name == "c" * 64 + ".json"
+        assert path_a.parent.name == "b" * 64
+        assert path_a.parent.parent.name == "a" * 64 + ".pre-execution"
+
+    def test_first_publish_writes_a_marker_with_every_required_immutable_field(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        seal_sha256 = "e" * 64
+        run_validation_module._publish_holdout_pre_execution_marker(
+            manifest_sha256=request.run_key.dataset_manifest_sha256,
+            seal_sha256=seal_sha256,
+            run_key=request.run_key,
+        )
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            request.run_key.dataset_manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+        assert payload["dataset_manifest_sha256"] == request.run_key.dataset_manifest_sha256
+        assert payload["seal_sha256"] == seal_sha256
+        assert payload["run_key_digest"] == request.run_key.digest
+        assert payload["engine_version"] == request.run_key.engine_version
+        assert payload["strategy_name"] == request.run_key.strategy_name
+        assert payload["cost_multiplier"] == request.run_key.cost_multiplier
+        assert payload["fold_sha256"] == request.run_key.fold_sha256
+        assert payload["score_start"] == request.run_key.score_start.isoformat()
+        assert payload["score_end"] == request.run_key.score_end.isoformat()
+        published_at = datetime.fromisoformat(payload["published_at_utc"])
+        assert published_at.tzinfo is not None
+        assert str(tmp_path).encode("utf-8") not in marker_path.read_bytes()
+
+    def test_identical_resubmission_is_an_idempotent_resume(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        seal_sha256 = "e" * 64
+        run_validation_module._publish_holdout_pre_execution_marker(
+            manifest_sha256=request.run_key.dataset_manifest_sha256,
+            seal_sha256=seal_sha256,
+            run_key=request.run_key,
+        )
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            request.run_key.dataset_manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        first_bytes = marker_path.read_bytes()
+
+        run_validation_module._publish_holdout_pre_execution_marker(
+            manifest_sha256=request.run_key.dataset_manifest_sha256,
+            seal_sha256=seal_sha256,
+            run_key=request.run_key,
+        )
+        assert marker_path.read_bytes() == first_bytes
+
+    def test_conflicting_existing_marker_refuses_before_any_runner_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        # Plant a tampered marker at the exact same registry slot -- agreeing
+        # on every field except engine_version -- simulating a corrupted or
+        # otherwise-conflicting pre-existing marker at this exact digest slot.
+        tampered = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        tampered["engine_version"] = "9" * 64
+        tampered["published_at_utc"] = "2021-01-01T00:00:00+00:00"
+        checked_path = run_validation_module._checked_registry_file_path(
+            marker_path, create_parents=True
+        )
+        run_validation_module._atomic_create_once(
+            checked_path, run_validation_module._canonical_json_bytes(tampered)
+        )
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+            )
+
+    def test_injected_failure_before_atomic_marker_publish_leaves_no_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        real_link = run_validation_module.os.link
+
+        def _failing_link(*_args, **_kwargs):
+            raise OSError("injected crash before atomic marker publish")
+
+        monkeypatch.setattr(run_validation_module.os, "link", _failing_link)
+        with pytest.raises(OSError, match="injected crash"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+            )
+        assert not marker_path.exists()
+        assert list(marker_path.parent.glob("*.tmp")) == []
+
+        monkeypatch.setattr(run_validation_module.os, "link", real_link)
+        run_validation_module._publish_holdout_pre_execution_marker(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        assert marker_path.is_file()
+
+    def test_marker_is_published_before_run_batch_is_ever_called(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The exact "immediately before the first final-holdout child/
+        subprocess can touch its first holdout bar" proof: by the moment
+        `_run_batch` (the only call site that ever hands a request to
+        `ValidationRunner`/a real subprocess) is invoked, every pending
+        request's own marker must already be durably on disk."""
+        import scripts.run_validation as run_validation_module
+
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        calls: list[str] = []
+
+        real_publish = run_validation_module._publish_holdout_pre_execution_marker
+
+        def _recording_publish(**kwargs):
+            calls.append("marker")
+            return real_publish(**kwargs)
+
+        def _recording_run_batch(runner, output_dir, requests):
+            calls.append("run_batch")
+            marker_path = run_validation_module._holdout_pre_execution_marker_path(
+                manifest_sha256, seal_sha256, request.run_key.digest
+            )
+            assert marker_path.is_file()
+            return (), {}, ()
+
+        monkeypatch.setattr(
+            run_validation_module, "_publish_holdout_pre_execution_marker", _recording_publish
+        )
+        monkeypatch.setattr(run_validation_module, "_run_batch", _recording_run_batch)
+
+        class _StubRunner:
+            def run(self, requests):
+                raise AssertionError("real runner.run must never be called by this stub path")
+
+        run_validation_module._run_or_resume_holdout(
+            _StubRunner(),
+            tmp_path / "out",
+            (request,),
+            manifest_sha256=manifest_sha256,
+            seal_sha256=seal_sha256,
+        )
+        assert calls == ["marker", "run_batch"]
+
+    @staticmethod
+    def _plant_raw_pre_execution_marker(run_validation_module, path: Path, data: bytes) -> None:
+        checked_path = run_validation_module._checked_registry_file_path(path, create_parents=True)
+        run_validation_module._atomic_create_once(checked_path, data)
+
+    def test_manifest_sha256_mismatch_refuses_before_any_filesystem_mutation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        mismatched_manifest_sha256 = "f" * 64
+        assert mismatched_manifest_sha256 != request.run_key.dataset_manifest_sha256
+
+        with pytest.raises(RunValidationInputError, match="dataset_manifest_sha256"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=mismatched_manifest_sha256,
+                seal_sha256="e" * 64,
+                run_key=request.run_key,
+            )
+        assert list((tmp_path / "registry").iterdir()) == []
+
+    def test_non_final_holdout_run_stage_refuses_before_any_filesystem_mutation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_batch_request(
+            tmp_path,
+            name_suffix="outer-oos",
+            run_stage="outer_oos",
+            score_start=_ANCHOR + timedelta(hours=1),
+            score_end=_ANCHOR + timedelta(days=1),
+        )
+        seal_sha256 = "e" * 64
+
+        with pytest.raises(RunValidationInputError, match="final_holdout"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=request.run_key.dataset_manifest_sha256,
+                seal_sha256=seal_sha256,
+                run_key=request.run_key,
+            )
+        assert list((tmp_path / "registry").iterdir()) == []
+
+    def test_existing_marker_with_an_extra_key_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["published_at_utc"] = "2021-01-01T00:00:00+00:00"
+        payload["unexpected_extra_field"] = "surprise"
+        self._plant_raw_pre_execution_marker(
+            run_validation_module,
+            marker_path,
+            run_validation_module._canonical_json_bytes(payload),
+        )
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+            )
+
+    def test_existing_marker_missing_published_at_utc_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        self._plant_raw_pre_execution_marker(
+            run_validation_module,
+            marker_path,
+            run_validation_module._canonical_json_bytes(dict(identity)),
+        )
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+            )
+
+    def test_existing_marker_with_malformed_published_at_utc_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["published_at_utc"] = "not-a-timestamp"
+        self._plant_raw_pre_execution_marker(
+            run_validation_module,
+            marker_path,
+            run_validation_module._canonical_json_bytes(payload),
+        )
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+            )
+
+    def test_existing_marker_with_non_utc_published_at_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["published_at_utc"] = "2021-01-01T00:00:00+05:00"
+        self._plant_raw_pre_execution_marker(
+            run_validation_module,
+            marker_path,
+            run_validation_module._canonical_json_bytes(payload),
+        )
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+            )
+
+    def test_existing_marker_with_noncanonical_bytes_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scripts.run_validation as run_validation_module
+
+        (tmp_path / "registry").mkdir(parents=True)
+        monkeypatch.setattr(
+            run_validation_module, "_HOLDOUT_SEAL_REGISTRY_ROOT", tmp_path / "registry"
+        )
+        request = _direct_final_holdout_request(tmp_path, name_suffix="holdout")
+        manifest_sha256 = request.run_key.dataset_manifest_sha256
+        seal_sha256 = "e" * 64
+        marker_path = run_validation_module._holdout_pre_execution_marker_path(
+            manifest_sha256, seal_sha256, request.run_key.digest
+        )
+        identity = run_validation_module._holdout_pre_execution_marker_identity(
+            manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+        )
+        payload = dict(identity)
+        payload["published_at_utc"] = "2021-01-01T00:00:00+00:00"
+        noncanonical_bytes = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        assert noncanonical_bytes != run_validation_module._canonical_json_bytes(payload)
+        self._plant_raw_pre_execution_marker(run_validation_module, marker_path, noncanonical_bytes)
+
+        with pytest.raises(RunValidationInputError, match="conflicting"):
+            run_validation_module._publish_holdout_pre_execution_marker(
+                manifest_sha256=manifest_sha256, seal_sha256=seal_sha256, run_key=request.run_key
+            )

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -3020,3 +3021,457 @@ class TestCli:
 
         code = "\n".join(_code_lines(Path(cli_module.__file__).read_text(encoding="utf-8"))).lower()
         assert "alpaca" not in code
+
+
+# ---------------------------------------------------------------------------
+# CLI: scripts/run_backtest.py capital-safety-ineligible sidecar transport
+# ---------------------------------------------------------------------------
+
+
+def _build_capital_safety_evidence(**overrides: object):
+    entry_decision_time = datetime(2026, 1, 2, tzinfo=UTC)
+    fields = (
+        dict(
+            reason_code="partial_fill_entry_no_episode_protective_exit_relationship_mismatch",
+            strategy_id="spy_mean_reversion",
+            symbol="SPY",
+            timeframe="15minute:session_open",
+            exit_trigger_key="trg-exit",
+            exit_decision_time=entry_decision_time + timedelta(hours=2),
+            entry_trigger_key="trg-enter",
+            entry_reservation_id="er-1",
+            entry_decision_time=entry_decision_time,
+            parent_client_order_id="tb-1",
+            quantity_scale=8,
+            requested_quantity=100,
+            filled_quantity=20,
+            remaining_quantity=80,
+            released_quantity=0,
+            closure_position_episode_id="pe-1",
+            closure_closed_at=entry_decision_time - timedelta(hours=1),
+        )
+        | overrides
+    )
+    digest = runner_module._capital_safety_evidence_digest(
+        runner_module.CapitalSafetyIneligibilityEvidence.model_construct(
+            evidence_digest="0" * 64, **fields
+        )
+    )
+    return runner_module.CapitalSafetyIneligibilityEvidence(evidence_digest=digest, **fields)
+
+
+def _raise_capital_safety_ineligible(*_args: object, **_kwargs: object):
+    raise runner_module.RunBacktestCapitalSafetyIneligibleError(
+        _build_capital_safety_evidence(), run_id="run-cli-test-0001"
+    )
+
+
+class TestCliCapitalSafetyIneligibleSidecar:
+    """Focused CLI-transport tests: `run_backtest` is monkeypatched to raise
+    a controlled `RunBacktestCapitalSafetyIneligibleError` directly -- the
+    underlying real SQLite classification graph is already covered end-to-
+    end by tests/backtest/test_runner_capital_safety.py. This class only
+    proves scripts/run_backtest.py's own sidecar-write/exit-code transport
+    (module docstring, "Capital-safety-ineligible transport")."""
+
+    def test_writes_versioned_sidecar_and_exits_dedicated_code(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        output_dir = tmp_path / "out"
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == cli_module.CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE
+        sidecar_path = output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME
+        assert sidecar_path.is_file()
+        payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        assert payload["schema_version"] == cli_module.CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION
+        assert payload["run_id"] == "run-cli-test-0001"
+        # Phase 9 sidecar-substitution remediation: a bare standalone
+        # invocation (neither internal flag given) always emits an explicit
+        # null binding -- never omits the fields, never invents a value.
+        assert payload["validation_run_key_digest"] is None
+        assert payload["validation_candidate_hash"] is None
+        assert payload["evidence"]["reason_code"] == (
+            "partial_fill_entry_no_episode_protective_exit_relationship_mismatch"
+        )
+        content_hash = payload.pop("content_hash")
+        recomputed = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        assert content_hash == recomputed
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.err
+        assert captured.out == ""
+
+    def test_writes_versioned_sidecar_with_validation_binding_when_both_flags_given(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Phase 9 sidecar-substitution remediation: when
+        `--validation-run-key-digest`/`--validation-candidate-hash` are both
+        given (the shape `tradebot.backtest.validation_runner` always uses),
+        the sidecar carries them exactly, and they participate in
+        `content_hash` -- a substitution of either after the fact is caught
+        by `content_hash` alone."""
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        output_dir = tmp_path / "out"
+        run_key_digest = "a" * 64
+        candidate_hash = "b" * 64
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+                "--validation-run-key-digest",
+                run_key_digest,
+                "--validation-candidate-hash",
+                candidate_hash,
+            ]
+        )
+
+        assert exit_code == cli_module.CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE
+        sidecar_path = output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME
+        payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        assert payload["validation_run_key_digest"] == run_key_digest
+        assert payload["validation_candidate_hash"] == candidate_hash
+        content_hash = payload.pop("content_hash")
+        recomputed = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        assert content_hash == recomputed
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.err
+
+    def test_one_validation_binding_flag_without_the_other_is_ordinary_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """`--validation-run-key-digest`/`--validation-candidate-hash` are a
+        both-or-neither internal pair -- exactly one given is an ordinary
+        refusal (exit 1), never the dedicated capital-safety exit code, and
+        `run_backtest` is never even called."""
+        import scripts.run_backtest as cli_module
+
+        called = False
+
+        def _fail_if_called(*_args: object, **_kwargs: object):
+            nonlocal called
+            called = True
+            raise AssertionError("run_backtest must not be called")
+
+        monkeypatch.setattr(cli_module, "run_backtest", _fail_if_called)
+        output_dir = tmp_path / "out"
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+                "--validation-run-key-digest",
+                "a" * 64,
+            ]
+        )
+
+        assert exit_code == 1
+        assert called is False
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert "must be supplied together" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_malformed_validation_binding_flag_is_ordinary_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A well-formed-both-or-neither but non-SHA-256 value is still an
+        ordinary refusal, never silently accepted into the sidecar."""
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        output_dir = tmp_path / "out"
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+                "--validation-run-key-digest",
+                "not-a-sha256",
+                "--validation-candidate-hash",
+                "b" * 64,
+            ]
+        )
+
+        assert exit_code == 1
+        assert not (output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME).exists()
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_preexisting_sidecar_is_ordinary_fatal_and_left_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        output_dir = tmp_path / "out"
+        output_dir.mkdir()
+        sidecar_path = output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME
+        sidecar_path.write_text("pre-existing-content", encoding="utf-8")
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == 1
+        assert sidecar_path.read_text(encoding="utf-8") == "pre-existing-content"
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_write_failure_is_ordinary_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        # `--output` names a path already occupied by a plain file, so
+        # `_write_capital_safety_sidecar`'s own `path.parent.mkdir(...)`
+        # fails closed with a real OSError -- never a silently swallowed
+        # write.
+        output_dir = tmp_path / "out-is-a-file"
+        output_dir.write_text("occupied", encoding="utf-8")
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == 1
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_sidecar_missing_after_write_is_ordinary_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        # A publish that never actually lands the file at its final path
+        # must still be treated as ordinary fatal, never the dedicated
+        # capital-safety exit code.
+        monkeypatch.setattr("scripts.run_backtest.os.link", lambda *_a, **_k: None)
+        output_dir = tmp_path / "out"
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == 1
+        sidecar_path = output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME
+        assert not sidecar_path.exists()
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert not list(output_dir.glob(".*.tmp"))
+
+    def test_concurrent_destination_creation_is_never_overwritten(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Simulates a concurrent writer that creates the destination file
+        in the exact window between this process fsyncing its own temp
+        file and calling `os.link` -- the closed exists()-then-`os.replace`
+        race. The real `os.link` must then fail atomically with
+        `FileExistsError`, leaving the concurrent writer's content wholly
+        untouched."""
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        output_dir = tmp_path / "out"
+        output_dir.mkdir()
+        sidecar_path = output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME
+        real_link = os.link
+
+        def _link_after_concurrent_writer_wins(src: object, dst: object) -> None:
+            Path(dst).write_text("concurrent-writer-content", encoding="utf-8")
+            real_link(src, dst)
+
+        monkeypatch.setattr(cli_module.os, "link", _link_after_concurrent_writer_wins)
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == 1
+        assert sidecar_path.read_text(encoding="utf-8") == "concurrent-writer-content"
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert "Traceback" not in captured.err
+        assert not list(output_dir.glob(".*.tmp"))
+
+    def test_post_write_tamper_before_verify_is_ordinary_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Simulates something rewriting the sidecar's bytes in the window
+        between this process publishing it and this process re-reading it
+        back for verification -- the published content must never be
+        trusted merely because a file exists at the expected path."""
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        output_dir = tmp_path / "out"
+        real_link = os.link
+
+        def _link_then_tamper(src: object, dst: object) -> None:
+            real_link(src, dst)
+            Path(dst).write_bytes(b'{"tampered": true}')
+
+        monkeypatch.setattr(cli_module.os, "link", _link_then_tamper)
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == 1
+        sidecar_path = output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME
+        assert sidecar_path.read_bytes() == b'{"tampered": true}'
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_verify_published_sidecar_detects_hash_mismatch_without_byte_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        import scripts.run_backtest as cli_module
+
+        path = tmp_path / "sidecar.json"
+        fields = {"schema_version": 1, "content_hash": "0" * 64}
+        data = (json.dumps(fields, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        path.write_bytes(data)
+
+        with pytest.raises(ValueError, match="content_hash mismatch"):
+            cli_module._verify_published_sidecar(path, data)
+
+    def test_sidecar_payload_includes_every_evidence_field(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        output_dir = tmp_path / "out"
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == cli_module.CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE
+        sidecar_path = output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME
+        payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        expected_fields = set(runner_module.CapitalSafetyIneligibilityEvidence.model_fields)
+        assert set(payload["evidence"]) == expected_fields
+        capsys.readouterr()
+
+    def test_write_failure_cleans_up_temp_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import scripts.run_backtest as cli_module
+
+        monkeypatch.setattr(cli_module, "run_backtest", _raise_capital_safety_ineligible)
+        monkeypatch.setattr(
+            cli_module.os,
+            "fsync",
+            lambda *_a, **_k: (_ for _ in ()).throw(OSError("simulated fsync failure")),
+        )
+        output_dir = tmp_path / "out"
+
+        exit_code = cli_module.main(
+            [
+                "--config",
+                str(tmp_path / "unused-config.yaml"),
+                "--data",
+                str(tmp_path / "unused-data.jsonl"),
+                "--output",
+                str(output_dir),
+            ]
+        )
+
+        assert exit_code == 1
+        assert not (output_dir / cli_module.CAPITAL_SAFETY_SIDECAR_FILENAME).exists()
+        assert output_dir.is_dir()
+        assert not list(output_dir.glob(".*.tmp"))
+        captured = capsys.readouterr()
+        assert "run_backtest refused" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_arbitrary_exception_from_run_backtest_still_propagates(self) -> None:
+        import scripts.run_backtest as cli_module
+
+        class _Boom(RuntimeError):
+            pass
+
+        with patch.object(cli_module, "run_backtest", side_effect=_Boom("unrelated crash")):
+            with pytest.raises(_Boom):
+                cli_module.main(["--config", "c.yaml", "--data", "d.jsonl", "--output", "out"])

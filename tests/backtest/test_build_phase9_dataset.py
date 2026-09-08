@@ -27,18 +27,23 @@ from alpaca.common.exceptions import APIError
 import scripts.build_phase9_dataset as builder_module
 import tradebot.backtest.dataset as dataset_module
 from scripts.build_phase9_dataset import (
+    _AUTHORIZED_BTC_GAP_WINDOWS,
+    _BTC_GAP_POLICY_HASH,
+    _BTC_GAP_POLICY_ID,
     BuildPhase9DatasetError,
     CredentialsMissingError,
     InvalidInputError,
     ManifestConflictError,
     _fetch_btc_bars,
     _fetch_equity_bars,
+    _fill_calendar_gaps,
     _local_dir_path,
     _local_path,
     _parse_args,
     _ParsedArgs,
     _publish_dataset,
     _reject_url,
+    _require_authorized_btc_gap_inventory,
     _require_credentials,
     _required_calendar_years,
     _validate_end,
@@ -47,7 +52,12 @@ from scripts.build_phase9_dataset import (
     main,
     run_build,
 )
-from tradebot.backtest.dataset import DatasetFileMetadata, DatasetIntegrityError, DatasetMetadata
+from tradebot.backtest.dataset import (
+    DatasetFileMetadata,
+    DatasetIntegrityError,
+    DatasetMetadata,
+    SyntheticGapRecord,
+)
 from tradebot.core.calendar import MarketCalendar, Session
 from tradebot.core.models import Bar
 from tradebot.core.timeframe import Timeframe
@@ -201,6 +211,26 @@ def _minute_crypto_bars(start: datetime, end_exclusive: datetime, price: float =
     return bars
 
 
+def _minute_crypto_bars_with_gap(
+    start: datetime,
+    end_exclusive: datetime,
+    gap: tuple[datetime, datetime],
+    price: float = 40000.0,
+) -> list:
+    gap_start, gap_end = gap
+    bars = []
+    moment = start
+    while moment < end_exclusive:
+        if not (gap_start <= moment < gap_end):
+            bars.append(
+                _FakeAlpacaBar(
+                    timestamp=moment, open=price, high=price, low=price, close=price, volume=5.0
+                )
+            )
+        moment += timedelta(minutes=1)
+    return bars
+
+
 _ALL_2021_SESSIONS = _full_year_weekday_sessions(2021)
 _JAN_2021_SESSIONS = {
     d: s for d, s in _ALL_2021_SESSIONS.items() if date(2021, 1, 4) <= d < date(2021, 2, 1)
@@ -226,9 +256,22 @@ def _minimal_args(tmp_path: Path, *, btc_loc: str = "us"):
 
 
 def _all_five_clients() -> tuple[_FakeStockClient, _FakeCryptoClient]:
+    """January 2021 (`_minimal_args`' default range) genuinely intersects
+    exactly one authorized Task 8 BTC/USD gap window (window 0,
+    2021-01-11) -- `_require_authorized_btc_gap_inventory` now requires
+    that exact window for any range that includes it, so this fixture's
+    BTC/USD data reproduces the real outage rather than fabricating
+    continuous coverage that no real acquisition run over this range could
+    ever legitimately produce."""
     equity_bars = _all_session_bars(_JAN_2021_SESSIONS)
     stock_client = _FakeStockClient({s: equity_bars for s in ("SPY", "QQQ", "GLD", "USO")})
-    crypto_client = _FakeCryptoClient({"BTC/USD": _minute_crypto_bars(_JAN_START, _FEB_START)})
+    crypto_client = _FakeCryptoClient(
+        {
+            "BTC/USD": _minute_crypto_bars_with_gap(
+                _JAN_START, _FEB_START, _AUTHORIZED_BTC_GAP_WINDOWS[0]
+            )
+        }
+    )
     return stock_client, crypto_client
 
 
@@ -461,6 +504,241 @@ def test_fetch_btc_bars_requests_the_exact_configured_loc(tmp_path: Path, loc):
     assert fake_crypto.feeds[0].value == loc
 
 
+def test_fill_calendar_gaps_uses_previous_close_and_records_contiguous_run():
+    timeframe = Timeframe.from_config("1hour", "crypto")
+    first = Bar(
+        symbol="BTC/USD",
+        timeframe=timeframe,
+        start=_JAN_START,
+        end=_JAN_START + timedelta(hours=1),
+        open=100.0,
+        high=101.0,
+        low=99.0,
+        close=100.5,
+        volume=2.0,
+    )
+    fourth = Bar(
+        symbol="BTC/USD",
+        timeframe=timeframe,
+        start=_JAN_START + timedelta(hours=3),
+        end=_JAN_START + timedelta(hours=4),
+        open=104.0,
+        high=105.0,
+        low=103.0,
+        close=104.5,
+        volume=3.0,
+    )
+
+    bars, records = _fill_calendar_gaps(
+        (first, fourth),
+        symbol="BTC/USD",
+        timeframe=timeframe,
+        start=_JAN_START,
+        end_exclusive=_JAN_START + timedelta(hours=4),
+        raw_timeframe="1minute",
+        policy_id="test-gap-policy-v1",
+        policy_hash="deadbeef",
+    )
+
+    assert len(bars) == 4
+    assert [bar.start for bar in bars] == [
+        _JAN_START + timedelta(hours=offset) for offset in range(4)
+    ]
+    assert all(
+        (bar.open, bar.high, bar.low, bar.close, bar.volume) == (100.5, 100.5, 100.5, 100.5, 0.0)
+        for bar in bars[1:3]
+    )
+    assert len(records) == 1
+    record = records[0]
+    assert isinstance(record, SyntheticGapRecord)
+    assert record.source == "alpaca"
+    assert record.symbol == "BTC/USD"
+    assert record.start == _JAN_START + timedelta(hours=1)
+    assert record.end == _JAN_START + timedelta(hours=3)
+    assert record.raw_timeframe == "1minute"
+    assert record.target_timeframe == "1hour"
+    assert record.missing_count == 2
+    assert record.disposition == "carry_forward_previous_close"
+    assert record.fill_method == "zero_volume_flat_ohlc"
+    assert record.policy_id == "test-gap-policy-v1"
+    assert record.policy_hash == "deadbeef"
+
+
+def test_fill_calendar_gaps_refuses_when_first_bucket_has_no_price():
+    timeframe = Timeframe.from_config("1hour", "crypto")
+    first_available = Bar(
+        symbol="BTC/USD",
+        timeframe=timeframe,
+        start=_JAN_START + timedelta(hours=1),
+        end=_JAN_START + timedelta(hours=2),
+        open=100.0,
+        high=101.0,
+        low=99.0,
+        close=100.5,
+        volume=2.0,
+    )
+
+    with pytest.raises(BuildPhase9DatasetError, match="cannot fill initial"):
+        _fill_calendar_gaps(
+            (first_available,),
+            symbol="BTC/USD",
+            timeframe=timeframe,
+            start=_JAN_START,
+            end_exclusive=_JAN_START + timedelta(hours=2),
+            raw_timeframe="1minute",
+            policy_id="test-gap-policy-v1",
+            policy_hash="deadbeef",
+        )
+
+
+# ---------------------------------------------------------------------------
+# _require_authorized_btc_gap_inventory: Task 8's exact observed BTC/USD
+# carry-forward inventory (five runs, 14 total hours, max 7 contiguous
+# hours -- reports/phase9/task8_acquisition_evidence.json)
+# ---------------------------------------------------------------------------
+
+
+def _gap_record_for_window(window: tuple[datetime, datetime], **overrides: object):
+    window_start, window_end = window
+    hours = int((window_end - window_start) / timedelta(hours=1))
+    fields = dict(
+        source="alpaca",
+        symbol="BTC/USD",
+        start=window_start,
+        end=window_end,
+        raw_timeframe="1minute",
+        target_timeframe="1hour",
+        missing_count=hours,
+        disposition="carry_forward_previous_close",
+        fill_method="zero_volume_flat_ohlc",
+        policy_id=_BTC_GAP_POLICY_ID,
+        policy_hash=_BTC_GAP_POLICY_HASH,
+    )
+    fields.update(overrides)
+    return SyntheticGapRecord(**fields)
+
+
+_FULL_TASK8_START = _JAN_START  # the canonical anchor, 2021-01-04T00:00:00Z
+_FULL_TASK8_END = datetime(2026, 8, 1, tzinfo=UTC)
+
+
+def test_authorized_btc_gap_inventory_is_exactly_five_runs_totaling_14_hours():
+    assert len(_AUTHORIZED_BTC_GAP_WINDOWS) == 5
+    total_hours = sum(
+        int((end - start) / timedelta(hours=1)) for start, end in _AUTHORIZED_BTC_GAP_WINDOWS
+    )
+    assert total_hours == 14
+    max_contiguous = max(
+        int((end - start) / timedelta(hours=1)) for start, end in _AUTHORIZED_BTC_GAP_WINDOWS
+    )
+    assert max_contiguous == 7
+
+
+def test_require_authorized_btc_gap_inventory_rejects_zero_records_over_the_full_task8_range():
+    """TDD guard: the full canonical Task 8 range genuinely intersects all
+    five authorized windows, so it requires all five -- an empty inventory
+    is a *partial* reproduction of the real evidence and must never be
+    silently accepted just because nothing was observed."""
+    with pytest.raises(BuildPhase9DatasetError, match="missing"):
+        _require_authorized_btc_gap_inventory(
+            (), start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+        )
+
+
+def test_require_authorized_btc_gap_inventory_rejects_a_single_authorized_window_as_incomplete():
+    """A non-empty subset of what the requested range requires (even one
+    drawn from the real inventory) must fail closed, never be silently
+    accepted as a smaller-but-valid inventory."""
+    record = _gap_record_for_window(_AUTHORIZED_BTC_GAP_WINDOWS[0])
+    with pytest.raises(BuildPhase9DatasetError, match="missing"):
+        _require_authorized_btc_gap_inventory(
+            (record,), start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+        )
+
+
+def test_require_authorized_btc_gap_inventory_accepts_zero_records_for_a_non_intersecting_range():
+    """A narrow range that genuinely overlaps none of the five authorized
+    windows legitimately requires zero records."""
+    _require_authorized_btc_gap_inventory(
+        (), start=datetime(2022, 3, 1, tzinfo=UTC), end_exclusive=datetime(2022, 4, 1, tzinfo=UTC)
+    )  # must not raise
+
+
+def test_require_authorized_btc_gap_inventory_accepts_a_narrow_range_matching_its_own_subset():
+    """A narrow range must require exactly the authorized windows that
+    intersect it -- not the full five-window inventory. Only window 0
+    (2021-01-11) falls inside January 2021, so exactly that one record is
+    the correct, complete reproduction for this range."""
+    record = _gap_record_for_window(_AUTHORIZED_BTC_GAP_WINDOWS[0])
+    _require_authorized_btc_gap_inventory(
+        (record,), start=_JAN_START, end_exclusive=_FEB_START
+    )  # must not raise
+
+
+def test_require_authorized_btc_gap_inventory_rejects_a_window_outside_the_requested_range():
+    """A genuinely authorized window that falls outside the requested
+    range's own required subset must never be accepted just because it is
+    authorized somewhere else in the Task 8 inventory."""
+    record = _gap_record_for_window(_AUTHORIZED_BTC_GAP_WINDOWS[1])  # 2021-06-22, outside Jan 2021
+    with pytest.raises(BuildPhase9DatasetError, match="outside the requested"):
+        _require_authorized_btc_gap_inventory((record,), start=_JAN_START, end_exclusive=_FEB_START)
+
+
+def test_require_authorized_btc_gap_inventory_accepts_the_complete_inventory():
+    records = tuple(_gap_record_for_window(window) for window in _AUTHORIZED_BTC_GAP_WINDOWS)
+    _require_authorized_btc_gap_inventory(
+        records, start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+    )  # must not raise
+
+
+def test_require_authorized_btc_gap_inventory_rejects_a_tampered_policy_id_or_hash():
+    window = _AUTHORIZED_BTC_GAP_WINDOWS[0]
+    records = tuple(_gap_record_for_window(w) for w in _AUTHORIZED_BTC_GAP_WINDOWS[1:])
+    tampered = _gap_record_for_window(window, policy_id="tampered-policy-v1")
+    with pytest.raises(BuildPhase9DatasetError, match="versioned Task 8 gap policy"):
+        _require_authorized_btc_gap_inventory(
+            (tampered, *records), start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+        )
+
+
+def test_require_authorized_btc_gap_inventory_rejects_a_shifted_window():
+    window_start, window_end = _AUTHORIZED_BTC_GAP_WINDOWS[0]
+    shifted = _gap_record_for_window(
+        (window_start + timedelta(hours=1), window_end + timedelta(hours=1))
+    )
+    with pytest.raises(BuildPhase9DatasetError, match="not part of the authorized"):
+        _require_authorized_btc_gap_inventory(
+            (shifted,), start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+        )
+
+
+def test_require_authorized_btc_gap_inventory_rejects_an_excess_window():
+    unauthorized = _gap_record_for_window(
+        (datetime(2023, 3, 1, tzinfo=UTC), datetime(2023, 3, 1, 2, tzinfo=UTC))
+    )
+    with pytest.raises(BuildPhase9DatasetError, match="not part of the authorized"):
+        _require_authorized_btc_gap_inventory(
+            (unauthorized,), start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+        )
+
+
+def test_require_authorized_btc_gap_inventory_rejects_a_trailing_extension():
+    window_start, window_end = _AUTHORIZED_BTC_GAP_WINDOWS[0]
+    extended = _gap_record_for_window((window_start, window_end + timedelta(hours=1)))
+    with pytest.raises(BuildPhase9DatasetError, match="not part of the authorized"):
+        _require_authorized_btc_gap_inventory(
+            (extended,), start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+        )
+
+
+def test_require_authorized_btc_gap_inventory_rejects_reusing_the_same_window_twice():
+    record = _gap_record_for_window(_AUTHORIZED_BTC_GAP_WINDOWS[0])
+    with pytest.raises(BuildPhase9DatasetError, match="authorized only once"):
+        _require_authorized_btc_gap_inventory(
+            (record, record), start=_FULL_TASK8_START, end_exclusive=_FULL_TASK8_END
+        )
+
+
 def test_write_bar_jsonl_is_deterministic_and_round_trips(tmp_path: Path):
     timeframe = Timeframe.from_config("15min", "equity")
     start = datetime(2021, 1, 4, 14, 30, tzinfo=UTC)
@@ -624,7 +902,9 @@ def test_run_build_builds_and_publishes_all_five_symbols(tmp_path: Path):
 
     requested_equity_symbols = {r.symbol_or_symbols for r in fake_stock.requests}
     assert requested_equity_symbols == {"SPY", "QQQ", "GLD", "USO"}
-    assert len(fake_crypto.requests) == 1
+    # 1 request for the whole month plus 1 sparse-coverage confirmation
+    # retrieval for the one genuinely sparse day (window 0, 2021-01-11).
+    assert len(fake_crypto.requests) == 2
     evidence_by_symbol = {evidence.symbol: evidence for evidence in manifest.files}
     for symbol in ("GLD", "USO"):
         rows = [
@@ -796,6 +1076,59 @@ def test_incomplete_raw_day_is_not_published_and_a_complete_retry_heals(tmp_path
     }
 
 
+def test_run_build_accepts_the_exact_gap_subset_its_narrow_range_requires(tmp_path: Path):
+    """TDD guard: `_minimal_args`' range is January 2021 only, which
+    intersects exactly one of the five authorized Task 8 BTC/USD gap
+    windows -- a real provider outage matching that one window is the
+    *complete*, correct reproduction for this narrow range, not a rejected
+    partial one. `run_build` must publish it."""
+    args = _minimal_args(tmp_path, btc_loc="us")
+    stock_client, _ = _all_five_clients()
+    window = _AUTHORIZED_BTC_GAP_WINDOWS[0]
+    crypto_client = _FakeCryptoClient(
+        {"BTC/USD": _minute_crypto_bars_with_gap(_JAN_START, _FEB_START, window)}
+    )
+    calendar_backend = _FixedCalendarBackend(_ALL_2021_SESSIONS)
+
+    manifest = run_build(
+        args,
+        env={"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"},
+        stock_client=stock_client,
+        crypto_client=crypto_client,
+        calendar_backend=calendar_backend,
+        bar_cache=BarCache(cache_dir=tmp_path / "raw-cache"),
+    )
+
+    btc_evidence = next(f for f in manifest.files if f.symbol == "BTC/USD")
+    assert len(btc_evidence.gap_summary) == 1
+    assert (tmp_path / "phase9-dataset").is_dir()
+    assert (tmp_path / "dataset_manifest.json").is_file()
+
+
+def test_run_build_fails_closed_on_an_unauthorized_btc_gap_window(tmp_path: Path):
+    args = _minimal_args(tmp_path, btc_loc="us")
+    stock_client, _ = _all_five_clients()
+    window_start, window_end = _AUTHORIZED_BTC_GAP_WINDOWS[0]
+    shifted_window = (window_start + timedelta(hours=1), window_end + timedelta(hours=1))
+    crypto_client = _FakeCryptoClient(
+        {"BTC/USD": _minute_crypto_bars_with_gap(_JAN_START, _FEB_START, shifted_window)}
+    )
+    calendar_backend = _FixedCalendarBackend(_ALL_2021_SESSIONS)
+
+    with pytest.raises(BuildPhase9DatasetError, match="not part of the authorized"):
+        run_build(
+            args,
+            env={"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"},
+            stock_client=stock_client,
+            crypto_client=crypto_client,
+            calendar_backend=calendar_backend,
+            bar_cache=BarCache(cache_dir=tmp_path / "raw-cache"),
+        )
+
+    assert not (tmp_path / "phase9-dataset").exists()
+    assert not (tmp_path / "dataset_manifest.json").exists()
+
+
 # ---------------------------------------------------------------------------
 # main() CLI wiring
 # ---------------------------------------------------------------------------
@@ -898,22 +1231,47 @@ def _equity_bar_rows(
 
 
 def _btc_bar_rows(timeframe: Timeframe) -> list[Bar]:
+    """January 2021 genuinely intersects exactly one authorized Task 8
+    BTC/USD gap window (window 0, 2021-01-11T06:00Z for 3 hours) --
+    `verify_dataset_manifest` now unconditionally requires that exact
+    window's gap_summary for any recorded range that includes it, so this
+    fixture reproduces the real carry-forward bars for it rather than
+    fabricating continuous coverage no real acquisition run over this range
+    could ever legitimately produce."""
+    gap_start, gap_end = _AUTHORIZED_BTC_GAP_WINDOWS[0]
     bars: list[Bar] = []
+    previous_close = 40000.0
     moment = _JAN_START
     while moment < _FEB_START:
-        bars.append(
-            Bar(
-                symbol="BTC/USD",
-                timeframe=timeframe,
-                start=moment,
-                end=moment + timeframe.nominal_duration,
-                open=40000.0,
-                high=40000.0,
-                low=40000.0,
-                close=40000.0,
-                volume=1.0,
+        if gap_start <= moment < gap_end:
+            bars.append(
+                Bar(
+                    symbol="BTC/USD",
+                    timeframe=timeframe,
+                    start=moment,
+                    end=moment + timeframe.nominal_duration,
+                    open=previous_close,
+                    high=previous_close,
+                    low=previous_close,
+                    close=previous_close,
+                    volume=0.0,
+                )
             )
-        )
+        else:
+            bars.append(
+                Bar(
+                    symbol="BTC/USD",
+                    timeframe=timeframe,
+                    start=moment,
+                    end=moment + timeframe.nominal_duration,
+                    open=40000.0,
+                    high=40000.0,
+                    low=40000.0,
+                    close=40000.0,
+                    volume=1.0,
+                )
+            )
+        previous_close = bars[-1].close
         moment += timeframe.nominal_duration
     return bars
 
@@ -954,6 +1312,9 @@ def _all_five_metadata_and_paths(
             adjustment="none",
             symbol="BTC/USD",
             timeframe=crypto_1hour,
+            gap_summary=(
+                _gap_record_for_window(_AUTHORIZED_BTC_GAP_WINDOWS[0]).to_canonical_string(),
+            ),
             aggregation_policy="exclude_partial",
         ),
         DatasetFileMetadata(

@@ -40,6 +40,12 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
+from tradebot.backtest.capital_safety_protocol import (
+    CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE,
+    CAPITAL_SAFETY_SIDECAR_FILENAME,
+    CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION,
+    CapitalSafetyIneligibilityEvidence,
+)
 from tradebot.backtest.config import CanonicalDecimal
 from tradebot.core.timeframe import Timeframe
 
@@ -56,6 +62,9 @@ ALPACA_CRYPTO_LOCS = frozenset({"us", "us-1", "eu-1", "us-2", "bs-1"})
 
 __all__ = [
     "ALPACA_CRYPTO_LOCS",
+    "CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE",
+    "CAPITAL_SAFETY_SIDECAR_FILENAME",
+    "CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION",
     "DEFAULT_CONFIG_DIR",
     "CalendarFileEvidence",
     "DatasetFileEvidence",
@@ -69,11 +78,16 @@ __all__ = [
     "StrategyValidationEvidence",
     "StrategyValidationVerdict",
     "TrendFollowingParameterSpace",
+    "ValidationCandidateIneligibility",
+    "ValidationCandidateTerminalStatus",
     "ValidationConfig",
     "ValidationFold",
+    "ValidationRunBatchResult",
     "ValidationRunKey",
     "ValidationRunReceipt",
+    "build_validation_candidate_ineligibility",
     "load_validation_config",
+    "validation_candidate_scope_digest",
 ]
 
 
@@ -1090,4 +1104,331 @@ class StrategyValidationEvidence(BaseModel):
                     f"StrategyValidationEvidence.{name} must be in [0, 100] when defined, got "
                     f"{value!r}"
                 )
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Task 8 (Phase 9 Packet B v6c+ remediation): capital-safety candidate-wide
+# terminal disqualification. Once one run of a candidate re-authenticates the
+# exact narrow defect shape
+# `backtest.capital_safety_protocol.CapitalSafetyIneligibilityEvidence`
+# describes, that whole candidate is permanently ineligible across every
+# fold/cost-multiplier -- never an ordinary `StrategyTechnicalClassification`
+# outcome (no PARK mapping, no eligibility-enum reuse), and never a wider
+# state machine than the one terminal status Task 8 requires.
+# ---------------------------------------------------------------------------
+
+
+class ValidationCandidateTerminalStatus(StrEnum):
+    """The sole permanent, candidate-wide disqualification status a
+    completed run can bind. Deliberately a single member: no speculative
+    future terminal state is defined here ahead of need."""
+
+    CAPITAL_SAFETY_INELIGIBLE = "capital_safety_ineligible"
+
+
+class ValidationCandidateIneligibility(BaseModel):
+    """One candidate's permanent, hash-bound capital-safety disqualification
+    record: binds the exact `ValidationRunKey` whose replay first proved the
+    defect, that run's own re-verified `CapitalSafetyIneligibilityEvidence`,
+    and the CLI sidecar's own `content_hash` this record was built from
+    (`sidecar_content_hash`) -- never re-derived from a re-read of that
+    sidecar file. `discarded_run_keys` records every other already-
+    materialized run of this identical candidate that this disqualification
+    makes moot; each must share the triggering run's own exact
+    `validation_candidate_scope_digest` (never merely the same
+    `candidate_hash` -- two runs of the identical parameter combination
+    under two different validation campaigns/policies/datasets are never
+    each other's discard), must never include the triggering run itself,
+    and the tuple must be canonically sorted and duplicate-free so two
+    functionally identical records always compare and hash identically
+    regardless of construction order. `terminal_authority_sha256` binds the
+    exact `validation_terminal_authority_sha256` (`tradebot.backtest.
+    validation_runner`) in effect when this record was captured -- so a
+    later change to the validation orchestration/protocol authority itself
+    is never silently reused against a record captured under different
+    orchestration code. `canonical_hash` is the whole record's own local-
+    integrity binding -- computed over every other field, including the
+    complete nested `run_key`/`evidence` content (never only their own
+    digests), and is never itself included in what it hashes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal[1]
+    status: ValidationCandidateTerminalStatus
+    run_key: ValidationRunKey
+    candidate_hash: str
+    triggering_run_digest: str
+    run_id: str
+    reason_code: str
+    sidecar_content_hash: str
+    evidence_digest: str
+    evidence: CapitalSafetyIneligibilityEvidence
+    discarded_run_keys: tuple[ValidationRunKey, ...] = ()
+    terminal_authority_sha256: str
+    captured_at: datetime
+    canonical_hash: str
+
+    @model_validator(mode="after")
+    def _validate(self) -> ValidationCandidateIneligibility:
+        if self.status is not ValidationCandidateTerminalStatus.CAPITAL_SAFETY_INELIGIBLE:
+            raise ValueError(
+                "ValidationCandidateIneligibility.status must be CAPITAL_SAFETY_INELIGIBLE, "
+                f"got {self.status!r}"
+            )
+        _require_nonblank("ValidationCandidateIneligibility.run_id", self.run_id)
+        _require_nonblank("ValidationCandidateIneligibility.reason_code", self.reason_code)
+        for name, value in (
+            ("candidate_hash", self.candidate_hash),
+            ("triggering_run_digest", self.triggering_run_digest),
+            ("sidecar_content_hash", self.sidecar_content_hash),
+            ("evidence_digest", self.evidence_digest),
+            ("terminal_authority_sha256", self.terminal_authority_sha256),
+        ):
+            _require_sha256(f"ValidationCandidateIneligibility.{name}", value)
+        _require_utc("ValidationCandidateIneligibility.captured_at", self.captured_at)
+
+        canonical_run_key = _revalidate_validation_run_key(self.run_key)
+        if self.candidate_hash != canonical_run_key.candidate_hash:
+            raise ValueError(
+                "ValidationCandidateIneligibility.candidate_hash must equal run_key."
+                f"candidate_hash, got {self.candidate_hash!r} != "
+                f"{canonical_run_key.candidate_hash!r}"
+            )
+        if self.triggering_run_digest != canonical_run_key.digest:
+            raise ValueError(
+                "ValidationCandidateIneligibility.triggering_run_digest must equal run_key."
+                f"digest, got {self.triggering_run_digest!r} != {canonical_run_key.digest!r}"
+            )
+
+        canonical_evidence = CapitalSafetyIneligibilityEvidence.model_validate(
+            _exact_model_fields(self.evidence, CapitalSafetyIneligibilityEvidence)
+        )
+        if self.evidence_digest != canonical_evidence.evidence_digest:
+            raise ValueError(
+                "ValidationCandidateIneligibility.evidence_digest must equal evidence."
+                f"evidence_digest, got {self.evidence_digest!r} != "
+                f"{canonical_evidence.evidence_digest!r}"
+            )
+        if self.reason_code != canonical_evidence.reason_code:
+            raise ValueError(
+                "ValidationCandidateIneligibility.reason_code must equal evidence.reason_code, "
+                f"got {self.reason_code!r} != {canonical_evidence.reason_code!r}"
+            )
+
+        canonical_discarded = tuple(
+            _revalidate_validation_run_key(item) for item in self.discarded_run_keys
+        )
+        canonical_scope_digest = validation_candidate_scope_digest(canonical_run_key)
+        for discarded in canonical_discarded:
+            if discarded.digest == canonical_run_key.digest:
+                raise ValueError(
+                    "ValidationCandidateIneligibility.discarded_run_keys must not contain the "
+                    f"triggering run itself, got {discarded.digest!r}"
+                )
+            if validation_candidate_scope_digest(discarded) != canonical_scope_digest:
+                raise ValueError(
+                    "ValidationCandidateIneligibility.discarded_run_keys must all share the "
+                    f"triggering run's exact candidate scope {canonical_scope_digest!r}, got a "
+                    f"discarded run_key whose own scope is "
+                    f"{validation_candidate_scope_digest(discarded)!r}"
+                )
+        digests = tuple(item.digest for item in canonical_discarded)
+        if len(set(digests)) != len(digests):
+            raise ValueError(
+                "ValidationCandidateIneligibility.discarded_run_keys must not contain "
+                f"duplicates, got {digests!r}"
+            )
+        if tuple(sorted(digests)) != digests:
+            raise ValueError(
+                "ValidationCandidateIneligibility.discarded_run_keys must be sorted ascending "
+                f"by digest, got {digests!r}"
+            )
+
+        expected_hash = _validation_candidate_ineligibility_hash(self)
+        if self.canonical_hash != expected_hash:
+            raise ValueError(
+                "ValidationCandidateIneligibility.canonical_hash does not match its canonical "
+                f"content: expected {expected_hash}, got {self.canonical_hash}"
+            )
+        return self
+
+
+def _validation_candidate_ineligibility_payload(
+    value: ValidationCandidateIneligibility,
+) -> dict:
+    status = value.status
+    return {
+        "schema_version": value.schema_version,
+        "status": status.value if isinstance(status, ValidationCandidateTerminalStatus) else status,
+        "run_key": value.run_key.model_dump(mode="json"),
+        "candidate_hash": value.candidate_hash,
+        "triggering_run_digest": value.triggering_run_digest,
+        "run_id": value.run_id,
+        "reason_code": value.reason_code,
+        "sidecar_content_hash": value.sidecar_content_hash,
+        "evidence_digest": value.evidence_digest,
+        "evidence": value.evidence.model_dump(mode="json"),
+        "discarded_run_keys": [key.model_dump(mode="json") for key in value.discarded_run_keys],
+        "terminal_authority_sha256": value.terminal_authority_sha256,
+        "captured_at": value.captured_at.isoformat(),
+    }
+
+
+def _validation_candidate_ineligibility_hash(value: ValidationCandidateIneligibility) -> str:
+    encoded = json.dumps(
+        _validation_candidate_ineligibility_payload(value), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_validation_candidate_ineligibility(
+    *,
+    run_key: ValidationRunKey,
+    run_id: str,
+    sidecar_content_hash: str,
+    evidence: CapitalSafetyIneligibilityEvidence,
+    captured_at: datetime,
+    terminal_authority_sha256: str,
+    discarded_run_keys: tuple[ValidationRunKey, ...] = (),
+) -> ValidationCandidateIneligibility:
+    """The sole constructor for `ValidationCandidateIneligibility` -- callers
+    always compose the record from a triggering run's own already-validated
+    identity/evidence, never hand-rolling `canonical_hash` themselves."""
+    fields = {
+        "schema_version": CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION,
+        "status": ValidationCandidateTerminalStatus.CAPITAL_SAFETY_INELIGIBLE,
+        "run_key": run_key,
+        "candidate_hash": run_key.candidate_hash,
+        "triggering_run_digest": run_key.digest,
+        "run_id": run_id,
+        "reason_code": evidence.reason_code,
+        "sidecar_content_hash": sidecar_content_hash,
+        "evidence_digest": evidence.evidence_digest,
+        "evidence": evidence,
+        "discarded_run_keys": discarded_run_keys,
+        "terminal_authority_sha256": terminal_authority_sha256,
+        "captured_at": captured_at,
+    }
+    provisional = ValidationCandidateIneligibility.model_construct(
+        canonical_hash="0" * 64, **fields
+    )
+    canonical_hash = _validation_candidate_ineligibility_hash(provisional)
+    return ValidationCandidateIneligibility.model_validate(
+        {**fields, "canonical_hash": canonical_hash}
+    )
+
+
+# ---------------------------------------------------------------------------
+# Task 8 aggregation seam (Phase 9 direct aggregation/cache slice):
+# candidate-scope identity for cross-fold/cross-cost-multiplier terminal
+# reuse, and `ValidationRunner.run`'s own explicit batch-result shape.
+# ---------------------------------------------------------------------------
+
+_CANDIDATE_SCOPE_FIELDS = (
+    "strategy_name",
+    "validation_policy_sha256",
+    "dataset_manifest_sha256",
+    "candidate_hash",
+    "runtime_config_sha256",
+    "engine_version",
+    "provenance_version",
+)
+"""The exact `ValidationRunKey` fields a candidate-wide terminal
+disqualification scope is derived from -- every one of them is invariant
+across every fold, cost multiplier, and run stage of the identical
+candidate within the identical validation campaign (the dataset-manifest,
+policy, candidate, runtime-config, engine-source, and run-provenance
+authorities). Deliberately excludes `fold_sha256`, `cost_multiplier`,
+`config_sha256`, `backtest_config_sha256`, `data_sha256`, `run_stage`,
+`replay_start`, `replay_end`, `score_start`, `score_end`, and `digest` --
+each of those identifies one particular *run* of the candidate, never the
+candidate itself, and `ValidationCandidateIneligibility` is already
+documented ("that whole candidate is permanently ineligible across every
+fold/cost-multiplier") to disqualify across every one of them."""
+
+
+def validation_candidate_scope_digest(run_key: ValidationRunKey) -> str:
+    """The deterministic identity of one candidate's whole disqualification
+    scope within one validation campaign -- two `ValidationRunKey`s that
+    replay the identical candidate under the identical dataset/policy/
+    runtime/engine/provenance authority always collapse to the identical
+    scope, regardless of which fold, cost multiplier, or run stage they
+    replay, exactly the property a candidate-wide terminal disqualification
+    must bind against (see `_CANDIDATE_SCOPE_FIELDS`). A genuine change to
+    any one of those authorities -- a new dataset manifest, an edited
+    validation policy, a different candidate runtime config, or a changed
+    engine/provenance version -- always yields a different scope, so a
+    terminal record captured under a stale authority version can never be
+    silently reused against a changed one. `run_key` is bottom-up
+    reconstructed here (never trusted as already-validated) before any
+    field is read."""
+    canonical = _revalidate_validation_run_key(run_key)
+    payload = {name: getattr(canonical, name) for name in _CANDIDATE_SCOPE_FIELDS}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class ValidationRunBatchResult(BaseModel):
+    """The complete, explicit outcome of one `ValidationRunner.run` batch:
+    every unique successful receipt plus every unique candidate-wide
+    terminal capital-safety disqualification known after that batch --
+    whether reached during this exact call or already durable from an
+    earlier one (Task 8 aggregation seam).
+
+    Iterating, or taking `len()` of, a `ValidationRunBatchResult` behaves
+    exactly like the plain `tuple[ValidationRunReceipt, ...]`
+    `ValidationRunner.run` returned before this record existed -- the one
+    deliberate compatibility seam so an existing caller that only ever
+    consumes ordinary receipts (never a disqualified candidate) keeps
+    working unchanged; a caller that must also see terminal
+    disqualifications reads `.ineligibilities` directly.
+
+    Both `receipts` and `ineligibilities` are always canonically sorted --
+    `receipts` by `run_key.digest`, `ineligibilities` by
+    `triggering_run_digest` -- so worker completion order, submission
+    order, or restart-scan order can never affect either sequence. Distinct
+    `ineligibilities` entries may legitimately share the same underlying
+    candidate scope (two independent runs each authentically proving the
+    identical candidate unsafe) -- this model preserves every one of them,
+    rather than picking a single winner, so no genuine evidence is ever
+    silently discarded."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    receipts: tuple[ValidationRunReceipt, ...] = ()
+    ineligibilities: tuple[ValidationCandidateIneligibility, ...] = ()
+
+    def __iter__(self):
+        return iter(self.receipts)
+
+    def __len__(self) -> int:
+        return len(self.receipts)
+
+    @model_validator(mode="after")
+    def _validate(self) -> ValidationRunBatchResult:
+        receipt_digests = tuple(receipt.run_key.digest for receipt in self.receipts)
+        if len(set(receipt_digests)) != len(receipt_digests):
+            raise ValueError(
+                f"ValidationRunBatchResult.receipts must not contain duplicate digests, got "
+                f"{receipt_digests!r}"
+            )
+        if tuple(sorted(receipt_digests)) != receipt_digests:
+            raise ValueError(
+                f"ValidationRunBatchResult.receipts must be sorted ascending by digest, got "
+                f"{receipt_digests!r}"
+            )
+        ineligibility_digests = tuple(
+            ineligibility.triggering_run_digest for ineligibility in self.ineligibilities
+        )
+        if len(set(ineligibility_digests)) != len(ineligibility_digests):
+            raise ValueError(
+                "ValidationRunBatchResult.ineligibilities must not contain duplicate "
+                f"triggering_run_digest values, got {ineligibility_digests!r}"
+            )
+        if tuple(sorted(ineligibility_digests)) != ineligibility_digests:
+            raise ValueError(
+                "ValidationRunBatchResult.ineligibilities must be sorted ascending by "
+                f"triggering_run_digest, got {ineligibility_digests!r}"
+            )
         return self

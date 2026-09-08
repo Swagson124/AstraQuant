@@ -31,6 +31,7 @@ from tradebot.backtest.validation_report import (
     classify_strategy,
     write_phase9_reports,
 )
+from tradebot.backtest.validation_runner import validation_terminal_authority_sha256
 from tradebot.core.config import DEFAULT_CONFIG_DIR
 
 
@@ -1279,6 +1280,1028 @@ class TestReceiptAuthentication:
                 candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
                 receipts=receipts + (receipts[0],),
                 verdicts=(verdict,),
+            )
+        assert not output_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# Task 8: candidate-wide capital-safety terminal disqualification reporting.
+# ---------------------------------------------------------------------------
+
+
+# Phase 9 P1-1 remediation: the exact real (symbol, canonical timeframe
+# text) `write_phase9_reports` authenticates a strategy's own ineligibility
+# evidence against -- genuine `config/strategies/*.yaml` content, never an
+# arbitrary test fixture, so a mismatched test helper default (e.g. a QQQ
+# ineligibility silently defaulting to SPY's own symbol/timeframe) can never
+# hide behind an unauthenticated evidence field.
+_REAL_STRATEGY_SYMBOL_AND_TIMEFRAME = {
+    "spy_mean_reversion": ("SPY", "15minute:session_open"),
+    "qqq_mean_reversion": ("QQQ", "15minute:session_open"),
+    "gld_trend_following": ("GLD", "4hour:session_open"),
+    "btc_momentum_breakout": ("BTC/USD", "1hour:calendar"),
+}
+
+
+def _real_source_strategy_configs(*names: str) -> dict[str, object]:
+    from tradebot.core.config import load_strategy_configs
+
+    configs = {config.name: config for config in load_strategy_configs(DEFAULT_CONFIG_DIR)}
+    return {name: configs[name] for name in names}
+
+
+def _real_source_strategy_timeframes(*names: str) -> dict[str, str]:
+    """The exact full anchor-qualified canonical timeframe text a real
+    committed strategy's own configuration resolves to -- the trusted
+    `enabled_strategy_timeframes` companion to `_real_source_strategy_configs`
+    (Phase 9 P1 remediation: exact-timeframe authentication, never a prefix
+    match)."""
+    return {name: _REAL_STRATEGY_SYMBOL_AND_TIMEFRAME[name][1] for name in names}
+
+
+def _build_capital_safety_evidence(**overrides: object):
+    from datetime import UTC, datetime, timedelta
+
+    from tradebot.backtest.capital_safety_protocol import (
+        CapitalSafetyIneligibilityEvidence,
+        _capital_safety_evidence_digest,
+    )
+
+    strategy_id = overrides.get("strategy_id", "spy_mean_reversion")
+    default_symbol, default_timeframe = _REAL_STRATEGY_SYMBOL_AND_TIMEFRAME.get(
+        strategy_id, ("SPY", "15minute:session_open")
+    )
+    entry_decision_time = datetime(2026, 1, 2, tzinfo=UTC)
+    fields = dict(
+        reason_code="partial_fill_entry_no_episode_protective_exit_relationship_mismatch",
+        strategy_id="spy_mean_reversion",
+        symbol=default_symbol,
+        timeframe=default_timeframe,
+        exit_trigger_key="trg-exit",
+        exit_decision_time=entry_decision_time + timedelta(hours=2),
+        entry_trigger_key="trg-enter",
+        entry_reservation_id="er-1",
+        entry_decision_time=entry_decision_time,
+        parent_client_order_id="tb-1",
+        quantity_scale=8,
+        requested_quantity=100,
+        filled_quantity=20,
+        remaining_quantity=80,
+        released_quantity=0,
+        closure_position_episode_id="pe-1",
+        closure_closed_at=entry_decision_time - timedelta(hours=1),
+    )
+    fields.update(overrides)
+    digest = _capital_safety_evidence_digest(
+        CapitalSafetyIneligibilityEvidence.model_construct(evidence_digest="0" * 64, **fields)
+    )
+    return CapitalSafetyIneligibilityEvidence(evidence_digest=digest, **fields)
+
+
+def _build_ineligibility(
+    *,
+    policy: ValidationConfig,
+    manifest: DatasetManifest,
+    fold: ValidationFold,
+    candidate: ParameterCandidate,
+    strategy_name: str = "spy_mean_reversion",
+):
+    from datetime import UTC, datetime
+
+    from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+    run_key_kwargs = _baseline_receipt_kwargs(
+        policy=policy,
+        manifest=manifest,
+        fold=fold,
+        candidate=candidate,
+        strategy_name=strategy_name,
+        run_stage="inner_validation",
+        score_start=fold.train_start,
+        score_end=fold.score_start,
+    )
+    run_key_kwargs.update(replay_start=fold.train_start, replay_end=fold.score_start)
+    run_key = _make_run_key(**run_key_kwargs)
+    evidence = _build_capital_safety_evidence(strategy_id=strategy_name)
+    return build_validation_candidate_ineligibility(
+        run_key=run_key,
+        run_id="run-1",
+        sidecar_content_hash="a" * 64,
+        evidence=evidence,
+        captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+        terminal_authority_sha256=validation_terminal_authority_sha256(),
+    )
+
+
+def _submitted_run_keys(*run_keys: ValidationRunKey) -> dict[str, ValidationRunKey]:
+    """The `submitted_run_keys_by_digest` mapping every authenticated
+    ineligibility must now bind against (Phase 9 P1-2 remediation) -- the
+    exact `ValidationRunKey` this call's own orchestration already built and
+    submitted for the triggering run, keyed by its own digest."""
+    return {run_key.digest: run_key for run_key in run_keys}
+
+
+class TestCapitalSafetyIneligibilityReporting:
+    def test_ineligibility_is_written_and_surfaced_in_summary(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        output_dir = tmp_path / "evidence"
+
+        written = write_phase9_reports(
+            output_dir,
+            validation_config=policy,
+            dataset_manifest=manifest,
+            folds=folds,
+            candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+            receipts=receipts,
+            verdicts=(verdict,),
+            selection_trace=(trace,),
+            holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+            ineligibilities=(ineligibility,),
+            submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+            enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+            enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
+        )
+
+        names = {p.name for p in written}
+        assert "capital_safety_ineligible.jsonl" in names
+        ineligible_path = next(p for p in written if p.name == "capital_safety_ineligible.jsonl")
+        lines = [line for line in ineligible_path.read_text(encoding="utf-8").splitlines() if line]
+        assert len(lines) == 1
+        payload = json.loads(lines[0])
+        assert payload["candidate_hash"] == _ALTERNATE_CANDIDATE.candidate_hash
+        assert payload["run_key"]["strategy_name"] == "qqq_mean_reversion"
+
+        summary_path = next(p for p in written if p.name == "phase9_verification_summary.json")
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert summary["capital_safety_ineligible_count"] == 1
+        assert summary["capital_safety_ineligible_candidate_hashes"] == [
+            _ALTERNATE_CANDIDATE.candidate_hash
+        ]
+        assert summary["capital_safety_ineligible_strategy_names"] == ["qqq_mean_reversion"]
+        # Never counted as an ordinary technical classification/eligible
+        # strategy -- a disqualified candidate structurally cannot reach
+        # eligible_strategy_names or classifications.
+        assert "qqq_mean_reversion" not in summary["classifications"]
+        assert "qqq_mean_reversion" not in summary["eligible_strategy_names"]
+
+    def test_no_ineligibilities_still_writes_an_empty_deterministic_file(
+        self, tmp_path: Path
+    ) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        output_dir = tmp_path / "evidence"
+        written = write_phase9_reports(
+            output_dir,
+            validation_config=policy,
+            dataset_manifest=manifest,
+            folds=folds,
+            candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+            receipts=receipts,
+            verdicts=(verdict,),
+            selection_trace=(trace,),
+            holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+        )
+        ineligible_path = next(p for p in written if p.name == "capital_safety_ineligible.jsonl")
+        assert ineligible_path.read_text(encoding="utf-8") == ""
+        summary = json.loads(
+            next(p for p in written if p.name == "phase9_verification_summary.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert summary["capital_safety_ineligible_count"] == 0
+        assert summary["capital_safety_ineligible_candidate_hashes"] == []
+
+    def test_verdict_selecting_a_disqualified_candidate_is_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy, manifest=manifest, fold=folds[0], candidate=_CANDIDATE
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="permanently capital-safety disqualified"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("spy_mean_reversion"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("spy_mean_reversion"),
+            )
+        assert not output_dir.exists()
+
+    def test_duplicate_triggering_run_digest_is_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="duplicate"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility, ineligibility),
+            )
+        assert not output_dir.exists()
+
+    def test_unsorted_ineligibilities_are_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        first = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        second = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="rrr_mean_reversion",
+        )
+        ordered = tuple(
+            sorted((first, second), key=lambda item: item.triggering_run_digest, reverse=True)
+        )
+        assert ordered[0].triggering_run_digest != ordered[1].triggering_run_digest
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="sorted ascending"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=ordered,
+                submitted_run_keys_by_digest=_submitted_run_keys(first.run_key, second.run_key),
+            )
+        assert not output_dir.exists()
+
+    def test_all_strategies_terminal_still_writes_a_clean_report(self, tmp_path: Path) -> None:
+        """Task 8, pre-freeze: when every configured strategy has become
+        candidate-wide capital-safety terminal, `write_phase9_reports`
+        receives empty receipts/candidates/verdicts/selection_trace -- it
+        must still succeed and surface the ineligibility, never treat an
+        empty selection_trace as "every trace disagrees on its own seal"."""
+        policy = load_validation_config(DEFAULT_CONFIG_DIR)
+        manifest = _minimal_manifest(tmp_path)
+        ineligibility = _build_ineligibility(
+            policy=policy, manifest=manifest, fold=_make_fold(0), candidate=_CANDIDATE
+        )
+        output_dir = tmp_path / "evidence"
+
+        written = write_phase9_reports(
+            output_dir,
+            validation_config=policy,
+            dataset_manifest=manifest,
+            folds=(_make_fold(0), _make_fold(1, kind="final_holdout")),
+            candidates_by_strategy={},
+            receipts=(),
+            verdicts=(),
+            selection_trace=(),
+            requests_by_digest={},
+            source_strategy_configs={},
+            ineligibilities=(ineligibility,),
+            submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+            enabled_strategy_configs=_real_source_strategy_configs("spy_mean_reversion"),
+            enabled_strategy_timeframes=_real_source_strategy_timeframes("spy_mean_reversion"),
+        )
+
+        summary_path = next(p for p in written if p.name == "phase9_verification_summary.json")
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert summary["strategy_count"] == 0
+        assert summary["capital_safety_ineligible_count"] == 1
+        assert summary["eligible_strategy_names"] == []
+
+    def test_ineligibility_with_wrong_policy_hash_is_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        original = ineligibility.run_key
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        tampered = build_validation_candidate_ineligibility(
+            run_key=_make_run_key(
+                strategy_name=original.strategy_name,
+                validation_policy_sha256="9" * 64,
+                dataset_manifest_sha256=original.dataset_manifest_sha256,
+                fold_sha256=original.fold_sha256,
+                candidate_hash=original.candidate_hash,
+                cost_multiplier=original.cost_multiplier,
+                run_stage=original.run_stage,
+                replay_start=original.replay_start,
+                replay_end=original.replay_end,
+                score_start=original.score_start,
+                score_end=original.score_end,
+                engine_version=original.engine_version,
+            ),
+            run_id=ineligibility.run_id,
+            sidecar_content_hash=ineligibility.sidecar_content_hash,
+            evidence=ineligibility.evidence,
+            captured_at=ineligibility.captured_at,
+            terminal_authority_sha256=ineligibility.terminal_authority_sha256,
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="validation_policy_sha256"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(tampered,),
+                enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
+            )
+        assert not output_dir.exists()
+
+    def test_disqualification_never_leaks_to_an_unrelated_strategy_with_identical_candidate_hash(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 9 P1-1 remediation: `candidate_hash` alone is only a
+        function of `strategy_type`/`parameter_values` -- two different
+        strategies of the identical type sharing identical parameters
+        legitimately share one `candidate_hash`. A capital-safety
+        disqualification proven for one strategy (spy_mean_reversion) must
+        never falsely reject an unrelated strategy (qqq_mean_reversion)
+        whose own verdict happens to select the identical candidate_hash."""
+        policy = load_validation_config(DEFAULT_CONFIG_DIR)
+        folds = (_make_fold(0), _make_fold(1, kind="final_holdout"))
+        manifest = _minimal_manifest(tmp_path)
+
+        qqq_verdict = classify_strategy(_eligible_evidence(strategy_name="qqq_mean_reversion"))
+        qqq_receipts = _full_coverage_receipts(
+            policy=policy,
+            manifest=manifest,
+            folds=folds,
+            candidate=_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        qqq_trace = _authenticated_trace(
+            policy=policy,
+            folds=folds,
+            verdict=qqq_verdict,
+            candidate=_CANDIDATE,
+            receipts=qqq_receipts,
+        )
+
+        # The identical candidate_hash (same strategy_type/parameter_values)
+        # is proven capital-safety disqualified for a *different* strategy.
+        spy_ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_CANDIDATE,
+            strategy_name="spy_mean_reversion",
+        )
+        output_dir = tmp_path / "evidence"
+
+        written = write_phase9_reports(
+            output_dir,
+            validation_config=policy,
+            dataset_manifest=manifest,
+            folds=folds,
+            candidates_by_strategy={"qqq_mean_reversion": (_CANDIDATE,)},
+            receipts=qqq_receipts,
+            verdicts=(qqq_verdict,),
+            selection_trace=(qqq_trace,),
+            holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+            ineligibilities=(spy_ineligibility,),
+            submitted_run_keys_by_digest=_submitted_run_keys(spy_ineligibility.run_key),
+            enabled_strategy_configs=_real_source_strategy_configs("spy_mean_reversion"),
+            enabled_strategy_timeframes=_real_source_strategy_timeframes("spy_mean_reversion"),
+        )
+
+        summary_path = next(p for p in written if p.name == "phase9_verification_summary.json")
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert summary["eligible_strategy_names"] == ["qqq_mean_reversion"]
+        assert summary["capital_safety_ineligible_strategy_names"] == ["spy_mean_reversion"]
+
+    def test_ineligibility_with_wrong_terminal_authority_is_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        stale = build_validation_candidate_ineligibility(
+            run_key=ineligibility.run_key,
+            run_id=ineligibility.run_id,
+            sidecar_content_hash=ineligibility.sidecar_content_hash,
+            evidence=ineligibility.evidence,
+            captured_at=ineligibility.captured_at,
+            terminal_authority_sha256="c" * 64,
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="terminal_authority_sha256"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(stale,),
+                submitted_run_keys_by_digest=_submitted_run_keys(stale.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_referencing_an_unknown_fold_is_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        unknown_fold = _make_fold(9)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=unknown_fold,
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="fold plan"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_with_mismatched_evidence_strategy_id_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        run_key_kwargs = _baseline_receipt_kwargs(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+            run_stage="inner_validation",
+            score_start=folds[0].train_start,
+            score_end=folds[0].score_start,
+        )
+        run_key_kwargs.update(replay_start=folds[0].train_start, replay_end=folds[0].score_start)
+        run_key = _make_run_key(**run_key_kwargs)
+        from datetime import UTC, datetime
+
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        mismatched_evidence = _build_capital_safety_evidence(strategy_id="spy_mean_reversion")
+        ineligibility = build_validation_candidate_ineligibility(
+            run_key=run_key,
+            run_id="run-1",
+            sidecar_content_hash="a" * 64,
+            evidence=mismatched_evidence,
+            captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+            terminal_authority_sha256=validation_terminal_authority_sha256(),
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="evidence.strategy_id"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_with_wrong_symbol_is_refused(self, tmp_path: Path) -> None:
+        """Phase 9 P1-1 remediation: `evidence.strategy_id` matching
+        `run_key.strategy_name` alone never proves `evidence.symbol` is
+        genuine -- a qqq_mean_reversion ineligibility whose own evidence
+        still carries SPY's real symbol must never authenticate."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        run_key_kwargs = _baseline_receipt_kwargs(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+            run_stage="inner_validation",
+            score_start=folds[0].train_start,
+            score_end=folds[0].score_start,
+        )
+        run_key_kwargs.update(replay_start=folds[0].train_start, replay_end=folds[0].score_start)
+        run_key = _make_run_key(**run_key_kwargs)
+        from datetime import UTC, datetime
+
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        wrong_symbol_evidence = _build_capital_safety_evidence(
+            strategy_id="qqq_mean_reversion", symbol="SPY"
+        )
+        ineligibility = build_validation_candidate_ineligibility(
+            run_key=run_key,
+            run_id="run-1",
+            sidecar_content_hash="a" * 64,
+            evidence=wrong_symbol_evidence,
+            captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+            terminal_authority_sha256=validation_terminal_authority_sha256(),
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="evidence.symbol"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_with_wrong_timeframe_is_refused(self, tmp_path: Path) -> None:
+        """Phase 9 P1-1 remediation: a strategy's own real, longer bar
+        timeframe (gld_trend_following's real "4hour") must never
+        authenticate against evidence still carrying a shorter timeframe
+        (e.g. SPY/QQQ's real "15min")."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        run_key_kwargs = _baseline_receipt_kwargs(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="gld_trend_following",
+            run_stage="inner_validation",
+            score_start=folds[0].train_start,
+            score_end=folds[0].score_start,
+        )
+        run_key_kwargs.update(replay_start=folds[0].train_start, replay_end=folds[0].score_start)
+        run_key = _make_run_key(**run_key_kwargs)
+        from datetime import UTC, datetime
+
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        wrong_timeframe_evidence = _build_capital_safety_evidence(
+            strategy_id="gld_trend_following",
+            symbol="GLD",
+            timeframe="15minute:session_open",
+        )
+        ineligibility = build_validation_candidate_ineligibility(
+            run_key=run_key,
+            run_id="run-1",
+            sidecar_content_hash="a" * 64,
+            evidence=wrong_timeframe_evidence,
+            captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+            terminal_authority_sha256=validation_terminal_authority_sha256(),
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="evidence.timeframe"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("gld_trend_following"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("gld_trend_following"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_with_wrong_anchor_is_refused(self, tmp_path: Path) -> None:
+        """Phase 9 P1 remediation: `evidence.timeframe` must authenticate
+        exactly, including the anchor half of the text -- a real session-
+        anchored 4-hour strategy's own evidence carrying the identical
+        amount/unit but a calendar anchor (the shape a 24/7 crypto
+        instrument's own timeframe would carry) must never authenticate as
+        if it were the identical timeframe."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        run_key_kwargs = _baseline_receipt_kwargs(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="gld_trend_following",
+            run_stage="inner_validation",
+            score_start=folds[0].train_start,
+            score_end=folds[0].score_start,
+        )
+        run_key_kwargs.update(replay_start=folds[0].train_start, replay_end=folds[0].score_start)
+        run_key = _make_run_key(**run_key_kwargs)
+        from datetime import UTC, datetime
+
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        wrong_anchor_evidence = _build_capital_safety_evidence(
+            strategy_id="gld_trend_following",
+            symbol="GLD",
+            timeframe="4hour:calendar",
+        )
+        ineligibility = build_validation_candidate_ineligibility(
+            run_key=run_key,
+            run_id="run-1",
+            sidecar_content_hash="a" * 64,
+            evidence=wrong_anchor_evidence,
+            captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+            terminal_authority_sha256=validation_terminal_authority_sha256(),
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="evidence.timeframe"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("gld_trend_following"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("gld_trend_following"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_with_empty_timeframe_anchor_suffix_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 9 P1 remediation regression: the prior authentication only
+        checked the "{amount}{unit}:" prefix and never authenticated
+        anything after it, so an evidence timeframe carrying no anchor at
+        all (an empty suffix) would previously have passed. Exact-value
+        authentication must reject it like any other wrong value."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        run_key_kwargs = _baseline_receipt_kwargs(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="gld_trend_following",
+            run_stage="inner_validation",
+            score_start=folds[0].train_start,
+            score_end=folds[0].score_start,
+        )
+        run_key_kwargs.update(replay_start=folds[0].train_start, replay_end=folds[0].score_start)
+        run_key = _make_run_key(**run_key_kwargs)
+        from datetime import UTC, datetime
+
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        empty_suffix_evidence = _build_capital_safety_evidence(
+            strategy_id="gld_trend_following",
+            symbol="GLD",
+            timeframe="4hour:",
+        )
+        ineligibility = build_validation_candidate_ineligibility(
+            run_key=run_key,
+            run_id="run-1",
+            sidecar_content_hash="a" * 64,
+            evidence=empty_suffix_evidence,
+            captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+            terminal_authority_sha256=validation_terminal_authority_sha256(),
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="evidence.timeframe"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("gld_trend_following"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("gld_trend_following"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_with_same_prefix_different_anchor_suffix_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 9 P1 remediation regression: the prior prefix-only check
+        accepted *any* suffix after the authenticated "{amount}{unit}:"
+        prefix, including an arbitrary, non-anchor value. Exact-value
+        authentication must reject a same-prefix, different-suffix
+        timeframe just like an outright wrong one."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        run_key_kwargs = _baseline_receipt_kwargs(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="gld_trend_following",
+            run_stage="inner_validation",
+            score_start=folds[0].train_start,
+            score_end=folds[0].score_start,
+        )
+        run_key_kwargs.update(replay_start=folds[0].train_start, replay_end=folds[0].score_start)
+        run_key = _make_run_key(**run_key_kwargs)
+        from datetime import UTC, datetime
+
+        from tradebot.backtest.validation_models import build_validation_candidate_ineligibility
+
+        arbitrary_suffix_evidence = _build_capital_safety_evidence(
+            strategy_id="gld_trend_following",
+            symbol="GLD",
+            timeframe="4hour:not_a_real_anchor",
+        )
+        ineligibility = build_validation_candidate_ineligibility(
+            run_key=run_key,
+            run_id="run-1",
+            sidecar_content_hash="a" * 64,
+            evidence=arbitrary_suffix_evidence,
+            captured_at=datetime(2026, 1, 2, tzinfo=UTC),
+            terminal_authority_sha256=validation_terminal_authority_sha256(),
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="evidence.timeframe"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+                enabled_strategy_configs=_real_source_strategy_configs("gld_trend_following"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("gld_trend_following"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_accepts_exact_equity_15_minute_session_open_timeframe(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 9 P1 remediation: the exact real canonical timeframe text
+        for an equity 15-minute, session-anchored strategy authenticates
+        successfully -- exact-value authentication must never reject a
+        genuinely matching value."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        output_dir = tmp_path / "evidence"
+
+        written = write_phase9_reports(
+            output_dir,
+            validation_config=policy,
+            dataset_manifest=manifest,
+            folds=folds,
+            candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+            receipts=receipts,
+            verdicts=(verdict,),
+            selection_trace=(trace,),
+            holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+            ineligibilities=(ineligibility,),
+            submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+            enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+            enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
+        )
+        summary = json.loads(
+            next(p for p in written if p.name == "phase9_verification_summary.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert summary["capital_safety_ineligible_count"] == 1
+
+    def test_ineligibility_accepts_exact_session_anchored_4_hour_timeframe(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 9 P1 remediation: the exact real canonical timeframe text
+        for an equity 4-hour, session-anchored strategy authenticates
+        successfully."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="gld_trend_following",
+        )
+        output_dir = tmp_path / "evidence"
+
+        written = write_phase9_reports(
+            output_dir,
+            validation_config=policy,
+            dataset_manifest=manifest,
+            folds=folds,
+            candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+            receipts=receipts,
+            verdicts=(verdict,),
+            selection_trace=(trace,),
+            holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+            ineligibilities=(ineligibility,),
+            submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+            enabled_strategy_configs=_real_source_strategy_configs("gld_trend_following"),
+            enabled_strategy_timeframes=_real_source_strategy_timeframes("gld_trend_following"),
+        )
+        summary = json.loads(
+            next(p for p in written if p.name == "phase9_verification_summary.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert summary["capital_safety_ineligible_count"] == 1
+
+    def test_ineligibility_accepts_exact_btc_calendar_1_hour_timeframe(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 9 P1 remediation: the exact real canonical timeframe text
+        for a crypto 1-hour, calendar-anchored strategy authenticates
+        successfully -- proving this exact-match authentication is not
+        equity/session-anchor-specific."""
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="btc_momentum_breakout",
+        )
+        output_dir = tmp_path / "evidence"
+
+        written = write_phase9_reports(
+            output_dir,
+            validation_config=policy,
+            dataset_manifest=manifest,
+            folds=folds,
+            candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+            receipts=receipts,
+            verdicts=(verdict,),
+            selection_trace=(trace,),
+            holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+            ineligibilities=(ineligibility,),
+            submitted_run_keys_by_digest=_submitted_run_keys(ineligibility.run_key),
+            enabled_strategy_configs=_real_source_strategy_configs("btc_momentum_breakout"),
+            enabled_strategy_timeframes=_real_source_strategy_timeframes("btc_momentum_breakout"),
+        )
+        summary = json.loads(
+            next(p for p in written if p.name == "phase9_verification_summary.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert summary["capital_safety_ineligible_count"] == 1
+
+    def test_ineligibility_missing_its_submitted_request_is_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="already-materialized ValidationRunKey"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest={},
+                enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
+            )
+        assert not output_dir.exists()
+
+    def test_ineligibility_with_request_run_key_mismatch_is_refused(self, tmp_path: Path) -> None:
+        policy, manifest, folds, verdict, receipts = _authentication_baseline(tmp_path)
+        trace = _authenticated_trace(policy=policy, folds=folds, verdict=verdict, receipts=receipts)
+        ineligibility = _build_ineligibility(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+        )
+        wrong_kwargs = _baseline_receipt_kwargs(
+            policy=policy,
+            manifest=manifest,
+            fold=folds[0],
+            candidate=_ALTERNATE_CANDIDATE,
+            strategy_name="qqq_mean_reversion",
+            cost_multiplier=2,
+            run_stage="inner_validation",
+            score_start=folds[0].train_start,
+            score_end=folds[0].score_start,
+        )
+        wrong_kwargs.update(replay_start=folds[0].train_start, replay_end=folds[0].score_start)
+        wrong_run_key = _make_run_key(**wrong_kwargs)
+        output_dir = tmp_path / "evidence"
+        with pytest.raises(ValueError, match="does not match the exact submitted"):
+            write_phase9_reports(
+                output_dir,
+                validation_config=policy,
+                dataset_manifest=manifest,
+                folds=folds,
+                candidates_by_strategy={"spy_mean_reversion": (_CANDIDATE,)},
+                receipts=receipts,
+                verdicts=(verdict,),
+                selection_trace=(trace,),
+                holdout_seal_sha256=_HOLDOUT_SEAL_SHA256,
+                ineligibilities=(ineligibility,),
+                submitted_run_keys_by_digest={ineligibility.triggering_run_digest: wrong_run_key},
+                enabled_strategy_configs=_real_source_strategy_configs("qqq_mean_reversion"),
+                enabled_strategy_timeframes=_real_source_strategy_timeframes("qqq_mean_reversion"),
             )
         assert not output_dir.exists()
 

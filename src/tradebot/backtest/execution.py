@@ -41,10 +41,15 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from types import MappingProxyType
 
-from tradebot.backtest.costs import CompositeCostModel
+from tradebot.backtest.costs import CompositeCostModel, _bps_fraction_of
 from tradebot.backtest.models import AdmittedOrderInstruction, EquityPoint, ExecutionResult
 from tradebot.backtest.portfolio import PortfolioLedger
-from tradebot.core.exposure_ledger import _exact_difference, _exact_sum
+from tradebot.core.exposure_ledger import (
+    _exact_decimal_from_parts,
+    _exact_difference,
+    _exact_product,
+    _exact_sum,
+)
 from tradebot.core.models import (
     AccountInfo,
     Bar,
@@ -129,14 +134,46 @@ def _positive_float_to_exact_decimal(name: str, value: object) -> Decimal:
     return decimal_value
 
 
-def _nonnegative_float_to_exact_decimal(name: str, value: object) -> Decimal:
+def _positive_float_to_bar_price_decimal(name: str, value: object) -> Decimal:
+    """Bar OHLC is high-precision observational market data, not a
+    submitted order field -- a real provider can and does report more
+    than `MAX_SUPPORTED_SCALE` fractional digits (Task 8 acquisition
+    evidence: a real Alpaca BTC/USD hourly close of 22136.884881415 has
+    nine), and this must never be rejected merely for that. This only
+    proves the value is a genuine positive finite float whose magnitude
+    fits the signed-64-bit `MAX_SUPPORTED_SCALE`-scaled domain at all
+    (overflow safety -- the same discard-only pattern
+    `_positive_float_to_exact_decimal` uses for a submitted quantity/
+    price) and returns it entirely unrounded, at full observed precision.
+    A symbol's own price_scale is applied later, only at the point a
+    value actually becomes a trigger/reference/fill price, in the
+    direction that is never favorable to the trader for that order's side
+    (see `_reference_price`)."""
+    if type(value) is not float:
+        raise ValueError(f"{name} must be a built-in float, got {type(value).__name__}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite float, got {value!r}")
+    decimal_value = Decimal(str(value))
+    to_scaled_int(decimal_value, MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR)
+    return decimal_value
+
+
+def _bar_volume_capacity_units(name: str, value: object, quantity_scale: int) -> int:
+    """Bar volume is liquidity capacity, not a submitted quantity: convert
+    it directly to this symbol's own executable quantity-scale integer
+    units, flooring -- conservative and deterministic, this can never
+    grant more fill capacity than the bar actually reported, and never
+    scales a coarser provider figure up into a finer domain.
+    `to_scaled_int` itself proves the signed-64-bit bound and rejects a
+    nonfinite value; every subsequent FIFO allocation this bar walks
+    these integer units directly, converting back to Decimal only at the
+    boundary where a fill is actually built (see `_plan_fill_one`)."""
     if type(value) is not float:
         raise ValueError(f"{name} must be a built-in float, got {type(value).__name__}")
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"{name} must be a non-negative finite float, got {value!r}")
     decimal_value = Decimal(str(value))
-    _require_exact_scale(name, decimal_value, MAX_SUPPORTED_SCALE)
-    return decimal_value
+    return to_scaled_int(decimal_value, quantity_scale, RoundingDirection.FLOOR)
 
 
 def _require_supported_scale(name: str, value: object) -> int:
@@ -180,37 +217,51 @@ def _fill_id(client_order_id: str, cumulative_quantity: Decimal) -> str:
 
 
 def _reference_price(
-    order: Order, bar: Bar, *, activated: bool = False
+    order: Order, bar: Bar, price_scale: int, *, activated: bool = False
 ) -> tuple[Decimal | None, bool]:
     """The pessimistic-cost-adjustment-free reference price for `order`
     against `bar`, or `None` if `order` does not trigger on this bar at
     all (docs/superpowers/specs/2026-08-08-phase-8-backtesting-design.md,
-    "Simulated execution and costs")."""
+    "Simulated execution and costs"). Every trigger comparison below reads
+    `bar`'s own full, unrounded observational precision -- a Decimal
+    comparison never loses precision or needs a rounding direction, so
+    high/low/open/close/limit/stop all compare exactly regardless of how
+    many fractional digits a real provider reported. Only the value
+    actually returned as a reference/fill price is quantized, to
+    `price_scale`, in whichever direction is never favorable to the
+    trader for `order.side` (CEIL for a BUY, FLOOR for a SELL -- the same
+    convention `SimulatedExecutionHandler._plan_fill_one` already uses to
+    requantize the cost-model-adjusted execution price)."""
+    direction = RoundingDirection.CEIL if order.side is OrderSide.BUY else RoundingDirection.FLOOR
+
+    def _pessimistic(value: Decimal) -> Decimal:
+        return from_scaled_int(to_scaled_int(value, price_scale, direction), price_scale)
+
     open_ = Decimal(str(bar.open))
     if order.order_type is OrderType.MARKET:
-        return open_, False
+        return _pessimistic(open_), False
     high = Decimal(str(bar.high))
     low = Decimal(str(bar.low))
     if order.order_type is OrderType.LIMIT:
         limit = Decimal(str(order.limit_price))
         if order.side is OrderSide.BUY:
-            return (min(limit, open_) if low <= limit else None), False
-        return (max(limit, open_) if high >= limit else None), False
+            return (_pessimistic(min(limit, open_)) if low <= limit else None), False
+        return (_pessimistic(max(limit, open_)) if high >= limit else None), False
     if order.order_type is OrderType.STOP:
         stop = Decimal(str(order.stop_price))
         if order.side is OrderSide.SELL:
-            return (min(stop, open_) if low <= stop else None), False
-        return (max(stop, open_) if high >= stop else None), False
+            return (_pessimistic(min(stop, open_)) if low <= stop else None), False
+        return (_pessimistic(max(stop, open_)) if high >= stop else None), False
     if order.order_type is OrderType.STOP_LIMIT:
         stop = Decimal(str(order.stop_price))
         limit = Decimal(str(order.limit_price))
         if activated:
-            return (max(limit, open_) if high >= limit else None), True
+            return (_pessimistic(max(limit, open_)) if high >= limit else None), True
         if open_ <= stop:
-            return (max(limit, open_) if high >= limit else None), True
+            return (_pessimistic(max(limit, open_)) if high >= limit else None), True
         if low <= stop:
             close_ = Decimal(str(bar.close))
-            return (max(limit, close_) if close_ >= limit else None), True
+            return (_pessimistic(max(limit, close_)) if close_ >= limit else None), True
         return None, False
     raise ValueError(f"_reference_price: unsupported order_type {order.order_type!r}")
 
@@ -447,14 +498,45 @@ class SimulatedExecutionHandler:
         quantity_decimal = _positive_float_to_exact_decimal(
             "AdmittedOrderInstruction.quantity", instruction.quantity
         )
-        if instruction.limit_price is not None:
+        limit_decimal = (
             _positive_float_to_exact_decimal(
                 "AdmittedOrderInstruction.limit_price", instruction.limit_price
             )
-        if instruction.stop_price is not None:
+            if instruction.limit_price is not None
+            else None
+        )
+        stop_decimal = (
             _positive_float_to_exact_decimal(
                 "AdmittedOrderInstruction.stop_price", instruction.stop_price
             )
+            if instruction.stop_price is not None
+            else None
+        )
+
+        # Finding (Phase 9 REVISE): the checks just above only bound every
+        # value to the generic MAX_SUPPORTED_SCALE(8) domain -- exactly like
+        # `submit_oto` used to before its own remediation. This symbol's own
+        # (typically coarser) quantity_scale/price_scale evidence must be
+        # required and enforced here too, before any state mutation below,
+        # so an off-symbol-scale value (e.g. SPY dust beyond its own
+        # quantity_scale) is rejected at submission -- never silently
+        # accepted and left to surprise a later fill/portfolio boundary.
+        quantity_scale = self._quantity_scales.get(instruction.symbol)
+        if quantity_scale is None:
+            raise ValueError(
+                f"submit: missing quantity_scale evidence for symbol {instruction.symbol!r}"
+            )
+        _require_exact_scale("submit.quantity", quantity_decimal, quantity_scale)
+        if limit_decimal is not None or stop_decimal is not None:
+            price_scale = self._price_scales.get(instruction.symbol)
+            if price_scale is None:
+                raise ValueError(
+                    f"submit: missing price_scale evidence for symbol {instruction.symbol!r}"
+                )
+            if limit_decimal is not None:
+                _require_exact_scale("submit.limit_price", limit_decimal, price_scale)
+            if stop_decimal is not None:
+                _require_exact_scale("submit.stop_price", stop_decimal, price_scale)
 
         parent_order: Order | None = None
         if instruction.parent_instruction_id is not None:
@@ -661,13 +743,50 @@ class SimulatedExecutionHandler:
         if weighted_units <= 0 or type(order.filled_avg_price) is not float:
             raise ValueError("replace_protection: filled OTO lacks weighted-price evidence")
         avg_decimal = Decimal(str(order.filled_avg_price))
+        # `order.filled_avg_price` is the public, price_scale-floored value
+        # `_plan_fill_one` derives (Phase 9 remediation, producer/consumer
+        # boundary with `ExecutionLifecycleStore`) -- reconstructed here the
+        # identical way, from the same exact `weighted_units`/`filled_units`
+        # MAX_SUPPORTED_SCALE accumulators, never at MAX_SUPPORTED_SCALE
+        # itself.
+        price_scale = self._price_scales.get(order.symbol)
+        if price_scale is None:
+            raise ValueError(
+                f"replace_protection: missing price_scale evidence for symbol {order.symbol!r}"
+            )
         reconstructed_avg = from_scaled_int(
-            weighted_units // filled_units,
-            MAX_SUPPORTED_SCALE,
+            (weighted_units * 10**price_scale) // (filled_units * 10**MAX_SUPPORTED_SCALE),
+            price_scale,
         )
-        if reconstructed_avg != avg_decimal or commission != self._cost_model.commission(
-            filled, avg_decimal
-        ):
+        # Codex Ultra follow-up remediation: `commission` is this order's
+        # raw, uncapped, unquantized cumulative commission (see
+        # `_plan_fill_one`'s own Finding 1 remediation) -- it must never be
+        # compared against `CompositeCostModel.commission`'s minimum-
+        # applied, MAX_SUPPORTED_SCALE-CEIL-quantized result, which is also
+        # driven by `avg_decimal`, a *floored* average price. Both
+        # divergences are real: the minimum floor and CEIL quantization
+        # never apply to the raw accumulator at all, and a multi-price
+        # order's floored average silently misprices the notional a
+        # one-shot recomputation would use. Reconstructed here instead,
+        # `expected_raw_commission` mirrors `_plan_fill_one`'s own exact
+        # formula directly -- `weighted_units` is this order's exact
+        # cumulative notional numerator (each fill's own
+        # MAX_SUPPORTED_SCALE-exact price/quantity scaled-int product,
+        # summed -- see `_plan_fill_one`), never re-derived through the
+        # lossy average, so this reconstruction is exact regardless of how
+        # many distinct prices this order filled at.
+        schedule = self._cost_model.commission_schedule
+        exact_cumulative_notional = _exact_decimal_from_parts(
+            weighted_units, -2 * MAX_SUPPORTED_SCALE
+        )
+        expected_raw_commission = _exact_sum(
+            (
+                schedule.per_order,
+                _exact_product(schedule.per_unit, filled),
+                _bps_fraction_of(exact_cumulative_notional, schedule.commission_bps),
+            )
+        )
+        if reconstructed_avg != avg_decimal or commission != expected_raw_commission:
             raise ValueError("replace_protection: OTO weighted-price/commission evidence conflicts")
         return quantity
 
@@ -1327,16 +1446,56 @@ class SimulatedExecutionHandler:
                     f"{prior.end!r}"
                 )
 
-        # Every OHLC value used for a trigger decision, and volume, must
-        # already lie in the signed-64-bit, eight-place bounded domain
-        # before any order is ever evaluated against this bar (Finding 3):
-        # an over-scale low/high/open/close must never silently participate
-        # in a fill decision, and this check runs before any mutation.
-        _positive_float_to_exact_decimal("bar.open", bar.open)
-        _positive_float_to_exact_decimal("bar.high", bar.high)
-        _positive_float_to_exact_decimal("bar.low", bar.low)
-        _positive_float_to_exact_decimal("bar.close", bar.close)
-        remaining_volume = _nonnegative_float_to_exact_decimal("bar.volume", bar.volume)
+        # Bar OHLC is high-precision observational market data (Task 8
+        # acquisition evidence) -- accepted at full provider precision,
+        # only proven finite/positive/overflow-safe here, before any order
+        # is ever evaluated against this bar (Finding 3). Each symbol's own
+        # price_scale is applied later, only where a value actually becomes
+        # a trigger/reference/fill price (see _reference_price).
+        _positive_float_to_bar_price_decimal("bar.open", bar.open)
+        _positive_float_to_bar_price_decimal("bar.high", bar.high)
+        _positive_float_to_bar_price_decimal("bar.low", bar.low)
+        _positive_float_to_bar_price_decimal("bar.close", bar.close)
+
+        # Volume capacity is conservatively floored to this symbol's own
+        # executable quantity_scale -- never a global scale -- and walked
+        # as plain integer units for the rest of this call (Finding 3).
+        quantity_scale = self._quantity_scales.get(bar.symbol)
+        if quantity_scale is None:
+            raise ValueError(f"on_bar: missing quantity_scale evidence for symbol {bar.symbol!r}")
+        remaining_volume_units = _bar_volume_capacity_units(
+            "bar.volume", bar.volume, quantity_scale
+        )
+
+        # PortfolioLedger.mark (outside this module's own scope) requires
+        # bar.close to fit its own generic MAX_SUPPORTED_SCALE-exact
+        # domain -- unlike this handler's trigger/reference/fill logic,
+        # which reads `bar`'s full observational precision directly, that
+        # boundary cannot accept a real provider's finer close. Only
+        # `close` is ever read by PortfolioLedger, but flooring it alone
+        # can floor it *below* an unfloored `low` that shared its full-
+        # precision value (or push it past an unfloored `high`), and
+        # `mark`'s own `Bar.model_validate` then rejects a bar that was
+        # always valid at the caller's full precision. `to_scaled_int`'s
+        # FLOOR direction is monotonic non-decreasing, so flooring every
+        # OHLC field the same way preserves every ordering relation the
+        # caller's own bar already proved (Bar's validator) -- this is
+        # solely for the two ledger calls below; `bar` itself -- the
+        # object every trigger decision above already used, and the one
+        # stored/compared/returned everywhere else in this method -- is
+        # never touched (Bar market observations must remain unchanged).
+        def _floor_price_to_ledger_scale(value: float) -> float:
+            units = to_scaled_int(Decimal(str(value)), MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR)
+            return float(from_scaled_int(units, MAX_SUPPORTED_SCALE))
+
+        ledger_bar = bar.model_copy(
+            update={
+                "open": _floor_price_to_ledger_scale(bar.open),
+                "high": _floor_price_to_ledger_scale(bar.high),
+                "low": _floor_price_to_ledger_scale(bar.low),
+                "close": _floor_price_to_ledger_scale(bar.close),
+            }
+        )
 
         # Phase 1 -- plan only: every order this bar might fill is
         # evaluated against a *local* working copy of order state (never
@@ -1353,15 +1512,16 @@ class SimulatedExecutionHandler:
         fill_plans: list[_FillPlan] = []
 
         for client_order_id in self._orders_by_symbol.get(bar.symbol, []):
-            if remaining_volume <= 0:
+            if remaining_volume_units <= 0:
                 break
             current_status = pending_orders[client_order_id].status
             if current_status not in (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED):
                 continue
-            plan, filled, activated = self._plan_fill_one(
+            plan, consumed_units, activated = self._plan_fill_one(
                 client_order_id,
                 bar,
-                remaining_volume,
+                remaining_volume_units,
+                quantity_scale,
                 pending_orders=pending_orders,
                 pending_filled_quantity=pending_filled_quantity,
                 pending_weighted_numerator_units=pending_weighted_numerator_units,
@@ -1379,7 +1539,7 @@ class SimulatedExecutionHandler:
                 pending_cumulative_commission[client_order_id] = plan.new_cumulative_commission
                 for child_id, activated_order in plan.activated_children.items():
                     pending_orders[child_id] = activated_order
-                remaining_volume = _exact_difference(remaining_volume, filled)
+                remaining_volume_units -= consumed_units
 
         # Phase 2 -- prove the whole batch, then commit. `preflight_bar`
         # replays every planned fill plus this bar's own closing mark
@@ -1388,7 +1548,7 @@ class SimulatedExecutionHandler:
         # itself, including equity overflow that only arises from these
         # fills), this raises here with nothing below ever having run.
         self._ledger.preflight_bar(
-            [(plan.fill, plan.commission, plan.strategy_id) for plan in fill_plans], bar
+            [(plan.fill, plan.commission, plan.strategy_id) for plan in fill_plans], ledger_bar
         )
         self._stop_limit_activated.update(pending_stop_limit_activated)
 
@@ -1406,7 +1566,7 @@ class SimulatedExecutionHandler:
             for child_id, activated_order in plan.activated_children.items():
                 self._orders[child_id] = activated_order
 
-        equity_point = self._ledger.mark(bar)
+        equity_point = self._ledger.mark(ledger_bar)
         self._equity_curve.append(equity_point)
         self._last_bar_by_symbol[bar.symbol] = bar
         if self._clock is None or bar.end > self._clock:
@@ -1418,42 +1578,54 @@ class SimulatedExecutionHandler:
         self,
         client_order_id: str,
         bar: Bar,
-        remaining_volume: Decimal,
+        remaining_volume_units: int,
+        quantity_scale: int,
         *,
         pending_orders: dict[str, Order],
         pending_filled_quantity: dict[str, Decimal],
         pending_weighted_numerator_units: dict[str, int],
         pending_cumulative_commission: dict[str, Decimal],
         activated: bool,
-    ) -> tuple[_FillPlan | None, Decimal, bool]:
+    ) -> tuple[_FillPlan | None, int, bool]:
         """Evaluate one pending order against `bar`; if it triggers and
-        `remaining_volume` allows it, compute the entire prospective plan
-        -- Fill/ExecutionResult, cumulative quantity/commission/weighted-
+        `remaining_volume_units` (this symbol's own quantity_scale integer
+        liquidity units) allows it, compute the entire prospective plan --
+        Fill/ExecutionResult, cumulative quantity/commission/weighted-
         price-numerator, the fully reconstructed and re-validated `Order`,
         and any child activation this fill would cause -- from local and
         `pending_*` values only. Touches no ledger and mutates nothing on
         `self`; `on_bar` proves every such plan for the whole bar via
         `PortfolioLedger.preflight_bar` before committing any of them
-        (Finding 2). Returns `(None, Decimal(0))` if this order did not
-        trigger, had nothing left to fill, or no volume was available."""
+        (Finding 2). Returns `(None, 0, activated)` if this order did not
+        trigger, had nothing left to fill, or no volume was available.
+        The returned int is this fill's own consumed liquidity, in the
+        same quantity_scale integer units, rounded CEIL from the exact
+        `fillable_qty` -- conservative, so `on_bar`'s running
+        `remaining_volume_units` can never be left overstated relative to
+        what this fill actually consumed."""
         order = pending_orders[client_order_id]
         source_end = self._source_end_by_client_id[client_order_id]
         if not (bar.start >= source_end and bar.end > source_end):
-            return None, Decimal(0), activated
+            return None, 0, activated
 
-        reference_price, activated = _reference_price(order, bar, activated=activated)
+        price_scale = self._price_scales.get(order.symbol)
+        if price_scale is None:
+            raise ValueError(f"_plan_fill_one: missing price_scale evidence for {order.symbol!r}")
+
+        reference_price, activated = _reference_price(order, bar, price_scale, activated=activated)
         if reference_price is None:
-            return None, Decimal(0), activated
+            return None, 0, activated
 
         remaining_order_qty = _exact_difference(
             self._order_quantity_decimal[client_order_id],
             pending_filled_quantity[client_order_id],
         )
         if remaining_order_qty <= 0:
-            return None, Decimal(0), activated
-        fillable_qty = min(remaining_order_qty, remaining_volume)
+            return None, 0, activated
+        remaining_volume_decimal = from_scaled_int(remaining_volume_units, quantity_scale)
+        fillable_qty = min(remaining_order_qty, remaining_volume_decimal)
         if fillable_qty <= 0:
-            return None, Decimal(0), activated
+            return None, 0, activated
 
         execution_price = self._cost_model.execution_price(order.side, reference_price)
         # Task 9 remediation: CompositeCostModel.execution_price quantizes
@@ -1471,9 +1643,6 @@ class SimulatedExecutionHandler:
         # FLOOR for a SELL), before it becomes a Fill/weighted-average
         # input. A no-op whenever `reference_price` was already exact at
         # price_scale (every existing zero-cost caller's own convention).
-        price_scale = self._price_scales.get(order.symbol)
-        if price_scale is None:
-            raise ValueError(f"_plan_fill_one: missing price_scale evidence for {order.symbol!r}")
         cost_direction = (
             RoundingDirection.CEIL if order.side is OrderSide.BUY else RoundingDirection.FLOOR
         )
@@ -1490,8 +1659,27 @@ class SimulatedExecutionHandler:
             # adjustment can otherwise push `execution_price` past it, which
             # a real limit order can never actually do -- capped here at the
             # limit itself, never rejected, since the limit price is still a
-            # genuine, fillable execution price for this order.
-            limit_price_exact = Decimal(str(order.limit_price))
+            # genuine, fillable execution price for this order. Defensive:
+            # submission already requires order.limit_price to be exact at
+            # this symbol's own price_scale (Phase 9 REVISE), so this
+            # re-quantization is normally a no-op -- but the cap must never
+            # itself become the path that reintroduces an off-scale value
+            # into a Fill, so it re-derives its own price_scale-exact bound
+            # here rather than trusting the stored float directly. FLOOR for
+            # a BUY / CEIL for a SELL never loosens the cap past the real
+            # limit -- it can only tighten it.
+            limit_price_exact = from_scaled_int(
+                to_scaled_int(
+                    Decimal(str(order.limit_price)),
+                    price_scale,
+                    (
+                        RoundingDirection.FLOOR
+                        if order.side is OrderSide.BUY
+                        else RoundingDirection.CEIL
+                    ),
+                ),
+                price_scale,
+            )
             if order.side is OrderSide.BUY and execution_price > limit_price_exact:
                 execution_price = limit_price_exact
             elif order.side is OrderSide.SELL and execution_price < limit_price_exact:
@@ -1505,19 +1693,56 @@ class SimulatedExecutionHandler:
         if order.order_type is OrderType.STOP_LIMIT and execution_price < Decimal(
             str(order.limit_price)
         ):
-            return None, Decimal(0), activated
+            return None, 0, activated
 
-        # Finding 1: commission is charged per *order*, not per partial
-        # fill -- each fill charges only the exact difference between the
-        # cost schedule's total commission at the new cumulative quantity
-        # and its total at the prior cumulative quantity, so every
-        # incremental charge is exact and the sum across every partial
-        # fill of one order always equals that order's own one-shot
-        # commission at its full quantity.
+        # Finding 1 (Phase 9 remediation): commission is charged per
+        # *order*, not per partial fill -- but never by repricing an
+        # earlier fill's already-charged quantity at a later fill's price.
+        # `pending_cumulative_commission` holds this order's raw, uncapped,
+        # unquantized running total of per_order (once) + per_unit *
+        # cumulative quantity + commission_bps-notional -- each fill adds
+        # only its own exact contribution (this fill's own quantity and
+        # price, never the cumulative quantity repriced at this fill's
+        # price), so a price change between fills can never mis-charge an
+        # earlier fill's already-settled notional. The order-level minimum
+        # floor and pessimistic (CEIL) MAX_SUPPORTED_SCALE quantization are
+        # then applied identically to the prior and new raw totals -- a
+        # pure function of the raw total alone -- so their difference is
+        # this fill's exact incremental charge, and telescopes exactly to
+        # `CommissionSchedule.commission`'s own one-shot result whenever
+        # every fill of an order shares one execution price (same-price
+        # parity, including commission_bps == 0).
         new_cumulative_qty = _exact_sum((pending_filled_quantity[client_order_id], fillable_qty))
-        prior_commission = pending_cumulative_commission[client_order_id]
-        new_cumulative_commission = self._cost_model.commission(new_cumulative_qty, execution_price)
-        incremental_commission = _exact_difference(new_cumulative_commission, prior_commission)
+        schedule = self._cost_model.commission_schedule
+        is_first_fill = pending_filled_quantity[client_order_id] <= 0
+        per_unit_component = _exact_product(schedule.per_unit, fillable_qty)
+        fill_notional = _exact_product(fillable_qty, execution_price)
+        bps_component = _bps_fraction_of(fill_notional, schedule.commission_bps)
+        raw_incremental_components = [per_unit_component, bps_component]
+        if is_first_fill:
+            raw_incremental_components.append(schedule.per_order)
+        raw_incremental_commission = _exact_sum(raw_incremental_components)
+
+        prior_raw_commission = pending_cumulative_commission[client_order_id]
+        new_raw_commission = _exact_sum((prior_raw_commission, raw_incremental_commission))
+
+        def _charged(raw_commission: Decimal) -> Decimal:
+            floored = raw_commission if raw_commission > schedule.minimum else schedule.minimum
+            return from_scaled_int(
+                to_scaled_int(floored, MAX_SUPPORTED_SCALE, RoundingDirection.CEIL),
+                MAX_SUPPORTED_SCALE,
+            )
+
+        # The minimum floor only ever binds an order that has actually been
+        # charged at least one real fill -- an order with no prior fill yet
+        # (`is_first_fill`) has truly charged exact zero so far, never the
+        # schedule's own minimum (that floor is `CommissionSchedule.
+        # commission`'s per-call contract, not a standing charge owed before
+        # any fill exists).
+        charged_prior = Decimal(0) if is_first_fill else _charged(prior_raw_commission)
+        charged_new = _charged(new_raw_commission)
+        incremental_commission = _exact_difference(charged_new, charged_prior)
+        new_cumulative_commission = new_raw_commission
 
         # Finding 2: a next-bar fill's Fill.filled_at and this order's own
         # transition time are bar.start (the bar-open reference price
@@ -1544,7 +1769,12 @@ class SimulatedExecutionHandler:
         # via this handler's own submission-time bound), so `to_scaled_int`
         # never loses precision here; the one integer floor division below
         # can never raise under a hostile ambient Decimal context (Finding
-        # 3), unlike the Decimal `/` operator this replaces.
+        # 3), unlike the Decimal `/` operator this replaces. This internal
+        # numerator/denominator pair stays at MAX_SUPPORTED_SCALE across
+        # fills (carried in `pending_weighted_numerator_units`) regardless
+        # of this symbol's own price_scale -- only the public
+        # `Order.filled_avg_price` derived from it below is ever floored to
+        # price_scale.
         price_units = to_scaled_int(execution_price, MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR)
         fillable_qty_units = to_scaled_int(
             fillable_qty, MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR
@@ -1555,8 +1785,22 @@ class SimulatedExecutionHandler:
         new_cumulative_qty_units = to_scaled_int(
             new_cumulative_qty, MAX_SUPPORTED_SCALE, RoundingDirection.FLOOR
         )
-        avg_price_units = new_weighted_numerator_units // new_cumulative_qty_units
-        avg_price = from_scaled_int(avg_price_units, MAX_SUPPORTED_SCALE)
+        # `ExecutionLifecycleStore.ingest_execution_batch` requires the
+        # public `Order.filled_avg_price` to be exact at this symbol's own
+        # (typically coarser) price_scale -- never MAX_SUPPORTED_SCALE
+        # (Phase 9 remediation, producer/consumer boundary). Re-deriving it
+        # here as one exact integer floor division -- scaling the
+        # MAX_SUPPORTED_SCALE numerator up by 10**price_scale before
+        # dividing by the MAX_SUPPORTED_SCALE-scaled denominator -- is
+        # mathematically identical to floor(numerator/denominator *
+        # 10**price_scale), matching the store's own
+        # weighted-fill-price-units // cumulative-fill-quantity-units floor
+        # (computed from the same exact per-fill price/quantity evidence),
+        # with no float/Decimal division anywhere in either path.
+        avg_price_units = (new_weighted_numerator_units * 10**price_scale) // (
+            new_cumulative_qty_units * 10**MAX_SUPPORTED_SCALE
+        )
+        avg_price = from_scaled_int(avg_price_units, price_scale)
 
         is_fully_filled = new_cumulative_qty == self._order_quantity_decimal[client_order_id]
         new_status = OrderStatus.FILLED if is_fully_filled else OrderStatus.PARTIALLY_FILLED
@@ -1589,4 +1833,11 @@ class SimulatedExecutionHandler:
             new_cumulative_commission=new_cumulative_commission,
             activated_children=activated_children,
         )
-        return plan, fillable_qty, activated
+        # Conservative liquidity bookkeeping: round the consumed amount UP
+        # to quantity_scale so on_bar's running remaining_volume_units can
+        # never overstate what this fill actually consumed. Never exceeds
+        # remaining_volume_units itself: fillable_qty <= remaining_volume_
+        # decimal, which is already quantity_scale-exact, so CEIL can only
+        # round up to that same exact bound, never past it.
+        consumed_units = to_scaled_int(fillable_qty, quantity_scale, RoundingDirection.CEIL)
+        return plan, consumed_units, activated

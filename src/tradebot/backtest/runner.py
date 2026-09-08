@@ -167,6 +167,11 @@ from tradebot.backtest.artifacts import (
     BacktestRunProvenance,
     build_run_id,
 )
+from tradebot.backtest.capital_safety_protocol import (
+    CapitalSafetyIneligibilityEvidence,
+    _capital_safety_evidence_digest,
+    _require_evidence_utc,
+)
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.costs import CompositeCostModel
 from tradebot.backtest.execution import SimulatedExecutionHandler
@@ -187,21 +192,58 @@ from tradebot.core.identity import (
     build_atr_evidence_stable_identity,
     build_control_epoch_id,
 )
-from tradebot.core.models import Bar
+from tradebot.core.models import Bar, OrderSide, SignalAction
 from tradebot.core.scaled_decimal import RoundingDirection, from_scaled_int, to_scaled_int
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import Timeframe
+from tradebot.execution.admission.execution_lifecycle_store import (
+    find_unique_application_receipt,
+)
+from tradebot.execution.admission.phase8_execution_schema import (
+    _is_canonical_identifier_value,
+    register_phase8_execution_sql_functions,
+    verify_v9_schema_authority,
+)
+from tradebot.execution.admission.protective_exit_handoff_models import (
+    InterveningStrategySignalCausalOrigin,
+    ProtectiveExitHandoffInterveningStrategySignalMismatchError,
+)
+from tradebot.execution.admission.protective_exit_handoff_store import (
+    _is_genuinely_reconstructed_non_strategy_signal_trigger,
+    _verify_fresh_partial_entry_protective_authority,
+    _verify_protective_fill_closure_graph_authority,
+    verify_and_read_protective_exit_handoff,
+)
 from tradebot.execution.admission.risk_context_service import (
     PRICE_SCALE,
     QUANTITY_SCALE,
     RiskContextService,
 )
-from tradebot.execution.admission.store import AdmissionStore
+from tradebot.execution.admission.signal_authority_index import (
+    SignalIdentity,
+    ZeroDownstreamAuthorityIndex,
+    authenticate_terminal_policy_rejected_enter_batch,
+    both_legs_share_current_policy_identity,
+    build_zero_downstream_authority_index,
+    current_authoritative_policy_hash,
+    fetch_unique_entry_reservation_for_trigger,
+    trigger_matches_current_policy,
+    trigger_matches_current_policy_hash,
+    trigger_matches_current_policy_hash_value,
+)
+from tradebot.execution.admission.store import AdmissionStore, resolve_entry_execution_terms
 from tradebot.execution.admission_gateway import AdmissionExecutionGateway
+from tradebot.execution.idempotency import build_canonical_identity
+from tradebot.execution.signal_envelope_adapter import (
+    SignalEnvelopeAdapter,
+    SignalEnvelopeAdapterIntegrityError,
+)
 from tradebot.strategies.base import build_strategies_from_config
 from tradebot.strategies.indicators import ATR
 
 __all__ = [
+    "CapitalSafetyIneligibilityEvidence",
+    "RunBacktestCapitalSafetyIneligibleError",
     "RunBacktestControlEvidenceIntegrityError",
     "RunBacktestError",
     "RunBacktestInputError",
@@ -255,6 +297,39 @@ class RunBacktestControlEvidenceIntegrityError(RunBacktestError):
     self-authorizes -- this scan runs before any `ControlActivationRecord`/
     `BacktestResult` is ever constructed, so a tampered or incomplete
     causation row can never silently reach evidence."""
+
+
+class RunBacktestCapitalSafetyIneligibleError(RunBacktestError):
+    """Raised by `run_backtest` in place of the original
+    `ProtectiveExitHandoffInterveningStrategySignalMismatchError` only when
+    the ephemeral admission ledger unambiguously re-authenticates, purely
+    from that exception's own structured `causal_origin`, the exact narrow
+    shape captured by `CapitalSafetyIneligibilityEvidence` -- never for any
+    other relationship-mismatch subtype or cause, and never by inspecting the
+    original exception's own message text. This run is not a success and
+    carries no metrics; the
+    CLI (`scripts/run_backtest.py`) is the one place that turns this into a
+    durable, versioned sidecar artifact and a dedicated process exit code --
+    this class itself performs no I/O."""
+
+    def __init__(self, evidence: CapitalSafetyIneligibilityEvidence, *, run_id: str) -> None:
+        if type(evidence) is not CapitalSafetyIneligibilityEvidence:
+            raise ValueError(
+                "RunBacktestCapitalSafetyIneligibleError requires an exact "
+                f"CapitalSafetyIneligibilityEvidence, got {type(evidence)!r}"
+            )
+        if type(run_id) is not str or not run_id.strip():
+            raise ValueError(
+                f"RunBacktestCapitalSafetyIneligibleError requires a non-empty run_id, got "
+                f"{run_id!r}"
+            )
+        super().__init__(
+            f"run_backtest: capital-safety ineligible ({evidence.reason_code}) "
+            f"strategy_id={evidence.strategy_id!r} symbol={evidence.symbol!r} "
+            f"entry_reservation_id={evidence.entry_reservation_id!r}"
+        )
+        self.evidence = evidence
+        self.run_id = run_id
 
 
 # ---------------------------------------------------------------------------
@@ -1441,6 +1516,1441 @@ def _authenticate_causation_evidence(
     )
 
 
+def _timeframe_text(timeframe: Timeframe) -> str:
+    """The exact flat `"{amount}{unit}:{anchor}"` text representation this
+    codebase's persisted `trigger_signal_envelopes.timeframe`/`Capital
+    SafetyIneligibilityEvidence.timeframe` columns already use -- mirrors
+    `signal_envelope_adapter._timeframe_text` (kept local rather than
+    imported since that helper is private to its own module)."""
+    return f"{timeframe.amount}{timeframe.unit.value}:{timeframe.anchor.value}"
+
+
+def _capital_safety_scaled_quantity(field: str, value: float, scale: int) -> int:
+    """Reconstructs the exact scaled integer a REAL-column quantity/price
+    (`fills.quantity`, `orders.filled_quantity`) was originally derived
+    from -- the identical `Decimal(str(value))` -> `to_scaled_int(...,
+    RoundingDirection.FLOOR)` -> exact-round-trip-check idiom already used
+    by `execution_lifecycle_store._scaled` -- raising `ValueError` (caught by
+    this module's own broad authentication guard) rather than ever silently
+    accepting an inexact float."""
+    if type(value) is not float or not (value == value) or value in (float("inf"), float("-inf")):
+        raise ValueError(f"{field} must be an exact finite float")
+    decimal_value = Decimal(str(value))
+    scaled = to_scaled_int(decimal_value, scale, RoundingDirection.FLOOR)
+    if Decimal(scaled).scaleb(-scale) != decimal_value:
+        raise ValueError(f"{field} is not exact at scale {scale}")
+    return scaled
+
+
+def _authenticate_weighted_fill_price(
+    fill_rows: Sequence[Mapping[str, object]],
+    *,
+    quantity_scale: int,
+    price_scale: int,
+    expected_total_quantity_scaled: int,
+    order_filled_avg_price: object,
+) -> bool:
+    """Mirrors `phase8_execution_schema._ExactFillAuthorityAggregate`'s own
+    SQL aggregate exactly (never a SQLite/Python REAL `SUM(quantity *
+    price)`): every real fill's own quantity/price independently rescaled
+    without rounding, the Python-integer-accumulated total quantity equal
+    to `expected_total_quantity_scaled`, and the deterministic floor of
+    the weighted numerator divided by that total quantity equal to the
+    order's own exactly-scaled `filled_avg_price`. At least one fill row
+    is required; any invalid/non-positive/mismatched row or a floor-
+    average disagreement fails closed (returns `False`)."""
+    if type(expected_total_quantity_scaled) is not int or expected_total_quantity_scaled <= 0:
+        return False
+    if not fill_rows:
+        return False
+    total_quantity = 0
+    weighted = 0
+    for fill_row in fill_rows:
+        try:
+            quantity = _capital_safety_scaled_quantity(
+                "fills.quantity", fill_row["quantity"], quantity_scale
+            )
+            price = _capital_safety_scaled_quantity("fills.price", fill_row["price"], price_scale)
+        except ValueError:
+            return False
+        if quantity <= 0 or price <= 0:
+            return False
+        total_quantity += quantity
+        weighted += quantity * price
+    if total_quantity != expected_total_quantity_scaled:
+        return False
+    try:
+        order_avg_price_scaled = _capital_safety_scaled_quantity(
+            "orders.filled_avg_price", order_filled_avg_price, price_scale
+        )
+    except ValueError:
+        return False
+    if order_avg_price_scaled <= 0:
+        return False
+    return weighted // total_quantity == order_avg_price_scaled
+
+
+def _authenticate_opening_entry_order(
+    conn,
+    entry: Mapping[str, object],
+    *,
+    strategy_id: str,
+    symbol: str,
+    entry_decision_time: datetime,
+    entry_trigger_key: str,
+    fill_upper_bound: datetime,
+    expected_status: str,
+    config_dir: Path,
+):
+    """Authenticates an `entry_reservations` row's own claimed BUY order
+    exactly like `protective_exit_handoff_store._verify_referenced_graph_
+    authority`'s own parent-order authentication -- reservation identity/
+    provenance (`expected_client_order_id`/`client_order_id_scheme`/
+    `client_order_id_scheme_version`/`identity_source_type`/
+    `identity_source_id`/`claimed_at`), the order's own canonical
+    identity/order_type/time_in_force/price terms/broker identity, and
+    every real fill it produced independently enumerated, chronologically
+    bounded (never before `entry_decision_time`, never after
+    `fill_upper_bound`), each proven by its own unique newly-applied
+    `execution_batches` receipt, and weighted-average-price-agreeing with
+    the order's own `filled_avg_price` -- never a third, weaker definition
+    of "this ENTER genuinely, cleanly filled" (independent re-review
+    remediation, requirement 1).
+
+    `expected_status` (`"filled"` or `"partially_filled"`) is the caller's
+    own already-authenticated reservation shape, never inferred here --
+    the order's own `status` must agree with it exactly. Every check that
+    is order-terms-only (canonical identity, `order_type`/`time_in_force`,
+    price terms, broker identity, per-fill identity/chronology/batch
+    receipt, weighted-average fill price) applies identically to both
+    shapes; only the requested-quantity cross-check is shape-aware: the
+    order's own requested `quantity` always binds to the reservation's own
+    `original_quantity` (its full requested size, `PARTIALLY_FILLED`
+    included), never silently narrowed to the filled portion -- so a
+    genuinely partial fill is authenticated as exactly that, never
+    quietly upgraded to a fully-filled shape. Returns the validated
+    `orders` row on an exact, unambiguous match; `None` for anything
+    else."""
+    if (
+        entry["expected_client_order_id"] != entry["claimed_client_order_id"]
+        or entry["client_order_id_scheme"] != "strategy_signal_v1"
+        or entry["client_order_id_scheme_version"] != 1
+        or entry["identity_source_type"] != "trigger_signal_envelope"
+        or entry["identity_source_id"] != entry_trigger_key
+        or type(entry["claimed_at"]) is not int
+    ):
+        return None
+    order_row = conn.execute(
+        "SELECT canonical_identity, strategy_id, symbol, side, status, quantity, "
+        "order_type, time_in_force, stop_price, limit_price, broker_order_id, "
+        "filled_quantity, filled_avg_price, submitted_at FROM orders WHERE client_order_id = ?",
+        (entry["claimed_client_order_id"],),
+    ).fetchone()
+    if order_row is None:
+        return None
+    entry_order_type, entry_time_in_force, _protective_order_type = resolve_entry_execution_terms(
+        symbol, config_dir=config_dir
+    )
+    expected_identity = build_canonical_identity(
+        strategy_id, symbol, OrderSide.BUY, entry_decision_time
+    )
+    if (
+        order_row["side"] != "buy"
+        or order_row["strategy_id"] != strategy_id
+        or order_row["symbol"] != symbol
+        or order_row["status"] != expected_status
+        or order_row["canonical_identity"] != expected_identity
+        or order_row["order_type"] != entry_order_type
+        or order_row["time_in_force"] != entry_time_in_force
+        or order_row["stop_price"] is not None
+        or order_row["limit_price"] is None
+        or not _is_canonical_identifier_value(order_row["broker_order_id"])
+    ):
+        return None
+    order_submitted_at = _require_canonical_utc_timestamp(
+        f"orders {entry['claimed_client_order_id']!r}: submitted_at", order_row["submitted_at"]
+    )
+    scale = entry["quantity_scale"]
+    price_scale = entry["price_scale"]
+    try:
+        requested_scaled = _capital_safety_scaled_quantity(
+            "orders.quantity", order_row["quantity"], scale
+        )
+        filled_scaled = _capital_safety_scaled_quantity(
+            "orders.filled_quantity", order_row["filled_quantity"], scale
+        )
+        expected_limit_price = float(from_scaled_int(entry["max_limit_price"], price_scale))
+    except ValueError:
+        return None
+    if (
+        # The order's own requested size always binds to the reservation's
+        # own full `original_quantity` -- for a `FILLED` reservation this
+        # already equals `filled_quantity` (the caller's own prior
+        # full-quantity projection check), and for a genuinely
+        # `PARTIALLY_FILLED` one it is strictly larger -- never narrowed
+        # to whatever happened to fill.
+        requested_scaled != entry["original_quantity"]
+        or filled_scaled != entry["filled_quantity"]
+        or order_row["limit_price"] != expected_limit_price
+    ):
+        return None
+    fill_rows = conn.execute(
+        "SELECT fill_id, client_order_id, symbol, side, quantity, price, filled_at "
+        "FROM fills WHERE client_order_id = ?",
+        (entry["claimed_client_order_id"],),
+    ).fetchall()
+    if not fill_rows:
+        return None
+    fill_ids = [row["fill_id"] for row in fill_rows]
+    if len(set(fill_ids)) != len(fill_ids):
+        return None
+    for fill_row in fill_rows:
+        if fill_row["symbol"] != symbol or fill_row["side"] != "buy":
+            return None
+        fill_at = _require_canonical_utc_timestamp(
+            f"fills row {fill_row['fill_id']!r}: filled_at", fill_row["filled_at"]
+        )
+        # Independent-review remediation (Finding 2): a fill can never be
+        # authenticated as genuinely produced by this order unless the
+        # order was itself already submitted at or before that fill --
+        # never merely bounded by entry_decision_time/fill_upper_bound
+        # alone, which a fill dated before the order's own submitted_at
+        # would otherwise still satisfy.
+        if not (entry_decision_time <= order_submitted_at <= fill_at <= fill_upper_bound):
+            return None
+        if (
+            find_unique_application_receipt(
+                conn,
+                order_id=entry["claimed_client_order_id"],
+                fill_id=fill_row["fill_id"],
+                not_before=fill_at,
+                not_after=fill_upper_bound,
+            )
+            is None
+        ):
+            return None
+    if not _authenticate_weighted_fill_price(
+        fill_rows,
+        quantity_scale=scale,
+        price_scale=price_scale,
+        expected_total_quantity_scaled=entry["filled_quantity"],
+        order_filled_avg_price=order_row["filled_avg_price"],
+    ):
+        return None
+    return order_row
+
+
+def _authenticate_origin_exit_envelope(
+    conn, causal_origin: InterveningStrategySignalCausalOrigin
+) -> tuple[str, str, Timeframe] | None:
+    """Authenticates `causal_origin.exit_trigger_key`'s own EXIT_LONG
+    strategy-signal envelope exactly -- via the identical `SignalEnvelope
+    Adapter` production admission already trusts (canonical trigger-key
+    recomputation, `source_bar_identity` shape, canonical payload bytes/
+    hash -- never a hand-rolled re-check), requiring the adapter's own
+    typed `action`/`decision_time` to agree with `causal_origin` -- purely
+    by identity, never by re-discovering "the" fresh exit from a free scan.
+    Returns `(strategy_id, symbol, timeframe)` on an exact match, `None`
+    for anything else."""
+    try:
+        envelope = SignalEnvelopeAdapter(conn).get_for_trigger(causal_origin.exit_trigger_key)
+    except SignalEnvelopeAdapterIntegrityError:
+        return None
+    if envelope.action is not SignalAction.EXIT_LONG:
+        return None
+    if envelope.decision_time != causal_origin.exit_decision_time:
+        return None
+    return envelope.strategy_id, envelope.symbol, envelope.timeframe
+
+
+def _authenticate_origin_closure_graph(
+    conn,
+    causal_origin: InterveningStrategySignalCausalOrigin,
+    *,
+    strategy_id: str,
+    symbol: str,
+    config_dir: Path,
+    current_policy_hash: str,
+) -> dict[str, object] | None:
+    """Authenticates the stale protective-fill closure graph named by
+    `causal_origin`'s own IDs by consuming the exact production authority
+    `find_protective_fill_closed_episode` itself uses to prove this shape
+    (`protective_exit_handoff_store._verify_protective_fill_closure_graph_
+    authority`) -- never an independent runner-only reimplementation of
+    any subset of that graph proof (third-pass architectural remediation):
+    parent entry order/reservation/envelope/opening-fill/CPA/OTO-child
+    graph, protective stop economics, target type/TIF/prices/broker/
+    weighted-average/fill-price chronology, and close-reservation
+    counters/provenance, all in one call. Only the causal identity binding
+    the verifier itself does not take as an input (`causal_origin.opening_
+    entry_trigger_key`'s own reciprocal linkage to the episode's real
+    opening reservation) is checked here first. Returns a dict with
+    `position_episode_id`/`closed_at` (`datetime`)/`opening_entry_decision_
+    time` (`datetime`)/`timeframe` on an exact match; `None` if the episode
+    or its opening reservation cannot even be located. Any deeper graph
+    disagreement propagates as the verifier's own typed exception, caught
+    by this module's own outer broad guard.
+
+    `current_policy_hash` (complexity fix, Codex review) is always caller-
+    supplied -- `_authenticate_capital_safety_ineligibility` computes this
+    run's own current authoritative policy hash exactly once for its
+    entire causal-origin scan and threads it into every role checked here
+    and in `_authenticate_origin_intervening_window`; this function never
+    reloads/reparses `config/risk.yaml` itself."""
+    episode = conn.execute(
+        "SELECT opening_entry_reservation_id FROM position_episodes WHERE position_episode_id = ?",
+        (causal_origin.position_episode_id,),
+    ).fetchone()
+    if episode is None:
+        return None
+    opening_entry = conn.execute(
+        "SELECT trigger_key FROM entry_reservations WHERE entry_reservation_id = ?",
+        (episode["opening_entry_reservation_id"],),
+    ).fetchone()
+    if (
+        opening_entry is None
+        or opening_entry["trigger_key"] != causal_origin.opening_entry_trigger_key
+    ):
+        return None
+    # Finding 6 (origin trigger role): the stale closure's own opening
+    # ENTER must itself carry the exact current authoritative canonical-
+    # policy identity -- never a `RiskConfig` value-equality comparison,
+    # which a stale schema version can satisfy despite being a genuinely
+    # different canonical policy. `_verify_protective_fill_closure_graph_
+    # authority` below proves the graph's own internal consistency but
+    # never this cross-cutting, current-run policy-identity requirement.
+    if not trigger_matches_current_policy_hash_value(
+        conn, causal_origin.opening_entry_trigger_key, current_policy_hash
+    ):
+        return None
+
+    close_reservation = conn.execute(
+        "SELECT quantity_scale, price_scale, granted_quantity FROM close_reservations "
+        "WHERE close_reservation_id = ?",
+        (causal_origin.protective_close_reservation_id,),
+    ).fetchone()
+    if close_reservation is None:
+        return None
+    protective_stop = conn.execute(
+        "SELECT protective_stop_id FROM protective_stops WHERE close_reservation_id = ?",
+        (causal_origin.protective_close_reservation_id,),
+    ).fetchone()
+    if protective_stop is None:
+        return None
+
+    _verify_protective_fill_closure_graph_authority(
+        conn,
+        trigger_key=causal_origin.exit_trigger_key,
+        strategy_id=strategy_id,
+        symbol=symbol,
+        quantity_scale=close_reservation["quantity_scale"],
+        price_scale=close_reservation["price_scale"],
+        episode_id=causal_origin.position_episode_id,
+        close_reservation_id=causal_origin.protective_close_reservation_id,
+        protective_stop_id=protective_stop["protective_stop_id"],
+        target_client_order_id=causal_origin.protective_close_order_id,
+        granted_quantity=close_reservation["granted_quantity"],
+        decision_time=causal_origin.exit_decision_time,
+        closed_at=causal_origin.closure_event_at,
+        # This module's own `_authenticate_origin_intervening_window` scan
+        # (run immediately after this closure graph is proven) already
+        # independently classifies every same-series occupant between
+        # this closure and the current EXIT -- including the exact fresh
+        # partial ENTER `causal_origin.intervening_trigger_key` names --
+        # so the production graph-authority's own blanket "any intervening
+        # entry_reservations row is fatal ambiguity" gate (calibrated for
+        # its own free-discovery candidate-acceptance use, never for a
+        # caller that already knows exactly which occupant exists and has
+        # independently proven it harmless) must not be re-applied here.
+        reject_intervening_entry_reservation_ambiguity=False,
+        # Authoritative runtime config snapshot (independent re-review
+        # remediation, third pass): every config-resolved field this
+        # proof checks (target time_in_force/order_type) must be resolved
+        # against this exact run's own `config_dir` -- never the
+        # verifier's own committed-default fallback, which could
+        # genuinely diverge from what this run actually used.
+        config_dir=config_dir,
+    )
+
+    opening_envelope = SignalEnvelopeAdapter(conn).get_for_trigger(
+        causal_origin.opening_entry_trigger_key
+    )
+    return {
+        "position_episode_id": causal_origin.position_episode_id,
+        "closed_at": causal_origin.closure_event_at,
+        "opening_entry_decision_time": opening_envelope.decision_time,
+        "timeframe": opening_envelope.timeframe,
+    }
+
+
+def _intervening_exit_is_authority_free(
+    index: ZeroDownstreamAuthorityIndex, *, trigger_key: str
+) -> bool:
+    """A same-series EXIT_LONG dispatched at or after the candidate
+    closure's own `closure_event_at` (independent re-review remediation,
+    requirement 1: equality shares this same authority-free gate, never an
+    unconditional pass) can only ever be excused -- whether as the
+    historical/equality-time closure-causing candidate or as a strictly-
+    after duplicate exit notice -- exactly like `find_protective_fill_
+    closed_episode`'s own classification loop -- when it carries zero
+    downstream authority of any kind. P1 remediation (exhaustive schema
+    review): the prior narrow shape checked only `close_reservations` (P1)
+    and a stray canonical-SELL `orders` row (P3), silently ignoring every
+    other trigger-bound/deterministic-identity authority table (a bare
+    `risk_decisions` row, or any OTO/handoff/batch descendant, was
+    previously invisible to this exact gate). This now consults the
+    identical comprehensive `ZeroDownstreamAuthorityIndex` the broker-inert
+    cycle's own two legs are held to -- never a weaker rule for a leftover,
+    unpaired EXIT than for a paired one."""
+    return index.is_broker_inert(trigger_key)
+
+
+def _authenticate_broker_inert_completed_signal_cycle(
+    conn,
+    *,
+    enter_trigger_key: str,
+    enter_decision_time: datetime,
+    exit_trigger_key: str,
+    exit_decision_time: datetime,
+    closure_event_at: datetime,
+    window_end: datetime,
+    index: ZeroDownstreamAuthorityIndex,
+    batch_authenticated_inert_enters: frozenset[str],
+) -> bool:
+    """Authenticates one strictly-ordered, adjacent ENTER_LONG -> EXIT_LONG
+    signal cycle that the admission pipeline never acted on at all -- never
+    a weakening of `_authenticate_resolved_intervening_round_trip`'s own
+    admitted-and-FILLED authority, and never a blanket excuse for any bare
+    ENTER with no reservation (Phase 9 real-BTC-replay remediation: a real
+    multi-year window between a stale protective closure and a much later
+    fresh partial entry can hold many hundreds of these -- a momentum-
+    style strategy re-emitting the identical ENTER_LONG/EXIT_LONG pair every
+    bar while already flat, each one genuinely dispatched and durably
+    enveloped but never reaching the admission pipeline at all, e.g.
+    because it was suppressed while a position from a wholly different,
+    already-excused round trip was still open). The EXIT leg always uses
+    the comprehensive, preloaded `index` alone -- strict, never the batched
+    fallback. The ENTER leg is strict-inert-or-batch-authenticated: `index.
+    is_broker_inert(enter_trigger_key)` first (identical to the EXIT leg),
+    falling back only to whether the caller's own pre-computed `batch_
+    authenticated_inert_enters` already proved this exact trigger_key both
+    a genuine terminal-rejection graph *and* exclusion-aware inert (see
+    `authenticate_terminal_policy_rejected_enter_batch`) -- this function
+    itself never re-authenticates or rebuilds any index; the caller builds
+    the strict index once and the batched fallback set at most once per
+    causal-origin window, regardless of how many pairs it scans. Both legs
+    must share `index`'s own current authoritative canonical-policy hash.
+    The ENTER must strictly precede the EXIT, and both must fall strictly
+    inside the open interval `(closure_event_at, window_end)` -- the causal
+    origin's own stale closure and this run's own current EXIT,
+    respectively (independent re-review remediation, P2: a pair landing
+    exactly at `window_end`, the current EXIT's own decision_time, was
+    previously never rejected here; the causal origin's own separate
+    stale-closure equality-time EXIT handling is untouched -- this bound is
+    the *upper*, current-EXIT boundary, never the lower one). Returns
+    `True` only on an exact, unambiguous match; the caller is solely
+    responsible for pairing candidates by strict chronological adjacency
+    against the *original* total ordering (never a pre-filtered one) so a
+    nested, duplicated, or otherwise malformed cycle is never offered to
+    this function as a clean pair in the first place.
+
+    Real-BTC-replay remediation (root cause of the ongoing Task 8 blocker):
+    a real risk pipeline evaluates -- and durably rejects -- every one of
+    these duplicate ENTER re-dispatches (a genuine, terminal `risk_
+    evaluation_attempts`/`admission_verdicts` pair), so `index.is_broker_
+    inert(enter_trigger_key)` is never `True` for the ENTER leg at real
+    scale, even though that rejection itself proves zero capital exposure.
+    `index` (the shared, comprehensive sweep every other role in this
+    module is held to) is never modified to excuse this -- when it alone
+    says the ENTER leg is not inert, this falls back to the caller's own
+    pre-computed batch result (`execution.admission.signal_authority_
+    index.authenticate_terminal_policy_rejected_enter_batch`), which
+    independently proves that exact terminal-rejection shape and zero
+    *other* downstream descendant for every candidate in the window at
+    once, never folded into `index` itself, so a rejected ENTER is never
+    globally broker-inert for any other role/caller. The EXIT leg always
+    uses the comprehensive `index` alone -- this fallback is ENTER-only,
+    matching the real asymmetry a strategy's own duplicate-EXIT-while-flat
+    dispatch never reaching risk evaluation at all leaves behind."""
+    if not (closure_event_at < enter_decision_time < exit_decision_time < window_end):
+        return False
+    if not index.is_broker_inert(exit_trigger_key):
+        return False
+    enter_is_inert = (
+        index.is_broker_inert(enter_trigger_key)
+        or enter_trigger_key in batch_authenticated_inert_enters
+    )
+    if not enter_is_inert:
+        return False
+    return both_legs_share_current_policy_identity(
+        conn,
+        enter_trigger_key=enter_trigger_key,
+        exit_trigger_key=exit_trigger_key,
+        index=index,
+    )
+
+
+def _authenticate_resolved_intervening_round_trip(
+    conn,
+    *,
+    strategy_id: str,
+    symbol: str,
+    timeframe: Timeframe,
+    enter_trigger_key: str,
+    enter_decision_time: datetime,
+    window_end: datetime,
+    closure_event_at: datetime,
+    excluded_trigger_keys: frozenset[str],
+    excluded_episode_id: str,
+    config_dir: Path,
+) -> str | None:
+    """Proves `enter_trigger_key`'s own ENTER_LONG occupant and its own
+    strategy-initiated closing EXIT_LONG together form one complete,
+    already-CLOSED, entirely unrelated round trip -- never merely "some
+    ENTER exists" or "some EXIT exists" in isolation -- by consuming the
+    exact production authority for a resolved `strategy_exit` handoff
+    (`protective_exit_handoff_store.verify_and_read_protective_exit_
+    handoff`, the same non-mutating `get()` proof `ProtectiveExitHandoff
+    Store` itself uses: full parent entry order/reservation/envelope/
+    opening-fill/CPA/OTO-child graph, superseded stop/reservation
+    provenance, and replacement economics) rather than an independent
+    runner-only reimplementation of that graph (third-pass architectural
+    remediation) -- never a protective-stop fill. Returns the matched
+    EXIT_LONG occupant's own trigger_key on an exact, unambiguous match;
+    `None` for anything else -- including a resolved pair that touches
+    `excluded_episode_id` (the causal origin's own stale closure) or
+    either of `excluded_trigger_keys` (the causal origin's own opening
+    ENTER/current EXIT), which this helper must never independently
+    re-excuse under a different name. Resolved-pair forgiveness temporal
+    bound (independent re-review remediation, requirement 5): this whole
+    round trip -- its own ENTER decision, not merely its own closure --
+    must fall wholly after `closure_event_at` (the causal origin's own
+    stale protective closure); a separate round trip that began while the
+    stale episode was still open remains fatal, never excused under a
+    different episode's name."""
+    # Finding 5: `entry_reservations.trigger_key` is not declared UNIQUE --
+    # a bare `.fetchone()` silently accepts one arbitrary row out of a real
+    # duplicate, and never notices an opposite-side `close_reservations`
+    # row sharing this exact `trigger_key`. `fetch_unique_entry_reservation_
+    # for_trigger` requires exact cardinality one and rejects the
+    # opposite-side collision.
+    entry = fetch_unique_entry_reservation_for_trigger(conn, enter_trigger_key)
+    if (
+        entry is None
+        or entry["state"] != "FILLED"
+        or entry["position_episode_id"] is None
+        or entry["position_episode_id"] == excluded_episode_id
+        or entry["strategy_id"] != strategy_id
+        or entry["symbol"] != symbol
+    ):
+        return None
+    if enter_decision_time <= closure_event_at:
+        # Requirement 5: never merely "after its own ENTER and before the
+        # current EXIT" -- a round trip that begins at or before the stale
+        # episode's own closure is never wholly after it, regardless of
+        # when it later, independently closes.
+        return None
+
+    episode = conn.execute(
+        "SELECT strategy_id, symbol, state, closed_at FROM position_episodes "
+        "WHERE position_episode_id = ?",
+        (entry["position_episode_id"],),
+    ).fetchone()
+    if (
+        episode is None
+        or episode["state"] != "CLOSED"
+        or episode["strategy_id"] != strategy_id
+        or episode["symbol"] != symbol
+        or episode["closed_at"] is None
+    ):
+        return None
+    closed_at = datetime.fromisoformat(episode["closed_at"])
+    _require_evidence_utc("closure_closed_at", closed_at)
+    if closed_at <= enter_decision_time or closed_at > window_end:
+        return None
+
+    close_reservation_rows = conn.execute(
+        "SELECT close_reservation_id, trigger_key FROM close_reservations "
+        "WHERE position_episode_id = ? AND reservation_kind = 'strategy_exit'",
+        (entry["position_episode_id"],),
+    ).fetchall()
+    if len(close_reservation_rows) != 1:
+        # Never "at least one qualifying close_reservations row exists" --
+        # exactly one, unambiguous strategy-exit closure per episode.
+        return None
+    close_reservation = close_reservation_rows[0]
+    exit_trigger_key = close_reservation["trigger_key"]
+    if exit_trigger_key is None or exit_trigger_key in excluded_trigger_keys:
+        return None
+    # Finding: this round trip's own admission/fill/handoff graph being
+    # genuine never implies its own persisted risk-policy evidence is --
+    # both legs must independently carry the exact current authoritative
+    # canonical-policy hash (schema v2, evaluator v1, current config), the
+    # identical rule `_authenticate_broker_inert_completed_signal_cycle`'s
+    # own paired legs and every role `_authenticate_origin_intervening_
+    # window` accepts are already held to (Finding 6); a stale-schema
+    # reconstruction of an equal `RiskConfig` is never accepted. No
+    # `ZeroDownstreamAuthorityIndex` exists yet at this point in the scan
+    # (this authenticator runs strictly before `_authenticate_origin_
+    # intervening_window` builds one), so this reuses `trigger_matches_
+    # current_policy_hash` -- the same config_dir-only current-policy proof
+    # already used for the origin trigger's own identical before-the-index
+    # role -- never a hand-rolled reimplementation.
+    if not (
+        trigger_matches_current_policy_hash(conn, enter_trigger_key, config_dir)
+        and trigger_matches_current_policy_hash(conn, exit_trigger_key, config_dir)
+    ):
+        return None
+
+    handoff_id_rows = conn.execute(
+        "SELECT handoff_id FROM protective_exit_handoffs "
+        "WHERE strategy_exit_close_reservation_id = ?",
+        (close_reservation["close_reservation_id"],),
+    ).fetchall()
+    if len(handoff_id_rows) != 1:
+        # Never "at least one handoff row exists" -- exactly one, and it
+        # must genuinely govern this exact strategy-exit close reservation.
+        return None
+    record = verify_and_read_protective_exit_handoff(
+        conn, handoff_id_rows[0]["handoff_id"], config_dir=config_dir
+    )
+    if (
+        record is None
+        # Only a CONFIRMED resolution genuinely represents a completed,
+        # replaced-protection round trip -- ABORTED/FILLED_INSTEAD/
+        # AMBIGUOUS/PREPARED are all real, unresolved, or abandoned
+        # shapes this excuse mechanism must never paper over.
+        or record.state != "CONFIRMED"
+        or record.strategy_id != strategy_id
+        or record.symbol != symbol
+        or record.position_episode_id != entry["position_episode_id"]
+        or record.parent_entry_reservation_id != entry["entry_reservation_id"]
+    ):
+        return None
+
+    exit_envelope = SignalEnvelopeAdapter(conn).get_for_trigger(exit_trigger_key)
+    enter_envelope = SignalEnvelopeAdapter(conn).get_for_trigger(enter_trigger_key)
+    if (
+        exit_envelope.action is not SignalAction.EXIT_LONG
+        or exit_envelope.strategy_id != strategy_id
+        or exit_envelope.symbol != symbol
+        or exit_envelope.timeframe != timeframe
+        # A `strategy_exit` closure is never same-bar like a protective-stop
+        # fill: `AdmissionExecutionGateway._route_exit_long`'s own real
+        # replace-protection path dispatches this EXIT's signal strictly
+        # before the MARKET-replacement order's own later fill genuinely
+        # closes the episode -- so the signal's own `decision_time` must
+        # fall strictly after the opening ENTER and no later than (never
+        # equal-or-after) its own real closure event, never required to
+        # equal it outright. This cross-ENTER/EXIT chronology binding is
+        # never something the production handoff graph proof itself
+        # checks (it has no notion of "some other candidate ENTER" at
+        # all), so it remains this scan's own responsibility.
+        or not (enter_decision_time < exit_envelope.decision_time <= closed_at)
+        or enter_envelope.action is not SignalAction.ENTER_LONG
+        or enter_envelope.strategy_id != strategy_id
+        or enter_envelope.symbol != symbol
+        or enter_envelope.timeframe != timeframe
+        or enter_envelope.decision_time != enter_decision_time
+    ):
+        return None
+
+    # Execution-batch receipt authority (independent re-review
+    # remediation, requirement 4): the production terminal-graph proof
+    # above authenticates the opening ENTER's and the replacement's own
+    # *aggregate* fill economics (quantity/weighted-average price against
+    # each order's own persisted columns), but never each individual
+    # `fills` row's own chronology or its own unique newly-applied
+    # `execution_batches` receipt -- that remains this module's own
+    # responsibility, exactly as it already is for every other fill graph
+    # this file authenticates.
+    entry_order_row = conn.execute(
+        "SELECT submitted_at FROM orders WHERE client_order_id = ?",
+        (entry["claimed_client_order_id"],),
+    ).fetchone()
+    if entry_order_row is None:
+        return None
+    entry_order_submitted_at = _require_canonical_utc_timestamp(
+        f"orders {entry['claimed_client_order_id']!r}: submitted_at",
+        entry_order_row["submitted_at"],
+    )
+    entry_fill_rows = conn.execute(
+        "SELECT fill_id, filled_at FROM fills WHERE client_order_id = ?",
+        (entry["claimed_client_order_id"],),
+    ).fetchall()
+    if not entry_fill_rows:
+        return None
+    for fill_row in entry_fill_rows:
+        fill_at = _require_canonical_utc_timestamp(
+            f"fills row {fill_row['fill_id']!r}: filled_at", fill_row["filled_at"]
+        )
+        # Independent-review remediation (Finding 2): the opening ENTER's
+        # own order must already have been submitted at or before each of
+        # its own fills -- never merely bounded by enter_decision_time/the
+        # current EXIT's own decision_time alone, which a fill dated
+        # before the order's own submitted_at would otherwise still
+        # satisfy.
+        if not (
+            enter_decision_time
+            <= entry_order_submitted_at
+            <= fill_at
+            <= exit_envelope.decision_time
+        ):
+            return None
+        if (
+            find_unique_application_receipt(
+                conn,
+                order_id=entry["claimed_client_order_id"],
+                fill_id=fill_row["fill_id"],
+                not_before=fill_at,
+                not_after=exit_envelope.decision_time,
+            )
+            is None
+        ):
+            return None
+    replacement_fill_rows = conn.execute(
+        "SELECT fill_id, filled_at FROM fills WHERE client_order_id = ?",
+        (record.replacement_client_order_id,),
+    ).fetchall()
+    if not replacement_fill_rows:
+        return None
+    for fill_row in replacement_fill_rows:
+        fill_at = _require_canonical_utc_timestamp(
+            f"fills row {fill_row['fill_id']!r}: filled_at", fill_row["filled_at"]
+        )
+        # Replacement closing-fill chronology: the MARKET-replacement
+        # SELL can only ever fill at or after the strategy's own EXIT
+        # decision that caused it to be dispatched in the first place --
+        # never before it -- and never later than the episode's own
+        # closure event.
+        if not (exit_envelope.decision_time <= fill_at <= closed_at):
+            return None
+        if (
+            find_unique_application_receipt(
+                conn,
+                order_id=record.replacement_client_order_id,
+                fill_id=fill_row["fill_id"],
+                not_before=fill_at,
+                not_after=closed_at,
+            )
+            is None
+        ):
+            return None
+
+    return exit_trigger_key
+
+
+def _authenticate_origin_intervening_window(
+    conn,
+    causal_origin: InterveningStrategySignalCausalOrigin,
+    *,
+    strategy_id: str,
+    symbol: str,
+    timeframe: Timeframe,
+    window_start: datetime,
+    window_end: datetime,
+    closure_event_at: datetime,
+    config_dir: Path,
+    current_policy_hash: str,
+) -> tuple[str, ZeroDownstreamAuthorityIndex] | tuple[None, None]:
+    """Replaces the unsound "the window holds exactly one occupant, and it
+    is the fresh partial ENTER" assumption (Phase 9 runner hardening -- a
+    real multi-year BTC replay's own causal window between a stale
+    protective closure and a much later EXIT_LONG can legitimately hold
+    many same-series ENTER/EXIT occupants belonging to entirely unrelated,
+    already fully-resolved round trips -- see `reports/phase9/
+    task8_v9_btc_partial_fill_graph.json`). Every occupant -- excluding
+    only the already-authenticated opening-ENTER and current-EXIT
+    trigger_keys -- is classified by the identical rules `find_protective_
+    fill_closed_episode`'s own causal-chain loop applies:
+
+    - a non-strategy-signal candidate must exactly reconstruct as a genuine
+      `protective_stop_breach` (`_is_genuinely_reconstructed_non_strategy_
+      signal_trigger`, the identical orphan-trigger defense production
+      trusts) -- anything else can never be ruled out as a disguised
+      intervening signal, and this whole call fails closed;
+    - an ENTER_LONG that itself, together with its own strategy-initiated
+      closing EXIT_LONG, exactly reconstructs as one complete, already-
+      CLOSED, unrelated round trip (`_authenticate_resolved_intervening_
+      round_trip`, the identical evidence-closure rigor `_authenticate_
+      origin_closure_graph` requires for the causal origin's own stale
+      closure) is excused entirely -- neither occupant is ever counted
+      toward `enter_candidates`/`closure_causing_candidates` below. This
+      is never "some ENTER exists" or "some EXIT exists" independently:
+      only a genuinely matched, reciprocal pair is excused, and a resolved
+      pair may never touch the causal origin's own stale closure episode
+      or its own opening-ENTER/current-EXIT trigger_keys. Production's own
+      unmodified `find_protective_fill_closed_episode` hard-fails on the
+      first ENTER_LONG it walks past `closure_event_at` regardless of
+      timing, so `causal_origin.intervening_trigger_key` genuinely can name
+      a resolved round trip's own occupant (its ENTER or its EXIT) rather
+      than the fresh partial entry itself -- proving it resolves to one
+      unambiguous, fully-authenticated, harmless round trip is itself
+      sufficient proof this exact raise was over inert evidence;
+    - separately, a strictly ordered, adjacent ENTER_LONG -> EXIT_LONG pair
+      (by (decision_time, trigger_key), against the *original* total
+      ordering of every candidate envelope -- never one with resolved-
+      round-trip members already removed, which could manufacture a false
+      adjacency) that the admission pipeline never acted on at all -- a
+      comprehensive absence sweep across every reservation/risk-decision/
+      execution-plan/order/fill/execution-batch-JSON-mention authority on
+      either side, both strictly inside `(closure_event_at, window_end)`,
+      and both sharing the identical, currently-expected risk-policy
+      identity -- is excused as a genuinely broker-inert completed signal
+      cycle (`_authenticate_broker_inert_completed_signal_cycle`), never a
+      weakening of the admitted-and-FILLED resolved-round-trip rule above
+      and never a blanket excuse for any bare no-reservation ENTER: a real
+      multi-year window can hold hundreds of these (a momentum-style
+      strategy re-emitting the identical pair every bar while already
+      flat). A nested ENTER, a duplicated EXIT, a policy mismatch, a pair
+      landing at or after the current EXIT's own decision_time, or any
+      authority-bearing leg is left standing as an ordinary candidate;
+    - any other ENTER_LONG is the fresh-partial-entry candidate;
+    - an EXIT_LONG strictly *before* `closure_event_at` can never be
+      excused as anything -- this whole call fails closed immediately
+      (independent re-review remediation, requirement 1: the prior `<=`
+      boundary wrongly treated any strictly-before EXIT as an always-
+      permitted historical closure-causing occupant);
+    - an EXIT_LONG at exactly `closure_event_at` (equality, never `<`) is
+      the historical/equality-time closure-causing candidate only if it is
+      itself authority-free (`_intervening_exit_is_authority_free`: zero
+      downstream authority of any kind, per the identical comprehensive
+      `ZeroDownstreamAuthorityIndex` the broker-inert cycle's own legs are
+      held to) -- an equality-time EXIT carrying any authority is real,
+      unexplained interference and this whole call fails closed, never
+      "permitted regardless of authority";
+    - an EXIT_LONG strictly after `closure_event_at` is unchanged: a
+      permitted, authority-free duplicate exit notice only if
+      `_intervening_exit_is_authority_free` holds -- otherwise it is real,
+      unexplained interference and this whole call fails closed.
+
+    Requires (never weakens cardinality): exactly one ENTER_LONG occupant,
+    and at most one closure-causing EXIT_LONG occupant, after every
+    genuinely resolved round trip has been excused. `causal_origin.
+    intervening_trigger_key` -- the exact occupant `find_protective_fill_
+    closed_episode` itself raised over -- must equal one of those (at most
+    two) disqualifying occupants, or one of the occupants of a genuinely
+    resolved round trip; it is never assumed to be the fresh partial ENTER.
+    Every accepted role -- the fresh partial ENTER, any unpaired/equality-
+    time historical closure-causing EXIT, and the current EXIT itself --
+    must also carry the exact current authoritative canonical-policy
+    identity (Finding 6); a stale-schema match is never accepted. Returns
+    `(fresh partial ENTER's own trigger_key, the comprehensive
+    ZeroDownstreamAuthorityIndex built over every occupant plus the current
+    EXIT)` on an exact, unambiguous match; `(None, None)` for anything
+    else.
+
+    Finding 1: the current EXIT's own trigger_key is excluded only from
+    occupant *classification* below (it is the window's own upper
+    boundary, never an intervening occupant to pair/resolve) -- it is
+    never excluded from the comprehensive authority sweep itself. Its own
+    zero-downstream-authority proof is the caller's responsibility, using
+    the same `authority_index` this function returns, never a narrower,
+    hand-rolled subset of tables.
+
+    `current_policy_hash` (complexity fix, Codex review) is always caller-
+    supplied -- `_authenticate_capital_safety_ineligibility` computes it
+    exactly once for its entire causal-origin scan -- and is threaded
+    straight into the strict `build_zero_downstream_authority_index` call
+    below, which therefore never reloads/reparses `config/risk.yaml`
+    itself; the exclusion-aware batch recheck inside this same call already
+    reuses that identical index's own `current_policy_hash`."""
+    excluded_trigger_keys = frozenset(
+        (causal_origin.opening_entry_trigger_key, causal_origin.exit_trigger_key)
+    )
+    candidate_envelopes: list[tuple[str, SignalAction, datetime]] = []
+    for row in conn.execute(
+        "SELECT t.trigger_key AS trigger_key, t.trigger_type AS trigger_type, "
+        "t.source_signal_key AS source_signal_key, t.control_epoch_id AS control_epoch_id, "
+        "t.liquidation_batch_id AS liquidation_batch_id, "
+        "e.trigger_key AS envelope_trigger_key "
+        "FROM triggers t LEFT JOIN trigger_signal_envelopes e ON e.trigger_key = t.trigger_key"
+    ).fetchall():
+        candidate_trigger_key = row["trigger_key"]
+        if candidate_trigger_key in excluded_trigger_keys:
+            continue
+        if row["envelope_trigger_key"] is None:
+            if not _is_genuinely_reconstructed_non_strategy_signal_trigger(conn, row):
+                return None, None
+            continue
+        try:
+            envelope = SignalEnvelopeAdapter(conn).get_for_trigger(candidate_trigger_key)
+        except SignalEnvelopeAdapterIntegrityError:
+            return None, None
+        if (
+            envelope.strategy_id != strategy_id
+            or envelope.symbol != symbol
+            or envelope.timeframe != timeframe
+            or envelope.action not in (SignalAction.ENTER_LONG, SignalAction.EXIT_LONG)
+        ):
+            continue
+        if not (window_start < envelope.decision_time <= window_end):
+            continue
+        candidate_envelopes.append((candidate_trigger_key, envelope.action, envelope.decision_time))
+
+    resolved_exit_trigger_keys: set[str] = set()
+    resolved_pair_trigger_keys: set[str] = set()
+    for candidate_trigger_key, action, decision_time in candidate_envelopes:
+        if action is not SignalAction.ENTER_LONG:
+            continue
+        resolved_exit_trigger_key = _authenticate_resolved_intervening_round_trip(
+            conn,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            timeframe=timeframe,
+            enter_trigger_key=candidate_trigger_key,
+            enter_decision_time=decision_time,
+            window_end=window_end,
+            closure_event_at=closure_event_at,
+            excluded_trigger_keys=excluded_trigger_keys,
+            excluded_episode_id=causal_origin.position_episode_id,
+            config_dir=config_dir,
+        )
+        if resolved_exit_trigger_key is not None:
+            resolved_exit_trigger_keys.add(resolved_exit_trigger_key)
+            resolved_pair_trigger_keys.add(candidate_trigger_key)
+            resolved_pair_trigger_keys.add(resolved_exit_trigger_key)
+
+    # Broker-inert completed signal cycle excusal (Phase 9 real-BTC-replay
+    # remediation): never a weakening of the admitted-and-FILLED resolved-
+    # round-trip authority above -- a strictly ordered, adjacent ENTER_LONG
+    # -> EXIT_LONG pair the admission pipeline never acted on at all (see
+    # `_authenticate_broker_inert_completed_signal_cycle`'s own docstring).
+    # Independent re-review remediation (P2, third finding): adjacency is
+    # evaluated against the *original* total (decision_time, trigger_key)
+    # ordering of every candidate envelope -- resolved-round-trip members
+    # are never removed from this sequence before the scan runs. Removing
+    # them first would let an unrelated inert ENTER/EXIT pair straddling a
+    # resolved round trip (e.g. [inert ENTER, admitted ENTER, admitted
+    # EXIT, inert EXIT]) collapse into a false adjacent pair once the
+    # admitted occupants vanished from the list. Instead, a resolved-pair
+    # member is walked over like any other occupant but can never itself
+    # be paired here (the `not in resolved_pair_trigger_keys` guard) --
+    # it acts as a wall that blocks adjacency without shrinking the
+    # sequence, so removing one pair can never manufacture a new one. A
+    # nested ENTER, a duplicated EXIT, or any other malformed ordering
+    # likewise never gets offered to the authenticator as a clean pair --
+    # it is left standing as an ordinary candidate, still governed by
+    # every existing cardinality/authority rule below.
+    #
+    # O(T log T + total authority rows) complexity (Finding 6): one
+    # preloaded `ZeroDownstreamAuthorityIndex` covers every candidate
+    # envelope in this window at once (`execution.admission.
+    # signal_authority_index`) -- never a per-pair-history table scan or
+    # per-pair YAML/policy reload.
+    # Finding 1: the current EXIT's own trigger_key is added to the
+    # comprehensive authority sweep here -- never excluded from it, only
+    # from occupant *classification* above -- so its own zero-downstream-
+    # authority proof (used by the caller before any typed capital-
+    # ineligibility conversion) covers deterministic client-ID orders,
+    # orphan fills, execution-batch mentions, risk decisions, execution
+    # plans, and every other table this index indexes, never merely a
+    # close-reservation/canonical-identity-order subset.
+    window_identities = [
+        SignalIdentity(
+            trigger_key=candidate_trigger_key,
+            side=OrderSide.BUY if action is SignalAction.ENTER_LONG else OrderSide.SELL,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            decision_time=decision_time,
+        )
+        for candidate_trigger_key, action, decision_time in candidate_envelopes
+    ]
+    window_identities.append(
+        SignalIdentity(
+            trigger_key=causal_origin.exit_trigger_key,
+            side=OrderSide.SELL,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            decision_time=causal_origin.exit_decision_time,
+        )
+    )
+    authority_index = build_zero_downstream_authority_index(
+        conn,
+        identities=window_identities,
+        config_dir=config_dir,
+        current_policy_hash=current_policy_hash,
+    )
+    # Batch exact-row exclusion redesign (Phase 9 real-BTC-replay
+    # remediation, complexity fix): every ENTER_LONG candidate the strict
+    # `authority_index` alone does not already prove inert is authenticated
+    # in one call, against `authority_index`'s own already-loaded current
+    # policy hash -- never one `authenticate_terminal_policy_rejected_enter`
+    # call (and its own single-candidate index rebuild) per pair. A real
+    # multi-year window between a stale protective closure and a much later
+    # fresh partial entry can hold hundreds of these; this window now builds
+    # at most one exclusion-aware index total for all of them, instead of
+    # one per candidate.
+    rejected_enter_candidates = [
+        SignalIdentity(
+            trigger_key=candidate_trigger_key,
+            side=OrderSide.BUY,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            decision_time=decision_time,
+        )
+        for candidate_trigger_key, action, decision_time in candidate_envelopes
+        if action is SignalAction.ENTER_LONG
+        and not authority_index.is_broker_inert(candidate_trigger_key)
+    ]
+    batch_authenticated_inert_enters = authenticate_terminal_policy_rejected_enter_batch(
+        conn,
+        candidates=rejected_enter_candidates,
+        config_dir=config_dir,
+        current_policy_hash=authority_index.current_policy_hash,
+    )
+    inert_pair_trigger_keys: set[str] = set()
+    full_ordered_candidates = sorted(
+        (decision_time, candidate_trigger_key, action)
+        for candidate_trigger_key, action, decision_time in candidate_envelopes
+    )
+    scan_index = 0
+    while scan_index + 1 < len(full_ordered_candidates):
+        enter_time, enter_trigger, enter_action = full_ordered_candidates[scan_index]
+        exit_time, exit_trigger, exit_action = full_ordered_candidates[scan_index + 1]
+        if (
+            enter_trigger not in resolved_pair_trigger_keys
+            and exit_trigger not in resolved_pair_trigger_keys
+            and enter_action is SignalAction.ENTER_LONG
+            and exit_action is SignalAction.EXIT_LONG
+            and _authenticate_broker_inert_completed_signal_cycle(
+                conn,
+                enter_trigger_key=enter_trigger,
+                enter_decision_time=enter_time,
+                exit_trigger_key=exit_trigger,
+                exit_decision_time=exit_time,
+                closure_event_at=closure_event_at,
+                window_end=window_end,
+                index=authority_index,
+                batch_authenticated_inert_enters=batch_authenticated_inert_enters,
+            )
+        ):
+            inert_pair_trigger_keys.add(enter_trigger)
+            inert_pair_trigger_keys.add(exit_trigger)
+            scan_index += 2
+        else:
+            scan_index += 1
+
+    enter_candidates: list[str] = []
+    for candidate_trigger_key, action, decision_time in candidate_envelopes:
+        if (
+            action is not SignalAction.ENTER_LONG
+            or candidate_trigger_key in resolved_pair_trigger_keys
+            or candidate_trigger_key in inert_pair_trigger_keys
+        ):
+            continue
+        enter_candidates.append(candidate_trigger_key)
+
+    closure_causing_candidates: list[str] = []
+    # Finding 4: a strictly-after-closure duplicate EXIT notice is excused
+    # from disqualifying this call the identical way the equality-time
+    # closure-causing candidate is (authority-free, per the same
+    # comprehensive index) -- but it is a distinct occupant with its own
+    # real, persisted policy evidence, never implicitly covered by the
+    # equality-time candidate's own check below. Tracked separately so
+    # every one of them -- not only the single equality-time occupant --
+    # is individually held to the exact current policy identity.
+    strictly_after_duplicate_exit_candidates: list[str] = []
+    for candidate_trigger_key, action, decision_time in candidate_envelopes:
+        if (
+            action is not SignalAction.EXIT_LONG
+            or candidate_trigger_key in resolved_exit_trigger_keys
+            or candidate_trigger_key in inert_pair_trigger_keys
+        ):
+            continue
+        if decision_time < closure_event_at:
+            # Strictly-before is never excusable (requirement 1) -- unlike
+            # the equality and strictly-after cases, there is no
+            # authority-free rescue for this shape at all.
+            return None, None
+        if _intervening_exit_is_authority_free(
+            authority_index,
+            trigger_key=candidate_trigger_key,
+        ):
+            if decision_time == closure_event_at:
+                closure_causing_candidates.append(candidate_trigger_key)
+            else:
+                strictly_after_duplicate_exit_candidates.append(candidate_trigger_key)
+            continue
+        return None, None
+
+    if len(enter_candidates) != 1 or len(closure_causing_candidates) > 1:
+        return None, None
+    entry_trigger_key = enter_candidates[0]
+    closure_causing_trigger_key = (
+        closure_causing_candidates[0] if closure_causing_candidates else None
+    )
+    if (
+        causal_origin.intervening_trigger_key
+        not in (entry_trigger_key, closure_causing_trigger_key)
+        and causal_origin.intervening_trigger_key not in resolved_pair_trigger_keys
+        and causal_origin.intervening_trigger_key not in inert_pair_trigger_keys
+        # Independent review, second pass: production's own real scan
+        # (`protective_exit_handoff_store.py`'s `find_protective_fill_
+        # closed_episode`) walks `triggers` with no `ORDER BY` and raises
+        # on the first candidate it cannot rule out -- for an EXIT_LONG
+        # candidate strictly after `closure_event_at`, that is only ever
+        # skipped when it already carries a `close_reservations` row or a
+        # stray canonical order, so a genuinely orphaned, authority-free
+        # one is exactly as raise-worthy as any other occupant. This role
+        # is independently authenticated below (authority-free,
+        # current-policy-hash) exactly like every other accepted role, so
+        # it must be accepted here too -- never only the equality-time
+        # historical exit or the fresh partial ENTER.
+        and causal_origin.intervening_trigger_key not in strictly_after_duplicate_exit_candidates
+    ):
+        return None, None
+
+    # Finding 6 (and Finding 4 for the strictly-after role): every role
+    # this call accepts as legitimate must itself carry the exact current
+    # authoritative canonical-policy identity -- the fresh partial ENTER,
+    # any unpaired/equality-time historical closure-causing EXIT, every
+    # strictly-after-closure duplicate EXIT notice, and the current EXIT
+    # itself (paired inert-cycle legs are already held to this identically
+    # by `_authenticate_broker_inert_completed_signal_cycle`'s own `both_
+    # legs_share_current_policy_identity` call; a genuinely resolved round
+    # trip's own policy identity is authenticated by `_authenticate_
+    # resolved_intervening_round_trip`'s own production graph proof, never
+    # re-derived here).
+    if not trigger_matches_current_policy(conn, entry_trigger_key, authority_index):
+        return None, None
+    if closure_causing_trigger_key is not None and not trigger_matches_current_policy(
+        conn, closure_causing_trigger_key, authority_index
+    ):
+        return None, None
+    for duplicate_exit_trigger_key in strictly_after_duplicate_exit_candidates:
+        if not trigger_matches_current_policy(conn, duplicate_exit_trigger_key, authority_index):
+            return None, None
+    if not trigger_matches_current_policy(conn, causal_origin.exit_trigger_key, authority_index):
+        return None, None
+
+    return entry_trigger_key, authority_index
+
+
+def _authenticate_one_capital_safety_candidate(
+    conn,
+    candidate: Mapping[str, object],
+    *,
+    strategy_id: str,
+    symbol: str,
+    timeframe: Timeframe,
+    exit_trigger_key: str,
+    exit_decision_time: datetime,
+    closure: Mapping[str, object],
+    causal_origin: InterveningStrategySignalCausalOrigin,
+    config_dir: Path,
+    authority_index: ZeroDownstreamAuthorityIndex,
+) -> CapitalSafetyIneligibilityEvidence | None:
+    """Applies every remaining narrow-shape check (module docstring
+    addendum) to the one `entry_reservations` row identified by
+    `causal_origin.intervening_trigger_key` -- returns proof only on an
+    exact, unambiguous match; `None` for every other outcome (this
+    candidate simply is not the shape, or is ambiguous). Never raises --
+    any unexpected row shape/arithmetic failure while evaluating this
+    candidate is treated exactly like "this candidate does not prove the
+    shape", by the same broad guard `_authenticate_capital_safety_
+    ineligibility` wraps the whole call in. `authority_index` is the same
+    comprehensive `ZeroDownstreamAuthorityIndex` `_authenticate_origin_
+    intervening_window` already built over every window occupant plus the
+    current EXIT (Finding 1) -- never a fresh, narrower sweep."""
+    if (
+        candidate["strategy_id"] != strategy_id
+        or candidate["symbol"] != symbol
+        or candidate["state"] != "PARTIALLY_FILLED"
+        or candidate["position_episode_id"] is not None
+        or candidate["released_quantity"] != 0
+        or candidate["filled_quantity"] <= 0
+        or candidate["filled_quantity"] >= candidate["original_quantity"]
+        or candidate["remaining_quantity"]
+        != candidate["original_quantity"] - candidate["filled_quantity"]
+    ):
+        return None
+
+    try:
+        entry_envelope = SignalEnvelopeAdapter(conn).get_for_trigger(candidate["trigger_key"])
+    except SignalEnvelopeAdapterIntegrityError:
+        return None
+    if (
+        entry_envelope.action is not SignalAction.ENTER_LONG
+        or entry_envelope.strategy_id != strategy_id
+        or entry_envelope.symbol != symbol
+        or entry_envelope.timeframe != timeframe
+    ):
+        return None
+    entry_decision_time = entry_envelope.decision_time
+    # Requirement (module docstring addendum): the stale closure must
+    # strictly predate this fresh partial entry, which must in turn fall at
+    # or before the current EXIT's own decision_time.
+    if not (closure["closed_at"] < entry_decision_time <= exit_decision_time):
+        return None
+
+    scale = candidate["quantity_scale"]
+
+    # Fresh partial-entry opening-order authentication (independent
+    # re-review remediation, requirement 1 symmetry): the exact same
+    # strength `_authenticate_opening_entry_order` applies to a fully-
+    # `FILLED` opening ENTER -- reservation identity/provenance, canonical
+    # identity, config-authoritative order_type/time_in_force/limit terms,
+    # broker identity, every real fill's own identity/chronology/unique
+    # newly-applied batch receipt, and weighted-average fill price
+    # agreement -- applies here too, `expected_status="partially_filled"`
+    # the only shape-aware difference (the order's own requested quantity
+    # still binds to the reservation's full `original_quantity`; its own
+    # `filled_quantity` binds to the reservation's genuinely partial
+    # `filled_quantity`, never silently treated as fully filled).
+    order_row = _authenticate_opening_entry_order(
+        conn,
+        candidate,
+        strategy_id=strategy_id,
+        symbol=symbol,
+        entry_decision_time=entry_decision_time,
+        entry_trigger_key=candidate["trigger_key"],
+        fill_upper_bound=exit_decision_time,
+        expected_status="partially_filled",
+        config_dir=config_dir,
+    )
+    if order_row is None:
+        return None
+
+    # Reject reciprocal episode linkage (Phase 9 runner hardening): even
+    # though `candidate.position_episode_id` is already required to be
+    # NULL above, a corrupted graph could still carry a `position_episodes`
+    # row that reciprocally names this exact reservation as its own
+    # opening_entry_reservation_id -- proving this reservation genuinely
+    # materialized a position despite its own column claiming otherwise.
+    reciprocal_episode = conn.execute(
+        "SELECT 1 FROM position_episodes WHERE opening_entry_reservation_id = ? LIMIT 1",
+        (candidate["entry_reservation_id"],),
+    ).fetchone()
+    if reciprocal_episode is not None:
+        return None
+
+    # No downstream close reservation/handoff already registered against
+    # this exact candidate entry -- real independent evidence a different
+    # resolution already covers it.
+    downstream_close = conn.execute(
+        "SELECT 1 FROM close_reservations WHERE parent_entry_reservation_id = ? LIMIT 1",
+        (candidate["entry_reservation_id"],),
+    ).fetchone()
+    if downstream_close is not None:
+        return None
+
+    existing_handoff = conn.execute(
+        "SELECT 1 FROM protective_exit_handoffs WHERE parent_entry_client_order_id = ? LIMIT 1",
+        (candidate["claimed_client_order_id"],),
+    ).fetchone()
+    if existing_handoff is not None:
+        return None
+
+    # Full OTO/contingent-protection graph re-authentication (Finding 4,
+    # fourth pass -- independent-review remediation): centralized in
+    # `_verify_fresh_partial_entry_protective_authority`, the one shared
+    # non-mutating authority for this exact shape, mirroring `_verify_
+    # protective_fill_closure_graph_authority`'s own architectural
+    # pattern -- claimed_at chronology, the CONVERTED contingent
+    # protective authorization, its one expected SELL child (OEC->CPA
+    # link included), the config-resolved protective order_type/
+    # time_in_force for `symbol`, the real held OTO child order's own
+    # identity/economics, the v6 companion protective-limits row, and the
+    # child's own T2b reconciliation evidence. This module never hand-
+    # rolls any subset of that graph proof itself; a real mismatch raises
+    # a typed `ProtectiveExitHandoff*` error, caught by this module's own
+    # outer broad guard exactly like `_authenticate_origin_closure_graph`/
+    # `_authenticate_resolved_intervening_round_trip` already rely on.
+    _verify_fresh_partial_entry_protective_authority(
+        conn,
+        strategy_id=strategy_id,
+        symbol=symbol,
+        quantity_scale=scale,
+        entry_reservation_id=candidate["entry_reservation_id"],
+        parent_client_order_id=candidate["claimed_client_order_id"],
+        original_quantity=candidate["original_quantity"],
+        claimed_at=candidate["claimed_at"],
+        entry_decision_time=entry_decision_time,
+        exit_decision_time=exit_decision_time,
+        config_dir=config_dir,
+    )
+
+    # Finding 1: the current EXIT itself must show zero downstream broker
+    # authority of any kind -- never only a close-reservation/canonical-
+    # identity-order subset. `authority_index` already covers the current
+    # EXIT's own trigger_key (built by `_authenticate_origin_intervening_
+    # window` over every occupant plus this exact trigger), so this reuses
+    # the identical comprehensive sweep every other role in this module is
+    # held to: deterministic client-order-ID orders, orphan fills,
+    # execution-batch mentions, risk decisions, execution plans, and every
+    # other table `signal_authority_index` indexes.
+    if not authority_index.is_broker_inert(exit_trigger_key):
+        return None
+
+    evidence_fields = {
+        "reason_code": ("partial_fill_entry_no_episode_protective_exit_relationship_mismatch"),
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "timeframe": _timeframe_text(timeframe),
+        "exit_trigger_key": exit_trigger_key,
+        "exit_decision_time": exit_decision_time,
+        "entry_trigger_key": candidate["trigger_key"],
+        "entry_reservation_id": candidate["entry_reservation_id"],
+        "entry_decision_time": entry_decision_time,
+        "parent_client_order_id": candidate["claimed_client_order_id"],
+        "quantity_scale": scale,
+        "requested_quantity": candidate["original_quantity"],
+        "filled_quantity": candidate["filled_quantity"],
+        "remaining_quantity": candidate["remaining_quantity"],
+        "released_quantity": candidate["released_quantity"],
+        "closure_position_episode_id": closure["position_episode_id"],
+        "closure_closed_at": closure["closed_at"],
+        "opening_entry_trigger_key": causal_origin.opening_entry_trigger_key,
+        "intervening_trigger_key": causal_origin.intervening_trigger_key,
+        "protective_close_reservation_id": causal_origin.protective_close_reservation_id,
+        "protective_close_order_id": causal_origin.protective_close_order_id,
+    }
+    digest = _capital_safety_evidence_digest(
+        CapitalSafetyIneligibilityEvidence.model_construct(
+            evidence_digest="0" * 64, **evidence_fields
+        )
+    )
+    return CapitalSafetyIneligibilityEvidence(evidence_digest=digest, **evidence_fields)
+
+
+def _authenticate_capital_safety_ineligibility(
+    db_path: Path,
+    causal_origin: InterveningStrategySignalCausalOrigin,
+    *,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+) -> CapitalSafetyIneligibilityEvidence | None:
+    """Authenticates, purely from this run's own ephemeral admission ledger
+    keyed by the just-caught `ProtectiveExitHandoffInterveningStrategySignal
+    MismatchError`'s own structured `causal_origin` -- never by a free
+    ledger scan decoupled from that exception's own identity, never by
+    parsing its message, never by exception type alone -- whether it is
+    proven to be exactly one narrow, explainable shape (module docstring
+    addendum, "Capital-safety candidate falsification"): `causal_origin.
+    exit_trigger_key`'s own EXIT_LONG envelope; `causal_origin`'s own stale
+    protective-fill closure graph (episode/close-reservation/order/opening-
+    ENTER, proven by an append-only `execution_batches` receipt); every
+    same-series ENTER/EXIT occupant between that closure and this EXIT
+    independently classified (`_authenticate_origin_intervening_window`) --
+    exactly one fresh partial ENTER, at most one historical/equality-time
+    closure-causing EXIT, and zero occupants with unexplained interference
+    -- with `causal_origin.intervening_trigger_key` bound to whichever of
+    those (at most two) disqualifying occupants actually caused the raised
+    subtype, never assumed to be the fresh partial ENTER; that fresh
+    entry's own `entry_reservations` row proven to be a `PARTIALLY_FILLED`,
+    no-episode, complete/consistent-fill BUY that falls strictly after the
+    stale closure and at or before this EXIT; exactly one sanctioned OTO
+    relationship/child state; and no downstream close reservation/handoff/
+    canonical order already registered against either the candidate entry
+    or this exact EXIT trigger.
+
+    Returns `None` -- never raises -- for absolutely any other outcome: any
+    origin identity that fails to re-authenticate exactly, zero or more
+    than one same-series intervening signal in the window, a wrong-identity
+    join, a quantity/fill-sum inconsistency, a missing/wrong OTO
+    relationship, an already-registered downstream close/handoff/order, or
+    any unexpected row shape/arithmetic failure encountered while checking
+    any of the above. The caller's own contract is: `None` means re-raise
+    the original exception completely unchanged; only a real
+    `CapitalSafetyIneligibilityEvidence` authorizes converting it. This
+    function performs no write of any kind."""
+    if type(causal_origin) is not InterveningStrategySignalCausalOrigin:
+        return None
+    conn = open_connection(db_path)
+    try:
+        # Cardinality/schema authority (independent re-review remediation,
+        # requirement 7): every read below trusts the v9 execution/
+        # admission schema's own triggers/constraints to have been applied
+        # exactly as production migrated them -- never a bare `fetchone()`
+        # over a connection whose schema authority was never itself
+        # verified. Raises fail-closed (caught by this function's own
+        # broad guard below) on any drift.
+        verify_v9_schema_authority(conn)
+        # Authoritative runtime config snapshot (independent re-review
+        # remediation, requirement 8): every SQL-level authority this
+        # module's own production dependencies rely on (e.g.
+        # `phase8_exact_fill_authority`, consumed by `_verify_protective_
+        # fill_closure_graph_authority` below) is registered against this
+        # exact run's own `config_dir` -- explicitly threaded in by
+        # `run_backtest` as its own `snapshot_runtime_config_dir` -- never
+        # a bare committed-default fallback silently substituted for a
+        # caller-specific runtime configuration.
+        register_phase8_execution_sql_functions(conn, config_dir=config_dir)
+
+        exit_identity = _authenticate_origin_exit_envelope(conn, causal_origin)
+        if exit_identity is None:
+            return None
+        strategy_id, symbol, timeframe = exit_identity
+
+        # Complexity fix (Codex review): this run's own current
+        # authoritative canonical-policy hash is loaded exactly once for
+        # this entire causal-origin scan -- never once per authenticator --
+        # and threaded explicitly into both the origin closure graph and
+        # the strict window index below; the exclusion-aware batch recheck
+        # inside the window scan already reuses it via `authority_index.
+        # current_policy_hash`.
+        current_policy_hash = current_authoritative_policy_hash(config_dir)
+
+        closure = _authenticate_origin_closure_graph(
+            conn,
+            causal_origin,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            config_dir=config_dir,
+            current_policy_hash=current_policy_hash,
+        )
+        if closure is None or closure["timeframe"] != timeframe:
+            return None
+
+        fresh_entry_trigger_key, authority_index = _authenticate_origin_intervening_window(
+            conn,
+            causal_origin,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            timeframe=timeframe,
+            window_start=closure["opening_entry_decision_time"],
+            window_end=causal_origin.exit_decision_time,
+            closure_event_at=closure["closed_at"],
+            config_dir=config_dir,
+            current_policy_hash=current_policy_hash,
+        )
+        if fresh_entry_trigger_key is None:
+            return None
+
+        # Finding 5: exact cardinality one, and no opposite-side
+        # `close_reservations` collision at this exact trigger_key.
+        candidate = fetch_unique_entry_reservation_for_trigger(conn, fresh_entry_trigger_key)
+        if candidate is None:
+            return None
+
+        return _authenticate_one_capital_safety_candidate(
+            conn,
+            candidate,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            timeframe=timeframe,
+            exit_trigger_key=causal_origin.exit_trigger_key,
+            exit_decision_time=causal_origin.exit_decision_time,
+            closure=closure,
+            causal_origin=causal_origin,
+            config_dir=config_dir,
+            authority_index=authority_index,
+        )
+    except Exception:
+        # Deliberate, narrow, documented broad catch (never a bare `except:`):
+        # this function's entire contract is "prove the exact shape or prove
+        # nothing" -- any failure while evaluating that proof (a malformed
+        # row, an arithmetic inexactness, a schema surprise) must fall
+        # through to "not proven", exactly like a genuine zero/ambiguous
+        # match, so the caller always falls back to re-raising the original
+        # ProtectiveExitHandoffInterveningStrategySignalMismatchError
+        # unchanged rather than ever risking a second, different,
+        # uncontrolled failure mode replacing it.
+        return None
+    finally:
+        conn.close()
+
+
 def _read_control_activations(db_path: Path) -> tuple[ControlActivationRecord, ...]:
     """Reads every genuine daily-loss/drawdown control-epoch activation
     this run's own `RiskContextService` actually persisted during replay
@@ -1682,10 +3192,34 @@ def run_backtest(
             # synchronizes both Phase7D anchors from this run's own real
             # handler evidence before any strategy dispatch/admission ever
             # runs (see module docstring).
-            gateway = AdmissionExecutionGateway(risk_context_service=service, handler=handler)
+            gateway = AdmissionExecutionGateway(
+                risk_context_service=service,
+                handler=handler,
+                config_dir=snapshot_runtime_config_dir,
+            )
 
             engine = EventDrivenEngine(observing_feed, strategies, gateway)
-            engine.run()
+            try:
+                engine.run()
+            except ProtectiveExitHandoffInterveningStrategySignalMismatchError as exc:
+                # Capital-safety candidate falsification (module docstring
+                # addendum): only this one narrow, structured-causal-origin
+                # subtype is ever caught here -- every other relationship-
+                # mismatch/base exception propagates unchanged. Authenticate
+                # purely from this run's own still-intact ephemeral ledger,
+                # keyed by `exc.causal_origin`'s own identities, never from
+                # `exc`'s own message text or exception type alone. Any
+                # ambiguity/inconsistency (including the ordinary, origin-
+                # unauthenticatable "not this shape at all" outcome)
+                # re-raises `exc` completely unchanged -- only an exact,
+                # unambiguous proof authorizes the structured, non-crash
+                # outcome below.
+                evidence = _authenticate_capital_safety_ineligibility(
+                    db_path, exc.causal_origin, config_dir=snapshot_runtime_config_dir
+                )
+                if evidence is None:
+                    raise
+                raise RunBacktestCapitalSafetyIneligibleError(evidence, run_id=run_id) from exc
 
             # Phase 9 Packet B: read every genuine daily-loss/drawdown
             # control-epoch activation this run's own RiskContextService

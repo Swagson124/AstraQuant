@@ -99,6 +99,7 @@ from pydantic import (
 )
 
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config, load_strategy_configs
+from tradebot.core.exposure_ledger import _exact_product
 from tradebot.core.identity import (
     build_admission_verdict_id,
     build_atr_evidence_identity,
@@ -115,11 +116,13 @@ from tradebot.core.market_context import (
 from tradebot.core.models import AccountInfo, Bar, Signal, SignalAction
 from tradebot.core.scaled_decimal import (
     MAX_SUPPORTED_SCALE,
+    RoundingDirection,
     ceil_money,
     ceil_protective_stop_price,
     floor_buy_limit_price,
     floor_quantity,
     from_scaled_int,
+    to_scaled_int,
 )
 from tradebot.core.sqlite_util import open_connection
 from tradebot.execution.admission import phase7d_schema, phase8_execution_schema
@@ -328,6 +331,35 @@ class AdmissionVerdict:
 def _require_utc(name: str, value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() != timedelta(0):
         raise RiskContextServiceInputError(f"{name} must be timezone-aware UTC, got {value!r}")
+
+
+def _derive_admission_reference_price(evidence: MarketContextBarEvidence) -> Decimal:
+    """Derive the one normalized ATR-sizing reference price from the
+    already-reconstructed ``MarketContextBarEvidence.bar`` -- never from a
+    caller-held ``source_bar`` directly, which is no longer authoritative
+    once evidence reconstruction has run (Codex Ultra capital/risk
+    remediation). Rounds CEIL to ``MAX_SUPPORTED_SCALE`` (never understate a
+    sizing input the way a truncated close would) and reconstructs the
+    exact resulting Decimal via ``from_scaled_int`` -- matching every other
+    scaled-integer boundary in this module, and never consulting the
+    ambient Decimal context's precision, rounding, or traps. Raises
+    ``RiskContextServiceInputError`` for a non-finite, non-positive, or
+    unsupported-magnitude close price, strictly before any broker
+    acquisition or SQLite access."""
+    raw_close = Decimal(str(evidence.bar.close))
+    if not raw_close.is_finite() or raw_close <= 0:
+        raise RiskContextServiceInputError(
+            f"MarketContextBarEvidence.bar.close must be a finite, strictly positive price "
+            f"for admission sizing, got {evidence.bar.close!r}"
+        )
+    try:
+        scaled_close = to_scaled_int(raw_close, MAX_SUPPORTED_SCALE, RoundingDirection.CEIL)
+    except ValueError as exc:
+        raise RiskContextServiceInputError(
+            f"MarketContextBarEvidence.bar.close {evidence.bar.close!r} could not be normalized "
+            f"to a scale-{MAX_SUPPORTED_SCALE} admission reference price: {exc}"
+        ) from exc
+    return from_scaled_int(scaled_close, MAX_SUPPORTED_SCALE)
 
 
 def _exact_epoch_microseconds(value: datetime) -> int:
@@ -1951,7 +1983,7 @@ class RiskContextService:
         # Bind market/ATR evidence to the persisted envelope/bar/instrument
         # (objective 3) before anything else runs. Raises ValueError (via
         # pydantic) on any symbol/timeframe/decision_time/identity mismatch.
-        MarketContextBarEvidence(
+        market_context_evidence = MarketContextBarEvidence(
             schema_version=MARKET_CONTEXT_EVIDENCE_SCHEMA_VERSION,
             symbol=signal.symbol,
             timeframe=signal.timeframe,
@@ -1960,6 +1992,15 @@ class RiskContextService:
             bar_identity=build_bar_identity(source_bar),
         )
         market_context_bar_identity = build_bar_identity(source_bar)
+
+        # Codex Ultra capital/risk remediation: the ATR-sizing reference
+        # price is normalized from the reconstructed evidence's own bound
+        # bar -- never the caller-held source_bar, which is no longer
+        # authoritative once evidence reconstruction has run -- strictly
+        # before any broker acquisition or SQLite access (objective 2),
+        # so a non-finite/non-positive/overflowing close fails closed with
+        # no side effect of any kind.
+        normalized_reference_price = _derive_admission_reference_price(market_context_evidence)
 
         trigger_key = build_trigger_key_for_signal(
             signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
@@ -2034,6 +2075,7 @@ class RiskContextService:
                     risk_config=risk_config,
                     strategy_parameters=strategy_parameters,
                     market_context_bar_identity=market_context_bar_identity,
+                    normalized_reference_price=normalized_reference_price,
                     trigger_key=trigger_key,
                     broker_evidence=broker_evidence,
                     economic_expiry_at=economic_expiry_at,
@@ -2415,6 +2457,7 @@ class RiskContextService:
         risk_config,
         strategy_parameters,
         market_context_bar_identity: str,
+        normalized_reference_price: Decimal,
         trigger_key: str,
         broker_evidence,
         economic_expiry_at: datetime,
@@ -2668,7 +2711,7 @@ class RiskContextService:
             risk_config=risk_config,
             account_equity=bundle.exposure_ledger_snapshot.account_equity,
             atr=atr_evidence.atr_value,
-            reference_price=Decimal(str(source_bar.close)),
+            reference_price=normalized_reference_price,
             quantity_scale=QUANTITY_SCALE,
             money_scale=MONEY_SCALE,
         )
@@ -2702,7 +2745,7 @@ class RiskContextService:
             )
         findings.append(GuardFinding("position_limits", True, "ok"))
 
-        open_risk_amount = candidate.quantity * candidate.stop_distance
+        open_risk_amount = _exact_product(candidate.quantity, candidate.stop_distance)
         candidate_risk_evidence = PositionStopRiskEvidence(
             symbol=signal.symbol,
             quantity=candidate.quantity,
@@ -3446,7 +3489,7 @@ class RiskContextService:
         quantity_scaled = floor_quantity(candidate.quantity, QUANTITY_SCALE) if candidate else 0
         notional_scaled = ceil_money(candidate.candidate_notional, MONEY_SCALE) if candidate else 0
         risk_amount_scaled = (
-            ceil_money(candidate.quantity * candidate.stop_distance, MONEY_SCALE)
+            ceil_money(_exact_product(candidate.quantity, candidate.stop_distance), MONEY_SCALE)
             if candidate
             else 0
         )

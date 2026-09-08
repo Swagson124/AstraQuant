@@ -82,8 +82,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from tradebot.backtest.models import ExecutionResult
+from tradebot.core.config import DEFAULT_CONFIG_DIR
 from tradebot.core.identity import build_bar_identity
 from tradebot.core.models import Bar, Fill, Order, OrderSide, OrderStatus, Signal, SignalAction
 from tradebot.execution.admission.execution_lifecycle_models import ExecutionLifecycleReceipt
@@ -205,7 +207,11 @@ class AdmissionExecutionGateway:
     """The one router/advancer (Phase 8 Task 5D). See module docstring."""
 
     def __init__(
-        self, *, risk_context_service: RiskContextService, handler: ExecutionHandler
+        self,
+        *,
+        risk_context_service: RiskContextService,
+        handler: ExecutionHandler,
+        config_dir: Path = DEFAULT_CONFIG_DIR,
     ) -> None:
         if type(risk_context_service) is not RiskContextService:
             raise GatewayConstructionError(
@@ -219,6 +225,17 @@ class AdmissionExecutionGateway:
             )
         self._risk_context_service = risk_context_service
         self._handler = handler
+        # Independent-review remediation (Finding 2, fourth pass): this is
+        # the live production admission-routing path (not just a post-hoc
+        # verification helper) -- `_route_exit_long` threads this exact
+        # snapshot into every store it constructs, defaulting to the
+        # committed `DEFAULT_CONFIG_DIR` for every pre-existing caller's
+        # exact prior behavior. A caller composing this gateway for a
+        # specific run whose own runtime config genuinely diverges from
+        # the committed default (e.g. `tradebot.backtest.runner`, via its
+        # own `snapshot_runtime_config_dir`) must pass that exact snapshot
+        # explicitly.
+        self._config_dir = config_dir
         self._pending_batches: dict[str, _PendingExecutionBatch] = {}
 
     # --- routing ---
@@ -347,7 +364,7 @@ class AdmissionExecutionGateway:
 
         conn = self._risk_context_service.open_execution_connection()
         try:
-            store = ProtectiveExitHandoffStore(conn, self._handler)
+            store = ProtectiveExitHandoffStore(conn, self._handler, config_dir=self._config_dir)
             try:
                 resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)
             except ProtectiveExitHandoffNoLiveTargetError:
@@ -363,6 +380,89 @@ class AdmissionExecutionGateway:
                 # trigger/envelope, multiple candidates, relationship
                 # mismatches) is a genuine hard failure and propagates
                 # unchanged.
+                # Codex Ultra remediation (Finding 4), amended by the
+                # strict-postclosure duplicate remediation: `has_entry_
+                # never_admitted_for_exit` is tested first, strict `find_
+                # protective_fill_closed_episode` second. Historically,
+                # `find_protective_fill_closed_episode` hard-failed on
+                # *every* distinct intervening EXIT_LONG by design, so a
+                # stale second, distinct EXIT_LONG reusing an already-
+                # consumed protective-fill closure could never resolve as
+                # ALREADY_RESOLVED through it; the only sanctioned way such
+                # a later, distinct EXIT_LONG resolved was a genuinely fresh
+                # ENTER_LONG reactivation in between that was itself
+                # authentically REJECTED with zero downstream descendants
+                # (Phase 9 Packet B remediation, the one other narrowly-
+                # scoped, explicitly authorized soft reject). `find_
+                # protective_fill_closed_episode` has since been amended so
+                # an intervening EXIT_LONG with a `decision_time` strictly
+                # after the matched closure's own `closure_event_at` is
+                # skipped rather than hard-failed only once it also has no
+                # persisted `close_reservations` row at its own trigger_key
+                # (any state/episode) and no persisted order at its own
+                # deterministic SELL-side identity -- a rejection of two
+                # specific, candidate-linked persisted records, never a
+                # claim of exhaustively proven historical inertness.
+                # `decision_time` alone is never sufficient: `position_
+                # episodes` has no one-OPEN-per-strategy/symbol constraint
+                # (schema.py), so an earlier, independently-OPEN episode
+                # for the identical strategy/symbol can still be closed by
+                # a genuinely admitted such EXIT_LONG. One at or before
+                # that closure remains a hard failure, as does every
+                # intervening ENTER_LONG regardless of timing. Checking
+                # `has_entry_never_admitted_for_exit` first still ensures
+                # the fresh-rejected-reentry
+                # case is never masked by whichever outcome `find_
+                # protective_fill_closed_episode` reaches on the very same
+                # evidence graph. `has_entry_never_admitted_for_exit` is an
+                # exact causal proof, not an aggregate absence check: it
+                # authenticates that the immediately relevant ENTER_LONG for
+                # this exact strategy/symbol/timeframe reached a terminal
+                # REJECTED admission verdict with zero downstream
+                # reservation/order state, and only then returns `True`. A
+                # bare EXIT with no candidate at all, a pending/still-
+                # admitted candidate, a distinct intervening EXIT that
+                # already consumed the rejection, or any other genuine
+                # anomaly all fall through to the strict protective-fill-
+                # closure check (and, failing that, the hard failure) below
+                # unchanged. Any `ProtectiveExitHandoffRelationshipMismatch
+                # Error` (or other `ProtectiveExitHandoffStateError`
+                # sibling) either check raises is a genuine hard failure and
+                # propagates unchanged -- never caught or reinterpreted
+                # here.
+                if store.has_entry_never_admitted_for_exit(trigger_key=trigger_key):
+                    # Local SQLite evidence alone is never sufficient to
+                    # soften a hard failure: it is a journal, never the
+                    # source of truth (AGENTS.md rule 5). One coherent
+                    # broker/handler snapshot -- acquired only now, never
+                    # trusted from an earlier point in this call -- must
+                    # independently confirm zero *current* broker exposure
+                    # for this exact symbol before the local proof of zero
+                    # *local* downstream exposure is ever trusted.
+                    broker_evidence = BrokerEvidenceAdapter(self._handler).acquire()
+                    if not broker_evidence.is_coherent:
+                        raise ProtectiveExitHandoffIncoherentBrokerEvidenceError(
+                            f"trigger_key {trigger_key!r}: broker evidence did not stabilize "
+                            f"after {broker_evidence.retry_count} attempt(s) -- refusing to "
+                            "trust ENTRY_NEVER_ADMITTED against unconfirmed broker evidence"
+                        )
+                    if any(
+                        position.symbol == signal.symbol for position in broker_evidence.positions
+                    ) or any(
+                        order.symbol == signal.symbol
+                        for order in broker_evidence.broker_open_orders
+                    ):
+                        raise ProtectiveExitHandoffStateError(
+                            f"trigger_key {trigger_key!r}: local evidence proves the immediately "
+                            f"relevant ENTER_LONG for {signal.symbol!r} was never admitted, but "
+                            "the broker currently reports a live position or open order for this "
+                            "symbol -- refusing to trust local evidence over broker-grounded truth"
+                        )
+                    return AdmissionRouteReceipt(
+                        signal_action=signal.action,
+                        trigger_key=trigger_key,
+                        outcome="ENTRY_NEVER_ADMITTED",
+                    )
                 if (
                     store.find_protective_fill_closed_episode(
                         trigger_key=trigger_key, source_bar=source_bar
@@ -400,54 +500,6 @@ class AdmissionExecutionGateway:
                         signal_action=signal.action,
                         trigger_key=trigger_key,
                         outcome="ALREADY_RESOLVED",
-                    )
-                # Phase 9 Packet B remediation (the one other narrowly-
-                # scoped, explicitly authorized soft reject): a strategy
-                # tracks "I hold a position" as its own local flag,
-                # independent of whether its own ENTER_LONG was ever
-                # actually admitted (tracked upstream of this gateway).
-                # `has_entry_never_admitted_for_exit` is an exact causal
-                # proof, not an aggregate absence check: it authenticates
-                # that the immediately relevant ENTER_LONG for this exact
-                # strategy/symbol/timeframe reached a terminal REJECTED
-                # admission verdict with zero downstream reservation/order
-                # state, and only then returns `True`. A bare EXIT with no
-                # candidate at all, a pending/still-admitted candidate, a
-                # distinct intervening EXIT that already consumed the
-                # rejection, or any other genuine anomaly all fall through
-                # to the hard failure below unchanged.
-                if store.has_entry_never_admitted_for_exit(trigger_key=trigger_key):
-                    # Local SQLite evidence alone is never sufficient to
-                    # soften a hard failure: it is a journal, never the
-                    # source of truth (AGENTS.md rule 5). One coherent
-                    # broker/handler snapshot -- acquired only now, never
-                    # trusted from an earlier point in this call -- must
-                    # independently confirm zero *current* broker exposure
-                    # for this exact symbol before the local proof of zero
-                    # *local* downstream exposure is ever trusted.
-                    broker_evidence = BrokerEvidenceAdapter(self._handler).acquire()
-                    if not broker_evidence.is_coherent:
-                        raise ProtectiveExitHandoffIncoherentBrokerEvidenceError(
-                            f"trigger_key {trigger_key!r}: broker evidence did not stabilize "
-                            f"after {broker_evidence.retry_count} attempt(s) -- refusing to "
-                            "trust ENTRY_NEVER_ADMITTED against unconfirmed broker evidence"
-                        )
-                    if any(
-                        position.symbol == signal.symbol for position in broker_evidence.positions
-                    ) or any(
-                        order.symbol == signal.symbol
-                        for order in broker_evidence.broker_open_orders
-                    ):
-                        raise ProtectiveExitHandoffStateError(
-                            f"trigger_key {trigger_key!r}: local evidence proves the immediately "
-                            f"relevant ENTER_LONG for {signal.symbol!r} was never admitted, but "
-                            "the broker currently reports a live position or open order for this "
-                            "symbol -- refusing to trust local evidence over broker-grounded truth"
-                        )
-                    return AdmissionRouteReceipt(
-                        signal_action=signal.action,
-                        trigger_key=trigger_key,
-                        outcome="ENTRY_NEVER_ADMITTED",
                     )
                 raise
             if resolved.target is None:

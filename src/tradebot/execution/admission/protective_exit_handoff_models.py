@@ -12,6 +12,7 @@ local lookalike DTO — task-5c2-review-report.md Important 1).
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -129,6 +130,51 @@ class ProtectiveExitHandoffRelationshipMismatchError(ProtectiveExitHandoffError)
     """Raised when two durable rows this preparation binds together
     disagree on strategy/symbol/episode/parent/scale/quantity/price/order-
     shape identity."""
+
+
+class InterveningStrategySignalCausalOrigin(BaseModel):
+    """Immutable structured evidence for the exact intervening
+    strategy-signal trigger relationship mismatch
+    `find_protective_fill_closed_episode` raises when a strategy-signal
+    trigger falls between the selected candidate closure's opening ENTER
+    and the current EXIT_LONG's own decision_time. Carries only values
+    already authenticated at that raise site, for later causal binding
+    without parsing the exception's human-readable message."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    exit_trigger_key: str
+    intervening_trigger_key: str
+    position_episode_id: str
+    opening_entry_trigger_key: str
+    protective_close_reservation_id: str
+    protective_close_order_id: str
+    closure_event_at: datetime
+    exit_decision_time: datetime
+    reason_code: Literal["INTERVENING_STRATEGY_SIGNAL_TRIGGER"] = (
+        "INTERVENING_STRATEGY_SIGNAL_TRIGGER"
+    )
+
+
+class ProtectiveExitHandoffInterveningStrategySignalMismatchError(
+    ProtectiveExitHandoffRelationshipMismatchError
+):
+    """The one `ProtectiveExitHandoffRelationshipMismatchError` subtype
+    raised specifically at the exact intervening strategy-signal trigger
+    branch in `find_protective_fill_closed_episode`. Carries
+    `causal_origin`, immutable structured evidence
+    (`InterveningStrategySignalCausalOrigin`) sufficient for later causal
+    binding without parsing this exception's message. Preserves the base
+    class's existing human-readable message and inheritance -- every
+    caller catching `ProtectiveExitHandoffRelationshipMismatchError`
+    behaves identically. Every other relationship-mismatch raise site in
+    this module remains the plain base type."""
+
+    def __init__(
+        self, message: str, *, causal_origin: InterveningStrategySignalCausalOrigin
+    ) -> None:
+        super().__init__(message)
+        self.causal_origin = causal_origin
 
 
 class ProtectiveExitHandoffTargetEvidenceMismatchError(ProtectiveExitHandoffError):

@@ -84,6 +84,7 @@ import math
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 from tradebot.core.config import DEFAULT_CONFIG_DIR, load_settings
 from tradebot.core.models import Order, OrderSide, OrderType, SignalAction
@@ -788,20 +789,32 @@ def _parse_decision_time(raw_decision_time: str | None) -> datetime:
     return _parse_utc_timestamp("trigger_signal_envelopes.decision_time", raw_decision_time)
 
 
-def _resolve_market_type(symbol: str) -> str | None:
-    settings = load_settings(DEFAULT_CONFIG_DIR)
+def _resolve_market_type(symbol: str, config_dir: Path = DEFAULT_CONFIG_DIR) -> str | None:
+    """Resolves `symbol`'s own `market_type` from `config_dir`'s own
+    `settings.yaml` -- `config_dir` defaults to the committed
+    `DEFAULT_CONFIG_DIR` (preserving every pre-existing caller's exact
+    behavior), but a caller holding a specific run's own authoritative
+    runtime config snapshot (e.g. `tradebot.backtest.runner`'s capital-
+    safety classification, via `_verify_protective_fill_closure_graph_
+    authority`) must pass that snapshot explicitly here -- never silently
+    fall back to the committed default when a real run's own config could
+    genuinely diverge from it."""
+    settings = load_settings(config_dir)
     return next((entry.market_type for entry in settings.symbols if entry.symbol == symbol), None)
 
 
-def _resolve_time_in_force(symbol: str) -> str:
+def _resolve_time_in_force(symbol: str, config_dir: Path = DEFAULT_CONFIG_DIR) -> str:
     """Resolves time_in_force for `symbol`'s ordinary market-order close from
-    the authoritative, committed config/settings.yaml — never a
-    caller-supplied value. A symbol whose market_type this module has no
+    the authoritative `config_dir`'s own committed config/settings.yaml —
+    never a caller-supplied value. `config_dir` defaults to
+    `DEFAULT_CONFIG_DIR` for backward compatibility; see `_resolve_market_
+    type`'s own docstring for when a caller must pass its own explicit
+    snapshot instead. A symbol whose market_type this module has no
     mapping for (currently only "equity"/"crypto" are mapped), including a
     symbol absent from config/settings.yaml entirely, is a configuration gap
     this module cannot silently paper over, so it raises a typed
     UnsupportedMarketTypeForCloseAdmissionError instead."""
-    market_type = _resolve_market_type(symbol)
+    market_type = _resolve_market_type(symbol, config_dir=config_dir)
     time_in_force = _MARKET_TYPE_TIME_IN_FORCE.get(market_type) if market_type is not None else None
     if time_in_force is None:
         raise UnsupportedMarketTypeForCloseAdmissionError(
@@ -812,8 +825,10 @@ def _resolve_time_in_force(symbol: str) -> str:
     return time_in_force
 
 
-def _require_order_type_supported_for_market(symbol: str, order_type: OrderType) -> None:
-    market_type = _resolve_market_type(symbol)
+def _require_order_type_supported_for_market(
+    symbol: str, order_type: OrderType, config_dir: Path = DEFAULT_CONFIG_DIR
+) -> None:
+    market_type = _resolve_market_type(symbol, config_dir=config_dir)
     if market_type == "crypto" and order_type in _CRYPTO_UNSUPPORTED_SAFETY_ORDER_TYPES:
         raise UnsupportedOrderTypeForMarketError(
             f"order_type {order_type.value!r} is not supported for symbol {symbol!r} "
@@ -842,9 +857,21 @@ class Phase7BCloseReservationStore:
         broker: BrokerEvidenceSource,
         *,
         max_broker_retries: int = DEFAULT_MAX_SNAPSHOT_RETRIES,
+        config_dir: Path = DEFAULT_CONFIG_DIR,
     ) -> None:
         self._uow = Phase7BUnitOfWork(conn)
         self._broker_evidence_adapter = BrokerEvidenceAdapter(broker, max_broker_retries)
+        # Independent-review remediation (Finding 2, fourth pass): the one
+        # authoritative directory every config-resolved field this store's
+        # own TIF/market-type resolvers (`_resolve_time_in_force`/
+        # `_resolve_market_type`/`_require_order_type_supported_for_market`)
+        # use is resolved from -- defaults to the committed `DEFAULT_CONFIG_
+        # DIR` for every pre-existing caller's exact prior behavior; a
+        # caller composing this store for a specific run whose own runtime
+        # config genuinely diverges from the committed default (e.g.
+        # `ProtectiveExitHandoffStore`, threading its own caller's snapshot)
+        # must pass that exact snapshot explicitly.
+        self._config_dir = config_dir
 
     def get_close_reservation(self, close_reservation_id: str) -> CloseReservationRecord | None:
         row = self._uow.conn.execute(
@@ -1317,7 +1344,7 @@ class Phase7BCloseReservationStore:
         strategy_id = reservation_row["strategy_id"]
         symbol = reservation_row["symbol"]
         trigger_key = reservation_row["trigger_key"]
-        time_in_force = _resolve_time_in_force(symbol)
+        time_in_force = _resolve_time_in_force(symbol, config_dir=self._config_dir)
 
         envelope_row = conn.execute(
             "SELECT * FROM trigger_signal_envelopes WHERE trigger_key = ?", (trigger_key,)
@@ -1788,7 +1815,7 @@ class Phase7BCloseReservationStore:
                         existing,
                         client_order_id,
                         decision_time,
-                        _resolve_time_in_force(symbol),
+                        _resolve_time_in_force(symbol, config_dir=self._config_dir),
                         parent_row["trigger_key"],
                     )
                 if existing["state"] != "RESERVED" or any(
@@ -2061,7 +2088,7 @@ class Phase7BCloseReservationStore:
             client_order_id = generate_client_order_id(
                 strategy_id, symbol, OrderSide.SELL, decision_time
             )
-            time_in_force = _resolve_time_in_force(symbol)
+            time_in_force = _resolve_time_in_force(symbol, config_dir=self._config_dir)
 
             if state == "RESERVED":
                 expires_at = _parse_utc_timestamp(
@@ -2191,7 +2218,9 @@ class Phase7BCloseReservationStore:
                     "cannot itself produce"
                 )
 
-            _require_order_type_supported_for_market(reservation_row["symbol"], order_type)
+            _require_order_type_supported_for_market(
+                reservation_row["symbol"], order_type, config_dir=self._config_dir
+            )
 
             if state == "RESERVED":
                 expires_at = _parse_utc_timestamp(
@@ -2400,7 +2429,9 @@ class Phase7BCloseReservationStore:
                 reservation_row["remaining_quantity"], reservation_row["quantity_scale"]
             )
         )
-        time_in_force = _resolve_time_in_force(reservation_row["symbol"])
+        time_in_force = _resolve_time_in_force(
+            reservation_row["symbol"], config_dir=self._config_dir
+        )
         expected_canonical_identity = _build_safety_canonical_identity(
             reservation_row["strategy_id"], reservation_row["symbol"], safety_authorization_id
         )
@@ -2479,7 +2510,7 @@ class Phase7BCloseReservationStore:
                 reservation_row["remaining_quantity"], reservation_row["quantity_scale"]
             )
         )
-        time_in_force = _resolve_time_in_force(symbol)
+        time_in_force = _resolve_time_in_force(symbol, config_dir=self._config_dir)
         canonical_identity = _build_safety_canonical_identity(
             strategy_id, symbol, safety_authorization_id
         )

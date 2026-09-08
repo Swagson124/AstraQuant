@@ -70,18 +70,22 @@ from tradebot.backtest.validation_models import (
     StrategyTechnicalClassification,
     StrategyValidationEvidence,
     StrategyValidationVerdict,
+    ValidationCandidateIneligibility,
     ValidationConfig,
     ValidationFold,
+    ValidationRunKey,
     ValidationRunReceipt,
     _exact_model_fields,
     _revalidate_dataset_manifest,
     _revalidate_validation_config,
+    validation_candidate_scope_digest,
 )
 from tradebot.backtest.validation_runner import (
     ValidationRunRequest,
     hash_config_file,
     hash_materialized_data,
     hash_runtime_config_dir,
+    validation_terminal_authority_sha256,
 )
 from tradebot.core.config import (
     StrategyConfig,
@@ -96,6 +100,7 @@ __all__ = ["classify_strategy", "write_phase9_reports"]
 _CONCRETE_PATH_TYPES = (PosixPath, WindowsPath)
 _VALID_RUN_STAGES = frozenset({"training", "inner_validation", "outer_oos", "final_holdout"})
 _STRATEGY_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+_TIMEFRAME_TEXT_PATTERN = re.compile(r"^[1-9]\d*(?:minute|hour):(?:session_open|calendar)$")
 _METRIC_DECIMAL_QUANTUM = Decimal(1).scaleb(-MAX_SUPPORTED_SCALE)
 
 
@@ -131,6 +136,22 @@ def _quantize_metric_decimal(value: float, *, strictly_positive: bool = False) -
 def _require_canonical_strategy_name(value: object) -> str:
     if type(value) is not str or _STRATEGY_NAME_PATTERN.fullmatch(value) is None:
         raise ValueError(f"write_phase9_reports: expected a canonical strategy name, got {value!r}")
+    return value
+
+
+def _require_canonical_timeframe_text(strategy_name: str, value: object) -> str:
+    """Validates `value` is a full anchor-qualified canonical timeframe text
+    (`"{amount}{unit}:{anchor}"`, e.g. `"15minute:session_open"`) -- the
+    exact shape `runner._timeframe_text` produces and
+    `CapitalSafetyIneligibilityEvidence.timeframe` carries (Phase 9 P1
+    remediation). Never accepts an empty anchor suffix or any other
+    malformed text as a trusted `enabled_strategy_timeframes` entry."""
+    if type(value) is not str or _TIMEFRAME_TEXT_PATTERN.fullmatch(value) is None:
+        raise ValueError(
+            "write_phase9_reports: enabled_strategy_timeframes entry for strategy "
+            f'{strategy_name!r} must be a canonical "{{amount}}{{unit}}:{{anchor}}" timeframe '
+            f"text, got {value!r}"
+        )
     return value
 
 
@@ -595,6 +616,226 @@ def _authenticate_receipts(
             )
 
 
+def _revalidate_ineligibility(value: object) -> ValidationCandidateIneligibility:
+    return ValidationCandidateIneligibility.model_validate(
+        _exact_model_fields(value, ValidationCandidateIneligibility)
+    )
+
+
+def _authenticate_ineligibilities(
+    *,
+    ineligibilities: tuple[ValidationCandidateIneligibility, ...],
+    canonical_policy: ValidationConfig,
+    canonical_manifest: DatasetManifest,
+    canonical_folds: tuple[ValidationFold, ...],
+    verdicts: tuple[StrategyValidationVerdict, ...],
+    submitted_run_keys_by_digest: Mapping[str, ValidationRunKey] | None,
+    enabled_strategy_configs: Mapping[str, StrategyConfig] | None,
+    enabled_strategy_timeframes: Mapping[str, str] | None,
+) -> tuple[ValidationCandidateIneligibility, ...]:
+    """Bottom-up reconstructs and authenticates every one of
+    `ineligibilities` against every externally knowable scope authority this
+    call was supplied, or that this exact runtime can independently
+    recompute, before `write_phase9_reports` ever creates its output
+    directory or writes a single report file: the supplied
+    `canonical_policy`/`canonical_manifest`/`canonical_folds` (never an
+    unknown fold), the current process's own `validation_terminal_authority_
+    sha256()` (Phase 9 Packet B v6c terminal-authority binding -- never an
+    arbitrary caller-supplied digest, and never a stale one from an earlier
+    orchestration/protocol version), `run_key.strategy_name` against the
+    evidence's own re-verified `strategy_id`, `evidence.symbol`/
+    `evidence.timeframe` against `enabled_strategy_configs`/
+    `enabled_strategy_timeframes` (Phase 9 P1 remediation: `enabled_strategy_
+    timeframes` carries the exact full anchor/session/calendar-qualified
+    canonical timeframe text for `run_key.strategy_name` -- built by the
+    caller's own orchestration the identical way `ValidationRunner`'s sidecar
+    verification derives it (`runner._timeframe_text` of a `Timeframe`
+    resolved via that strategy's own configured `market_type`), never a
+    same-prefix/different-anchor value and never derived from the
+    evidence's own say-so), and -- via
+    `submitted_run_keys_by_digest` -- the exact already-materialized
+    `ValidationRunKey` this call's own orchestration built and submitted for
+    the triggering run (binding its `runtime_config_sha256`/
+    `engine_version`/`provenance_version`/`data_sha256`/`config_sha256` to a
+    value fixed at request-construction time, strictly before any subprocess
+    ever ran, never merely trusted from the ineligibility record's own
+    say-so alone).
+
+    A permanently disqualified candidate is never selected, ranked, or used
+    as a verdict's own `selected_candidate` (design doc: "contributes no
+    performance metrics, cannot be ranked, selected, used as fallback, or
+    satisfy/reach Gate A") -- enforced here by rejecting any verdict whose
+    own `(strategy_name, selected_candidate.candidate_hash)` matches a
+    disqualified candidate's exact strategy/candidate scope (Phase 9 P1-1
+    remediation: `candidate_hash` alone is only a function of
+    `strategy_type`/`parameter_values`, never `strategy_name` -- two
+    different strategies of the identical type sharing identical parameters
+    legitimately share one `candidate_hash`, so filtering on that field
+    alone would falsely reject an unrelated strategy's own genuinely safe
+    verdict). `validation_candidate_scope_digest` (the authoritative,
+    already-shared scope-identity helper -- never a hand-rolled duplicate)
+    additionally binds each disqualification to its own exact validated
+    campaign scope for defense-in-depth consistency checking."""
+    policy_sha256 = _model_identity_sha256(canonical_policy)
+    manifest_sha256 = _model_identity_sha256(canonical_manifest)
+    known_fold_shas = {_fold_identity_sha256(fold) for fold in canonical_folds}
+    current_terminal_authority_sha256 = validation_terminal_authority_sha256()
+    canonical = tuple(_revalidate_ineligibility(item) for item in ineligibilities)
+    digests = tuple(item.triggering_run_digest for item in canonical)
+    if len(set(digests)) != len(digests):
+        raise ValueError(
+            f"write_phase9_reports: ineligibilities must not contain duplicate "
+            f"triggering_run_digest values, got {digests!r}"
+        )
+    if tuple(sorted(digests)) != digests:
+        raise ValueError(
+            f"write_phase9_reports: ineligibilities must be sorted ascending by "
+            f"triggering_run_digest, got {digests!r}"
+        )
+    scope_digest_by_key: dict[tuple[str, str], str] = {}
+    for item in canonical:
+        _require_canonical_strategy_name(item.run_key.strategy_name)
+        if item.run_key.strategy_name != item.evidence.strategy_id:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} carries "
+                f"run_key.strategy_name {item.run_key.strategy_name!r}, which does not match its "
+                f"own re-verified evidence.strategy_id {item.evidence.strategy_id!r}"
+            )
+        # Phase 9 P1-1 remediation: `evidence.strategy_id` alone is only
+        # ever checked against `run_key.strategy_name` above -- both fields
+        # come from the identical self-reported evidence record, so that
+        # check alone never authenticates against anything external.
+        # `evidence.symbol`/`evidence.timeframe` are authenticated here
+        # against `enabled_strategy_configs` -- the exact enabled strategy
+        # configuration this call's own orchestration (never the evidence's
+        # own say-so) knows for `run_key.strategy_name`. Deliberately never
+        # `source_strategy_configs` (whose own coverage is exactly
+        # `candidates_by_strategy`, structurally excluding a disqualified
+        # strategy) and never merely "some entry with a matching name" --
+        # `enabled_strategy_configs` is orchestration's own complete,
+        # terminal-status-independent enabled-strategy roster.
+        authoritative_config = (
+            enabled_strategy_configs.get(item.run_key.strategy_name)
+            if enabled_strategy_configs is not None
+            else None
+        )
+        if authoritative_config is None:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} requires an "
+                "authoritative enabled_strategy_configs entry for strategy "
+                f"{item.run_key.strategy_name!r} -- never authenticated from the evidence's own "
+                "say-so alone"
+            )
+        if item.evidence.symbol != authoritative_config.symbol:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} carries "
+                f"evidence.symbol {item.evidence.symbol!r}, which does not match strategy "
+                f"{item.run_key.strategy_name!r}'s own authoritative enabled_strategy_configs "
+                f"symbol {authoritative_config.symbol!r}"
+            )
+        # Phase 9 P1 remediation: `evidence.timeframe` is a full anchor-
+        # qualified canonical text (`"{amount}{unit}:{anchor}"`, e.g.
+        # `"15minute:session_open"`), and this module never re-derives the
+        # anchor half itself -- doing so would require re-implementing
+        # `Timeframe.from_config`'s own per-symbol `market_type` resolution
+        # here, a second, divergence-prone copy of orchestration's own
+        # authority. `enabled_strategy_timeframes` is instead the caller's
+        # own exact, already-resolved value for this strategy, built the
+        # identical way `ValidationRunner`'s sidecar verification builds it
+        # -- an exact equality check, never a prefix/suffix-tolerant one, so
+        # a wrong anchor, an empty suffix, or any other non-identical
+        # canonical text is always rejected.
+        authoritative_timeframe = (
+            enabled_strategy_timeframes.get(item.run_key.strategy_name)
+            if enabled_strategy_timeframes is not None
+            else None
+        )
+        if authoritative_timeframe is None:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} requires an "
+                "authoritative enabled_strategy_timeframes entry for strategy "
+                f"{item.run_key.strategy_name!r} -- never authenticated from the evidence's own "
+                "say-so alone"
+            )
+        if item.evidence.timeframe != authoritative_timeframe:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} carries "
+                f"evidence.timeframe {item.evidence.timeframe!r}, which does not match strategy "
+                f"{item.run_key.strategy_name!r}'s own authoritative enabled_strategy_timeframes "
+                f"value {authoritative_timeframe!r}"
+            )
+        if item.run_key.fold_sha256 not in known_fold_shas:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} references "
+                f"fold_sha256 {item.run_key.fold_sha256!r}, which is not present in the supplied "
+                "fold plan -- unexpected ineligibility"
+            )
+        if item.terminal_authority_sha256 != current_terminal_authority_sha256:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} carries "
+                f"terminal_authority_sha256 {item.terminal_authority_sha256!r}, which does not "
+                f"match this runtime's own current validation_terminal_authority_sha256 "
+                f"{current_terminal_authority_sha256!r} -- never accepted as an arbitrary or "
+                "stale authority digest"
+            )
+        if item.run_key.validation_policy_sha256 != policy_sha256:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} carries "
+                f"validation_policy_sha256 {item.run_key.validation_policy_sha256!r}, which does "
+                f"not match the supplied validation_config's own hash {policy_sha256!r} -- cached "
+                "evidence from a different plan"
+            )
+        if item.run_key.dataset_manifest_sha256 != manifest_sha256:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} carries "
+                f"dataset_manifest_sha256 {item.run_key.dataset_manifest_sha256!r}, which does "
+                f"not match the supplied dataset_manifest's own hash {manifest_sha256!r} -- "
+                "cached evidence from a different plan"
+            )
+        if (
+            submitted_run_keys_by_digest is None
+            or item.triggering_run_digest not in submitted_run_keys_by_digest
+        ):
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} requires the "
+                "exact already-materialized ValidationRunKey this call's own orchestration "
+                "submitted for it -- never accepted on the ineligibility record's own say-so alone"
+            )
+        submitted_run_key = submitted_run_keys_by_digest[item.triggering_run_digest]
+        if submitted_run_key != item.run_key:
+            raise ValueError(
+                f"write_phase9_reports: ineligibility {item.triggering_run_digest} run_key does "
+                "not match the exact submitted ValidationRunKey this call's own orchestration "
+                "built for it -- runtime config/engine/provenance identity mismatch"
+            )
+        scope_key = (item.run_key.strategy_name, item.candidate_hash)
+        scope_digest = validation_candidate_scope_digest(item.run_key)
+        existing_scope_digest = scope_digest_by_key.get(scope_key)
+        if existing_scope_digest is not None and existing_scope_digest != scope_digest:
+            raise ValueError(
+                f"write_phase9_reports: strategy/candidate scope {scope_key!r} carries two "
+                "ineligibilities with disagreeing campaign scope digests "
+                f"({existing_scope_digest!r} vs {scope_digest!r}) -- never treated as the "
+                "identical disqualification scope"
+            )
+        scope_digest_by_key[scope_key] = scope_digest
+    disqualified_scope_keys = {
+        (item.run_key.strategy_name, item.candidate_hash) for item in canonical
+    }
+    for verdict in verdicts:
+        if verdict.selected_candidate is None:
+            continue
+        verdict_scope_key = (verdict.strategy_name, verdict.selected_candidate.candidate_hash)
+        if verdict_scope_key in disqualified_scope_keys:
+            raise ValueError(
+                f"write_phase9_reports: strategy {verdict.strategy_name!r} verdict selects "
+                f"candidate {verdict.selected_candidate.candidate_hash}, which is permanently "
+                "capital-safety disqualified -- a disqualified candidate can never be selected, "
+                "ranked, or used as a fallback"
+            )
+    return canonical
+
+
 def _canonical_selection_trace_entry(entry: object) -> StrategySelectionTrace:
     if not isinstance(entry, Mapping):
         raise ValueError(
@@ -853,9 +1094,16 @@ def _authenticate_selection_trace(
                 f"write_phase9_reports: strategy {strategy_name!r} trace verdict mismatch"
             )
         seal_hashes.add(entry.holdout_seal_sha256)
-    if len(seal_hashes) != 1:
-        raise ValueError("write_phase9_reports: every strategy trace must bind one identical seal")
     if expected_strategies:
+        # Task 8: when every configured strategy has become candidate-wide
+        # capital-safety terminal (or, pre-existing, no strategy is
+        # configured at all), `expected_strategies` -- and therefore `trace`
+        # -- is legitimately empty; `seal_hashes` is then empty too, which
+        # must never be treated as "every trace disagrees on its own seal".
+        if len(seal_hashes) != 1:
+            raise ValueError(
+                "write_phase9_reports: every strategy trace must bind one identical seal"
+            )
         if (
             holdout_seal_sha256 is None
             or len(holdout_seal_sha256) != 64
@@ -1337,6 +1585,10 @@ def write_phase9_reports(
     requests_by_digest: Mapping[str, ValidationRunRequest] | None = None,
     source_strategy_configs: Mapping[str, StrategyConfig] | None = None,
     holdout_seal_sha256: str | None = None,
+    ineligibilities: tuple[ValidationCandidateIneligibility, ...] = (),
+    submitted_run_keys_by_digest: Mapping[str, ValidationRunKey] | None = None,
+    enabled_strategy_configs: Mapping[str, StrategyConfig] | None = None,
+    enabled_strategy_timeframes: Mapping[str, str] | None = None,
 ) -> tuple[Path, ...]:
     """Writes the canonical, atomic, sorted-by-stable-identity Phase 9
     evidence set into `output_dir` and returns the exact sorted tuple of
@@ -1359,7 +1611,38 @@ def write_phase9_reports(
     immutable on-disk seal registry), never merely checked for internal
     agreement across strategies, so a wrong or forged seal value that
     happens to be repeated consistently across every trace entry can never
-    slip through undetected."""
+    slip through undetected.
+
+    `ineligibilities` (Task 8: candidate-wide capital-safety terminal
+    disqualification) is authenticated (`_authenticate_ineligibilities`) and
+    written verbatim, canonically sorted by `triggering_run_digest`, to
+    `capital_safety_ineligible.jsonl`, and surfaced in
+    `phase9_verification_summary.json`. Every ineligibility's own scope is
+    authenticated against the exact strategy/candidate scope it disqualifies
+    (`(strategy_name, candidate_hash)`, never `candidate_hash` alone -- Phase
+    9 P1-1 remediation), the supplied fold plan, this runtime's own current
+    `validation_terminal_authority_sha256`, its own evidence's
+    `strategy_id`/`symbol` against `enabled_strategy_configs` and its own
+    evidence's `timeframe` against `enabled_strategy_timeframes` (both
+    orchestration's own complete, terminal-status-independent enabled-
+    strategy roster -- deliberately never `source_strategy_configs`, whose
+    own coverage is exactly `candidates_by_strategy` and therefore
+    structurally excludes a disqualified strategy; required whenever
+    `ineligibilities` is non-empty -- Phase 9 P1-1/P1 remediation: never
+    authenticated from the evidence's own self-reported say-so alone).
+    `enabled_strategy_timeframes` must carry the exact full anchor-qualified
+    canonical timeframe text for every strategy in `enabled_strategy_configs`
+    -- an exact equality check, never a prefix match, so a wrong anchor or
+    empty suffix is always rejected. And -- via `submitted_run_keys_by_digest`
+    (required whenever `ineligibilities` is non-empty) -- the exact `ValidationRunKey`
+    this call's own orchestration already built and submitted for it. A
+    disqualified candidate never contributes a performance metric, is never
+    ranked or selected, and can never satisfy or reach Gate A eligibility:
+    it is structurally absent from `candidates_by_strategy`/`receipts`/
+    `verdicts` (the caller's own responsibility -- this call only
+    authenticates that no verdict's own `selected_candidate` resurrects a
+    disqualified strategy/candidate scope), and its own classification is
+    never one of `StrategyTechnicalClassification`'s members."""
     if type(output_dir) not in _CONCRETE_PATH_TYPES:
         raise ValueError(
             f"write_phase9_reports: output_dir must be a concrete Path, got {output_dir!r}"
@@ -1421,12 +1704,39 @@ def write_phase9_reports(
         if source_strategy_configs is not None
         else None
     )
+    canonical_enabled_strategies = (
+        {
+            name: _canonical_source_strategy(name, config)
+            for name, config in enabled_strategy_configs.items()
+        }
+        if enabled_strategy_configs is not None
+        else None
+    )
     if canonical_source_strategies is not None and set(canonical_source_strategies) != set(
         canonical_candidates_by_strategy
     ):
         raise ValueError(
             "write_phase9_reports: source strategy configurations must exactly cover report "
             "strategies"
+        )
+    canonical_enabled_timeframes = (
+        {
+            _require_canonical_strategy_name(name): _require_canonical_timeframe_text(
+                name, timeframe
+            )
+            for name, timeframe in enabled_strategy_timeframes.items()
+        }
+        if enabled_strategy_timeframes is not None
+        else None
+    )
+    if canonical_enabled_strategies is not None and (
+        canonical_enabled_timeframes is None
+        or set(canonical_enabled_timeframes) != set(canonical_enabled_strategies)
+    ):
+        raise ValueError(
+            "write_phase9_reports: enabled_strategy_timeframes must be supplied and exactly "
+            "cover enabled_strategy_configs' own strategy set whenever enabled_strategy_configs "
+            "is supplied"
         )
 
     _authenticate_receipts(
@@ -1458,6 +1768,16 @@ def write_phase9_reports(
         source_strategy_configs=canonical_source_strategies,
         holdout_seal_sha256=holdout_seal_sha256,
     )
+    canonical_ineligibilities = _authenticate_ineligibilities(
+        ineligibilities=ineligibilities,
+        canonical_policy=canonical_policy,
+        canonical_manifest=canonical_manifest,
+        canonical_folds=canonical_folds,
+        verdicts=canonical_verdicts,
+        submitted_run_keys_by_digest=submitted_run_keys_by_digest,
+        enabled_strategy_configs=canonical_enabled_strategies,
+        enabled_strategy_timeframes=canonical_enabled_timeframes,
+    )
     _authenticate_artifact_evidence(
         output_dir=output_dir,
         requests_by_digest=requests_by_digest,
@@ -1485,6 +1805,14 @@ def write_phase9_reports(
         for entry in canonical_trace
     ]
     trace_body = ("\n".join(trace_lines) + "\n") if trace_lines else ""
+    ordered_ineligibilities = tuple(
+        sorted(canonical_ineligibilities, key=lambda i: i.triggering_run_digest)
+    )
+    ineligibility_lines = [
+        json.dumps(i.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        for i in ordered_ineligibilities
+    ]
+    ineligibilities_body = ("\n".join(ineligibility_lines) + "\n") if ineligibility_lines else ""
     summary = {
         "schema_version": 1,
         "strategy_count": len(ordered_verdicts),
@@ -1494,9 +1822,22 @@ def write_phase9_reports(
             for v in ordered_verdicts
             if v.classification is StrategyTechnicalClassification.ELIGIBLE_FOR_GATE_A_REVIEW
         ),
+        # Task 8: a candidate-wide capital-safety terminal disqualification
+        # is never one of StrategyTechnicalClassification's own members and
+        # never counted in classifications/eligible_strategy_names above --
+        # surfaced here instead, prominently and deterministically, keyed by
+        # its own candidate_hash/strategy_name identity.
+        "capital_safety_ineligible_count": len(ordered_ineligibilities),
+        "capital_safety_ineligible_candidate_hashes": sorted(
+            {i.candidate_hash for i in ordered_ineligibilities}
+        ),
+        "capital_safety_ineligible_strategy_names": sorted(
+            {i.run_key.strategy_name for i in ordered_ineligibilities}
+        ),
     }
     payloads: dict[str, bytes] = {
         "candidate_catalog.json": _canonical_json_bytes(catalog),
+        "capital_safety_ineligible.jsonl": ineligibilities_body.encode("utf-8"),
         "dataset_manifest.json": _canonical_json_bytes(canonical_manifest.model_dump(mode="json")),
         "fold_plan.json": _canonical_json_bytes(
             [fold.model_dump(mode="json") for fold in canonical_folds]

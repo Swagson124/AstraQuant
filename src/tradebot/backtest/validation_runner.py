@@ -45,10 +45,14 @@ remaining candidate as a fresh, explicitly-scrubbed-environment subprocess of
 `scripts/run_backtest.py` -- never a shell, never the parent's full
 `os.environ` -- through a bounded `ProcessPoolExecutor`. Every receipt is
 written once via sibling-temp-file atomic replacement; the final returned
-tuple is always sorted by `run_key.digest`, so worker completion order can
-never affect it. No semantic failure (a nonzero `run_backtest.py` exit, or a
-malformed/missing output) is ever automatically retried -- it propagates as
-`ValidationRunError` and the caller decides what to do next.
+`ValidationRunBatchResult`'s `receipts`/`ineligibilities` are each always
+sorted by digest, so worker completion order can never affect either. No
+semantic failure (a nonzero `run_backtest.py` exit, or a malformed/missing
+output) is ever automatically retried -- it propagates as `ValidationRunError`
+and the caller decides what to do next. A candidate proven candidate-wide
+capital-safety-ineligible is durably sealed under a dedicated `terminal/`
+evidence directory (Task 8 aggregation seam, `ValidationRunBatchResult`'s own
+docstring) -- see `validation_candidate_scope_digest`.
 
 Pure-of-secrets module: no `.env` read, no broker SDK import, no network
 call of its own -- its only external I/O is the explicit `subprocess.run`
@@ -62,15 +66,18 @@ import hashlib
 import importlib
 import inspect
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import Executor, ProcessPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PosixPath, WindowsPath
 
 from pydantic import BaseModel, ConfigDict, model_validator
@@ -87,20 +94,35 @@ from tradebot.backtest.artifacts import (
     _reconstruct_canonical_provenance,
     build_run_id,
 )
+from tradebot.backtest.capital_safety_protocol import (
+    CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE,
+    CAPITAL_SAFETY_SIDECAR_FILENAME,
+    CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION,
+    CapitalSafetyIneligibilityEvidence,
+    require_sha256_or_none,
+)
 from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.runner import (
     RunBacktestInputError,
     _copy_exact_bytes,
+    _load_backtest_config,
+    _load_run_provenance,
     _snapshot_data_paths,
     _snapshot_runtime_config_dir,
+    _timeframe_text,
 )
 from tradebot.backtest.validation_models import (
+    ValidationCandidateIneligibility,
+    ValidationRunBatchResult,
     ValidationRunKey,
     ValidationRunReceipt,
     _require_sha256,
     _revalidate_validation_run_key,
     _validation_run_key_digest,
+    build_validation_candidate_ineligibility,
+    validation_candidate_scope_digest,
 )
+from tradebot.strategies.base import build_strategies_from_config
 
 __all__ = [
     "ValidationRunError",
@@ -110,11 +132,88 @@ __all__ = [
     "hash_config_file",
     "hash_materialized_data",
     "hash_runtime_config_dir",
+    "validation_terminal_authority_sha256",
 ]
 
 _CONCRETE_PATH_TYPES = (PosixPath, WindowsPath)
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_RUN_BACKTEST_SCRIPT = _REPO_ROOT / "scripts" / "run_backtest.py"
+
+_TERMINAL_AUTHORITY_RELATIVE_PATHS = (
+    "src/tradebot/backtest/capital_safety_protocol.py",
+    "src/tradebot/backtest/validation_models.py",
+    "src/tradebot/backtest/validation_runner.py",
+    "scripts/run_backtest.py",
+    "scripts/run_validation.py",
+)
+"""The exact, explicit closure of validation-orchestration/protocol authority
+files a candidate-wide terminal disqualification's own scope is bound
+against (independent-review remediation, "candidate terminal scope must be
+content-bound to validation orchestration/protocol authority") -- the
+capital-safety evidence schema/authentication protocol, the terminal-record
+schema and its scheduling/aggregation logic, and the two CLI entrypoints
+that drive them. Deliberately never derived from `_engine_version`'s own
+closure walk: that closure covers the *replay engine* (risk/execution/
+strategy code an ordinary backtest replay exercises), a distinct concern
+from *whether a run is terminal-ineligible at all*, which is what this list
+covers."""
+
+_TERMINAL_AUTHORITY_SCHEMA_VERSION = 1
+
+
+def validation_terminal_authority_sha256() -> str:
+    """The deterministic content identity of every
+    `_TERMINAL_AUTHORITY_RELATIVE_PATHS` file's own exact current bytes, as
+    an explicit manifest of `{identity, digest}` pairs sorted by identity,
+    hashed with the same canonical-JSON convention `_engine_version` already
+    uses. Reads each file's bytes fresh from disk on every call -- exactly
+    the same "hash a fixed, explicit file list's own current on-disk bytes"
+    pattern `_engine_version` already applies to `scripts/run_backtest.py`
+    from within this very module, so a function defined inside
+    `validation_runner.py` hashing `validation_runner.py`'s own current
+    bytes is not a self-referential paradox: it is an ordinary, well-defined
+    read of whatever bytes are already durably on disk at call time, no
+    different in kind from hashing any of the other four listed files.
+    Editing this function (or any other line in one of the five files)
+    necessarily changes that file's own digest and therefore this aggregate
+    -- the intended, unambiguous consequence, not a hashing cycle."""
+    entries = [
+        {
+            "identity": relative_path,
+            "digest": hashlib.sha256((_REPO_ROOT / relative_path).read_bytes()).hexdigest(),
+        }
+        for relative_path in _TERMINAL_AUTHORITY_RELATIVE_PATHS
+    ]
+    entries.sort(key=lambda entry: entry["identity"])
+    payload = {"schema_version": _TERMINAL_AUTHORITY_SCHEMA_VERSION, "files": entries}
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _terminal_candidate_scope_digest(
+    candidate_scope_digest: str, terminal_authority_sha256: str
+) -> str:
+    """The exact identity `_persist_terminal_event`/`_scan_terminal_evidence`
+    group and file-name durable terminal-disqualification evidence by:
+    `validation_candidate_scope_digest`'s own candidate/campaign identity
+    combined with the exact current `validation_terminal_authority_sha256`
+    -- so a genuine edit to any one of the five validation-orchestration/
+    protocol authority files always yields a fresh terminal scope. A prior
+    terminal record captured under a since-changed authority therefore never
+    silently continues to disqualify the identical candidate under new
+    orchestration code: it simply falls outside every current request's own
+    current-authority scope (though `_scan_terminal_evidence` still fully
+    re-verifies its own internal self-consistency regardless of relevance,
+    per that function's own docstring)."""
+    payload = {
+        "candidate_scope_digest": candidate_scope_digest,
+        "terminal_authority_sha256": terminal_authority_sha256,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
 
 _ENGINE_SOURCE_MODULES = (
     "tradebot.core.engine",
@@ -159,6 +258,16 @@ _VALIDATION_RUN_KEY_ARTIFACT_FILE_NAME = "validation_run_key.json"
 _RENAME_MAX_ATTEMPTS = 5
 _RENAME_RETRY_DELAY_SECONDS = 0.05
 _INPUT_SNAPSHOT_DIR_PREFIX = "tradebot-validation-input-snapshot-"
+
+_DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 21600
+"""Conservative default ceiling (6 hours) on one candidate's fresh
+`scripts/run_backtest.py` subprocess -- generous enough to never prematurely
+kill a legitimate long historical replay across this project's full
+multi-year, multi-symbol dataset, but bounded so a genuinely hung child
+process (a bug, not a slow-but-progressing replay) can never block a
+validation batch indefinitely. Configurable per `ValidationRunner` instance
+(`subprocess_timeout_seconds`) for callers with a different basis for what
+"conservative" means for their own workload."""
 
 
 class ValidationRunError(Exception):
@@ -750,6 +859,262 @@ def _read_validation_run_key_artifact(output_root: Path, digest: str) -> Validat
         ) from exc
 
 
+_CAPITAL_SAFETY_SIDECAR_FIELDS = frozenset(
+    {
+        "schema_version",
+        "run_id",
+        "validation_run_key_digest",
+        "validation_candidate_hash",
+        "evidence",
+        "content_hash",
+    }
+)
+
+
+def _read_capital_safety_sidecar_strict(path: Path, *, context: str) -> dict:
+    """Strictly parses and locally re-verifies one capital-safety-ineligible
+    sidecar written by `scripts/run_backtest.py`'s own dedicated-exit-code
+    transport (see that module's docstring) -- exactly the declared field
+    set (an `extra="forbid"` equivalent for this plain JSON dict), the exact
+    declared `CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION`, and a `content_hash`
+    that independently recomputes over `{schema_version, run_id,
+    validation_run_key_digest, validation_candidate_hash, evidence}` using
+    the identical canonical encoding the CLI itself hashed. Never trusted on
+    the strength of merely existing or merely parsing as JSON.
+    `validation_run_key_digest`/`validation_candidate_hash` (Phase 9 sidecar
+    substitution remediation) must each be `None` or a canonical SHA-256
+    digest, and must be both-or-neither -- the caller (`_handle_capital_
+    safety_ineligible_exit`) is the one that knows the requesting candidate's
+    own identity and refuses a `None` binding or a mismatched one."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValidationRunError(
+            f"{context}: could not read capital-safety sidecar at {path}: {exc}"
+        ) from exc
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidationRunError(
+            f"{context}: capital-safety sidecar at {path} is not valid JSON: {exc}"
+        ) from exc
+    if type(payload) is not dict or set(payload) != _CAPITAL_SAFETY_SIDECAR_FIELDS:
+        raise ValidationRunError(
+            f"{context}: capital-safety sidecar at {path} must contain exactly "
+            f"{sorted(_CAPITAL_SAFETY_SIDECAR_FIELDS)!r}, got "
+            f"{sorted(payload) if type(payload) is dict else type(payload).__name__!r}"
+        )
+    if payload["schema_version"] != CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION:
+        raise ValidationRunError(
+            f"{context}: capital-safety sidecar schema_version must be "
+            f"{CAPITAL_SAFETY_SIDECAR_SCHEMA_VERSION}, got {payload['schema_version']!r}"
+        )
+    if type(payload["run_id"]) is not str or not payload["run_id"]:
+        raise ValidationRunError(
+            f"{context}: capital-safety sidecar run_id must be a non-empty string, got "
+            f"{payload['run_id']!r}"
+        )
+    try:
+        require_sha256_or_none(
+            "capital-safety sidecar validation_run_key_digest", payload["validation_run_key_digest"]
+        )
+        require_sha256_or_none(
+            "capital-safety sidecar validation_candidate_hash", payload["validation_candidate_hash"]
+        )
+    except ValueError as exc:
+        raise ValidationRunError(f"{context}: {exc}") from exc
+    if (payload["validation_run_key_digest"] is None) != (
+        payload["validation_candidate_hash"] is None
+    ):
+        raise ValidationRunError(
+            f"{context}: capital-safety sidecar validation_run_key_digest/"
+            "validation_candidate_hash must both be null or both be set, got "
+            f"{payload['validation_run_key_digest']!r} / {payload['validation_candidate_hash']!r}"
+        )
+    if type(payload["content_hash"]) is not str:
+        raise ValidationRunError(
+            f"{context}: capital-safety sidecar content_hash must be a string, got "
+            f"{payload['content_hash']!r}"
+        )
+    content_fields = {
+        "schema_version": payload["schema_version"],
+        "run_id": payload["run_id"],
+        "validation_run_key_digest": payload["validation_run_key_digest"],
+        "validation_candidate_hash": payload["validation_candidate_hash"],
+        "evidence": payload["evidence"],
+    }
+    recomputed_content_hash = hashlib.sha256(
+        json.dumps(content_fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if payload["content_hash"] != recomputed_content_hash:
+        raise ValidationRunError(
+            f"{context}: capital-safety sidecar content_hash does not match its own recomputed "
+            "content -- truncated, substituted, or tampered"
+        )
+    return payload
+
+
+def _handle_capital_safety_ineligible_exit(
+    *,
+    digest: str,
+    staging_dir: Path,
+    request: ValidationRunRequest,
+    snapshot_config_path: Path,
+    snapshot_data_paths: tuple[Path, ...],
+    snapshot_runtime_config_dir: Path,
+    terminal_authority_sha256: str,
+) -> ValidationCandidateIneligibility:
+    """Converts the dedicated capital-safety exit code into a typed,
+    independently re-verified `ValidationCandidateIneligibility` (Task 8
+    dedicated-exit-code remediation) -- every check here is fatal
+    (`ValidationRunError`) on any ambiguity: a missing/extra staging-
+    workspace entry, a malformed or tampered sidecar, a sidecar whose own
+    `run_id` disagrees with the run identity this exact request's own
+    (already hash-verified) snapshot inputs independently derive, or (Phase 9
+    sidecar substitution remediation) a sidecar whose own
+    `validation_run_key_digest`/`validation_candidate_hash` binding is
+    `None` or disagrees with this exact requesting candidate's own
+    `request.run_key`, whose `evidence.strategy_id` disagrees with
+    `request.run_key.strategy_name`, or whose `evidence.symbol`/
+    `evidence.timeframe` disagree with the one exact enabled strategy this
+    request's own snapshotted runtime configuration declares for that
+    strategy name -- never trusted on the strength of the dedicated exit
+    code, an internally self-consistent `content_hash`, or a merely-matching
+    `run_id` alone: a sidecar genuinely produced for a different candidate
+    (e.g. a different symbol/timeframe sharing byte-identical config/data/
+    runtime-config inputs, and therefore the identical `run_id`) must still
+    be rejected for this candidate. Persists nothing of its own; the caller
+    decides what to do with the returned record (Task 8 next seam: candidate-
+    wide terminal-cache persistence and `ValidationRunner.run` aggregation
+    are deliberately out of scope here)."""
+    if not staging_dir.is_dir():
+        raise ValidationRunError(
+            f"candidate run {digest}: dedicated capital-safety exit code but no output workspace "
+            f"was produced at {staging_dir}"
+        )
+    sidecar_path = staging_dir / CAPITAL_SAFETY_SIDECAR_FILENAME
+    entries = sorted(staging_dir.iterdir())
+    if entries != [sidecar_path]:
+        raise ValidationRunError(
+            f"candidate run {digest}: dedicated capital-safety exit code requires exactly one "
+            f"{CAPITAL_SAFETY_SIDECAR_FILENAME} sidecar and no other output-workspace entry, got "
+            f"{[p.name for p in entries]!r}"
+        )
+
+    payload = _read_capital_safety_sidecar_strict(sidecar_path, context=f"candidate run {digest}")
+
+    if payload["validation_run_key_digest"] is None or payload["validation_candidate_hash"] is None:
+        raise ValidationRunError(
+            f"candidate run {digest}: capital-safety sidecar carries no validation run-key "
+            "binding (null validation_run_key_digest/validation_candidate_hash) -- refusing to "
+            "trust a sidecar that was not produced for this exact validation-run identity"
+        )
+    if payload["validation_run_key_digest"] != request.run_key.digest:
+        raise ValidationRunError(
+            f"candidate run {digest}: capital-safety sidecar validation_run_key_digest "
+            f"{payload['validation_run_key_digest']!r} does not match this exact request's own "
+            f"run_key.digest {request.run_key.digest!r}"
+        )
+    if payload["validation_candidate_hash"] != request.run_key.candidate_hash:
+        raise ValidationRunError(
+            f"candidate run {digest}: capital-safety sidecar validation_candidate_hash "
+            f"{payload['validation_candidate_hash']!r} does not match this exact request's own "
+            f"run_key.candidate_hash {request.run_key.candidate_hash!r}"
+        )
+
+    try:
+        evidence = CapitalSafetyIneligibilityEvidence.model_validate(payload["evidence"])
+    except (TypeError, ValueError) as exc:
+        raise ValidationRunError(
+            f"candidate run {digest}: capital-safety sidecar evidence failed to revalidate: {exc}"
+        ) from exc
+
+    if evidence.strategy_id != request.run_key.strategy_name:
+        raise ValidationRunError(
+            f"candidate run {digest}: capital-safety sidecar evidence.strategy_id "
+            f"{evidence.strategy_id!r} does not match this exact request's own "
+            f"run_key.strategy_name {request.run_key.strategy_name!r}"
+        )
+
+    try:
+        enabled_strategies = build_strategies_from_config(snapshot_runtime_config_dir)
+    except ValueError as exc:
+        raise ValidationRunError(
+            f"candidate run {digest}: could not independently parse the snapshotted runtime "
+            f"configuration's enabled strategies: {exc}"
+        ) from exc
+    matching_strategies = [
+        strategy
+        for strategy in enabled_strategies
+        if strategy.strategy_id == request.run_key.strategy_name
+    ]
+    if len(matching_strategies) != 1:
+        raise ValidationRunError(
+            f"candidate run {digest}: this request's own snapshotted runtime configuration "
+            f"must declare exactly one enabled strategy named "
+            f"{request.run_key.strategy_name!r}, found {len(matching_strategies)}"
+        )
+    (matched_strategy,) = matching_strategies
+    matched_timeframe_text = _timeframe_text(matched_strategy.timeframe)
+    if evidence.symbol != matched_strategy.symbol or evidence.timeframe != matched_timeframe_text:
+        raise ValidationRunError(
+            f"candidate run {digest}: capital-safety sidecar evidence "
+            f"symbol/timeframe ({evidence.symbol!r}, {evidence.timeframe!r}) does not match the "
+            f"exact enabled candidate strategy {request.run_key.strategy_name!r}'s own "
+            f"configured symbol/timeframe ({matched_strategy.symbol!r}, "
+            f"{matched_timeframe_text!r})"
+        )
+
+    try:
+        expected_config = _load_backtest_config(snapshot_config_path)
+        expected_provenance = _load_run_provenance(snapshot_runtime_config_dir)
+    except RunBacktestInputError as exc:
+        raise ValidationRunError(
+            f"candidate run {digest}: could not independently derive the expected run_id from "
+            f"this request's own snapshot inputs: {exc}"
+        ) from exc
+    expected_run_id = build_run_id(
+        config=expected_config,
+        data_paths=snapshot_data_paths,
+        provenance=expected_provenance,
+        score_start=request.score_start,
+        score_end=request.score_end,
+    )
+    if expected_run_id != payload["run_id"]:
+        raise ValidationRunError(
+            f"candidate run {digest}: capital-safety sidecar run_id {payload['run_id']!r} does "
+            "not match the run identity independently derived from this exact request's own "
+            f"config/data/runtime/score-window inputs ({expected_run_id!r})"
+        )
+
+    return build_validation_candidate_ineligibility(
+        run_key=request.run_key,
+        run_id=payload["run_id"],
+        sidecar_content_hash=payload["content_hash"],
+        evidence=evidence,
+        captured_at=datetime.now(UTC),
+        terminal_authority_sha256=terminal_authority_sha256,
+    )
+
+
+def _refuse_preexisting_staging_workspace_evidence(staging_dir: Path, digest: str) -> None:
+    """Refuses to silently discard a pre-existing capital-safety sidecar or
+    produced output directory left behind in `staging_dir` by an earlier
+    attempt at this exact digest (Task 8 dedicated-exit-code remediation) --
+    this worker never deletes stale evidence just to make a rerun pass.
+    Ordinary empty/partial scratch (no sidecar, no produced directory) is
+    still safely cleared by the caller immediately afterward."""
+    sidecar_path = staging_dir / CAPITAL_SAFETY_SIDECAR_FILENAME
+    produced_dirs = [p for p in staging_dir.iterdir() if p.is_dir()]
+    if sidecar_path.exists() or produced_dirs:
+        raise ValidationRunError(
+            f"candidate run {digest}: refusing to launch -- staging workspace {staging_dir} "
+            "already contains prior evidence (a capital-safety sidecar and/or a produced output "
+            "directory) from an earlier attempt; this worker never deletes stale evidence to make "
+            "a rerun pass"
+        )
+
+
 def _run_candidate_subprocess(
     request: ValidationRunRequest,
     *,
@@ -757,7 +1122,9 @@ def _run_candidate_subprocess(
     python_executable: str,
     run_backtest_script: Path,
     repo_root: Path,
-) -> ValidationRunReceipt:
+    terminal_authority_sha256: str,
+    subprocess_timeout_seconds: float,
+) -> ValidationRunReceipt | ValidationCandidateIneligibility:
     """Launches one fresh, explicitly-scrubbed-environment, no-shell
     subprocess of `run_backtest_script` for `request`, then verifies and
     durably records its output. Runs inside a `ProcessPoolExecutor` worker
@@ -785,7 +1152,15 @@ def _run_candidate_subprocess(
     window as far as Python's own file primitives permit); a mutation
     landing after the snapshot copy can no longer reach the child at all,
     regardless of how much wall-clock time subsequently passes. The
-    snapshot directory is removed in a `finally` block on every exit path."""
+    snapshot directory is removed in a `finally` block on every exit path.
+
+    `terminal_authority_sha256` is `ValidationRunner.run`'s own single
+    computed-at-validation-start `validation_terminal_authority_sha256()`,
+    forwarded verbatim into any `ValidationCandidateIneligibility` this call
+    builds. `subprocess_timeout_seconds` bounds the child's wall-clock
+    runtime -- a `subprocess.TimeoutExpired` becomes a fatal
+    `ValidationRunError` (never silently retried, never treated as anything
+    other than an ordinary semantic failure of this exact run)."""
     digest = request.run_key.digest
     snapshot_root = Path(tempfile.mkdtemp(prefix=_INPUT_SNAPSHOT_DIR_PREFIX))
     try:
@@ -833,6 +1208,7 @@ def _run_candidate_subprocess(
 
         staging_dir = output_root / "staging" / digest
         if staging_dir.exists():
+            _refuse_preexisting_staging_workspace_evidence(staging_dir, digest)
             shutil.rmtree(staging_dir, ignore_errors=True)
         staging_dir.parent.mkdir(parents=True, exist_ok=True)
 
@@ -847,6 +1223,10 @@ def _run_candidate_subprocess(
             str(staging_dir),
             "--runtime-config-dir",
             str(snapshot_runtime_config_dir),
+            "--validation-run-key-digest",
+            request.run_key.digest,
+            "--validation-candidate-hash",
+            request.run_key.candidate_hash,
         ]
         if request.score_start is not None:
             argv.extend(
@@ -857,20 +1237,55 @@ def _run_candidate_subprocess(
                     request.score_end.isoformat(),
                 ]
             )
-        completed = subprocess.run(  # noqa: S603 - argv is built entirely from snapshot Paths
-            argv,
-            cwd=str(repo_root),
-            env=_scrubbed_environment(repo_root),
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
+        try:
+            completed = subprocess.run(  # noqa: S603 - argv is built entirely from snapshot Paths
+                argv,
+                cwd=str(repo_root),
+                env=_scrubbed_environment(repo_root),
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=subprocess_timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValidationRunError(
+                f"candidate run {digest}: subprocess exceeded the "
+                f"{subprocess_timeout_seconds}s validation timeout and was terminated"
+            ) from exc
+
+        ineligibility: ValidationCandidateIneligibility | None = None
+        if completed.returncode == CAPITAL_SAFETY_INELIGIBLE_EXIT_CODE:
+            # Handled here, still inside this `try`, while `snapshot_config_
+            # path`/`snapshot_data_paths`/`snapshot_runtime_config_dir` (the
+            # frozen-content inputs the expected run_id is independently
+            # derived from) are still present -- `finally` below removes
+            # `snapshot_root` on every exit path, this one included.
+            ineligibility = _handle_capital_safety_ineligible_exit(
+                digest=digest,
+                staging_dir=staging_dir,
+                request=request,
+                snapshot_config_path=snapshot_config_path,
+                snapshot_data_paths=snapshot_data_paths,
+                snapshot_runtime_config_dir=snapshot_runtime_config_dir,
+                terminal_authority_sha256=terminal_authority_sha256,
+            )
     finally:
         shutil.rmtree(snapshot_root, ignore_errors=True)
+
+    if ineligibility is not None:
+        return ineligibility
+
     if completed.returncode != 0:
         raise ValidationRunError(
             f"candidate run {digest} failed (exit {completed.returncode}): "
             f"{completed.stderr.strip()[-2000:]}"
+        )
+
+    capital_safety_sidecar_path = staging_dir / CAPITAL_SAFETY_SIDECAR_FILENAME
+    if capital_safety_sidecar_path.exists():
+        raise ValidationRunError(
+            f"candidate run {digest}: exited successfully (0) but a capital-safety sidecar "
+            f"{capital_safety_sidecar_path} is also present -- ambiguous, refusing"
         )
 
     produced = (
@@ -900,6 +1315,181 @@ def _run_candidate_subprocess(
     return receipt
 
 
+_TERMINAL_DIR_NAME = "terminal"
+"""The dedicated validation-output evidence subdirectory holding every
+durably-persisted candidate-wide terminal disqualification record (Task 8
+aggregation seam) -- deliberately separate from `runs/` (per-digest replay
+evidence) and `staging/` (in-flight scratch workspaces)."""
+
+_TERMINAL_FILENAME_PATTERN = re.compile(r"^([0-9a-f]{64})__([0-9a-f]{64})\.json$")
+"""`{candidate_scope_digest}__{triggering_run_digest}.json` -- both halves
+are themselves canonical SHA-256 hex digests, so a filename that does not
+match this exact shape can never be genuine evidence this module itself
+wrote."""
+
+
+def _terminal_evidence_path(
+    output_root: Path, scope_digest: str, triggering_run_digest: str
+) -> Path:
+    return output_root / _TERMINAL_DIR_NAME / f"{scope_digest}__{triggering_run_digest}.json"
+
+
+def _read_terminal_evidence_strict(
+    path: Path, *, expected_scope_digest: str, expected_triggering_run_digest: str
+) -> ValidationCandidateIneligibility:
+    """Strictly parses and locally re-verifies one durable terminal-
+    disqualification record: valid JSON, an exactly-revalidating
+    `ValidationCandidateIneligibility` (which already re-derives its own
+    `canonical_hash`/`evidence_digest` -- see that model's own validator),
+    a `triggering_run_digest` matching this exact file's own filename-
+    encoded digest, and a `run_key`-derived candidate scope matching this
+    exact file's own filename-encoded scope. Every failure mode here is
+    fatal (`ValidationRunError`): unreadable, malformed JSON, a record that
+    fails its own internal revalidation, or content substituted/tampered to
+    disagree with the exact identity its own filename claims."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValidationRunError(f"terminal evidence at {path} is unreadable: {exc}") from exc
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidationRunError(f"terminal evidence at {path} is not valid JSON: {exc}") from exc
+    try:
+        ineligibility = ValidationCandidateIneligibility.model_validate(payload)
+    except (TypeError, ValueError) as exc:
+        raise ValidationRunError(f"terminal evidence at {path} is malformed: {exc}") from exc
+    if ineligibility.triggering_run_digest != expected_triggering_run_digest:
+        raise ValidationRunError(
+            f"terminal evidence at {path}: triggering_run_digest "
+            f"{ineligibility.triggering_run_digest!r} does not match this file's own "
+            f"filename-encoded digest {expected_triggering_run_digest!r} -- substituted or "
+            "tampered evidence"
+        )
+    actual_scope_digest = _terminal_candidate_scope_digest(
+        validation_candidate_scope_digest(ineligibility.run_key),
+        ineligibility.terminal_authority_sha256,
+    )
+    if actual_scope_digest != expected_scope_digest:
+        raise ValidationRunError(
+            f"terminal evidence at {path}: run_key's own candidate scope combined with this "
+            f"record's own terminal_authority_sha256 ({actual_scope_digest!r}) does not match "
+            f"this file's own filename-encoded scope {expected_scope_digest!r} -- wrong-scope "
+            "or authority-tampered evidence"
+        )
+    return ineligibility
+
+
+def _persist_terminal_event(
+    output_root: Path, scope_digest: str, ineligibility: ValidationCandidateIneligibility
+) -> ValidationCandidateIneligibility:
+    """Immutably, atomically publishes `ineligibility` under its own
+    canonical `{scope_digest}__{triggering_run_digest}.json` path (Task 8
+    aggregation seam) -- mirrors this module's own `_atomic_write_json`
+    convention but never overwrites an existing file: the already-`fsync`'d
+    temp file is published with a single no-replace `os.link`, never
+    `os.replace`. A `FileExistsError` there means an exact peer (this exact
+    scope + triggering run) already published first -- this function always
+    then re-reads/strict-parses/hash-verifies whatever is now durably on
+    disk (`_read_terminal_evidence_strict`); a persistence uncertainty (an
+    unreadable or malformed result at that exact path, from either
+    participant) is fatal, never silently swallowed. On a genuine collision,
+    the already-published record must also be exactly semantically equal to
+    this call's own `ineligibility` (full model equality, not merely a
+    self-consistent record for the same scope/triggering run) -- two
+    honest peers racing to seal the identical triggering run must always
+    independently derive byte-identical evidence/discarded-run-keys/
+    authority content; any genuine disagreement (a different
+    `discarded_run_keys` set, a different `captured_at`, or anything else)
+    is a real conflict, never silently accepted as an equivalent success."""
+    path = _terminal_evidence_path(output_root, scope_digest, ineligibility.triggering_run_digest)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = ineligibility.model_dump(mode="json")
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    collided = False
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            collided = True
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    published = _read_terminal_evidence_strict(
+        path,
+        expected_scope_digest=scope_digest,
+        expected_triggering_run_digest=ineligibility.triggering_run_digest,
+    )
+    if collided and published != ineligibility:
+        raise ValidationRunError(
+            f"terminal evidence at {path}: an already-published record disagrees with this "
+            "call's own independently-derived terminal disqualification -- two genuinely "
+            "conflicting terminal records for the identical scope and triggering run"
+        )
+    return published
+
+
+def _scan_terminal_evidence(
+    output_root: Path,
+) -> dict[str, tuple[ValidationCandidateIneligibility, ...]]:
+    """Every already-durable candidate-wide terminal disqualification found
+    under `output_root`'s dedicated `terminal/` evidence directory (Task 8
+    aggregation seam), strictly re-verified and grouped by candidate scope
+    digest -- called before every batch's submissions so a restart never
+    re-executes, or resurrects a cached receipt for, an already-terminal
+    candidate. Every entry within one scope is kept (sorted ascending by
+    `triggering_run_digest`) rather than picking a single winner -- see
+    `ValidationRunBatchResult`'s own docstring. Fatal
+    (`ValidationRunError`) on any unexpected directory entry, malformed
+    filename, or a `triggering_run_digest` that two distinct files disagree
+    about which candidate scope it belongs to; evidence for a candidate
+    scope no request in the current batch cares about is still fully
+    re-verified here (never merely ignored) but otherwise never disqualifies
+    anything in this call."""
+    terminal_dir = output_root / _TERMINAL_DIR_NAME
+    if terminal_dir.exists() and not terminal_dir.is_dir():
+        raise ValidationRunError(
+            f"terminal evidence path {terminal_dir} exists but is not a directory -- refusing "
+            "to treat it as an empty cache"
+        )
+    if not terminal_dir.is_dir():
+        return {}
+    by_scope: dict[str, list[ValidationCandidateIneligibility]] = {}
+    scope_by_triggering_digest: dict[str, str] = {}
+    for path in sorted(terminal_dir.iterdir()):
+        if not path.is_file():
+            raise ValidationRunError(
+                f"terminal evidence directory contains an unexpected non-file entry {path}"
+            )
+        match = _TERMINAL_FILENAME_PATTERN.fullmatch(path.name)
+        if match is None:
+            raise ValidationRunError(
+                f"terminal evidence directory contains a malformed filename {path}"
+            )
+        scope_digest, triggering_digest = match.group(1), match.group(2)
+        ineligibility = _read_terminal_evidence_strict(
+            path,
+            expected_scope_digest=scope_digest,
+            expected_triggering_run_digest=triggering_digest,
+        )
+        existing_scope = scope_by_triggering_digest.get(triggering_digest)
+        if existing_scope is not None and existing_scope != scope_digest:
+            raise ValidationRunError(
+                f"terminal evidence for triggering run {triggering_digest} disagrees about its "
+                f"own candidate scope across two files ({existing_scope!r} vs {scope_digest!r})"
+            )
+        scope_by_triggering_digest[triggering_digest] = scope_digest
+        by_scope.setdefault(scope_digest, []).append(ineligibility)
+    return {
+        scope: tuple(sorted(items, key=lambda item: item.triggering_run_digest))
+        for scope, items in by_scope.items()
+    }
+
+
 class ValidationRunner:
     """Deduplicates, caches, and dispatches candidate validation runs
     through a bounded `ProcessPoolExecutor` of `scripts/run_backtest.py`
@@ -914,6 +1504,7 @@ class ValidationRunner:
         run_backtest_script: Path | None = None,
         repo_root: Path | None = None,
         executor_factory: Callable[[], Executor] | None = None,
+        subprocess_timeout_seconds: float = _DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
     ) -> None:
         if type(output_root) not in _CONCRETE_PATH_TYPES:
             raise ValueError(
@@ -923,6 +1514,15 @@ class ValidationRunner:
             raise ValueError(
                 f"ValidationRunner: max_workers must be a positive int, got {max_workers!r}"
             )
+        if (
+            type(subprocess_timeout_seconds) not in (int, float)
+            or not math.isfinite(subprocess_timeout_seconds)
+            or subprocess_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "ValidationRunner: subprocess_timeout_seconds must be a finite positive int or "
+                f"float, got {subprocess_timeout_seconds!r}"
+            )
         self._output_root = output_root
         self._max_workers = max_workers
         self._python_executable = python_executable or sys.executable
@@ -931,6 +1531,7 @@ class ValidationRunner:
         self._executor_factory = executor_factory or (
             lambda: ProcessPoolExecutor(max_workers=self._max_workers)
         )
+        self._subprocess_timeout_seconds = subprocess_timeout_seconds
 
     def _verified_cached_receipt(
         self, digest: str, request: ValidationRunRequest
@@ -1009,14 +1610,55 @@ class ValidationRunner:
             )
         return receipt
 
-    def run(self, requests: tuple[ValidationRunRequest, ...]) -> tuple[ValidationRunReceipt, ...]:
+    def run(self, requests: tuple[ValidationRunRequest, ...]) -> ValidationRunBatchResult:
         """Runs every unique `run_key.digest` in `requests` exactly once
         (reusing a fully-reverified cached run whenever one already exists),
-        and returns one `ValidationRunReceipt` per unique digest, always in
-        ascending-digest order -- independent of `requests`' own order or
-        of worker completion order."""
+        and returns a `ValidationRunBatchResult` of every unique successful
+        receipt plus every unique candidate-wide terminal capital-safety
+        disqualification known after this call -- always in canonical
+        sorted order, independent of `requests`' own order or of worker
+        completion order (see `ValidationRunBatchResult`'s own docstring).
+
+        Independent-review remediation (early-exit-on-error durability): a
+        `future.result()` exception is never allowed to abandon the
+        remaining, already-submitted futures mid-drain -- every submitted
+        future is still retrieved and processed (its terminal outcome
+        persisted, its receipt recorded) before this call raises anything.
+        Every exception encountered is collected keyed by its own
+        `run_key.digest`; if one or more occurred, the one whose digest
+        sorts first is re-raised, verbatim, once every future has been
+        drained -- a choice keyed by digest rather than by completion order,
+        so which one is raised can never depend on worker completion order.
+        No error is ever converted or suppressed: an unrelated scope's
+        legitimate terminal outcome still becomes durable even though this
+        call ultimately still raises.
+
+        Task 8 aggregation seam: before any submission, every request whose
+        candidate scope (`validation_candidate_scope_digest`, combined with
+        this call's own `validation_terminal_authority_sha256` -- see
+        `_terminal_candidate_scope_digest`) is already durably terminal
+        (`_scan_terminal_evidence`) is skipped entirely -- never executed,
+        never resurrected from an already-cached receipt. A fresh
+        candidate-wide disqualification discovered during this call is
+        sealed with every other same-scope request this exact call knows
+        about (`discarded_run_keys`, honestly reflecting whichever of them
+        are about to be discarded from `receipts`, cancelled, or left to
+        complete and be ignored), persisted immediately
+        (`_persist_terminal_event`), discards every already-collected
+        receipt sharing its scope, and best-effort cancels every
+        not-yet-started same-scope future; already-running same-scope
+        futures are still drained to completion, and a later same-scope
+        success is ignored. Any genuine `ValidationRunError` from any
+        future -- same scope or not, before or after a terminal mark --
+        always still propagates; it is never masked by a terminal
+        outcome. The terminal authority itself (`validation_terminal_
+        authority_sha256`) is computed exactly once, at this call's own
+        start, and reused for every request/subprocess/persisted record in
+        this batch."""
         if type(requests) is not tuple:
             raise ValueError("ValidationRunner.run: requests must be a tuple")
+
+        current_terminal_authority_sha256 = validation_terminal_authority_sha256()
 
         by_digest: dict[str, ValidationRunRequest] = {}
         for request in requests:
@@ -1042,9 +1684,42 @@ class ValidationRunner:
                 )
             by_digest[digest] = request
 
+        scope_by_digest = {
+            digest: _terminal_candidate_scope_digest(
+                validation_candidate_scope_digest(request.run_key),
+                current_terminal_authority_sha256,
+            )
+            for digest, request in by_digest.items()
+        }
+
+        # Every file under the durable terminal-evidence directory is fully
+        # scanned/re-verified regardless of relevance (a wrong-scope/
+        # malformed/tampered file anywhere is always fatal), but only
+        # scopes this exact batch's own requests actually touch are ever
+        # surfaced in `terminal_scopes`/`ineligibilities` below -- evidence
+        # from an unrelated campaign/candidate sharing the same
+        # `output_root` must never disqualify, or even appear as noise in
+        # the result of, a call that never asked about it.
+        relevant_scopes = set(scope_by_digest.values())
+        terminal_by_scope = _scan_terminal_evidence(self._output_root)
+        terminal_scopes: set[str] = {
+            scope for scope in terminal_by_scope if scope in relevant_scopes
+        }
+        ineligibilities: dict[str, ValidationCandidateIneligibility] = {
+            ineligibility.triggering_run_digest: ineligibility
+            for scope, items in terminal_by_scope.items()
+            if scope in relevant_scopes
+            for ineligibility in items
+        }
+
         receipts: dict[str, ValidationRunReceipt] = {}
         pending: list[ValidationRunRequest] = []
         for digest, request in by_digest.items():
+            if scope_by_digest[digest] in terminal_scopes:
+                # Durably terminal candidate scope: never execute or
+                # resurrect it, even if a stale receipt for this exact
+                # digest is still cached on disk from before disqualification.
+                continue
             cached = self._verified_cached_receipt(digest, request)
             if cached is not None:
                 receipts[digest] = cached
@@ -1062,11 +1737,78 @@ class ValidationRunner:
                         python_executable=self._python_executable,
                         run_backtest_script=self._run_backtest_script,
                         repo_root=self._repo_root,
+                        terminal_authority_sha256=current_terminal_authority_sha256,
+                        subprocess_timeout_seconds=self._subprocess_timeout_seconds,
                     ): request.run_key.digest
                     for request in pending
                 }
+                fatal_errors: dict[str, BaseException] = {}
                 for future in as_completed(futures):
+                    if future.cancelled():
+                        # Only ever true for a future this same call itself
+                        # cancelled below, once its scope was already known
+                        # terminal -- never a genuine failure to propagate.
+                        continue
                     digest = futures[future]
-                    receipts[digest] = future.result()
+                    scope = scope_by_digest[digest]
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        # Recorded, never raised here -- every remaining
+                        # already-submitted future must still be drained (its
+                        # own legitimate terminal outcome, if any, still made
+                        # durable) before this call raises anything. See this
+                        # method's own docstring.
+                        fatal_errors[digest] = exc
+                        continue
+                    if isinstance(result, ValidationCandidateIneligibility):
+                        was_already_terminal = scope in terminal_scopes
+                        if was_already_terminal:
+                            sealed_result = result
+                        else:
+                            discarded_run_keys = tuple(
+                                sorted(
+                                    (
+                                        by_digest[other_digest].run_key
+                                        for other_digest, other_scope in scope_by_digest.items()
+                                        if other_scope == scope and other_digest != digest
+                                    ),
+                                    key=lambda key: key.digest,
+                                )
+                            )
+                            sealed_result = build_validation_candidate_ineligibility(
+                                run_key=result.run_key,
+                                run_id=result.run_id,
+                                sidecar_content_hash=result.sidecar_content_hash,
+                                evidence=result.evidence,
+                                captured_at=result.captured_at,
+                                terminal_authority_sha256=result.terminal_authority_sha256,
+                                discarded_run_keys=discarded_run_keys,
+                            )
+                        persisted = _persist_terminal_event(self._output_root, scope, sealed_result)
+                        ineligibilities[persisted.triggering_run_digest] = persisted
+                        if not was_already_terminal:
+                            terminal_scopes.add(scope)
+                            for other_digest, other_scope in scope_by_digest.items():
+                                if other_scope == scope:
+                                    receipts.pop(other_digest, None)
+                            for other_future, other_digest in futures.items():
+                                if other_future is future:
+                                    continue
+                                if scope_by_digest[other_digest] == scope:
+                                    other_future.cancel()
+                    elif scope not in terminal_scopes:
+                        receipts[digest] = result
+                    # else: a same-scope success completing after this
+                    # candidate's own scope already went terminal -- ignored.
 
-        return tuple(receipts[digest] for digest in sorted(receipts))
+                if fatal_errors:
+                    # Deterministic by digest, never by completion order --
+                    # see this method's own docstring. Re-raised verbatim:
+                    # never wrapped, converted, or suppressed.
+                    raise fatal_errors[min(fatal_errors)]
+
+        return ValidationRunBatchResult(
+            receipts=tuple(receipts[digest] for digest in sorted(receipts)),
+            ineligibilities=tuple(ineligibilities[digest] for digest in sorted(ineligibilities)),
+        )

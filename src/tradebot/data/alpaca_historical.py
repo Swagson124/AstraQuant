@@ -35,6 +35,7 @@ That verification found two things this client corrects for:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import random
 import time
@@ -62,6 +63,105 @@ rather than imported so the data layer never depends on the backtest
 layer."""
 ALPACA_EQUITY_FEEDS = ("iex", "sip")
 ALPACA_ADJUSTMENTS = ("raw", "split", "dividend", "all")
+
+
+@dataclass(frozen=True)
+class SparseCoveragePolicy:
+    """Explicit, versioned per-day minute-coverage requirements for sparse
+    (`allow_sparse_*_minutes=True`) raw-minute acquisition. A day is only
+    ever treated as cache-complete/provider-complete when it clears BOTH:
+    - `min_coverage_ratio`: the fraction of that day's expected minutes that
+      must actually be present (rejects near-empty days -- one minute out of
+      a 1,440-minute crypto day or a 390-minute equity session is nowhere
+      close to either policy's floor).
+    - `max_contiguous_gap_minutes`: the longest single run of missing
+      minutes tolerated within that day (rejects a day that clears the
+      ratio floor only because its absence is one enormous outage).
+
+    `token` is hash-bound into the cache namespace (`_cache_namespace`) so a
+    future threshold change can never silently reuse bars cached under a
+    looser or stricter policy -- it always earns a fresh cache namespace,
+    and any incompatible previously-cached data is simply never read under
+    the new token.
+
+    `confirmation_protocol_id` identifies the exact sparse-day acceptance
+    protocol (currently: two independent, byte-identical retrievals via
+    `_confirm_sparse_days` before a sparse day is ever cached complete) and
+    is hash-bound into `token` alongside the thresholds. A future change to
+    that protocol -- or any cache written before it existed, back when a
+    single qualifying fetch was accepted as complete -- must never be
+    silently read as complete under today's stronger guarantee; bumping
+    this field (or `policy_id`) always earns a fresh cache namespace.
+    """
+
+    policy_id: str
+    min_coverage_ratio: float
+    max_contiguous_gap_minutes: int
+    confirmation_protocol_id: str = "two-independent-retrievals-v1"
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.min_coverage_ratio <= 1.0:
+            raise ValueError("min_coverage_ratio must be in (0.0, 1.0]")
+        if self.max_contiguous_gap_minutes < 1:
+            raise ValueError("max_contiguous_gap_minutes must be >= 1")
+        if not self.confirmation_protocol_id.strip():
+            raise ValueError("confirmation_protocol_id must be non-blank")
+
+    @property
+    def token(self) -> str:
+        payload = (
+            f"{self.policy_id}|{self.min_coverage_ratio}|{self.max_contiguous_gap_minutes}"
+            f"|{self.confirmation_protocol_id}"
+        )
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+        return f"{self.policy_id}-{digest}"
+
+
+# Authorized frozen cache profiling of the actual acquired equity dataset
+# (reports/phase9/task8_acquisition_evidence.json coverage) found USO's
+# 2024-06-24 session at 343/390 raw minutes = 87.9487% coverage with a
+# 3-minute max contiguous gap -- the single lowest observed equity session.
+# No observed equity session fell below 85%; every other session measured
+# is >=98.7179%. 85% per-day coverage with a <=30-minute contiguous ceiling
+# accepts that genuine observed session with headroom while still failing
+# closed on any day that is meaningfully incomplete.
+#
+# policy_id is versioned "-v3" (not "-v2") specifically to bump the cache
+# namespace again: any sparse-day cache written under the prior 90% floor
+# (v2) or the pre-confirmation-protocol floor (v1) must never be silently
+# reused as if it already satisfied today's 85% evidence-based floor --
+# the version bump orphans both older namespaces.
+EQUITY_SPARSE_COVERAGE_POLICY = SparseCoveragePolicy(
+    policy_id="equity-sparse-v3",
+    min_coverage_ratio=0.85,
+    max_contiguous_gap_minutes=30,
+)
+
+# Per-day profiling of the complete frozen BTC/USD "us"-venue raw-minute
+# cache (reports/phase9/task8_acquisition_evidence.json) found the minimum
+# single-day coverage across the entire history is 331/1440 = 22.9861% on
+# 2025-04-19, the worst single contiguous gap is 465 minutes on 2021-06-22,
+# and 190 separate days across the history are genuinely below the prior
+# 60% floor. These are legitimate provider-side gaps in the frozen crypto
+# history, not acquisition defects -- a 60% floor was failing closed on real
+# history it should accept. 20% per-day coverage accepts every observed day
+# with headroom while still failing closed on a near-empty day (a single
+# 1-minute stub is ~0.07% coverage). The 480-minute (8-hour) contiguous
+# ceiling is unchanged and still accepts the worst observed 465-minute gap
+# with headroom.
+#
+# policy_id is versioned "-v3" (not "-v2") specifically to bump the cache
+# namespace again: any sparse-day cache written under the prior 60% floor
+# (v2) or the pre-confirmation-protocol floor (v1) must never be silently
+# reused as if it already satisfied today's 20% evidence-based floor -- the
+# version bump orphans both older namespaces.
+#
+# See EQUITY_SPARSE_COVERAGE_POLICY above for why policy_id is versioned.
+CRYPTO_SPARSE_COVERAGE_POLICY = SparseCoveragePolicy(
+    policy_id="crypto-sparse-v3",
+    min_coverage_ratio=0.20,
+    max_contiguous_gap_minutes=480,
+)
 
 
 @dataclass(frozen=True)
@@ -93,6 +193,9 @@ class AlpacaHistoricalClient:
         adjustment: Literal["raw", "split", "dividend", "all"] = "all",
         crypto_loc: str = "us",
         require_complete_dates: bool = False,
+        equity_regular_session_only: bool = False,
+        allow_sparse_equity_minutes: bool = False,
+        allow_sparse_crypto_minutes: bool = False,
         sleep=time.sleep,
         max_retries: int = MAX_RETRIES,
     ) -> None:
@@ -114,6 +217,9 @@ class AlpacaHistoricalClient:
         self._adjustment = adjustment
         self._crypto_loc = crypto_loc
         self._require_complete_dates = require_complete_dates
+        self._equity_regular_session_only = equity_regular_session_only
+        self._allow_sparse_equity_minutes = allow_sparse_equity_minutes
+        self._allow_sparse_crypto_minutes = allow_sparse_crypto_minutes
         self._sleep = sleep
         self._max_retries = max_retries
 
@@ -137,8 +243,12 @@ class AlpacaHistoricalClient:
                 "market_type must be exactly 'equity' or 'crypto', " f"got {market_type!r}"
             )
         all_bars: list[Bar] = []
-        if self._require_complete_dates and market_type == "equity" and calendar is None:
-            raise ValueError("strict equity history requires a market calendar")
+        if (
+            (self._require_complete_dates or self._equity_regular_session_only)
+            and market_type == "equity"
+            and calendar is None
+        ):
+            raise ValueError("strict or regular-session equity history requires a market calendar")
         namespace = self._cache_namespace(market_type)
 
         for year in range(start.year, end.year + 1):
@@ -154,8 +264,12 @@ class AlpacaHistoricalClient:
                 fetch_start = min(missing)
                 fetch_end = max(missing)
                 fetched = self._fetch_from_alpaca(symbol, market_type, fetch_start, fetch_end)
+                if self._equity_regular_session_only and market_type == "equity":
+                    fetched = self._filter_equity_regular_session(
+                        fetched, start=fetch_start, end=fetch_end, calendar=calendar
+                    )
                 if self._require_complete_dates:
-                    self._validate_strict_response(
+                    sparse_days = self._validate_strict_response(
                         symbol,
                         fetched,
                         start=fetch_start,
@@ -163,6 +277,10 @@ class AlpacaHistoricalClient:
                         market_type=market_type,
                         calendar=calendar,
                     )
+                    if sparse_days:
+                        self._confirm_sparse_days(
+                            symbol, market_type, fetched, sparse_days, calendar=calendar
+                        )
                     replacement = [
                         bar for bar in cached if not fetch_start <= bar.start.date() <= fetch_end
                     ]
@@ -189,8 +307,85 @@ class AlpacaHistoricalClient:
     def _cache_namespace(self, market_type: Literal["equity", "crypto"]) -> str:
         strict_suffix = "-complete-v1" if self._require_complete_dates else ""
         if market_type == "crypto":
-            return f"alpaca-crypto-{self._crypto_loc}-none{strict_suffix}"
-        return f"alpaca-equity-{self._feed}-{self._adjustment}{strict_suffix}"
+            sparse_suffix = (
+                f"-sparse-{CRYPTO_SPARSE_COVERAGE_POLICY.token}"
+                if self._allow_sparse_crypto_minutes
+                else ""
+            )
+            return f"alpaca-crypto-{self._crypto_loc}-none{sparse_suffix}{strict_suffix}"
+        session_suffix = "-rth" if self._equity_regular_session_only else ""
+        sparse_suffix = (
+            f"-sparse-{EQUITY_SPARSE_COVERAGE_POLICY.token}"
+            if self._allow_sparse_equity_minutes
+            else ""
+        )
+        return (
+            f"alpaca-equity-{self._feed}-{self._adjustment}"
+            f"{session_suffix}{sparse_suffix}{strict_suffix}"
+        )
+
+    @staticmethod
+    def _filter_equity_regular_session(
+        bars: list[Bar],
+        *,
+        start: date,
+        end: date,
+        calendar: MarketCalendar | None,
+    ) -> list[Bar]:
+        if calendar is None:
+            raise ValueError("regular-session equity history requires a market calendar")
+        filtered: list[Bar] = []
+        for bar in bars:
+            bar_date = bar.start.date()
+            if not start <= bar_date <= end:
+                filtered.append(bar)
+                continue
+            session = calendar.session_for_date(bar_date)
+            if session is not None and session.open <= bar.start < session.close:
+                filtered.append(bar)
+        return filtered
+
+    def _allows_sparse_minutes(self, market_type: Literal["equity", "crypto"]) -> bool:
+        if market_type == "crypto":
+            return self._allow_sparse_crypto_minutes
+        return self._allow_sparse_equity_minutes
+
+    @staticmethod
+    def _sparse_policy(market_type: Literal["equity", "crypto"]) -> SparseCoveragePolicy:
+        return (
+            CRYPTO_SPARSE_COVERAGE_POLICY
+            if market_type == "crypto"
+            else EQUITY_SPARSE_COVERAGE_POLICY
+        )
+
+    @staticmethod
+    def _max_contiguous_gap_minutes(expected_sorted: list[datetime], present: set[datetime]) -> int:
+        longest = 0
+        current = 0
+        for moment in expected_sorted:
+            if moment in present:
+                current = 0
+            else:
+                current += 1
+                longest = max(longest, current)
+        return longest
+
+    @classmethod
+    def _day_meets_sparse_policy(
+        cls,
+        actual_for_day: set[datetime],
+        expected_for_day: set[datetime],
+        policy: SparseCoveragePolicy,
+    ) -> bool:
+        if not actual_for_day or not expected_for_day:
+            return False
+        if not actual_for_day.issubset(expected_for_day):
+            return False
+        coverage_ratio = len(actual_for_day) / len(expected_for_day)
+        if coverage_ratio < policy.min_coverage_ratio:
+            return False
+        gap = cls._max_contiguous_gap_minutes(sorted(expected_for_day), actual_for_day)
+        return gap <= policy.max_contiguous_gap_minutes
 
     @staticmethod
     def _expected_starts_for_date(
@@ -221,25 +416,127 @@ class AlpacaHistoricalClient:
         end: date,
         market_type: Literal["equity", "crypto"],
         calendar: MarketCalendar | None,
-    ) -> None:
+    ) -> frozenset[date]:
+        """Validate `bars` covers every expected day in `[start, end]`,
+        returning the subset of days that only qualified via the sparse
+        coverage policy (not an exact dense match) -- those days still need
+        a second, independent confirmation fetch (`_confirm_sparse_days`)
+        before they can ever be cached as complete."""
         starts = [bar.start for bar in bars]
-        expected: set[datetime] = set()
+        expected_by_date: dict[date, set[datetime]] = {}
         day = start
         while day <= end:
-            expected.update(
-                self._expected_starts_for_date(day, market_type=market_type, calendar=calendar)
+            expected_by_date[day] = self._expected_starts_for_date(
+                day, market_type=market_type, calendar=calendar
             )
             day += timedelta(days=1)
+        expected: set[datetime] = (
+            set().union(*expected_by_date.values()) if expected_by_date else set()
+        )
         actual = set(starts)
         if len(starts) != len(actual) or not actual.issubset(expected):
             raise AlpacaFetchError(
                 f"noncanonical raw-minute response for {symbol} over [{start}, {end}]: "
                 "timestamps must exactly match the authoritative minute domain"
             )
-        if actual != expected:
+        allow_sparse = self._allows_sparse_minutes(market_type)
+        policy = self._sparse_policy(market_type) if allow_sparse else None
+        sparse_days: set[date] = set()
+        for day, expected_for_day in expected_by_date.items():
+            if not expected_for_day:
+                continue
+            actual_for_day = {moment for moment in actual if moment.date() == day}
+            if actual_for_day == expected_for_day:
+                continue  # dense/exact match -- no confirmation required
+            if allow_sparse and self._day_meets_sparse_policy(
+                actual_for_day, expected_for_day, policy
+            ):
+                sparse_days.add(day)
+                continue
             raise AlpacaFetchError(
-                f"incomplete raw-minute coverage for {symbol} over [{start}, {end}]"
+                f"incomplete raw-minute coverage for {symbol} on {day.isoformat()} "
+                f"over [{start}, {end}]"
             )
+        return frozenset(sparse_days)
+
+    @staticmethod
+    def _bar_signature(bar: Bar) -> tuple:
+        return (bar.start, bar.open, bar.high, bar.low, bar.close, bar.volume)
+
+    def _canonical_day_signature(
+        self,
+        symbol: str,
+        day: date,
+        bars: list[Bar],
+        *,
+        market_type: Literal["equity", "crypto"],
+        calendar: MarketCalendar | None,
+    ) -> tuple[tuple, ...]:
+        """A sorted, duplicate-preserving canonical signature of `bars` for
+        exactly `day` -- never a `set`, which would silently collapse a
+        genuine duplicate timestamp into a single entry and hide it from
+        the equality check in `_confirm_sparse_days`. Every timestamp must
+        also be authoritative (one of `day`'s exact expected minute starts):
+        a response containing an off-domain timestamp is refused here
+        rather than left to coincidentally match or mismatch the other
+        retrieval's signature."""
+        day_bars = [bar for bar in bars if bar.start.date() == day]
+        starts = [bar.start for bar in day_bars]
+        if len(starts) != len(set(starts)):
+            raise AlpacaFetchError(
+                f"duplicate raw-minute timestamp in sparse-coverage retrieval for {symbol} "
+                f"on {day.isoformat()}"
+            )
+        expected = self._expected_starts_for_date(day, market_type=market_type, calendar=calendar)
+        if any(start not in expected for start in starts):
+            raise AlpacaFetchError(
+                f"non-authoritative raw-minute timestamp in sparse-coverage retrieval for "
+                f"{symbol} on {day.isoformat()}: timestamps must exactly match the "
+                "authoritative minute domain"
+            )
+        return tuple(sorted(self._bar_signature(bar) for bar in day_bars))
+
+    def _confirm_sparse_days(
+        self,
+        symbol: str,
+        market_type: Literal["equity", "crypto"],
+        fetched: list[Bar],
+        sparse_days: frozenset[date],
+        *,
+        calendar: MarketCalendar | None,
+    ) -> None:
+        """Require a second, independent fetch of each sparse-qualifying day
+        to return byte-for-byte identical bars before that day is ever
+        treated as cache-complete. A sparse response is, by construction,
+        genuinely incomplete -- accepting it as complete from a single
+        provider response risks caching a transient outage as permanent
+        history. Two identical canonical retrievals is the fail-closed bar;
+        a differing second retrieval raises and nothing from this fetch is
+        cached. Both retrievals' signatures are sorted canonical sequences
+        (never `set`s) so a duplicated or non-authoritative timestamp is
+        rejected outright instead of silently surviving an
+        order/count-blind comparison."""
+        first_by_day: dict[date, tuple[tuple, ...]] = {
+            day: self._canonical_day_signature(
+                symbol, day, fetched, market_type=market_type, calendar=calendar
+            )
+            for day in sparse_days
+        }
+        for day in sorted(sparse_days):
+            confirmation = self._fetch_from_alpaca(symbol, market_type, day, day)
+            if self._equity_regular_session_only and market_type == "equity":
+                confirmation = self._filter_equity_regular_session(
+                    confirmation, start=day, end=day, calendar=calendar
+                )
+            confirmation_signature = self._canonical_day_signature(
+                symbol, day, confirmation, market_type=market_type, calendar=calendar
+            )
+            if confirmation_signature != first_by_day.get(day, ()):
+                raise AlpacaFetchError(
+                    f"differing sparse-coverage confirmation for {symbol} on {day.isoformat()}: "
+                    "two identical canonical retrievals are required before a sparse day can "
+                    "be cached complete"
+                )
 
     def _complete_cached_dates(
         self,
@@ -255,12 +552,22 @@ class AlpacaHistoricalClient:
             return set(bars_by_date)
 
         complete: set[date] = set()
+        allow_sparse = self._allows_sparse_minutes(market_type)
+        policy = self._sparse_policy(market_type) if allow_sparse else None
         for day, start_list in bars_by_date.items():
             starts = set(start_list)
+            if len(start_list) != len(starts):
+                continue  # duplicate cached timestamps -- never complete
             expected = self._expected_starts_for_date(
                 day, market_type=market_type, calendar=calendar
             )
-            if expected and len(start_list) == len(starts) and starts == expected:
+            if not expected:
+                continue
+            if allow_sparse:
+                has_valid_coverage = self._day_meets_sparse_policy(starts, expected, policy)
+            else:
+                has_valid_coverage = starts == expected
+            if has_valid_coverage:
                 complete.add(day)
         return complete
 

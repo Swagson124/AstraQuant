@@ -6,12 +6,21 @@ import hashlib
 import json
 import math
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 
 from tradebot.core.models import Fill, Order, OrderStatus
 from tradebot.core.scaled_decimal import RoundingDirection, to_scaled_int
+from tradebot.execution.admission.execution_batch_receipt import (
+    _json_tuple,
+    _receipt_from_row,
+    _stored_utc,
+    _utc,
+)
+from tradebot.execution.admission.execution_batch_receipt import (
+    find_unique_application_receipt as find_unique_application_receipt,
+)
 from tradebot.execution.admission.execution_lifecycle_models import (
     ExecutionLifecycleConflictError,
     ExecutionLifecycleEvidenceError,
@@ -44,27 +53,6 @@ _ORDER_TRANSITIONS = {
     "submitted": frozenset({"partially_filled", "filled"}),
     "partially_filled": frozenset({"partially_filled", "filled"}),
 }
-
-
-def _utc(field: str, value: object) -> datetime:
-    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
-        raise ExecutionLifecycleEvidenceError(
-            f"{field} must be an exact timezone-aware UTC datetime, got {value!r}"
-        )
-    return value.astimezone(UTC)
-
-
-def _stored_utc(field: str, value: object) -> datetime:
-    if type(value) is not str:
-        raise ExecutionLifecycleConflictError(f"durable {field} must be timestamp text")
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as exc:
-        raise ExecutionLifecycleConflictError(f"durable {field} is malformed") from exc
-    try:
-        return _utc(field, parsed)
-    except ExecutionLifecycleEvidenceError as exc:
-        raise ExecutionLifecycleConflictError(f"durable {field} is not UTC") from exc
 
 
 def _text(field: str, value: object) -> str:
@@ -137,72 +125,6 @@ def _canonical_input(
         allow_nan=False,
     )
     return canonical, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _json_tuple(raw: object, field: str) -> tuple[str, ...]:
-    if type(raw) is not str:
-        raise ExecutionLifecycleConflictError(f"persisted {field} must be text")
-    try:
-        values = json.loads(raw)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise ExecutionLifecycleConflictError(f"persisted {field} is invalid JSON") from exc
-    if type(values) is not list or any(type(item) is not str for item in values):
-        raise ExecutionLifecycleConflictError(f"persisted {field} has invalid shape")
-    result = tuple(values)
-    if result != tuple(sorted(set(result))):
-        raise ExecutionLifecycleConflictError(f"persisted {field} is not canonical")
-    return result
-
-
-def _receipt_from_row(row: sqlite3.Row, *, replay: bool) -> ExecutionLifecycleReceipt:
-    canonical = row["canonical_json"]
-    accepted_order_ids = _json_tuple(row["accepted_order_ids_json"], "accepted_order_ids")
-    accepted_fill_ids = _json_tuple(row["accepted_fill_ids_json"], "accepted_fill_ids")
-    persisted_new_fill_ids = _json_tuple(
-        row["newly_applied_fill_ids_json"], "newly_applied_fill_ids"
-    )
-    materialized_episode_ids = _json_tuple(
-        row["materialized_episode_ids_json"], "materialized_episode_ids"
-    )
-    materialized_stop_ids = _json_tuple(
-        row["materialized_protective_stop_ids_json"],
-        "materialized_protective_stop_ids",
-    )
-    closed_episode_ids = _json_tuple(row["closed_episode_ids_json"], "closed_episode_ids")
-    rebuilt = json.dumps(
-        {
-            "accepted_fill_ids": list(accepted_fill_ids),
-            "accepted_order_ids": list(accepted_order_ids),
-            "closed_episode_ids": list(closed_episode_ids),
-            "created_at": row["created_at"],
-            "event_at": row["event_at"],
-            "input_fingerprint": row["input_fingerprint"],
-            "materialized_episode_ids": list(materialized_episode_ids),
-            "materialized_protective_stop_ids": list(materialized_stop_ids),
-            "newly_applied_fill_ids": list(persisted_new_fill_ids),
-            "protection_expires_at": row["protection_expires_at"],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    if (
-        type(canonical) is not str
-        or canonical != rebuilt
-        or hashlib.sha256(canonical.encode()).hexdigest() != row["batch_id"]
-    ):
-        raise ExecutionLifecycleConflictError(
-            "persisted execution batch projections/content hash disagree"
-        )
-    return ExecutionLifecycleReceipt(
-        batch_id=row["batch_id"],
-        accepted_order_ids=accepted_order_ids,
-        accepted_fill_ids=accepted_fill_ids,
-        newly_applied_fill_ids=() if replay else persisted_new_fill_ids,
-        materialized_episode_ids=materialized_episode_ids,
-        materialized_protective_stop_ids=materialized_stop_ids,
-        closed_episode_ids=closed_episode_ids,
-        is_replay=replay,
-    )
 
 
 class ExecutionLifecycleStore:
@@ -590,9 +512,11 @@ class ExecutionLifecycleStore:
             if historical_total != supplied_total:
                 raise ExecutionLifecycleConflictError("replay historical fill prefix is absent")
             if supplied_total:
+                # See `_apply_order`: a weighted average of exact fills need
+                # not itself be exact at price_scale -- only floor equality
+                # against the reported average is required.
                 if (
-                    historical_weighted % supplied_total
-                    or order.filled_avg_price is None
+                    order.filled_avg_price is None
                     or _scaled("Order.filled_avg_price", order.filled_avg_price, price_scale)
                     != historical_weighted // supplied_total
                 ):
@@ -619,8 +543,7 @@ class ExecutionLifecycleStore:
                 raise ExecutionLifecycleConflictError("replay cumulative fill quantity has drifted")
             if current_total:
                 if (
-                    current_weighted % current_total
-                    or row["filled_avg_price"] is None
+                    row["filled_avg_price"] is None
                     or _scaled("orders.filled_avg_price", row["filled_avg_price"], price_scale)
                     != current_weighted // current_total
                 ):
@@ -863,10 +786,12 @@ class ExecutionLifecycleStore:
             ):
                 raise ExecutionLifecycleEvidenceError("zero-fill order has fill-only evidence")
         else:
-            if weighted % total:
-                raise ExecutionLifecycleEvidenceError(
-                    "weighted average is not exact at price scale"
-                )
+            # A weighted average of exact fills/quantities need not itself be
+            # exact at price_scale (e.g. 1 @ $10.00 + 2 @ $10.01 averages to
+            # a repeating decimal) -- only each individual fill price must
+            # be exact (already enforced above via `_scaled`). Floor to
+            # price_scale, matching the authoritative weighted-numerator
+            # technique in `backtest/execution.py`'s `SimulatedExecutionHandler`.
             if (
                 order.filled_avg_price is None
                 or _scaled("Order.filled_avg_price", order.filled_avg_price, price_scale)

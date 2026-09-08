@@ -5,6 +5,7 @@ fake broker -- no network, no paper/live action."""
 from __future__ import annotations
 
 import dataclasses
+import decimal
 import hashlib
 import inspect
 import json
@@ -37,7 +38,13 @@ from tradebot.core.models import (
     SignalAction,
     TimeInForce,
 )
-from tradebot.core.scaled_decimal import RoundingDirection, to_scaled_int
+from tradebot.core.scaled_decimal import (
+    RoundingDirection,
+    ceil_protective_stop_price,
+    floor_buy_limit_price,
+    from_scaled_int,
+    to_scaled_int,
+)
 from tradebot.core.sqlite_util import open_connection
 from tradebot.core.timeframe import AnchorMode, Timeframe, TimeframeUnit
 from tradebot.execution.admission import phase7b_schema, phase8_execution_schema
@@ -59,6 +66,11 @@ from tradebot.execution.admission.risk_context_service import (
 )
 from tradebot.execution.admission.store import AdmissionStore
 from tradebot.execution.journal import OrderJournal
+from tradebot.risk.atr_stop_sizing import (
+    AtrStopSizingInputError,
+    build_atr_stop_candidate_for_strategy,
+    resolve_stop_atr_multiple,
+)
 from tradebot.risk.policy_authority import SUPPORTED_RISK_EVALUATOR_VERSION, build_canonical_policy
 
 TIMEFRAME = Timeframe(amount=4, unit=TimeframeUnit.HOUR, anchor=AnchorMode.SESSION_OPEN)
@@ -5545,3 +5557,327 @@ class TestReconstructAndAuthenticateAdmissionVerdictRowAtrCompanionMasking:
 
         with pytest.raises(AdmissionVerdictRowIntegrityError):
             rcs.reconstruct_and_authenticate_admission_verdict_row(row)
+
+
+class _BrokerNeverCalled(BrokerInterface):
+    """Codex Ultra capital/risk remediation: a malformed/overflowing close
+    price must fail before any broker acquisition or SQLite access -- every
+    method here raises `AssertionError` if ever invoked, proving no side
+    effect of any kind occurred."""
+
+    def health_check(self) -> HealthCheckResult:  # pragma: no cover - unused
+        raise AssertionError("broker must never be read")
+
+    def get_account(self) -> AccountInfo:
+        raise AssertionError("broker must never be read")
+
+    def get_positions(self) -> list[Position]:
+        raise AssertionError("broker must never be read")
+
+    def submit_order(self, order: Order) -> Order:
+        raise AssertionError("must never submit orders")
+
+    def cancel_order(self, client_order_id: str) -> Order:
+        raise AssertionError("must never cancel orders")
+
+    def get_order(self, client_order_id: str):  # pragma: no cover - unused
+        raise AssertionError("broker must never be read")
+
+    def list_open_orders(self) -> list[Order]:
+        raise AssertionError("broker must never be read")
+
+    def get_nested_order(self, broker_order_id: str):  # pragma: no cover - unused
+        raise AssertionError("broker must never be read")
+
+    def query_order_history(self, query):  # pragma: no cover - unused
+        raise AssertionError("broker must never be read")
+
+
+def _market_context_evidence_for(bar: Bar) -> rcs.MarketContextBarEvidence:
+    return rcs.MarketContextBarEvidence(
+        schema_version=rcs.MARKET_CONTEXT_EVIDENCE_SCHEMA_VERSION,
+        symbol=bar.symbol,
+        timeframe=bar.timeframe,
+        decision_time=bar.end,
+        bar=bar,
+        bar_identity=rcs.build_bar_identity(bar),
+    )
+
+
+class TestAdmissionReferencePriceNormalizationAndExactOpenRisk:
+    """Codex Ultra capital/risk remediation: the ATR-sizing reference price
+    is normalized from the reconstructed `MarketContextBarEvidence.bar` --
+    never a raw caller-held `source_bar.close` -- strictly before any
+    broker acquisition or SQLite access, and every open-risk Decimal
+    product this module computes (`_exact_product`) is context-independent.
+    Both properties must be provably unaffected by the ambient Decimal
+    context's precision, rounding, or traps."""
+
+    # -- rcs._derive_admission_reference_price, in isolation --------------
+
+    def test_derive_admission_reference_price_ceils_the_ninth_decimal(self):
+        bar = _bar(
+            symbol="BTC/USD", open=23000.0, high=23700.0, low=22900.0, close=23582.2963044195
+        )
+        normalized = rcs._derive_admission_reference_price(  # noqa: SLF001
+            _market_context_evidence_for(bar)
+        )
+        assert normalized == Decimal("23582.29630442")
+
+    def test_derive_admission_reference_price_leaves_an_exact_eighth_decimal_unchanged(self):
+        bar = _bar(open=99.0, high=101.0, low=99.0, close=100.12345678)
+        normalized = rcs._derive_admission_reference_price(  # noqa: SLF001
+            _market_context_evidence_for(bar)
+        )
+        assert normalized == Decimal("100.12345678")
+
+    def test_derive_admission_reference_price_rejects_nonpositive_close(self):
+        bar = _bar(open=0.0, high=0.0, low=0.0, close=0.0, volume=0.0)
+        with pytest.raises(RiskContextServiceInputError):
+            rcs._derive_admission_reference_price(_market_context_evidence_for(bar))  # noqa: SLF001
+
+    def test_derive_admission_reference_price_rejects_overflowing_magnitude(self):
+        bar = _bar(open=1e12, high=1e12, low=1e12, close=1e12)
+        with pytest.raises(RiskContextServiceInputError):
+            rcs._derive_admission_reference_price(_market_context_evidence_for(bar))  # noqa: SLF001
+
+    # -- direct proof atr_stop_sizing.py itself stayed strict --------------
+
+    def test_atr_stop_sizing_itself_still_rejects_an_unnormalized_over_scale_price(self, tmp_path):
+        """Without this remediation's upstream normalization,
+        `atr_stop_sizing.py`'s own `_require_bounded_positive_decimal`
+        still fails closed on a >8-decimal reference price -- proving
+        normalization, not a relaxed sizing module, is what makes a raw
+        >8-decimal close admissible."""
+        risk_config = load_risk_config(DEFAULT_CONFIG_DIR)
+        service = RiskContextService.bootstrap(
+            db_path=tmp_path / "j.sqlite3", broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        strategy_parameters = service._resolve_strategy_parameters(  # noqa: SLF001
+            "gld_trend_following"
+        )
+        with pytest.raises(AtrStopSizingInputError):
+            build_atr_stop_candidate_for_strategy(
+                parameters=strategy_parameters,
+                risk_config=risk_config,
+                account_equity=Decimal("100000"),
+                atr=Decimal("3.00"),
+                reference_price=Decimal("181.123456789"),
+                quantity_scale=8,
+                money_scale=2,
+            )
+
+    # -- the full evaluate_and_admit_entry pipeline -------------------------
+
+    def test_nonpositive_close_fails_before_any_broker_or_sqlite_access(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_BrokerNeverCalled(), atr_provider=_FakeAtrProvider()
+        )
+        bad_bar = _bar(open=0.0, high=0.0, low=0.0, close=0.0, volume=0.0)
+        with pytest.raises(RiskContextServiceInputError):
+            service.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=bad_bar,
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+        assert not db_path.exists()
+
+    def test_overflowing_close_fails_before_any_broker_or_sqlite_access(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_BrokerNeverCalled(), atr_provider=_FakeAtrProvider()
+        )
+        bad_bar = _bar(open=1e12, high=1e12, low=1e12, close=1e12)
+        with pytest.raises(RiskContextServiceInputError):
+            service.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=bad_bar,
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+        assert not db_path.exists()
+
+    def test_btc_admission_is_identical_under_a_hostile_ambient_decimal_context(self, tmp_path):
+        """Every arithmetic step this remediation adds -- normalization
+        (`to_scaled_int`/`from_scaled_int`) and the open-risk product
+        (`_exact_product`) -- is exact integer arithmetic, never a
+        context-consulting Decimal operation: a hostile low-precision,
+        aggressive-rounding, fully-trapped ambient Decimal context must
+        never change a real BTC/USD admission's result or raise."""
+        signal = _signal(strategy_id="btc_momentum_breakout", symbol="BTC/USD")
+        source_bar = _bar(
+            symbol="BTC/USD", open=23000.0, high=23700.0, low=22900.0, close=23582.2963044195
+        )
+        kwargs = dict(
+            signal=signal,
+            source_bar=source_bar,
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+
+        db_path = tmp_path / "normal.sqlite3"
+        _initialize_anchors(db_path)
+        normal_service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        normal_verdict = normal_service.evaluate_and_admit_entry(**kwargs)
+        RiskContextService._reset_for_testing()
+
+        hostile_db_path = tmp_path / "hostile.sqlite3"
+        _initialize_anchors(hostile_db_path)
+        hostile_service = RiskContextService.bootstrap(
+            db_path=hostile_db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        with decimal.localcontext() as ctx:
+            ctx.prec = 1
+            ctx.rounding = decimal.ROUND_DOWN
+            for trap in decimal.getcontext().traps:
+                ctx.traps[trap] = True
+            hostile_verdict = hostile_service.evaluate_and_admit_entry(**kwargs)
+
+        # verdict_hash/verdict_id/attempt_id are NOT compared: these two
+        # runs are independent DB/broker-evidence instances (never a
+        # replay of the same trigger_key), so their own identity/snapshot
+        # fields are legitimately distinct. What must be identical -- and
+        # is -- is every value this remediation's exact arithmetic feeds:
+        # outcome and the three scaled capital figures.
+        assert normal_verdict.outcome == hostile_verdict.outcome
+        assert normal_verdict.candidate_quantity_scaled == hostile_verdict.candidate_quantity_scaled
+        assert normal_verdict.candidate_notional_scaled == hostile_verdict.candidate_notional_scaled
+        assert (
+            normal_verdict.candidate_risk_amount_scaled
+            == hostile_verdict.candidate_risk_amount_scaled
+        )
+
+    def test_replay_of_a_normalized_close_returns_an_identical_verdict(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        kwargs = dict(
+            signal=_signal(),
+            source_bar=_bar(close=181.123456789),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        first = service.evaluate_and_admit_entry(**kwargs)
+        second = service.evaluate_and_admit_entry(**{**kwargs, "ownership_token": "owner-2"})
+        assert first == second
+        assert first.verdict_hash == second.verdict_hash
+
+    def test_candidate_notional_never_falls_below_the_exact_raw_close_notional(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        raw_close = 181.123456789
+        verdict = service.evaluate_and_admit_entry(
+            signal=_signal(),
+            source_bar=_bar(close=raw_close),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+        quantity = from_scaled_int(verdict.candidate_quantity_scaled, verdict.quantity_scale)
+        exact_raw_notional = quantity * Decimal(str(raw_close))
+        actual_notional = from_scaled_int(verdict.candidate_notional_scaled, verdict.money_scale)
+        assert actual_notional >= exact_raw_notional
+
+    def test_entry_limit_minus_protective_stop_never_exceeds_the_atr_stop_distance(self, tmp_path):
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=_FakeBroker(), atr_provider=_FakeAtrProvider()
+        )
+        signal = _signal()
+        verdict = service.evaluate_and_admit_entry(
+            signal=signal,
+            source_bar=_bar(close=181.123456789),
+            economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+            entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+            evaluated_at=datetime.now(UTC),
+            ownership_token="owner-1",
+        )
+        assert verdict.outcome == "ADMITTED"
+        trigger_key = build_trigger_key_for_signal(
+            signal.strategy_id, signal.symbol, signal.action.value, signal.decision_time
+        )
+        spec = rcs.resolve_executable_entry_submission_spec(db_path, trigger_key)
+
+        strategy_parameters = service._resolve_strategy_parameters(  # noqa: SLF001
+            signal.strategy_id
+        )
+        atr_multiple = resolve_stop_atr_multiple(strategy_parameters)
+        stop_distance = Decimal("3.00") * atr_multiple  # _FakeAtrProvider's fixed atr_value
+        stop_distance_scaled_ceiling = to_scaled_int(stop_distance, 2, RoundingDirection.CEIL)
+
+        assert (
+            spec.entry_limit_price_scaled - spec.protective_stop_price_scaled
+            <= stop_distance_scaled_ceiling
+        )
+        # Sanity: floor_buy_limit_price/ceil_protective_stop_price against
+        # the same normalized reference price independently reproduce the
+        # persisted spec exactly -- proving the spec really was built from
+        # the normalized close, not a leftover raw one.
+        normalized_reference_price = rcs._derive_admission_reference_price(  # noqa: SLF001
+            _market_context_evidence_for(_bar(close=181.123456789))
+        )
+        assert spec.entry_limit_price_scaled == floor_buy_limit_price(normalized_reference_price, 2)
+        assert spec.protective_stop_price_scaled == ceil_protective_stop_price(
+            normalized_reference_price - stop_distance, 2
+        )
+
+    def test_missing_stop_provenance_failure_rolls_back_with_no_partial_admission_state(
+        self, tmp_path
+    ):
+        """A structural failure that occurs after the new `_exact_product`
+        open-risk computation runs (`_build_existing_spy_qqq_positions`,
+        immediately downstream of it) must still roll back the whole
+        transaction -- no `admission_verdicts`/`entry_reservations` row
+        left behind, exactly as before this remediation."""
+        db_path = tmp_path / "j.sqlite3"
+        _initialize_anchors(db_path)
+        _seed_local_filled_position(db_path, symbol="SPY", quantity=10.0, price=450.0)
+        broker = _FakeBroker(
+            positions=[
+                Position(symbol="SPY", quantity=10.0, avg_entry_price=450.0, current_price=451.0)
+            ]
+        )
+        service = RiskContextService.bootstrap(
+            db_path=db_path, broker=broker, atr_provider=_FakeAtrProvider()
+        )
+        with pytest.raises(MissingStopDistanceProvenanceError):
+            service.evaluate_and_admit_entry(
+                signal=_signal(),
+                source_bar=_bar(close=181.123456789),
+                economic_expiry_at=FAR_FUTURE_ECONOMIC_EXPIRY,
+                entry_reservation_expires_at=FAR_FUTURE_RESERVATION_EXPIRY,
+                evaluated_at=datetime.now(UTC),
+                ownership_token="owner-1",
+            )
+        conn = open_connection(db_path)
+        try:
+            verdict_count = conn.execute("SELECT COUNT(*) AS c FROM admission_verdicts").fetchone()[
+                "c"
+            ]
+            reservation_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM entry_reservations"
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        assert verdict_count == 0
+        assert reservation_count == 0

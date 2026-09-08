@@ -44,6 +44,7 @@ import hashlib
 import json
 import stat
 import tempfile
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PosixPath, WindowsPath
 from zoneinfo import ZoneInfo
@@ -63,10 +64,16 @@ from tradebot.core.models import Bar
 from tradebot.core.timeframe import AnchorMode, Timeframe
 
 __all__ = [
+    "AUTHORIZED_BTC_GAP_WINDOWS",
+    "BTC_GAP_POLICY_HASH",
+    "BTC_GAP_POLICY_ID",
     "DatasetFileMetadata",
     "DatasetIntegrityError",
     "DatasetMetadata",
+    "SyntheticGapRecord",
     "build_dataset_manifest",
+    "required_btc_gap_windows",
+    "timeframe_token",
     "verify_dataset_manifest",
 ]
 
@@ -78,6 +85,151 @@ class DatasetIntegrityError(Exception):
     longer match what a DatasetManifest previously recorded (checksum, row
     count, first/last bar) -- always before any candidate execution ever
     reads this file."""
+
+
+def timeframe_token(timeframe: Timeframe) -> str:
+    """A short deterministic string identity for a `Timeframe`, e.g. "1hour"
+    -- used inside `SyntheticGapRecord`'s canonical serialization, never as
+    a `Timeframe.from_config` input (it drops `anchor`)."""
+    return f"{timeframe.amount}{timeframe.unit.value}"
+
+
+_SYNTHETIC_GAP_RECORD_PREFIX = "synthetic-gap-v1:"
+
+_CANONICAL_GAP_DISPOSITION = "carry_forward_previous_close"
+_CANONICAL_GAP_FILL_METHOD = "zero_volume_flat_ohlc"
+_CANONICAL_RAW_MINUTE_TIMEFRAME = "1minute"
+
+# The exact, closed inventory of genuine BTC/USD raw-data provider outages
+# Task 8's evidentiary acquisition run observed (reports/phase9/
+# task8_acquisition_evidence.json): five runs, 14 total hours, longest 7
+# contiguous hours. This is the single source of truth for that inventory --
+# scripts/build_phase9_dataset.py imports these three names from here rather
+# than keeping its own copy, so the build-time acquisition gate and this
+# module's manifest-verification gate can never drift apart.
+AUTHORIZED_BTC_GAP_WINDOWS: tuple[tuple[datetime, datetime], ...] = (
+    (datetime(2021, 1, 11, 6, tzinfo=UTC), datetime(2021, 1, 11, 9, tzinfo=UTC)),
+    (datetime(2021, 6, 22, 2, tzinfo=UTC), datetime(2021, 6, 22, 9, tzinfo=UTC)),
+    (datetime(2024, 6, 19, 14, tzinfo=UTC), datetime(2024, 6, 19, 16, tzinfo=UTC)),
+    (datetime(2025, 6, 28, 12, tzinfo=UTC), datetime(2025, 6, 28, 13, tzinfo=UTC)),
+    (datetime(2026, 3, 12, 17, tzinfo=UTC), datetime(2026, 3, 12, 18, tzinfo=UTC)),
+)
+BTC_GAP_POLICY_ID = "phase9-btc-gap-inventory-v1"
+BTC_GAP_POLICY_HASH = hashlib.sha256(
+    "|".join(
+        f"{window_start.isoformat()}/{window_end.isoformat()}"
+        for window_start, window_end in AUTHORIZED_BTC_GAP_WINDOWS
+    ).encode("utf-8")
+).hexdigest()[:16]
+
+
+def required_btc_gap_windows(
+    start: datetime, end_exclusive: datetime
+) -> frozenset[tuple[datetime, datetime]]:
+    """The subset of `AUTHORIZED_BTC_GAP_WINDOWS` that overlaps
+    `[start, end_exclusive)` -- the exact BTC/USD carry-forward inventory a
+    build or verification over that interval is bound to. Single source of
+    truth for both `scripts/build_phase9_dataset.py`'s build-time gate and
+    this module's manifest-verification gate, so the two can never drift
+    apart. An interval with no overlapping authorized window correctly
+    yields an empty result."""
+    return frozenset(
+        window
+        for window in AUTHORIZED_BTC_GAP_WINDOWS
+        if window[0] < end_exclusive and window[1] > start
+    )
+
+
+@dataclass(frozen=True)
+class SyntheticGapRecord:
+    """An immutable, structured description of one contiguous run of
+    provider-absent target-timeframe buckets that acquisition filled with
+    carried-forward, zero-volume, flat-previous-close bars -- replacing a
+    caller-declared free-text `gap_summary` string. `to_canonical_string`/
+    `from_canonical_string` are the only bridge to `DatasetFileEvidence.
+    gap_summary` (still `tuple[str, ...]` at that layer): the string is a
+    deterministic JSON encoding, never hand-formatted, so two records with
+    identical fields always serialize identically and a round trip through
+    `from_canonical_string` fails closed on anything that doesn't losslessly
+    reproduce its own input (extra/missing/renamed keys, reordered fields,
+    incidental whitespace).
+    """
+
+    source: str
+    symbol: str
+    start: datetime
+    end: datetime
+    raw_timeframe: str
+    target_timeframe: str
+    missing_count: int
+    disposition: str
+    fill_method: str
+    policy_id: str
+    policy_hash: str
+
+    def __post_init__(self) -> None:
+        if not self.source.strip() or not self.symbol.strip():
+            raise ValueError("SyntheticGapRecord.source/symbol must be non-blank")
+        for label, moment in (("start", self.start), ("end", self.end)):
+            if moment.tzinfo is None or moment.utcoffset() != timedelta(0):
+                raise ValueError(f"SyntheticGapRecord.{label} must be timezone-aware UTC")
+        if self.end <= self.start:
+            raise ValueError("SyntheticGapRecord.end must be strictly after start")
+        if self.missing_count <= 0:
+            raise ValueError("SyntheticGapRecord.missing_count must be positive")
+        if not self.raw_timeframe.strip() or not self.target_timeframe.strip():
+            raise ValueError("SyntheticGapRecord.raw_timeframe/target_timeframe must be non-blank")
+        if not self.disposition.strip() or not self.fill_method.strip():
+            raise ValueError("SyntheticGapRecord.disposition/fill_method must be non-blank")
+        if not self.policy_id.strip() or not self.policy_hash.strip():
+            raise ValueError("SyntheticGapRecord.policy_id/policy_hash must be non-blank")
+
+    def to_canonical_string(self) -> str:
+        payload = {
+            "source": self.source,
+            "symbol": self.symbol,
+            "start": self.start.astimezone(UTC).isoformat(),
+            "end": self.end.astimezone(UTC).isoformat(),
+            "raw_timeframe": self.raw_timeframe,
+            "target_timeframe": self.target_timeframe,
+            "missing_count": self.missing_count,
+            "disposition": self.disposition,
+            "fill_method": self.fill_method,
+            "policy_id": self.policy_id,
+            "policy_hash": self.policy_hash,
+        }
+        return _SYNTHETIC_GAP_RECORD_PREFIX + json.dumps(
+            payload, sort_keys=True, separators=(",", ":")
+        )
+
+    @classmethod
+    def from_canonical_string(cls, value: str) -> SyntheticGapRecord:
+        if not value.startswith(_SYNTHETIC_GAP_RECORD_PREFIX):
+            raise DatasetIntegrityError(f"unrecognized gap_summary record: {value!r}")
+        try:
+            payload = json.loads(value[len(_SYNTHETIC_GAP_RECORD_PREFIX) :])
+            if not isinstance(payload, dict):
+                raise ValueError("gap record payload must be a JSON object")
+            record = cls(
+                source=payload["source"],
+                symbol=payload["symbol"],
+                start=datetime.fromisoformat(payload["start"]),
+                end=datetime.fromisoformat(payload["end"]),
+                raw_timeframe=payload["raw_timeframe"],
+                target_timeframe=payload["target_timeframe"],
+                missing_count=payload["missing_count"],
+                disposition=payload["disposition"],
+                fill_method=payload["fill_method"],
+                policy_id=payload["policy_id"],
+                policy_hash=payload["policy_hash"],
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise DatasetIntegrityError(f"malformed gap_summary record: {value!r}: {exc}") from exc
+        if record.to_canonical_string() != value:
+            raise DatasetIntegrityError(
+                f"non-canonical gap_summary record serialization: {value!r}"
+            )
+        return record
 
 
 class DatasetFileMetadata(BaseModel):
@@ -94,6 +246,7 @@ class DatasetFileMetadata(BaseModel):
     adjustment: str
     symbol: str
     timeframe: Timeframe
+    gap_summary: tuple[str, ...] = ()
     aggregation_policy: str
 
     @model_validator(mode="after")
@@ -123,6 +276,11 @@ class DatasetFileMetadata(BaseModel):
             raise ValueError(
                 f"{self.symbol}: timeframe must be {expected_timeframe!r}, got {self.timeframe!r}"
             )
+        if (
+            any(not item.strip() for item in self.gap_summary)
+            or tuple(sorted(set(self.gap_summary))) != self.gap_summary
+        ):
+            raise ValueError("gap_summary must contain sorted unique non-blank strings")
         if self.aggregation_policy != "exclude_partial":
             raise ValueError(
                 f"{self.symbol}: aggregation_policy must be 'exclude_partial', "
@@ -580,7 +738,7 @@ def _build_file_evidence(
             last_bar=bars[-1].end,
             row_count=len(bars),
             content_sha256=hashlib.sha256(data).hexdigest(),
-            gap_summary=(),
+            gap_summary=file_metadata.gap_summary,
             aggregation_policy=file_metadata.aggregation_policy,
         ),
         bars,
@@ -795,6 +953,198 @@ def build_dataset_manifest(paths: tuple[Path, ...], metadata: DatasetMetadata) -
     return validated_manifest.model_copy(update={"local_root": published_root})
 
 
+_LEGACY_GAP_SUMMARY_PREFIX = "carry_forward_zero_volume:"
+
+
+def _parse_legacy_gap_summary_string(value: str) -> tuple[datetime, datetime, int] | None:
+    """Parse the pre-`SyntheticGapRecord` free-text gap_summary format this
+    codebase used to emit (`carry_forward_zero_volume:<start>/<end>:<count>`)
+    -- still present in the already-frozen Task 8 dataset manifest on disk.
+    Returns `None` for anything that isn't this exact legacy shape (the
+    caller then tries the current `SyntheticGapRecord` format instead)."""
+    if not value.startswith(_LEGACY_GAP_SUMMARY_PREFIX):
+        return None
+    body = value[len(_LEGACY_GAP_SUMMARY_PREFIX) :]
+    try:
+        span, count_text = body.rsplit(":", 1)
+        start_text, end_text = span.split("/", 1)
+        start = datetime.fromisoformat(start_text)
+        end = datetime.fromisoformat(end_text)
+        count = int(count_text)
+    except (ValueError, IndexError):
+        return None
+    return start, end, count
+
+
+def _btc_gap_windows_from_gap_summary(
+    gap_summary: tuple[str, ...],
+) -> frozenset[tuple[datetime, datetime]]:
+    """Independently re-derive the (start, end) window declared by each
+    `gap_summary` entry (current `SyntheticGapRecord` string or legacy
+    free-text string) -- never trusted as a bare count, always parsed
+    fresh. Used by `verify_dataset_manifest` to bind BTC/USD's declared
+    inventory to exactly the authorized windows its own recorded
+    `[first_bar, creation_boundary)` interval requires
+    (`required_btc_gap_windows`), independently of
+    `_verify_synthetic_gap_correspondence`'s per-record structural checks."""
+    windows: set[tuple[datetime, datetime]] = set()
+    for item in gap_summary:
+        legacy = _parse_legacy_gap_summary_string(item)
+        if legacy is not None:
+            gap_start, gap_end, _count = legacy
+        else:
+            record = SyntheticGapRecord.from_canonical_string(item)
+            gap_start, gap_end = record.start, record.end
+        windows.add((gap_start, gap_end))
+    return frozenset(windows)
+
+
+def _verify_synthetic_gap_correspondence(
+    evidence: DatasetFileEvidence, bars: tuple[Bar, ...]
+) -> None:
+    """Independently prove that `evidence.gap_summary` corresponds exactly
+    to `bars` -- never trust the declared strings alone. Every declared gap
+    (current `SyntheticGapRecord` strings, or the legacy free-text strings
+    already frozen into the existing Task 8 dataset manifest) must resolve
+    to real, present, zero-volume, flat-previous-close bars at its exact
+    declared timestamps and count, must not overlap or duplicate another
+    declared range, and (current-format records) must carry the exact
+    canonical raw_timeframe/disposition/fill_method -- plus, for BTC/USD,
+    the exact versioned policy_id/policy_hash and one of the five exact
+    Task 8 authorized gap windows (legacy strings are held to the same
+    authorized-window inventory). Conversely, for BTC/USD, any bar whose
+    timestamp falls inside one of the five known-authorized gap windows and
+    whose own shape matches the carry-forward fill signature (flat,
+    zero-volume, equal to the previous bar's close) must be declared --
+    never inferred from OHLC shape alone outside that exact, hash-bound
+    timestamp inventory, so a genuine flat zero-volume bar elsewhere is
+    always allowed."""
+    by_start = {bar.start: bar for bar in bars}
+    step = evidence.timeframe.nominal_duration
+    declared_synthetic_starts: set[datetime] = set()
+    declared_windows: list[tuple[datetime, datetime]] = []
+    for item in evidence.gap_summary:
+        legacy = _parse_legacy_gap_summary_string(item)
+        record: SyntheticGapRecord | None = None
+        if legacy is not None:
+            gap_start, gap_end, missing_count = legacy
+            if (gap_start, gap_end) not in AUTHORIZED_BTC_GAP_WINDOWS:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: legacy gap_summary window {gap_start.isoformat()}/"
+                    f"{gap_end.isoformat()} is not part of the five authorized Task 8 "
+                    "BTC/USD gap windows"
+                )
+        else:
+            record = SyntheticGapRecord.from_canonical_string(item)
+            if record.symbol != evidence.symbol or record.source != evidence.source:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary record does not match this file's "
+                    "symbol/source"
+                )
+            if record.target_timeframe != timeframe_token(evidence.timeframe):
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary record target_timeframe does not match "
+                    "this file"
+                )
+            if record.raw_timeframe != _CANONICAL_RAW_MINUTE_TIMEFRAME:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary record raw_timeframe must be "
+                    f"{_CANONICAL_RAW_MINUTE_TIMEFRAME!r}, got {record.raw_timeframe!r}"
+                )
+            if record.disposition != _CANONICAL_GAP_DISPOSITION:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary record disposition must be "
+                    f"{_CANONICAL_GAP_DISPOSITION!r}, got {record.disposition!r}"
+                )
+            if record.fill_method != _CANONICAL_GAP_FILL_METHOD:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary record fill_method must be "
+                    f"{_CANONICAL_GAP_FILL_METHOD!r}, got {record.fill_method!r}"
+                )
+            gap_start, gap_end, missing_count = record.start, record.end, record.missing_count
+
+        for seen_start, seen_end in declared_windows:
+            if gap_start < seen_end and seen_start < gap_end:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary window {gap_start.isoformat()}/"
+                    f"{gap_end.isoformat()} overlaps a previously declared window"
+                )
+        declared_windows.append((gap_start, gap_end))
+
+        if gap_start + step * missing_count != gap_end:
+            raise DatasetIntegrityError(
+                f"{evidence.path}: gap_summary entry start/end/count are inconsistent"
+            )
+        previous_bar = by_start.get(gap_start - step)
+        if previous_bar is None:
+            raise DatasetIntegrityError(
+                f"{evidence.path}: gap_summary entry at {gap_start.isoformat()} has no "
+                "preceding real bar to carry forward from"
+            )
+        previous_close = previous_bar.close
+        for offset in range(missing_count):
+            synthetic_start = gap_start + step * offset
+            bar = by_start.get(synthetic_start)
+            if bar is None:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: declared synthetic bar at {synthetic_start.isoformat()} "
+                    "is absent from the dataset file"
+                )
+            if (bar.open, bar.high, bar.low, bar.close, bar.volume) != (
+                previous_close,
+                previous_close,
+                previous_close,
+                previous_close,
+                0.0,
+            ):
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: declared synthetic bar at {synthetic_start.isoformat()} "
+                    "is not a zero-volume flat previous-close continuity bar"
+                )
+            declared_synthetic_starts.add(synthetic_start)
+
+        if record is not None and evidence.symbol == "BTC/USD":
+            if (record.start, record.end) not in AUTHORIZED_BTC_GAP_WINDOWS:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary window {record.start.isoformat()}/"
+                    f"{record.end.isoformat()} is not part of the five authorized Task 8 "
+                    "BTC/USD gap windows"
+                )
+            if record.policy_id != BTC_GAP_POLICY_ID or record.policy_hash != BTC_GAP_POLICY_HASH:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: gap_summary record policy_id/policy_hash does not "
+                    "match the versioned Task 8 BTC/USD gap policy"
+                )
+
+    # A real zero-volume bar can and does happen (Alpaca crypto minute/hour
+    # bars occasionally report zero volume for an otherwise ordinary,
+    # price-moving hour) -- zero volume alone is never synthetic evidence.
+    # Only within the five exact, hash-bound authorized Task 8 BTC/USD gap
+    # windows does a matching flat/zero-volume/previous-close bar have to be
+    # declared; the same shape anywhere else is always a genuine bar.
+    if evidence.symbol == "BTC/USD":
+        previous_close: float | None = None
+        for bar in bars:
+            looks_synthetic = (
+                bar.volume == 0.0
+                and bar.open == bar.high == bar.low == bar.close
+                and previous_close is not None
+                and bar.close == previous_close
+            )
+            in_authorized_window = any(
+                window_start <= bar.start < window_end
+                for window_start, window_end in AUTHORIZED_BTC_GAP_WINDOWS
+            )
+            undeclared = bar.start not in declared_synthetic_starts
+            if looks_synthetic and in_authorized_window and undeclared:
+                raise DatasetIntegrityError(
+                    f"{evidence.path}: undeclared approved synthetic timestamp at "
+                    f"{bar.start.isoformat()} falls inside an authorized Task 8 BTC/USD gap "
+                    "window but has no corresponding gap_summary record"
+                )
+            previous_close = bar.close
+
+
 def verify_dataset_manifest(manifest: DatasetManifest) -> None:
     """Re-read every file `manifest` records and fail closed
     (`DatasetIntegrityError`) the first time its current bytes disagree
@@ -868,6 +1218,7 @@ def verify_dataset_manifest(manifest: DatasetManifest) -> None:
                 f"{file_evidence.path}: last_bar drift, manifest recorded "
                 f"{file_evidence.last_bar!r}, file now ends at {bars[-1].end!r}"
             )
+        _verify_synthetic_gap_correspondence(file_evidence, bars)
         bars_by_symbol[file_evidence.symbol] = bars
 
     btc_evidence = next(item for item in canonical_manifest.files if item.symbol == "BTC/USD")
@@ -878,6 +1229,19 @@ def verify_dataset_manifest(manifest: DatasetManifest) -> None:
     if btc_evidence.last_bar != canonical_manifest.creation_boundary:
         raise DatasetIntegrityError(
             "BTC/USD history must end exactly at DatasetManifest.creation_boundary"
+        )
+    declared_btc_windows = _btc_gap_windows_from_gap_summary(btc_evidence.gap_summary)
+    required_btc_windows = required_btc_gap_windows(
+        btc_evidence.first_bar, canonical_manifest.creation_boundary
+    )
+    if declared_btc_windows != required_btc_windows:
+        missing = sorted(w[0].isoformat() for w in required_btc_windows - declared_btc_windows)
+        foreign = sorted(w[0].isoformat() for w in declared_btc_windows - required_btc_windows)
+        raise DatasetIntegrityError(
+            "BTC/USD gap_summary does not match the authorized Task 8 gap windows "
+            f"required for [{btc_evidence.first_bar.isoformat()}, "
+            f"{canonical_manifest.creation_boundary.isoformat()}): missing={missing}, "
+            f"foreign={foreign}"
         )
     for evidence in canonical_manifest.files:
         if _is_equity_symbol(evidence.symbol):

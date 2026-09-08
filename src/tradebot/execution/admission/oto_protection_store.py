@@ -434,10 +434,12 @@ def _load_and_validate_parent_fills(
         raise OtoProtectionEvidenceError(
             "journaled fill total disagrees with parent filled quantity"
         )
-    if weighted_price % total_quantity:
-        raise OtoProtectionEvidenceError(
-            "weighted average fill price is not canonical at price scale"
-        )
+    # A weighted average of exact fills/quantities need not itself be exact
+    # at price_scale (e.g. 3 @ $440.00 + 7 @ $450.01 averages to a repeating
+    # decimal) -- only each individual fill price must be exact (already
+    # enforced above via `_scaled_numeric`). Floor to price_scale, matching
+    # the authoritative weighted-numerator technique in
+    # `ExecutionLifecycleStore` and `SimulatedExecutionHandler`.
     expected_average = weighted_price // total_quantity
     actual_average = _scaled_numeric(
         "orders.filled_avg_price", parent["filled_avg_price"], price_scale, positive=True

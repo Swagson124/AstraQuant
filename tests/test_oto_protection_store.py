@@ -1631,6 +1631,135 @@ def test_materializes_genuine_multi_fill_parent_with_unequal_prices_and_integral
     assert episode["actual_avg_entry_price"] == 44900
 
 
+def test_materializes_multi_fill_parent_with_nondivisible_weighted_average(
+    oto_runtime_case,
+):
+    """Two real BUY fills at different prices (3 @ $440.00 + 7 @ $450.01) whose
+
+    exact weighted average ($447.007) is NOT integral at price scale 2 must
+    still materialize, using the deterministic floor of the true weighted
+    average ($447.00) rather than being rejected for non-divisibility.
+    """
+
+    case = oto_runtime_case
+    case.run_signal_t1_entry_t2a_t2b()
+    case.journal.record_order(
+        Order(
+            client_order_id=case.parent_client_order_id,
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=10.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.FILLED,
+            limit_price=450.0,
+            broker_order_id="broker-parent-1",
+            filled_quantity=10.0,
+            filled_avg_price=447.0,
+            submitted_at=_BAR_END,
+            updated_at=_BAR_END + timedelta(minutes=1),
+        ),
+        build_canonical_identity(case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+        case.strategy_id,
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id=case.opening_fill_id,
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=3.0,
+            price=440.0,
+            filled_at=_BAR_END + timedelta(minutes=1),
+        )
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id="fill-parent-2",
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=7.0,
+            price=450.01,
+            filled_at=_BAR_END + timedelta(minutes=2),
+        )
+    )
+    case.journal.record_order(
+        case.live_child_order(),
+        f"{case.parent_client_order_id}|stop_child",
+        case.strategy_id,
+    )
+
+    record = case.materialize()
+
+    assert record.child_client_order_id == case.child_client_order_id
+    episode = case.row("position_episodes", record.position_episode_id)
+    assert episode["opening_fill_id"] == case.opening_fill_id
+    assert episode["max_attributed_quantity_reached"] == 10
+    assert episode["actual_avg_entry_price"] == 44700
+
+
+def test_nondivisible_weighted_average_rejects_tampered_floor_price(oto_runtime_case):
+    """The same non-divisible aggregate ($447.007 true average) must still
+
+    reject any recorded filled_avg_price that disagrees with the exact
+    floor ($447.00) -- floor tolerance must not become an open tamper
+    window for non-divisible aggregates.
+    """
+
+    case = oto_runtime_case
+    case.run_signal_t1_entry_t2a_t2b()
+    case.journal.record_order(
+        Order(
+            client_order_id=case.parent_client_order_id,
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=10.0,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.FILLED,
+            limit_price=450.0,
+            broker_order_id="broker-parent-1",
+            filled_quantity=10.0,
+            filled_avg_price=447.01,
+            submitted_at=_BAR_END,
+            updated_at=_BAR_END + timedelta(minutes=1),
+        ),
+        build_canonical_identity(case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+        case.strategy_id,
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id=case.opening_fill_id,
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=3.0,
+            price=440.0,
+            filled_at=_BAR_END + timedelta(minutes=1),
+        )
+    )
+    case.journal.record_fill(
+        Fill(
+            client_order_id=case.parent_client_order_id,
+            fill_id="fill-parent-2",
+            symbol=_SYMBOL,
+            side=OrderSide.BUY,
+            quantity=7.0,
+            price=450.01,
+            filled_at=_BAR_END + timedelta(minutes=2),
+        )
+    )
+    case.journal.record_order(
+        case.live_child_order(),
+        f"{case.parent_client_order_id}|stop_child",
+        case.strategy_id,
+    )
+
+    with pytest.raises(OtoProtectionEvidenceError):
+        case.materialize()
+
+
 def test_production_materialized_chain_resolves_against_matching_broker_snapshot(
     oto_runtime_case,
 ):

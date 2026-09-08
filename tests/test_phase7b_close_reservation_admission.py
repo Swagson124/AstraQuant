@@ -310,8 +310,13 @@ def _ample_broker(symbol: str = SYMBOL) -> _FakeBroker:
     return _broker(positions=(_long_position(symbol),))
 
 
-def _store(conn, broker: _FakeBroker | None = None) -> Phase7BCloseReservationStore:
-    return Phase7BCloseReservationStore(conn, broker if broker is not None else _ample_broker())
+def _store(
+    conn, broker: _FakeBroker | None = None, *, config_dir: Path | None = None
+) -> Phase7BCloseReservationStore:
+    kwargs = {} if config_dir is None else {"config_dir": config_dir}
+    return Phase7BCloseReservationStore(
+        conn, broker if broker is not None else _ample_broker(), **kwargs
+    )
 
 
 def _migrated_db(tmp_path: Path, name: str = "journal.sqlite3") -> Path:
@@ -1142,6 +1147,49 @@ def test_admit_ordinary_close_reservation_success(reserved_exit):
     assert order_row["quantity"] == float(from_scaled_int(100_000_000, 6))
     assert order_row["limit_price"] is None
     assert order_row["stop_price"] is None
+    conn.close()
+
+
+def test_admit_ordinary_close_reservation_uses_explicit_divergent_config_snapshot(
+    reserved_exit, tmp_path
+):
+    """Independent-review remediation (Finding 2, fourth pass): proves
+    `Phase7BCloseReservationStore`'s own `config_dir` constructor parameter
+    is genuinely threaded into its internal `_resolve_time_in_force` call
+    site (`_admit_ordinary_close_reservation_on_connection`) rather than
+    silently re-resolved against the committed default -- a config_dir
+    remapping SYMBOL ("SPY") to crypto resolves a genuinely different
+    time_in_force ("gtc" instead of the committed default's "day"), and the
+    resulting order row reflects it end-to-end."""
+    divergent_config_dir = tmp_path / "divergent_config"
+    divergent_config_dir.mkdir()
+    divergent_settings_yaml = (
+        "environment: paper\n"
+        "timezone: UTC\n"
+        "symbols:\n"
+        f"  - symbol: {SYMBOL}\n"
+        "    market_type: crypto\n"
+        "data:\n"
+        "  provider: alpaca\n"
+        "  feed_tier: iex\n"
+        "logging:\n"
+        "  level: INFO\n"
+        "execution:\n"
+        "  crypto_protective_stop_limit_buffer_bps: 50\n"
+    )
+    (divergent_config_dir / "settings.yaml").write_text(divergent_settings_yaml)
+
+    conn = open_connection(reserved_exit["db_path"])
+    divergent_store = _store(conn, config_dir=divergent_config_dir)
+    record = divergent_store.admit_ordinary_close_reservation(
+        reserved_exit["close_reservation_id"],
+        evaluated_at=EVALUATED_AT,
+    )
+    order_row = conn.execute(
+        "SELECT time_in_force FROM orders WHERE client_order_id = ?",
+        (record.claimed_client_order_id,),
+    ).fetchone()
+    assert order_row["time_in_force"] == "gtc"
     conn.close()
 
 
