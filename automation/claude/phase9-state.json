@@ -5,8 +5,8 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
-  "last_completed_head_subject": "chore(phase-9): bind pre-audit state and candidate for packet B",
+  "last_completed_head": "b2cba4953f353c66fc2f44e149f1c20e8f2c73e7",
+  "last_completed_head_subject": "docs: bind phase 9 option d evidence",
   "completed_gates": [
     "phase-9-task-9-documentation-and-audit-ready-closure",
     "phase8-consolidated-cowork-audit",
@@ -19,21 +19,25 @@
     "phase9-packet-b-tasks-5-through-7-complete",
     "phase9-planning",
     "phase9-provider-quota-only-claude-policy",
-    "phase9-task1-context-packet-bootstrap-approved"
+    "phase9-task1-context-packet-bootstrap-approved",
+    "phase9-task8-option-d-capital-safety-remediation-complete-bd30fde",
+    "phase9-task8-mark-option-e-selection-and-cowork-adjudication-request-authorized"
   ],
-  "next_task": "phase-9-task-8-historical-execution-and-evidence-sealing",
+  "next_task": "phase-9-task-8-cowork-option-e-adjudication",
   "remaining_roadmap": [
-    "phase-9-task-8-historical-execution-and-evidence-sealing",
+    "phase-9-task-8-cowork-option-e-adjudication",
+    "phase-9-task-8-option-e-supersession-execution-only-after-cowork-approval",
     "phase-9-task-9-documentation-and-exact-candidate-reseal",
     "phase-9-consolidated-cowork-audit"
   ],
   "open_findings": [
     "P9-B2/P9-B3: exact audit candidate must be the final sealing HEAD, with no later commits.",
     "P9-I1: independent review/documentation evidence must acknowledge the existing rejected Cowork verdict.",
-    "P9-I3: Task 8 historical execution and evidence sealing requires Mark's explicit read-only credential authorization and exact BTC venue selection."
+    "P9-I3: Task 8 recovery requires Cowork's independent adjudication and approval of the exact Option E dual-authority supersession record (engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174, worker_count 14 policy, all 15 enumerated run keys -- see reports/phase9/task8_option_e_mark_authorization.json) before any supersession implementation, replay execution, or seal-completion write occurs. Mark's read-only historical-data authorization (local credentials, BTC venue 'us'; account/order/paper/live endpoints excluded) is already on record and unchanged; it is not the outstanding item."
   ],
   "human_boundaries": [
-    "Read-only historical-data credential access, if required, needs Mark's explicit authorization.",
+    "Read-only historical-data credential access (local credentials, BTC venue 'us') is already authorized by Mark; account/order/paper/live endpoints remain excluded.",
+    "Option E supersession implementation and replay execution require BOTH Mark's authorization (on record) AND a separate Cowork adjudication approval of the exact same record; neither alone is sufficient.",
     "Cowork must audit the exact completed Phase 9 candidate.",
     "Gate A remains Mark's explicit decision after validation and Cowork approval.",
     "Paper trading and live trading are unauthorized; live also requires explicit in-session confirmation."
@@ -43,5 +47,5 @@
     "human_required",
     "complete"
   ],
-  "notes": "The 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8 historical execution/evidence was never completed; only its acquisition tooling was implemented. Phase 9 is reopened at human_required pending explicit read-only historical-data authorization and an exact BTC venue. The final reseal will follow the accepted Phase 8 pattern: one final audit candidate at branch HEAD, ready state in that commit, a full 40-character implementation/evidence head, and no later commits."
+  "notes": "The 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8 historical execution/evidence was never completed. Since then, Option D capital-safety remediation (closed-scope hardening of the historical/episode-closure authority path) is complete, committed, and pushed at exact commit bd30fde2e48b624535de39515eb6605ddbad6ac6 (engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174), with final gates and three independent exact-candidate reviews recorded in PROJECT.md §84. Mark has since selected Option E (after completed Option D) and authorized requesting Cowork adjudication of one append-only dual-authority supersession record covering all 15 enumerated holdout run keys, bound to that engine identity and worker_count: 14 policy, with no candidate/parameter/fold/window/policy-semantic/cost changes -- see reports/phase9/task8_option_e_mark_authorization.json for the verbatim authorization and reports/phase9/task8_holdout_incident_proposal.json (revision 9) for the updated proposal status. This is authorization to request Cowork adjudication only; it does not authorize Option E implementation, holdout replay, seal supersession, Gate A, paper, or live trading. Phase 9 remains at human_required pending Cowork's independent adjudication of the exact same supersession record; only after Cowork approval may Task 8 recovery execution proceed. The original seal remains immutable and untouched."
 }

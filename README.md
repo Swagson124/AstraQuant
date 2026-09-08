@@ -11,9 +11,15 @@ Phase 8, the deterministic backtesting framework, is complete. The audited tag
 `codex/phase-9`, but the 2026-08-22 consolidated Cowork audit rejected the handoff, and Task 8's
 real historical execution and frozen evidence remain incomplete. Since then, Option D capital-safety
 remediation is complete and pushed at exact commit `bd30fde2e48b624535de39515eb6605ddbad6ac6` (see
-`PROJECT.md` §84 for gates and reviews); Option E is not chosen or authorized. Phase 9 is not
-`ready_for_cowork_audit` — Mark must select a recovery option and Cowork must adjudicate before
-Phase 9 can be resealed.
+`PROJECT.md` §84 for gates and reviews). Mark has selected Option E after completed Option D and
+authorized requesting Cowork adjudication of one append-only dual-authority supersession record
+covering all 15 enumerated holdout run keys, bound to engine identity
+`f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174` and `worker_count: 14` policy,
+with no candidate, parameter, fold, window, policy-semantic, or cost changes — see
+`reports/phase9/task8_option_e_mark_authorization.json`. This authorizes the Cowork adjudication
+request only; supersession implementation and execution remain unauthorized until Cowork
+independently approves the exact same record. Phase 9 is not `ready_for_cowork_audit` — Cowork
+adjudication of Option E remains outstanding before Phase 9 can be resealed.
 
 Gate A, paper trading, and live trading are **not authorized until Task 8 is complete and the Cowork audit is approved**.
 All committed strategies remain disabled. This repository is development software, not financial
