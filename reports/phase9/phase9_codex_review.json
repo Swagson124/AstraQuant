@@ -165,5 +165,13 @@
     "paper_trading_authorized": false,
     "live_trading_authorized": false
   },
+  "cowork_rejection_and_bf1_closure": {
+    "cowork_verdict_reference": "reports/phase9/task8_option_e_cowork_adjudication.json",
+    "cowork_decision": "REJECT",
+    "cowork_status": "rejected_one_blocking_finding_remediable",
+    "blocking_finding_closed": "BF-1",
+    "scope_note": "BF-1 concerns the separately-reviewed Option E supersession request, not this document's own scope (the bd30fde Option D code candidate review above, where safety_boundary.option_e_authorized is already recorded false). BF-1's required engine-level holdout exposure disclosure has been added to reports/phase9/task8_holdout_incident_proposal.json as engine_level_holdout_exposure_disclosure. This field does not rewrite, soften, or reinterpret Cowork's REJECT verdict or its blocking_findings entry, both of which remain recorded byte-for-byte in task8_option_e_cowork_adjudication.json and are not edited by this document.",
+    "not_established_by_this_field": "This field does not itself constitute Cowork's re-approval, Option E authorization or execution, Task 8 completion, ready_for_cowork_audit status, Gate A, paper, or live approval."
+  },
   "conclusion": "Option D code candidate is independently approved. This is not an Option E authorization, Task 8 completion, Phase 9 audit-ready declaration, Gate A approval, or paper/live trading approval."
 }

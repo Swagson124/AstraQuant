@@ -1,0 +1,369 @@
+{
+  "schema_version": 1,
+  "kind": "task8_option_e_cowork_adjudication",
+  "decision": "REJECT",
+  "status": "rejected_one_blocking_finding_remediable",
+  "adjudicated_by": "Cowork Claude (independent Phase 9 auditor)",
+  "adjudicated_at_utc": "2026-09-09",
+  "adjudication_scope": {
+    "is": "Independent governance adjudication of the proposed Option E append-only dual-authority incident supersession, per Codex's request and Mark's committed authorization.",
+    "is_not": [
+      "The consolidated Phase 9 Cowork audit.",
+      "A Task 8 completion determination.",
+      "A ready_for_cowork_audit declaration.",
+      "Any Gate A, paper-trading, or live-trading authorization."
+    ],
+    "actions_taken": "Read-only verification only. No file in the repository was modified, no validation or backtest was executed, the original seal was not touched, no credential was read, and no broker/account/order/paper/live endpoint was contacted. The only file written is this adjudication artifact."
+  },
+  "bindings": {
+    "audited_head_commit": "eb2043fc63cb696befc815666b84c9d598f2a990",
+    "audited_head_commit_subject": "docs: record Mark option E adjudication request",
+    "branch": "codex/phase-9",
+    "local_head_equals_origin_head": true,
+    "option_d_code_commit": "bd30fde2e48b624535de39515eb6605ddbad6ac6",
+    "option_d_evidence_config_commit": "b2cba4953f353c66fc2f44e149f1c20e8f2c73e7",
+    "engine_identity_sha256": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "engine_identity_input_file_count": 87,
+    "validation_policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "validation_policy_worker_count": 14,
+    "dataset_identity": {
+      "raw_bytes_convention": {
+        "sha256": "bd01cbe0ea85a61ab8aed94eaa3de06297de52cb7330473c1fcc723187d8e5bd",
+        "method": "hashlib.sha256(path.read_bytes()) over data/task8-authorized-2026-08-22-v2/dataset_manifest.json",
+        "used_by": "reports/phase9/task8_acquisition_evidence.json:dataset_manifest_binding.content_sha256"
+      },
+      "canonical_json_convention": {
+        "sha256": "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df",
+        "method": "sha256(json.dumps(json.loads(bytes), sort_keys=True, separators=(',',':')))",
+        "used_by": "holdout seal filename, seal.dataset_manifest_sha256, and every run_key.dataset_manifest_sha256"
+      }
+    },
+    "original_immutable_seal": {
+      "namespace_identity_sha256": "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df",
+      "path": "data/phase9/holdout-seals/eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df.json",
+      "payload_sha256": "2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629",
+      "size_bytes": 31424,
+      "sealed_engine_version": "346272dab352a0f2b4b03c43418a8f6e227b56a426cfd3653d211e8a37e1be82",
+      "completion_receipt_count_observed": 0
+    },
+    "mark_authorization_artifact": {
+      "path": "reports/phase9/task8_option_e_mark_authorization.json",
+      "sha256": "19bbfcd00f1cb0352859f58c3cba009f60a524be8c6db0f6dcabe609f060f192",
+      "supersession_implementation_authorized_by_mark": false,
+      "supersession_execution_authorized_by_mark": false
+    },
+    "other_bound_artifacts": {
+      "reports/phase9/task8_holdout_incident_proposal.json": {
+        "revision": 9,
+        "sha256": "1d0ea86425e52623fcdcde0763c71e26975e17ede32d7eb7efd07e3b4adfe4d4"
+      },
+      "reports/phase9/task8_capital_safety_remediation.json": {
+        "revision": 8,
+        "sha256": "cf169855ab708cb6908837d01a3b72b7a8fa560d4ac9359593184622c2a8cb4b"
+      },
+      "reports/phase9/phase9_codex_review.json": {
+        "sha256": "e9b1168d473a16992e16d6650b0dbd12d484770c47842083088d1bc6509776e4"
+      },
+      "reports/phase9/phase9_engine_identity.json": {
+        "sha256": "e69eb0179ce492d2ace2ee1567d304f361c39dcad96ff6e2132ba30c8d9ccaaf"
+      }
+    },
+    "bound_run_keys": {
+      "total_count": 15,
+      "unique_count": 15,
+      "set_equality_with_sealed_plan": "verified_exact",
+      "entries": [
+        {
+          "strategy_name": "btc_momentum_breakout",
+          "cost_multiplier": 1,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+          "run_key_digest": "6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be"
+        },
+        {
+          "strategy_name": "btc_momentum_breakout",
+          "cost_multiplier": 2,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+          "run_key_digest": "a6539567e1fe7eb8cbfd6d8ffde24b8e85df9e0e7475d264395f37da1788ccc0"
+        },
+        {
+          "strategy_name": "btc_momentum_breakout",
+          "cost_multiplier": 3,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+          "run_key_digest": "a5300136b93c0ea46c60c40c6d64dbac1051b25f8830dcad8c7605524c7d3999"
+        },
+        {
+          "strategy_name": "gld_trend_following",
+          "cost_multiplier": 1,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+          "run_key_digest": "2bb3f6076733f448d59cd171e921f4b6b2ed9fbdf177dd86658f5b2d7289407b"
+        },
+        {
+          "strategy_name": "gld_trend_following",
+          "cost_multiplier": 2,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+          "run_key_digest": "b835a0d6ade9d1bf50784d0929abb2a81fbf53cfe4a7b327688f32e222fcdd12"
+        },
+        {
+          "strategy_name": "gld_trend_following",
+          "cost_multiplier": 3,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+          "run_key_digest": "73267bd451f9f8a9012ca60b9b55674c0c39284753a4c70e2f6b0fbcc13dc187"
+        },
+        {
+          "strategy_name": "qqq_mean_reversion",
+          "cost_multiplier": 1,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+          "run_key_digest": "849a15321b93cdcee008100db33b6327d6e10afc27f122d8829d3333d70a1f1d"
+        },
+        {
+          "strategy_name": "qqq_mean_reversion",
+          "cost_multiplier": 2,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+          "run_key_digest": "e0573c2fd9edcc0395e52eab885a103065e751e7ea2c272db1f4cac580f951a1"
+        },
+        {
+          "strategy_name": "qqq_mean_reversion",
+          "cost_multiplier": 3,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+          "run_key_digest": "56ee00ff640e1f5580c6bb673cdaf71b6bb29c444aeaa4dfb4831faf7d0b6637"
+        },
+        {
+          "strategy_name": "spy_mean_reversion",
+          "cost_multiplier": 1,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+          "run_key_digest": "d10f7a1e15a1751b0d781bd94704cde34ea1b722e17844d8985cd5b9aff6f3a3"
+        },
+        {
+          "strategy_name": "spy_mean_reversion",
+          "cost_multiplier": 2,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+          "run_key_digest": "9dc7ffca737fd5b2df99b4ec3feb7fcde461b44d9269dcd98b4d11fbb519e691"
+        },
+        {
+          "strategy_name": "spy_mean_reversion",
+          "cost_multiplier": 3,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+          "run_key_digest": "acd35f9ea99ec64948129ba17d180eda63e7d697d34691aafe85ee0448cf7fdb"
+        },
+        {
+          "strategy_name": "uso_trend_following",
+          "cost_multiplier": 1,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+          "run_key_digest": "46b1ce6688df4e83c42a4299d87720521db996e9c47539f480a9452cd0df0832"
+        },
+        {
+          "strategy_name": "uso_trend_following",
+          "cost_multiplier": 2,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+          "run_key_digest": "445dd142b751bb04a16fee5b9fe59185d356bbd6ee0b84435fbda83debe6d318"
+        },
+        {
+          "strategy_name": "uso_trend_following",
+          "cost_multiplier": 3,
+          "fold_index": 5,
+          "run_stage": "final_holdout",
+          "score_start": "2025-08-01T00:00:00Z",
+          "score_end": "2026-08-01T00:00:00Z",
+          "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+          "run_key_digest": "fe8e7c892d69f64e4ef2970c2dd59ab91d4a1aa5e41c0398ca51a05ef6f7a237"
+        }
+      ]
+    }
+  },
+  "verification_performed": {
+    "environment": "Cowork read-only access to the worktree, plus a device shell using GIT_DIR/GIT_WORK_TREE overrides. Gates were NOT re-executed by Cowork; gate outcomes were verified by reading the committed log files named by the Codex review.",
+    "independent_recomputations": [
+      "Engine identity f9f52f49... recomputed from scratch: all 87 per-file SHA-256 digests rehashed from on-disk bytes (0 mismatches), payload reassembled per the documented convention, aggregate reproduced byte-exact.",
+      "Engine closure independently re-derived by Cowork's own ast-based import walk over the 13 entry modules plus the strategies package; the resulting 86 tradebot modules matched the recorded closure with exact set equality, confirming the list is genuinely derived and not hand-picked.",
+      "Validation policy hash 45b87931... reproduced from config/validation.yaml at HEAD, and confirmed byte-equal to the original seal's own validation_policy_sha256 field.",
+      "Both dataset manifest digests recomputed from on-disk bytes; the canonical-JSON digest of the superseded v1 manifest was also computed and shown to equal 4a021f1c..., explaining the second orphaned seal lock.",
+      "All 15 authorized run keys compared field-by-field against the seal's planned_holdout_runs: exact set equality on digests and zero field-level mismatches across strategy, cost multiplier, fold index, run stage, candidate hash, and score window.",
+      "Original seal immutability established across two independent Cowork observations: staged and hashed on 2026-09-07 and re-hashed on device on 2026-09-09, both 2b1c8ee6..., with zero completion receipts on both dates."
+    ],
+    "not_independently_verified_by_cowork": [
+      "The deterministic gate suites were not re-executed by Cowork; only the committed log files were read.",
+      "That the Option D fix generalizes beyond the single trigger-key lineage it was shown to reclassify (the proposal itself records this as unestablished)."
+    ]
+  },
+  "checks": [
+    {
+      "check": 1,
+      "requirement": "Exact HEAD and artifact bindings are truthful",
+      "result": "PASS",
+      "how_verified": "git rev-parse HEAD == eb2043fc...; bd30fde2 and b2cba495 both exist and are ancestors of HEAD; local ref equals origin/codex/phase-9; working tree carries no modified tracked files (4 benign untracked entries only)."
+    },
+    {
+      "check": 2,
+      "requirement": "Option D complete with zero unresolved Critical or Important findings",
+      "result": "PASS",
+      "how_verified": "phase9_codex_review.json reports 0 Critical, 0 Important, 1 Minor (M-1, docstring-only). M-1 independently confirmed real and behaviourally inert at src/tradebot/execution/admission/signal_authority_index.py:1218. Every named gate log exists and its tail matches the claimed counts exactly."
+    },
+    {
+      "check": 3,
+      "requirement": "Engine identity reproducible from its committed 87-file closure",
+      "result": "PASS",
+      "how_verified": "Recomputed byte-exact; closure independently re-derived with exact set equality; no closure file changed between bd30fde2 and HEAD, so f9f52f49 is also the identity at the audited HEAD."
+    },
+    {
+      "check": 4,
+      "requirement": "Authorization receipt contains exactly 15 unique run keys matching the sealed plan",
+      "result": "PASS",
+      "how_verified": "15 entries, 15 unique digests, exact set equality with the seal, zero field-level mismatches."
+    },
+    {
+      "check": 5,
+      "requirement": "Both dataset hashes correctly labelled by convention",
+      "result": "PASS",
+      "how_verified": "manifest_hash_conventions in the proposal records both digests with explicit methods and consumers; both reproduced independently. This closes the mislabelling finding Cowork raised on 2026-09-07."
+    },
+    {
+      "check": 6,
+      "requirement": "worker_count 14 committed and reproduces the recorded policy hash",
+      "result": "PASS",
+      "how_verified": "git show HEAD:config/validation.yaml carries worker_count: 14; working tree identical to HEAD; recomputed policy hash equals 45b87931... and equals the seal's own validation_policy_sha256."
+    },
+    {
+      "check": 7,
+      "requirement": "Recovery is append-only and cannot mutate, replace, reinterpret or identity-launder the original seal",
+      "result": "PASS",
+      "how_verified": "Option E text requires byte-preservation of the seal and evidence, an append-only record, and unchanged ordinary preflight refusal. identity_laundering_prohibition bars any new identity over the 2025-08-01..2026-08-01 window outright. Seal proven byte-identical across two independent Cowork observations."
+    },
+    {
+      "check": 8,
+      "requirement": "Supersession changes no scientific inputs or selection decisions",
+      "result": "PASS",
+      "how_verified": "One frozen candidate_hash per strategy across all three cost multipliers; folds, windows, cost multipliers and policy all bound to the seal; only the engine_version binding differs, and only to the one named identity."
+    },
+    {
+      "check": 9,
+      "requirement": "Pre-execution marker closes the prior ambiguity about whether holdout execution began",
+      "result": "PASS",
+      "how_verified": "Implemented in scripts/run_validation.py: _holdout_pre_execution_marker_path (1108), _holdout_pre_execution_marker_identity (1130), _require_existing_holdout_pre_execution_marker (1154, never creates or backfills), _publish_holdout_pre_execution_marker (1225); completion requires a valid pre-existing marker (1304); 19 marker tests green under normal and optimized Python."
+    },
+    {
+      "check": 10,
+      "requirement": "The record truthfully acknowledges possible engine-level contamination from debugging holdout-window crashes",
+      "result": "FAIL",
+      "how_verified": "See blocking finding BF-1."
+    },
+    {
+      "check": 11,
+      "requirement": "No Gate A, paper, live, account, or order authorization is implied",
+      "result": "PASS",
+      "how_verified": "Mark's authorization booleans are all False; the Codex review safety_boundary flags are all false; PROJECT.md section 84 states the limits explicitly; the proposal's prohibited_actions bar credential and broker access."
+    }
+  ],
+  "blocking_findings": [
+    {
+      "id": "BF-1",
+      "severity": "blocking",
+      "title": "No artifact acknowledges engine-level contamination arising from debugging crashes that occurred while replaying into holdout-window data",
+      "paths": [
+        "reports/phase9/task8_holdout_incident_proposal.json",
+        "reports/phase9/task8_capital_safety_remediation.json",
+        "reports/phase9/task8_option_e_mark_authorization.json",
+        "reports/phase9/phase9_codex_review.json"
+      ],
+      "finding": "The record's fail-closed posture (holdout_consumption_status) addresses only DATA-side exposure: whether the holdout was opened or consumed. It does not address the distinct pathway by which the engine itself was shaped by holdout-window behaviour. The v6 fix (ledger OHLC normalization producing low > close), the v7 fix (multi-fill weighted-average divisibility), and the Option D remediation (ProtectiveExitHandoffInterveningStrategySignalMismatchError) were each made in response to crashes observed while replaying a window that ends 2026-08-01 and therefore spans the sealed final-holdout window 2025-08-01..2026-08-01. The preserved debug reproduction reports/phase9/_debug_repro_attempt4_result.json records exit_decision_time 2026-03-02T17:00:00Z, which lies inside that holdout window. Cowork searched both governing artifacts for 'contaminat*', 'leak*', 'influenc*', 'bias', 'look-ahead', 'engine-level' and every paraphrase and found zero occurrences.",
+      "why_blocking": "The supersession's own justification for permitting a replay is that selection was frozen before execution and nothing completed. That argument is sound against SELECTION contamination and Cowork accepts it. It is silent on ENGINE contamination, which is a real if limited pathway that the same evidence establishes. Because the 15 runs authorized here will produce the numbers Gate A is later decided on, the permanent record must state the contamination pathway at the moment of authorization, not after results exist and the disclosure would look retrofitted to them.",
+      "required_remediation": "Add an explicit, named subsection to reports/phase9/task8_holdout_incident_proposal.json (and mirror it in the supersession record when written) that: (a) states that engine changes across v6, v7 and Option D were made in response to crashes observed while replaying data spanning the sealed holdout window; (b) characterises the exposure as engine-level rather than parameter-level or selection-level, and explains why the frozen candidate hashes bound selection contamination; (c) states plainly that the magnitude is not quantifiable from available evidence and must not be described as zero; and (d) carries the same non-downgradeable protection already applied to holdout_consumption_status, so no downstream document may assert the engine is uncontaminated.",
+      "estimated_effort": "One subsection. No code change, no re-run, no new gate."
+    }
+  ],
+  "non_blocking_observations": [
+    {
+      "id": "NB-1",
+      "title": "The validation harness is outside the bound engine identity",
+      "detail": "scripts/run_validation.py is NOT among the 87 closure files (scripts/run_backtest.py is). Every seal, marker and completion-namespace semantic this supersession relies on lives in run_validation.py, so its behaviour can change without changing the bound engine identity f9f52f49.",
+      "recommendation": "Record the SHA-256 of scripts/run_validation.py in the supersession record alongside the engine identity, or extend the identity payload to cover the harness."
+    },
+    {
+      "id": "NB-2",
+      "title": "The original seal and the frozen dataset are not under version control",
+      "detail": ".gitignore:17 (/data/) excludes data/phase9/holdout-seals/ and the frozen dataset. The seal exists as a single untracked file on one disk with ordinary 0700 permissions and no filesystem immutability. Its payload hash is committed inside the proposal, and Cowork has now attested it on two dates, so tampering is detectable - but loss is not recoverable.",
+      "recommendation": "Before executing the recovery, place a copy of the seal and the acquisition manifests somewhere durable, or add a narrow .gitignore exception for the seal registry."
+    },
+    {
+      "id": "NB-3",
+      "title": "The proposal carries a stale claim that the final gate suite is pending",
+      "detail": "task8_holdout_incident_proposal.json:not_established_by_available_evidence[4] states 'the final expensive gate suite for bd30fde remains PENDING'. phase9_codex_review.json, written roughly 79 minutes earlier, records all eleven final-candidate gates as passing, and Cowork read every corresponding log tail. The generalization caveat in the same entry remains accurate and should be kept.",
+      "recommendation": "Correct the pending clause; retain the generalization caveat."
+    },
+    {
+      "id": "NB-4",
+      "title": "worker_count remains inside the canonical policy identity",
+      "detail": "config/validation.yaml's own comment states worker_count saturates the host 'without changing validation semantics', yet it participates in validation_policy_sha256. The scientific plan identity is therefore bound to host parallelism. Committing 14 resolves the immediate mismatch and Cowork accepts it for this recovery; the schema issue persists.",
+      "recommendation": "Consider excluding worker_count from the policy hash in a future schema revision, so machine tuning cannot alter a sealed plan identity."
+    }
+  ],
+  "authorizations": {
+    "supersession_implementation_authorized_by_cowork": false,
+    "supersession_execution_authorized_by_cowork": false,
+    "holdout_replay_authorized_by_cowork": false,
+    "any_of_the_15_run_keys_authorized_to_execute": false,
+    "broader_replay_authority_granted": false,
+    "task8_declared_complete": false,
+    "phase9_declared_ready_for_consolidated_audit": false,
+    "gate_a_authorized": false,
+    "paper_trading_authorized": false,
+    "live_trading_authorized": false
+  },
+  "cowork_statement": "Cowork has independently verified ten of the eleven required checks against the repository, including full recomputation of the engine identity and its closure, exact set equality of the 15 authorized run keys against the immutable sealed plan, reproduction of the validation policy hash, and byte-for-byte seal immutability across two independent observations two days apart. The Option E design is sound: it is genuinely append-only, it launders no identity, it freezes every scientific input, and the new pre-execution marker closes the ambiguity that made this incident unresolvable. Option D is independently complete with no unresolved Critical or Important findings. On the merits of its construction, this supersession is close to approvable and Cowork expects to approve it. It is rejected on one point only: the permanent record does not yet state a contamination pathway that the evidence establishes, and this is the last moment at which that statement can be made before results exist. Remediate BF-1 and resubmit; no re-run, code change or new gate is required, and the bindings recorded here remain valid so long as the closure files, the seal, the policy and the 15 run keys are unchanged.",
+  "next_required_step": "Codex or Claude remediates BF-1 in reports/phase9/task8_holdout_incident_proposal.json, commits it, and resubmits this adjudication against the new HEAD. Mark's existing authorization artifact remains valid and does not need to be re-obtained, provided the 15 run keys, engine identity, policy hash and dataset identities are unchanged."
+}

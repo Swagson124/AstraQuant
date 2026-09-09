@@ -198,5 +198,10 @@
     "original_seal_preserved": true,
     "original_incident_evidence_preserved": true
   },
-  "next_step": "Request Cowork adjudication of one append-only dual-authority supersession record covering these exact 15 run keys, bound to engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174 and worker_count 14 policy. The supersession may not be implemented or executed until Cowork approves it. This authorization does not authorize Gate A, paper trading, or live trading."
+  "next_step": "Request Cowork adjudication of one append-only dual-authority supersession record covering these exact 15 run keys, bound to engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174 and worker_count 14 policy. The supersession may not be implemented or executed until Cowork approves it. This authorization does not authorize Gate A, paper trading, or live trading.",
+  "bf1_remediation_note": {
+    "added_to_remediate": "reports/phase9/task8_option_e_cowork_adjudication.json:blocking_findings[BF-1]",
+    "mark_statement_verbatim_unchanged": true,
+    "clarification": "mark_statement_verbatim above is preserved byte-for-byte unchanged by this note. The engine-level holdout exposure disclosure added to remediate Cowork's BF-1 finding (see reports/phase9/task8_holdout_incident_proposal.json:engine_level_holdout_exposure_disclosure) is a governance addendum authored after Mark's statement was recorded; it is not new words attributed to Mark and does not modify, restate, or supplement anything Mark said. Per Cowork's own adjudication, this authorization remains valid because exact_bindings, bound_run_keys, and authorization_booleans above are all unchanged by that remediation."
+  }
 }

@@ -191,5 +191,13 @@
     "method": "Direct import of tradebot.backtest.validation_runner in a fresh interpreter process (no subprocess wrapping run_validation.py or run_backtest.py, no ValidationRunner construction, no data/config/credential access), calling _engine_version() with its own default entry_modules and separately calling _transitive_tradebot_module_closure() and _strategy_source_module_names() to hand-reassemble and hash the identical 87-entry payload shape, matching the same procedure already described in this document's verification section above but performed fresh in this session rather than trusted from a prior recording.",
     "result": "_engine_version() returned f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174; the manual reassembly-and-hash of all 87 entries (86 tradebot.* modules plus scripts/run_backtest.py) produced the identical aggregate digest; every one of the 87 per-file SHA-256 digests reproduced in this session was byte-identical to the corresponding entry already recorded in ordered_transitive_input_files above. Byte-exact match to engine_version.value and to every entry in ordered_transitive_input_files; 0 discrepancies found.",
     "no_git_command_used": "This reverification used only direct Python import and filesystem reads (hashlib.sha256 over on-disk source bytes); no git command of any kind was run to produce it."
+  },
+  "validation_harness_binding": {
+    "added_to_remediate": "reports/phase9/task8_option_e_cowork_adjudication.json:non_blocking_observations[NB-1]",
+    "path": "scripts/run_validation.py",
+    "sha256": "cd40b66971ca7897c68d61164dda7ab5ad06a5db8b7dced1f1829d56e19375a0",
+    "scope": "validation-harness/orchestration binding, NOT part of the 87-file engine identity closure recorded in ordered_transitive_input_files above. scripts/run_validation.py is not among the 87 closure files (scripts/run_backtest.py is; see algorithm.additional_inclusions above) -- every seal, marker, and completion-namespace semantic the Option E supersession relies on lives in run_validation.py, so its behavior can change without changing engine_version.value.",
+    "engine_version_unaffected": true,
+    "note": "This binding is recorded alongside, but explicitly outside, engine_version and its 87-entry closure. It does not add scripts/run_validation.py to the engine source closure and does not change engine_version.value (f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174)."
   }
 }
