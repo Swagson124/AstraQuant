@@ -14,7 +14,10 @@ enforced here.
 """
 
 import ast
+import symtable
 from pathlib import Path
+
+import pytest
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "tradebot"
 
@@ -2052,9 +2055,21 @@ def test_validation_runner_has_no_broker_credential_or_network_import_surface():
 
 
 # --- Phase 9 Task 7 CLI purity: scripts/run_validation.py must remain
-# local-only -- no broker SDK, no credential/environment read of its own, no
-# paper/live flag, mirroring scripts/run_backtest.py's own already-
-# documented Phase 8 guarantees. ---
+# local-only -- no broker SDK, no credential read, no paper/live flag,
+# mirroring scripts/run_backtest.py's own already-documented Phase 8
+# guarantees.
+#
+# The environment rule is deliberately *narrow* rather than blanket. The CLI
+# launches read-only git plumbing subprocesses to authenticate its own
+# provenance, and a subprocess needs enough of an environment to find and
+# start an executable at all. So the module may read a short, explicitly
+# enumerated list of non-secret launch names -- PATH and friends -- and
+# nothing else: no credential name, no dotenv, no name chosen at runtime, no
+# `os.environ.copy()`, no iteration or wholesale pass-through, and no
+# ambient git control (which is filtered out and then overwritten with
+# constructed hermetic values). Those are the properties asserted below, on
+# the parsed syntax, so the exemption cannot quietly widen back into the
+# blanket environment read it replaced. ---
 
 RUN_VALIDATION_CLI_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_validation.py"
 
@@ -2065,24 +2080,95 @@ def test_run_validation_cli_never_imports_a_broker_sdk():
     assert "tradebot.brokers" not in text
 
 
-def test_run_validation_cli_never_reads_environment_variables_or_dotenv():
-    tree = ast.parse(
-        RUN_VALIDATION_CLI_PATH.read_text(encoding="utf-8"), filename=str(RUN_VALIDATION_CLI_PATH)
+RUN_VALIDATION_GIT_ENV_FUNCTION = "_supersession_git_env"
+"""The *one* function in scripts/run_validation.py permitted to touch
+`os.environ` at all -- the constructor of the environment its read-only git
+provenance subprocesses are launched under."""
+
+RUN_VALIDATION_GIT_ENV_ALLOWLIST = (
+    "COMSPEC",
+    "LD_LIBRARY_PATH",
+    "PATH",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "WINDIR",
+)
+"""Every ambient environment name the CLI may read, enumerated here as well
+as in the module so that widening the module's own list fails this test
+rather than silently passing it. Purely what is needed to locate and launch
+an executable and give it a scratch directory: no credential, no git name,
+and no `HOME`/`USERPROFILE`/`XDG_CONFIG_HOME` (each of which would
+reintroduce user-controlled git configuration by the back door)."""
+
+CREDENTIAL_NAME_FRAGMENTS = (
+    "alpaca",
+    "apca",
+    "api_key",
+    "apikey",
+    "credential",
+    "passwd",
+    "password",
+    "secret",
+    "token",
+)
+
+
+RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT = "_SUPERSESSION_GIT_ENV_ALLOWLIST"
+"""The one module constant whose elements may name the environment."""
+
+ENVIRONMENT_ACCESS_NAMES = frozenset(
+    {
+        "environ",
+        "environb",
+        "getenv",
+        "getenvb",
+        "putenv",
+        "putenv_b",
+        "unsetenv",
+        "unsetenv_b",
+    }
+)
+"""Every spelling by which Python reaches the process environment. The guard
+below matches on the *name alone*, never on `os.<name>`, so an alias
+(`import os as _o`, `from os import environ as _e`, `import posix`) cannot
+launder an access past it."""
+
+ENVIRONMENT_MODULE_ROOTS = frozenset({"os", "posix", "nt", "dotenv", "environ", "python_dotenv"})
+"""Module roots that either *are* the environment surface or exist to load a
+dotenv file. `os` is importable, but only as the plain unaliased `import os`;
+every other root here, and every `from <root> import ...`, is refused."""
+
+
+def _run_validation_cli_source() -> str:
+    return RUN_VALIDATION_CLI_PATH.read_text(encoding="utf-8")
+
+
+def _run_validation_cli_tree(source: str | None = None) -> ast.Module:
+    return ast.parse(
+        _run_validation_cli_source() if source is None else source,
+        filename=str(RUN_VALIDATION_CLI_PATH),
     )
-    forbidden_calls = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in {"getenv", "environ"}:
-            forbidden_calls.append((node.attr, node.lineno))
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "getenv"
-        ):
-            forbidden_calls.append(("getenv", node.lineno))
-    assert forbidden_calls == [], (
-        f"scripts/run_validation.py must never read an environment variable itself: "
-        f"{forbidden_calls}"
+
+
+def _is_os_environ(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "environ"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "os"
     )
+
+
+def _assert_run_validation_never_reads_credentials_or_dotenv(source: str) -> None:
+    """The original, unweakened half of the rule, applied to `source`:
+    whatever the CLI is allowed to read, it is never a secret and never a
+    dotenv file. Factored out of its test so the negative mutation suite can
+    prove each bypass is actually caught."""
+    tree = _run_validation_cli_tree(source)
     imported_modules: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -2090,12 +2176,820 @@ def test_run_validation_cli_never_reads_environment_variables_or_dotenv():
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imported_modules.append(node.module)
     assert "dotenv" not in imported_modules
+    assert not any(module.split(".")[0] == "dotenv" for module in imported_modules)
     string_constants = [
         node.value
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
     assert ".env" not in string_constants
+    # Only name-shaped constants can *be* a credential name; prose (every
+    # docstring in the module) is matched on words, not identifiers.
+    credential_shaped = sorted(
+        {
+            value
+            for value in string_constants
+            if value.strip()
+            and not any(character.isspace() for character in value)
+            and any(fragment in value.lower() for fragment in CREDENTIAL_NAME_FRAGMENTS)
+        }
+    )
+    assert (
+        credential_shaped == []
+    ), f"scripts/run_validation.py must never name a credential: {credential_shaped}"
+
+
+def _locally_bound_names(function_node: ast.FunctionDef) -> set[str]:
+    """Every identifier `function_node` binds to a new value anywhere in its
+    own body, by any Python binding form -- not just plain assignment.
+
+    Used to prove that the allowlist comprehension's `Name`
+    `_SUPERSESSION_GIT_ENV_ALLOWLIST` resolves to the real module-level
+    constant, never a same-named local. A surface check of the `Name.id`
+    string alone cannot tell the two apart: a parameter (optionally
+    defaulted to the real constant, so it still *looks* right at the call
+    site), a plain or annotated assignment, an augmented assignment, a
+    walrus, a `for`/comprehension target, a `with ... as` or
+    `except ... as` binding, an import alias, a `type` statement (PEP 695
+    type alias), or a function/class/type-alias's own PEP 695 type
+    parameter list could all shadow the name while every other predicate in
+    `_permitted_environment_access_nodes` keeps passing."""
+    bound: set[str] = set()
+
+    def _add_target(target: ast.expr | None) -> None:
+        if target is None:
+            return
+        if isinstance(target, ast.Name):
+            bound.add(target.id)
+        elif isinstance(target, ast.Starred):
+            _add_target(target.value)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                _add_target(element)
+
+    def _add_arguments(arguments: ast.arguments) -> None:
+        for arg in list(arguments.posonlyargs) + list(arguments.args) + list(arguments.kwonlyargs):
+            bound.add(arg.arg)
+        if arguments.vararg is not None:
+            bound.add(arguments.vararg.arg)
+        if arguments.kwarg is not None:
+            bound.add(arguments.kwarg.arg)
+
+    def _add_type_params(node: ast.AST) -> None:
+        # PEP 695 (Python 3.12+, in active use under this project's Python
+        # 3.14 interpreter): `def f[T](...)`, `class C[T]`, and
+        # `type Alias[T] = ...` each bind every type-parameter name (TypeVar,
+        # ParamSpec, TypeVarTuple) directly in the defining scope -- a
+        # generic `_supersession_git_env[_SUPERSESSION_GIT_ENV_ALLOWLIST]`
+        # would shadow the allowlist constant exactly like a same-named
+        # ordinary parameter does.
+        for type_param in getattr(node, "type_params", None) or ():
+            bound.add(type_param.name)
+
+    for node in ast.walk(function_node):
+        _add_type_params(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bound.add(node.name)
+            _add_arguments(node.args)
+        elif isinstance(node, ast.Lambda):
+            _add_arguments(node.args)
+        elif isinstance(node, ast.ClassDef):
+            bound.add(node.name)
+        elif isinstance(node, ast.TypeAlias):
+            # `type _SUPERSESSION_GIT_ENV_ALLOWLIST = ...` -- PEP 695's
+            # `TypeAlias.name` is itself a `Name` node in Store context.
+            bound.add(node.name.id)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                _add_target(target)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            _add_target(node.target)
+        elif isinstance(node, ast.NamedExpr):
+            _add_target(node.target)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _add_target(node.target)
+        elif isinstance(node, ast.comprehension):
+            _add_target(node.target)
+        elif isinstance(node, ast.withitem):
+            _add_target(node.optional_vars)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name is not None:
+                bound.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound.update(node.names)
+        elif isinstance(node, ast.MatchAs):
+            if node.name is not None:
+                bound.add(node.name)
+        elif isinstance(node, ast.MatchStar):
+            if node.name is not None:
+                bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            if node.rest is not None:
+                bound.add(node.rest)
+
+    return bound
+
+
+def _permitted_environment_access_nodes(git_env_function: ast.FunctionDef) -> set[int]:
+    """The exact -- not heuristic -- set of AST nodes in
+    `_supersession_git_env` that are allowed to touch the environment.
+
+    Exactly one dict comprehension may do so, and only if it is *the*
+    allowlist comprehension: a single non-async generator whose iterator is
+    literally the `Name` `_SUPERSESSION_GIT_ENV_ALLOWLIST` and whose target
+    is a plain `Name`. That `Name` is additionally proven to reach the real
+    module-level constant, not a same-named local: `_locally_bound_names`
+    is checked first, so a shadowing parameter/assignment/loop-or-
+    comprehension-target/walrus/exception-or-with-binding/import cannot
+    preserve this predicate while redirecting the comprehension's iterator
+    to a caller-controlled value. Within that one comprehension, exactly
+    two environment expressions are permitted, and both must be keyed by
+    that same comprehension target:
+
+      * the value `os.environ[<target>]`, and
+      * the single guard `isinstance(os.environ.get(<target>), str)`, where
+        the second argument must be exactly the builtin `Name` `str` -- not
+        merely an `isinstance(..., <anything>)` call shape.
+
+    The returned node ids are then required by
+    `_assert_run_validation_environment_access_is_exact` to be *the whole*
+    set of environment accesses in the module, so `os.getenv(<target>)`
+    smuggled into the same function, a subscript keyed by an unrelated
+    comprehension's target, a literal key, `.copy()`, `.items()`, iteration,
+    or a splat are all rejected by set inequality rather than by a
+    per-shape heuristic that has to anticipate them."""
+    locally_bound = _locally_bound_names(git_env_function)
+    assert RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT not in locally_bound, (
+        f"{RUN_VALIDATION_GIT_ENV_FUNCTION} must never locally bind "
+        f"{RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT} -- a parameter, assignment, loop/"
+        "comprehension target, walrus, exception/with binding, or import using this name "
+        "would let the allowlist comprehension's Name node resolve to a caller-controlled "
+        "value while its identifier alone kept matching this guard"
+    )
+
+    allowlist_comprehensions = [
+        node
+        for node in ast.walk(git_env_function)
+        if isinstance(node, ast.DictComp)
+        and len(node.generators) == 1
+        and isinstance(node.generators[0].iter, ast.Name)
+        and node.generators[0].iter.id == RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT
+        and isinstance(node.generators[0].target, ast.Name)
+    ]
+    assert len(allowlist_comprehensions) == 1, (
+        f"{RUN_VALIDATION_GIT_ENV_FUNCTION} must contain exactly one dict comprehension over "
+        f"{RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT}, found {len(allowlist_comprehensions)}"
+    )
+    comprehension = allowlist_comprehensions[0]
+    generator = comprehension.generators[0]
+    assert not generator.is_async, "the allowlist comprehension must not be async"
+    bound_name = generator.target.id
+    assert (
+        isinstance(comprehension.key, ast.Name) and comprehension.key.id == bound_name
+    ), "the allowlist comprehension must key its result by the allowlisted name itself"
+
+    permitted: set[int] = set()
+
+    value = comprehension.value
+    assert isinstance(value, ast.Subscript) and _is_os_environ(value.value), (
+        f"{RUN_VALIDATION_GIT_ENV_FUNCTION}'s allowlist comprehension must read "
+        "os.environ[<allowlisted name>]"
+    )
+    assert (
+        isinstance(value.slice, ast.Name) and value.slice.id == bound_name
+    ), "os.environ is subscripted by something other than this comprehension's own target"
+    permitted.add(id(value.value))
+
+    assert (
+        len(generator.ifs) == 1
+    ), "the allowlist comprehension must carry exactly one guard expression"
+    guard = generator.ifs[0]
+    assert (
+        isinstance(guard, ast.Call)
+        and isinstance(guard.func, ast.Name)
+        and guard.func.id == "isinstance"
+        and len(guard.args) == 2
+        and not guard.keywords
+        and isinstance(guard.args[1], ast.Name)
+        and guard.args[1].id == "str"
+    ), "the allowlist comprehension's guard must be isinstance(os.environ.get(name), str) exactly"
+    get_call = guard.args[0]
+    assert (
+        isinstance(get_call, ast.Call)
+        and isinstance(get_call.func, ast.Attribute)
+        and get_call.func.attr == "get"
+        and _is_os_environ(get_call.func.value)
+    ), "the allowlist comprehension's guard must read os.environ.get(...)"
+    assert (
+        len(get_call.args) == 1
+        and not get_call.keywords
+        and isinstance(get_call.args[0], ast.Name)
+        and get_call.args[0].id == bound_name
+    ), "os.environ.get() is called with something other than this comprehension's own target"
+    permitted.add(id(get_call.func.value))
+
+    return permitted
+
+
+def _module_level_function_symbol_table(
+    module_table: symtable.SymbolTable, function_name: str
+) -> symtable.SymbolTable:
+    """The `function_name` scope, found only among `module_table`'s direct
+    children -- i.e. functions defined lexically at module level, never one
+    nested inside another function/class (which would instead be a child of
+    *that* scope's own symbol table). This is what makes "module-level, not
+    nested" a real scope-graph fact rather than a name-string match: a
+    factory that wraps a same-named inner function never produces a match
+    here, regardless of what the inner function's own body contains."""
+    matches = [
+        child
+        for child in module_table.get_children()
+        if child.get_type() == "function" and child.get_name() == function_name
+    ]
+    assert len(matches) == 1, (
+        f"expected exactly one module-level function scope named {function_name!r}, found "
+        f"{len(matches)}"
+    )
+    return matches[0]
+
+
+def _is_bound_at_module_scope(module_table: symtable.SymbolTable, name: str) -> bool:
+    """`is_assigned()` alone misses one binding form: `symtable` only sets its
+    underlying `DEF_LOCAL` flag for assignment-shaped bindings (plain/loop/
+    with/comprehension targets, `def`/`class`, walrus, `type` statements) --
+    an import statement instead sets only `DEF_IMPORT`, so `str = int` is
+    caught while `from evil import str` at module scope was not. Checking
+    `is_imported()` too closes that gap without weakening the assignment
+    check it already had."""
+    if name not in module_table.get_identifiers():
+        return False
+    symbol = module_table.lookup(name)
+    return symbol.is_assigned() or symbol.is_imported()
+
+
+def _assert_allowlist_constant_resolves_to_the_one_module_binding(
+    function_table: symtable.SymbolTable, module_table: symtable.SymbolTable
+) -> None:
+    """Codex Astra M-2 rereview, defects 1-2: proves, via real Python scope
+    resolution rather than enumerating AST binding shapes, that
+    `_SUPERSESSION_GIT_ENV_ALLOWLIST` as referenced inside
+    `_supersession_git_env` resolves to the one module-level global binding.
+    `symtable` classifies every name used in a scope as exactly one of
+    local, free (an enclosing/closure binding), or global; requiring global
+    and refusing local/free catches every shadowing form at once -- a
+    parameter, plain/annotated/augmented assignment, walrus, loop or
+    comprehension target, `with`/`except` binding, import alias, `type`
+    statement, or PEP 695 type parameter if it is bound *inside* the
+    function, and an enclosing factory parameter or any other closure
+    binding of the same name if it is bound in a *wrapping* scope instead --
+    without needing a separate rule for each."""
+    symbol = function_table.lookup(RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT)
+    assert symbol.is_global() and not symbol.is_local() and not symbol.is_free(), (
+        f"{RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT} inside {RUN_VALIDATION_GIT_ENV_FUNCTION} "
+        f"must resolve to the module global, never a local or enclosing binding -- is_local="
+        f"{symbol.is_local()} is_free={symbol.is_free()} is_global={symbol.is_global()}"
+    )
+    assert _is_bound_at_module_scope(
+        module_table, RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT
+    ), f"{RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT} must itself be bound at module scope"
+
+
+def _assert_str_resolves_to_the_builtin(
+    function_table: symtable.SymbolTable, module_table: symtable.SymbolTable
+) -> None:
+    """Codex Astra M-2 rereview, defect 3: the allowlist comprehension's
+    guard checks that its second `isinstance()` argument is exactly the
+    `Name` `str`, but a name-string match alone cannot tell the builtin
+    apart from a same-named local or module rebind (`str = int` shadows the
+    type just as effectively while leaving the `Name.id` string unchanged).
+    Proven here via the same local/free/global scope classification as the
+    allowlist constant above, plus an explicit check that `str` is never
+    itself assigned at module scope either -- together, the only remaining
+    resolution for an unassigned, non-local, non-free name is the builtin."""
+    symbol = function_table.lookup("str")
+    assert not symbol.is_local() and not symbol.is_free(), (
+        f"str inside {RUN_VALIDATION_GIT_ENV_FUNCTION} must never be a local or enclosing "
+        f"binding -- is_local={symbol.is_local()} is_free={symbol.is_free()}"
+    )
+    assert not _is_bound_at_module_scope(module_table, "str"), (
+        "str must never be rebound at module scope in scripts/run_validation.py -- the "
+        "allowlist comprehension's isinstance() guard must resolve str to the builtin"
+    )
+
+
+def _assert_run_validation_environment_access_is_exact(source: str) -> None:
+    """`os.environ` may be touched by exactly two expressions, in exactly
+    one comprehension, in exactly one function -- asserted by set equality
+    against `_permitted_environment_access_nodes`, never by enumerating the
+    bypasses. Factored out of its test so the negative mutation suite can
+    feed it deliberately weakened source."""
+    tree = _run_validation_cli_tree(source)
+
+    # 1. The environment surface can only be reached through the unaliased
+    #    `os` module: no `import os as _o`, no `from os import environ`, no
+    #    `posix`/`nt`/`dotenv` back door.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root == "os":
+                    assert alias.name == "os" and alias.asname is None, (
+                        "scripts/run_validation.py must import os plainly and unaliased, not "
+                        f"{alias.name!r} as {alias.asname!r}"
+                    )
+                else:
+                    assert (
+                        root not in ENVIRONMENT_MODULE_ROOTS
+                    ), f"scripts/run_validation.py must never import {alias.name!r}"
+        elif isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".")[0]
+            assert root not in ENVIRONMENT_MODULE_ROOTS, (
+                "scripts/run_validation.py must never use a from-import against " f"{node.module!r}"
+            )
+
+    # 2. Exactly one function may touch the environment at all, and it must
+    #    be a direct module-level definition -- never nested inside another
+    #    function, class, or block. Nesting it (e.g. inside a factory) would
+    #    create an enclosing scope a name-only scan cannot see into: the
+    #    scan below still finds exactly one function named
+    #    `_supersession_git_env` by identifier, so it is not enough on its
+    #    own -- it must also be the *same* node found by looking only at
+    #    `tree.body` (Codex Astra M-2 rereview, defect 2).
+    all_git_env_functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == RUN_VALIDATION_GIT_ENV_FUNCTION
+    ]
+    assert len(all_git_env_functions) == 1, (
+        f"expected exactly one function named {RUN_VALIDATION_GIT_ENV_FUNCTION} anywhere in the "
+        f"module, found {len(all_git_env_functions)}"
+    )
+    module_level_git_env_functions = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == RUN_VALIDATION_GIT_ENV_FUNCTION
+    ]
+    assert module_level_git_env_functions == all_git_env_functions, (
+        f"{RUN_VALIDATION_GIT_ENV_FUNCTION} must be defined directly at module level -- found it "
+        "nested inside another function, class, or block instead"
+    )
+    git_env_function = module_level_git_env_functions[0]
+    assert isinstance(git_env_function, ast.FunctionDef)
+    permitted = _permitted_environment_access_nodes(git_env_function)
+
+    # 2b. Scope-resolution proof via `symtable`, independent of and stronger
+    #     than the AST-shape checks above: the allowlist constant referenced
+    #     inside the function must resolve to the one module global, and the
+    #     builtin `str` used by its isinstance() guard must resolve to the
+    #     builtin -- never a local, enclosing, or module-level rebind
+    #     (Codex Astra M-2 rereview, defects 1-3).
+    module_symbol_table = symtable.symtable(source, str(RUN_VALIDATION_CLI_PATH), "exec")
+    function_symbol_table = _module_level_function_symbol_table(
+        module_symbol_table, RUN_VALIDATION_GIT_ENV_FUNCTION
+    )
+    _assert_allowlist_constant_resolves_to_the_one_module_binding(
+        function_symbol_table, module_symbol_table
+    )
+    _assert_str_resolves_to_the_builtin(function_symbol_table, module_symbol_table)
+
+    # 3. Set equality: the two permitted expressions are the *only*
+    #    environment accesses in the whole module, by any spelling. This is
+    #    what makes the guard exact -- os.getenv(name) inside the allowed
+    #    function, os.environ[<unrelated comprehension target>], a literal
+    #    key, .copy()/.items(), iteration, and a `**os.environ` splat all
+    #    fail here without needing a rule of their own.
+    observed = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr in ENVIRONMENT_ACCESS_NAMES
+    ]
+    unexpected = sorted((node.attr, node.lineno) for node in observed if id(node) not in permitted)
+    assert unexpected == [], (
+        "scripts/run_validation.py may touch the environment only through the two exact "
+        f"os.environ expressions in {RUN_VALIDATION_GIT_ENV_FUNCTION}'s "
+        f"{RUN_VALIDATION_GIT_ENV_ALLOWLIST_CONSTANT} comprehension: {unexpected}"
+    )
+    assert {id(node) for node in observed} == permitted, (
+        "the permitted os.environ expressions were not found in the parsed module -- the "
+        "guard is no longer anchored to real syntax"
+    )
+
+    # 4. And no bare-name spelling survives either (a `from os import getenv`
+    #    the import rule somehow missed, or a locally rebound `environ`).
+    bare = sorted(
+        (node.id, node.lineno)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id in ENVIRONMENT_ACCESS_NAMES
+    )
+    assert bare == [], f"scripts/run_validation.py must never bind an environment name: {bare}"
+
+
+def test_run_validation_cli_never_reads_credentials_or_dotenv():
+    _assert_run_validation_never_reads_credentials_or_dotenv(_run_validation_cli_source())
+
+
+def test_run_validation_cli_reads_only_its_enumerated_git_launch_environment_names():
+    """`os.environ` may be touched in exactly one function, for exactly the
+    enumerated non-secret launch names, through exactly two exact
+    expressions -- asserted by node-set equality, so anything broader (a
+    second reader, `os.getenv`, an aliased module, a runtime-chosen or
+    literal key, a key bound by an unrelated comprehension, `.copy()`,
+    `.items()`, iteration, a `**os.environ` splat) fails without the guard
+    having to anticipate that particular shape."""
+    import scripts.run_validation as run_validation
+
+    _assert_run_validation_environment_access_is_exact(_run_validation_cli_source())
+
+    # The allowlist itself cannot widen without this test failing.
+    assert run_validation._SUPERSESSION_GIT_ENV_ALLOWLIST == RUN_VALIDATION_GIT_ENV_ALLOWLIST
+    assert not any(
+        any(fragment in name.lower() for fragment in CREDENTIAL_NAME_FRAGMENTS)
+        for name in RUN_VALIDATION_GIT_ENV_ALLOWLIST
+    )
+    assert not any(name.upper().startswith("GIT") for name in RUN_VALIDATION_GIT_ENV_ALLOWLIST)
+    assert not ({"HOME", "USERPROFILE", "XDG_CONFIG_HOME"} & set(RUN_VALIDATION_GIT_ENV_ALLOWLIST))
+
+
+# --- Codex Astra M-2: the environment guard above must be exact, not
+# heuristic. The previous version scoped its stray search to nodes outside
+# `_supersession_git_env`, so an `os.getenv(dynamic_name)` *inside* that one
+# allowed function was invisible to it; and it accepted any `os.environ[key]`
+# whose key happened to be bound by *some* comprehension in the function,
+# including an unrelated one. Both are closed above by deriving the exact
+# permitted node set from the one allowlist comprehension and requiring set
+# equality against every environment access in the module.
+#
+# A guard is only as good as the bypasses it actually rejects, so each
+# bypass below is applied to the real CLI source in memory (never written to
+# disk, never executed) and required to fail. These are negative tests: if
+# one of them stops raising, the guard has silently widened. ---
+
+ENV_GUARD_VALUE_ANCHOR = "        name: os.environ[name]\n"
+ENV_GUARD_ITERATOR_ANCHOR = "        for name in _SUPERSESSION_GIT_ENV_ALLOWLIST\n"
+ENV_GUARD_GUARD_ANCHOR = "        if isinstance(os.environ.get(name), str)\n    }\n"
+ENV_GUARD_FUNCTION_TAIL_ANCHOR = (
+    "    hermetic.update(_SUPERSESSION_GIT_HERMETIC_ENV)\n    return hermetic\n"
+)
+ENV_GUARD_IMPORT_ANCHOR = "import os\n"
+ENV_GUARD_SIGNATURE_ANCHOR = "def _supersession_git_env() -> dict[str, str]:\n"
+ENV_GUARD_ENV_ASSIGNMENT_ANCHOR = "    env = {\n"
+
+_ENV_GUARD_BYPASSES = (
+    # os.getenv with a runtime-chosen name, inside the one allowed function
+    # -- the exact bypass the previous scoped-stray search could not see.
+    (
+        "getenv_dynamic_name_inside_the_allowed_function",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        '    hermetic["EXTRA"] = os.getenv(_SUPERSESSION_GIT_ENV_ALLOWLIST[0])\n'
+        + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "getenv_literal_name_inside_the_allowed_function",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        '    hermetic["EXTRA"] = os.getenv("PATH")\n' + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "getenv_elsewhere_in_the_module",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\n\n\ndef _sneaky_reader() -> str | None:\n    return os.getenv("PATH")\n',
+    ),
+    (
+        "putenv_inside_the_allowed_function",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        '    os.putenv("PATH", "")\n' + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "aliased_os_module",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\nimport os as _o\n\n_LEAK = _o.environ.get("PATH")\n',
+    ),
+    (
+        "from_os_import_getenv",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\nfrom os import getenv\n\n_LEAK = getenv("PATH")\n',
+    ),
+    (
+        "from_os_import_environ_alias",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\nfrom os import environ as _e\n\n_LEAK = _e.get("PATH")\n',
+    ),
+    (
+        "posix_module_back_door",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\nimport posix\n\n_LEAK = posix.environ.get(b"PATH")\n',
+    ),
+    # A key bound by an unrelated comprehension -- accepted by the previous
+    # `loop_targets` heuristic because the name merely had to appear as
+    # *some* comprehension target in the function.
+    (
+        "unrelated_comprehension_binds_the_read_key",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        '    hermetic.update({n: os.environ[n] for n in ("PATH", "HOME")})\n'
+        + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "unrelated_for_loop_binds_the_read_key",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        '    for n in ("HOME",):\n        hermetic[n] = os.environ[n]\n'
+        + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "literal_key_read",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        '    hermetic["HOME"] = os.environ["HOME"]\n' + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "wholesale_copy",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        "    hermetic.update(os.environ.copy())\n" + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "wholesale_items",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        "    hermetic.update(dict(os.environ.items()))\n" + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "wholesale_iteration",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        '    for n in os.environ:\n        hermetic.setdefault(n, "")\n'
+        + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "wholesale_splat",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        "    hermetic = {**os.environ, **hermetic}\n" + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "wholesale_pass_through_into_a_call",
+        ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+        "    hermetic.update(dict(os.environ))\n" + ENV_GUARD_FUNCTION_TAIL_ANCHOR,
+    ),
+    (
+        "second_reader_function",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\n\n\ndef _second_reader() -> str:\n    return os.environ["PATH"]\n',
+    ),
+    # The comprehension itself must remain the allowlist comprehension.
+    (
+        "iterator_is_no_longer_the_allowlist_constant",
+        ENV_GUARD_ITERATOR_ANCHOR,
+        '        for name in ("PATH", "COMSPEC")\n',
+    ),
+    (
+        "value_key_is_not_the_comprehension_target",
+        ENV_GUARD_VALUE_ANCHOR,
+        "        name: os.environ[_SUPERSESSION_GIT_FORBIDDEN_ENV_PREFIX]\n",
+    ),
+    (
+        "guard_no_longer_checks_the_allowlisted_name",
+        ENV_GUARD_GUARD_ANCHOR,
+        '        if isinstance(os.environ.get("PATH"), str)\n    }\n',
+    ),
+    (
+        "guard_dropped_entirely",
+        ENV_GUARD_GUARD_ANCHOR,
+        "    }\n",
+    ),
+    # Codex Astra M-2, defect 1: a same-named parameter shadows the module
+    # constant -- defaulted to the real constant so the comprehension's
+    # `Name.id` string still reads `_SUPERSESSION_GIT_ENV_ALLOWLIST` and
+    # every other predicate keeps passing, while a caller could substitute
+    # any tuple it likes for the actual iteration source.
+    (
+        "parameter_shadows_the_allowlist_constant",
+        ENV_GUARD_SIGNATURE_ANCHOR,
+        "def _supersession_git_env(\n"
+        "    _SUPERSESSION_GIT_ENV_ALLOWLIST=_SUPERSESSION_GIT_ENV_ALLOWLIST,\n"
+        ") -> dict[str, str]:\n",
+    ),
+    # A local reassignment ahead of the comprehension is the same shadow via
+    # a different binding form: a plain `Assign`, not a parameter.
+    (
+        "local_reassignment_shadows_the_allowlist_constant",
+        ENV_GUARD_ENV_ASSIGNMENT_ANCHOR,
+        "    _SUPERSESSION_GIT_ENV_ALLOWLIST = ()\n    env = {\n",
+    ),
+    # And again via a `for` loop target -- the docstring's third named
+    # binding form, distinct from both the parameter and the assignment.
+    (
+        "for_loop_target_shadows_the_allowlist_constant",
+        ENV_GUARD_ENV_ASSIGNMENT_ANCHOR,
+        "    for _SUPERSESSION_GIT_ENV_ALLOWLIST in ():\n        pass\n    env = {\n",
+    ),
+    # Codex Astra M-2, defect 2: the guard's isinstance() call shape was
+    # checked, but never that its second argument is exactly the builtin
+    # `str` -- so swapping in a different type (still a syntactically valid
+    # two-argument isinstance() call) previously passed unnoticed.
+    (
+        "guard_second_argument_is_not_str",
+        ENV_GUARD_GUARD_ANCHOR,
+        "        if isinstance(os.environ.get(name), int)\n    }\n",
+    ),
+    # Nor was it checked that the second argument is a bare `Name` at all --
+    # an attribute access that still spells "str" at runtime must not pass.
+    (
+        "guard_second_argument_is_not_a_bare_name",
+        ENV_GUARD_GUARD_ANCHOR,
+        "        if isinstance(os.environ.get(name), builtins.str)\n    }\n",
+    ),
+    # Codex Astra M-2 rereview, defect 1: `_locally_bound_names` previously
+    # had no notion of PEP 695 bindings at all, so a `type` statement
+    # rebinding the allowlist name inside the function would locally bind
+    # it while every prior predicate kept passing.
+    (
+        "local_type_alias_shadows_the_allowlist_constant",
+        ENV_GUARD_ENV_ASSIGNMENT_ANCHOR,
+        "    type _SUPERSESSION_GIT_ENV_ALLOWLIST = ()\n    env = {\n",
+    ),
+    # And the same gap via the function's own PEP 695 type-parameter list --
+    # a fourth named binding form, distinct from parameter/assignment/loop
+    # target, and syntactically legal even though the resulting TypeVar is
+    # never a real iterable at runtime; the guard must refuse it as static
+    # syntax, never attempt to execute it.
+    (
+        "type_parameter_shadows_the_allowlist_constant",
+        ENV_GUARD_SIGNATURE_ANCHOR,
+        "def _supersession_git_env[_SUPERSESSION_GIT_ENV_ALLOWLIST]() -> dict[str, str]:\n",
+    ),
+    # Codex Astra M-2 rereview, defect 3: the guard's isinstance() checked
+    # the exact `Name` "str", but never proved that name actually resolves
+    # to the builtin -- a local rebind ahead of the comprehension keeps the
+    # `Name.id` string "str" while redirecting what it means at runtime.
+    (
+        "local_str_assignment_shadows_the_builtin",
+        ENV_GUARD_ENV_ASSIGNMENT_ANCHOR,
+        "    str = int\n    env = {\n",
+    ),
+    # The same shadow via a module-level rebind instead of a local one --
+    # `str` still resolves through the function's own (implicit) global
+    # lookup, but that lookup would now find the rebind, not the builtin.
+    (
+        "module_level_str_rebind",
+        ENV_GUARD_IMPORT_ANCHOR,
+        "import os\n\nstr = int\n",
+    ),
+    # One remaining rereview finding: `symtable` only sets `DEF_LOCAL` (what
+    # `is_assigned()` checks) for assignment-shaped bindings -- an import
+    # statement instead sets `DEF_IMPORT`, so this module-level rebind of
+    # `str` via `from ... import ... as str` shadows the builtin exactly as
+    # `str = int` does, but was previously invisible to a check that only
+    # asked `is_assigned()`.
+    (
+        "module_level_str_rebind_via_import",
+        ENV_GUARD_IMPORT_ANCHOR,
+        "import os\nfrom builtins import int as str\n",
+    ),
+)
+
+
+def _mutated_run_validation_source(anchor: str, replacement: str) -> str:
+    source = _run_validation_cli_source()
+    assert (
+        source.count(anchor) == 1
+    ), f"environment-guard mutation anchor is no longer unique: {anchor!r}"
+    return source.replace(anchor, replacement)
+
+
+@pytest.mark.parametrize(
+    ("label", "anchor", "replacement"),
+    _ENV_GUARD_BYPASSES,
+    ids=[bypass[0] for bypass in _ENV_GUARD_BYPASSES],
+)
+def test_environment_guard_rejects_each_known_bypass(label: str, anchor: str, replacement: str):
+    """Every one of these mutations is a way the CLI could reach the
+    environment outside its two exact allowlisted expressions. Each is
+    applied to the real source in memory only -- nothing is written to disk
+    and nothing is executed -- and each must be caught.
+
+    A couple of these mutations use PEP 695 syntax (`type` statements,
+    function type-parameter lists); this project's Python is 3.14, where
+    both parse, but the mutation is skipped rather than failed if some
+    future interpreter change ever made the syntax itself unavailable --
+    the guard's own semantics are what this test proves, not the host
+    interpreter's grammar support."""
+    mutated = _mutated_run_validation_source(anchor, replacement)
+    assert mutated != _run_validation_cli_source(), f"mutation {label} changed nothing"
+    try:
+        ast.parse(mutated)
+    except SyntaxError:
+        pytest.skip(f"{label} uses syntax unavailable in this interpreter")
+    with pytest.raises(AssertionError):
+        _assert_run_validation_environment_access_is_exact(mutated)
+
+
+def _nested_factory_shadow_mutated_source() -> str:
+    """Codex Astra M-2 rereview, defect 2, reproduced exactly: wrap the real
+    `_supersession_git_env` function body one level deeper inside a factory
+    function whose own parameter shadows `_SUPERSESSION_GIT_ENV_ALLOWLIST`.
+    The previous helper-only scan (`ast.walk(tree)` matched by name alone)
+    still found exactly one function named `_supersession_git_env` here --
+    just nested one level deeper -- and had no way to see that its body's
+    reference to the allowlist name would, at runtime, resolve to the
+    factory's own parameter: an enclosing (free/closure) binding, never the
+    module global. Nothing here is written to disk or executed."""
+    source = _run_validation_cli_source()
+    start = source.index(ENV_GUARD_SIGNATURE_ANCHOR)
+    end = source.index(ENV_GUARD_FUNCTION_TAIL_ANCHOR) + len(ENV_GUARD_FUNCTION_TAIL_ANCHOR)
+    original_function = source[start:end]
+    indented = (
+        "\n".join(("    " + line if line else line) for line in original_function.splitlines())
+        + "\n"
+    )
+    wrapped = (
+        "def _supersession_git_env_factory(\n"
+        "    _SUPERSESSION_GIT_ENV_ALLOWLIST=_SUPERSESSION_GIT_ENV_ALLOWLIST,\n"
+        "):\n" + indented + "    return _supersession_git_env\n\n\n"
+        "_supersession_git_env = _supersession_git_env_factory()\n"
+    )
+    return source[:start] + wrapped + source[end:]
+
+
+def test_environment_guard_rejects_nested_factory_enclosing_shadow():
+    mutated = _nested_factory_shadow_mutated_source()
+    assert mutated != _run_validation_cli_source(), "nested-factory mutation changed nothing"
+    with pytest.raises(AssertionError):
+        _assert_run_validation_environment_access_is_exact(mutated)
+
+
+_CREDENTIAL_GUARD_BYPASSES = (
+    (
+        "dotenv_import",
+        ENV_GUARD_IMPORT_ANCHOR,
+        "import os\nimport dotenv\n",
+    ),
+    (
+        "dotenv_from_import",
+        ENV_GUARD_IMPORT_ANCHOR,
+        "import os\nfrom dotenv import load_dotenv\n",
+    ),
+    (
+        "dotenv_path_literal",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\n\n_DOTENV_PATH = ".env"\n',
+    ),
+    (
+        "credential_shaped_name_constant",
+        ENV_GUARD_IMPORT_ANCHOR,
+        'import os\n\n_LEAK_NAME = "APCA_API_KEY_ID"\n',
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "anchor", "replacement"),
+    _CREDENTIAL_GUARD_BYPASSES,
+    ids=[bypass[0] for bypass in _CREDENTIAL_GUARD_BYPASSES],
+)
+def test_credential_and_dotenv_guard_rejects_each_known_bypass(
+    label: str, anchor: str, replacement: str
+):
+    """The credential/dotenv half of the rule gets the same treatment: each
+    way of naming a secret or loading a dotenv file must be caught."""
+    mutated = _mutated_run_validation_source(anchor, replacement)
+    assert mutated != _run_validation_cli_source(), f"mutation {label} changed nothing"
+    with pytest.raises(AssertionError):
+        _assert_run_validation_never_reads_credentials_or_dotenv(mutated)
+
+
+def test_environment_guard_accepts_the_unmutated_source():
+    """The mutation suite is only meaningful if the real source passes --
+    otherwise every negative test would trivially "catch" its bypass."""
+    _assert_run_validation_environment_access_is_exact(_run_validation_cli_source())
+    _assert_run_validation_never_reads_credentials_or_dotenv(_run_validation_cli_source())
+
+
+def test_run_validation_cli_git_environment_excludes_and_overwrites_ambient_git_controls():
+    """Ambient git controls are not merely absent from the allowlist: they
+    are re-filtered out by prefix, and then the hermetic names are written
+    over the top from *constructed* constants, so a future edit to the
+    allowlist still cannot let one through."""
+    import scripts.run_validation as run_validation
+
+    env = run_validation._supersession_git_env()
+    constructed = run_validation._SUPERSESSION_GIT_HERMETIC_ENV
+    ambient_git = {name for name in env if name.upper().startswith("GIT")}
+    assert ambient_git == set(constructed)
+    for name, value in constructed.items():
+        assert env[name] == value
+    assert set(env) - set(constructed) <= set(RUN_VALIDATION_GIT_ENV_ALLOWLIST)
+
+    tree = _run_validation_cli_tree()
+    hermetic_assignments = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "_SUPERSESSION_GIT_HERMETIC_ENV"
+    ]
+    assert len(hermetic_assignments) == 1
+    assert not any(
+        _is_os_environ(node) for node in ast.walk(hermetic_assignments[0])
+    ), "the hermetic git environment must be constructed, never read from os.environ"
 
 
 def test_run_validation_cli_never_accepts_a_paper_or_live_flag():

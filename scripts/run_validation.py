@@ -11,8 +11,20 @@ Composes only already-implemented, already-tested Phase 9 library pieces
 (Tasks 2-6: `tradebot.backtest.validation_models`, `.dataset`, `.folds`,
 `.validation_costs`, `.optimizer`, `.validation_runner`,
 `.validation_report`) -- it never acquires historical data, never imports a
-broker SDK, never reads `.env` or an environment variable of its own, and
-never accepts a paper/live flag. Every input is an explicit local flag; a
+broker SDK, never reads `.env` or a credential of any kind, and never
+accepts a paper/live flag.
+
+Its *one* environment read is `_supersession_git_env`, which builds the
+environment the read-only local git provenance subprocesses are launched
+under: a short, explicitly enumerated allowlist of non-secret launch names
+(`_SUPERSESSION_GIT_ENV_ALLOWLIST` -- `PATH`, `COMSPEC`, a temp directory
+and the like), re-filtered so no ambient `GIT*` name survives and then
+overwritten with constructed hermetic values. No name is chosen at runtime,
+`os.environ` is never copied, iterated or splatted, and nothing the CLI
+itself does is configurable from the environment. The boundary is enforced
+on the parsed syntax by `tests/test_architecture_boundaries.py`.
+
+Every other input is an explicit local flag; a
 URL-shaped value for any of them is refused before it is ever opened. On
 success this prints exactly the Phase 9 evidence directory (`--output`) and
 exits 0; on any ordinary local-input refusal it prints one clean line to
@@ -81,14 +93,17 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 import yaml
 from pydantic import ValidationError
@@ -144,6 +159,7 @@ from tradebot.backtest.validation_models import (
     _require_sha256,
     _require_utc,
     _revalidate_validation_config,
+    _validation_run_key_digest,
     validation_candidate_scope_digest,
 )
 from tradebot.backtest.validation_report import (
@@ -3576,6 +3592,3028 @@ def run_validation(
     return output_dir
 
 
+# ---------------------------------------------------------------------------
+# Phase 9 Task 8 Option E: append-only dual-authority final-holdout
+# supersession. Bound to Cowork's approval `reports/phase9/task8_option_e_
+# cowork_adjudication_approval.json` (sha256 e37a3515dc8c1553ebf5d153b8fa
+# 96bfd593616a1c015c944d67ba27e757db9e). Closed-scope, hash-bound recovery
+# for the one exact incident BF-1 disclosed (v6/v7/Option D engine
+# corrections made while replaying data spanning the sealed final-holdout
+# window) -- deliberately separate from every ordinary Pass A1/A2/final-
+# holdout code path above: never re-selects a candidate, never mutates the
+# original per-dataset seal/marker/completion namespace those functions own,
+# and changes nothing about `_preflight_existing_holdout_seal_locked` or any
+# other existing behavior. The only field this supersession is ever
+# authorized to change, in an otherwise byte-identical sealed plan, is
+# `engine_version` (approval condition C-4): sealed
+# 346272dab352a0f2b4b03c43418a8f6e227b56a426cfd3653d211e8a37e1be82 ->
+# f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174 exactly;
+# every other divergence refuses.
+#
+# Authority direction, deliberately: the *execution* boundary
+# (`authorize_holdout_supersession_execution`, and therefore
+# `execute_holdout_supersession` and `main`) never accepts an authority value
+# from its caller. It takes paths and one independently supplied expected
+# digest, then reads the bound identities below directly out of this module,
+# reconstructs the run keys from the real seal itself, and re-authenticates
+# them field-by-field against the immutable prepared authority record. The
+# lower-level `verify_and_reconstruct_holdout_supersession` still exposes
+# `expected_*` parameters so it can be exercised against entirely synthetic
+# identities in isolation, but no production path ever supplies them: they
+# are always the module constants below. Tests reach a synthetic world by
+# replacing those module constants (exactly as they already replace
+# `_HOLDOUT_SEAL_REGISTRY_ROOT`), never by passing a trusted mapping in.
+# ---------------------------------------------------------------------------
+
+_SUPERSESSION_SEALED_ENGINE_VERSION = (
+    "346272dab352a0f2b4b03c43418a8f6e227b56a426cfd3653d211e8a37e1be82"
+)
+_SUPERSESSION_TARGET_ENGINE_VERSION = (
+    "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174"
+)
+_SUPERSESSION_VALIDATION_POLICY_SHA256 = (
+    "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4"
+)
+_SUPERSESSION_WORKER_COUNT = 14
+_SUPERSESSION_DATASET_MANIFEST_SHA256 = (
+    "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df"
+)
+_SUPERSESSION_ORIGINAL_SEAL_PAYLOAD_SHA256 = (
+    "2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629"
+)
+_SUPERSESSION_COWORK_APPROVAL_PATH = (
+    "reports/phase9/task8_option_e_cowork_adjudication_approval.json"
+)
+_SUPERSESSION_COWORK_APPROVAL_SHA256 = (
+    "e37a3515dc8c1553ebf5d153b8fa96bfd593616a1c015c944d67ba27e757db9e"
+)
+_SUPERSESSION_MARK_AUTHORIZATION_PATH = "reports/phase9/task8_option_e_mark_authorization.json"
+_SUPERSESSION_APPROVAL_TIME_RUNNER_SHA256 = (
+    "cd40b66971ca7897c68d61164dda7ab5ad06a5db8b7dced1f1829d56e19375a0"
+)
+_SUPERSESSION_APPROVED_RUN_KEY_DIGESTS = frozenset(
+    {
+        "6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be",
+        "a6539567e1fe7eb8cbfd6d8ffde24b8e85df9e0e7475d264395f37da1788ccc0",
+        "a5300136b93c0ea46c60c40c6d64dbac1051b25f8830dcad8c7605524c7d3999",
+        "2bb3f6076733f448d59cd171e921f4b6b2ed9fbdf177dd86658f5b2d7289407b",
+        "b835a0d6ade9d1bf50784d0929abb2a81fbf53cfe4a7b327688f32e222fcdd12",
+        "73267bd451f9f8a9012ca60b9b55674c0c39284753a4c70e2f6b0fbcc13dc187",
+        "849a15321b93cdcee008100db33b6327d6e10afc27f122d8829d3333d70a1f1d",
+        "e0573c2fd9edcc0395e52eab885a103065e751e7ea2c272db1f4cac580f951a1",
+        "56ee00ff640e1f5580c6bb673cdaf71b6bb29c444aeaa4dfb4831faf7d0b6637",
+        "d10f7a1e15a1751b0d781bd94704cde34ea1b722e17844d8985cd5b9aff6f3a3",
+        "9dc7ffca737fd5b2df99b4ec3feb7fcde461b44d9269dcd98b4d11fbb519e691",
+        "acd35f9ea99ec64948129ba17d180eda63e7d697d34691aafe85ee0448cf7fdb",
+        "46b1ce6688df4e83c42a4299d87720521db996e9c47539f480a9452cd0df0832",
+        "445dd142b751bb04a16fee5b9fe59185d356bbd6ee0b84435fbda83debe6d318",
+        "fe8e7c892d69f64e4ef2970c2dd59ab91d4a1aa5e41c0398ca51a05ef6f7a237",
+    }
+)
+"""Every one of the exact 15 sealed final_holdout run_key.digest values
+Cowork's approval independently re-derived and bound (`bindings.
+bound_run_keys`, `set_equality_with_sealed_plan: "verified_exact"`) -- the
+digest of a `ValidationRunKey` already hashes every one of its own fields
+(`_validation_run_key_digest`), so membership in this exact set alone pins
+strategy/cost/fold/candidate/window/stage/engine identity together; nothing
+outside this set, and nothing fewer than this whole set, is ever
+reconstructed."""
+
+_SUPERSESSION_MARK_AUTHORIZATION_SHA256 = (
+    "4e45f94ad7a4cfc8542bb41110654667c71a01ee6bd70512e525759cb54e4fa1"
+)
+
+_SUPERSESSION_REBIND_ARTIFACT_ROOT = _REPO_ROOT
+"""The one repository root the Cowork rebind artifact is ever read from --
+a module-level constant, never a caller argument, so no call site can point
+the execution boundary at an artifact of its own choosing. (The test suite
+redirects it to a scratch tree, exactly as it already redirects
+`_HOLDOUT_SEAL_REGISTRY_ROOT`.)"""
+
+_SUPERSESSION_REBIND_ARTIFACT_PATH = "reports/phase9/task8_option_e_cowork_rebind_approval.json"
+"""The one fixed, append-only, repository-relative path a real Cowork
+runner-hash rebind approval may ever live at. Deliberately committed here
+*before* that artifact exists: the artifact is pure data, so Cowork can
+issue it later without changing `scripts/run_validation.py` again -- which
+is what keeps the `runner_sha256` the artifact binds valid at the moment it
+is issued. Its absence always refuses."""
+
+_SUPERSESSION_REBIND_TRUST_ROOT_NOTE = (
+    "Unavoidable trust root, stated plainly. This runner can only enforce what it can "
+    "independently recompute: it hashes the exact on-disk bytes of "
+    "reports/phase9/task8_option_e_cowork_rebind_approval.json, read through a fixed lexical "
+    "repository-relative path that refuses any symlink or Windows reparse-point component, "
+    "compares that digest to an expected value supplied separately by the operator on the "
+    "command line (never read from the artifact itself), captures HEAD once and requires the "
+    "artifact to be tracked there and byte-for-byte identical to its raw HEAD blob (git "
+    "plumbing, never git diff, never an eol/clean filter), and requires its content to bind "
+    "this exact runner sha256, an already-existing predecessor implementation commit that is a "
+    "strict ancestor of that HEAD and already carries this exact runner and this exact "
+    "prepared record byte-identically -- never the commit that contains the artifact itself, "
+    "which no file can ever assert -- the pre-preflight authority record's own payload digest, "
+    "both dual-authority artifact digests (whose bytes are themselves re-hashed here), the "
+    "exact engine/policy/dataset/seal/worker scope, the exact 15 approved sealed run keys, and "
+    "one -- and only one -- execution pass. What it cannot verify is the authenticity of the "
+    "human/Cowork act behind those bytes: anyone able to both commit that artifact to this "
+    "repository and deliver the matching expected digest out of band can authorize one pass. "
+    "That pair is the trust root, and it deliberately lives outside this file."
+)
+
+
+_SUPERSESSION_RUNNER_REPO_RELATIVE_PATH = "scripts/run_validation.py"
+"""This runner's own one fixed, lexical, repository-relative path -- the
+first of the two blobs a rebind's named predecessor implementation commit
+must already contain byte-identically."""
+
+_SUPERSESSION_PREPARED_RECORD_REPO_RELATIVE_PATH = (
+    "reports/phase9/task8_option_e_supersession_record.json"
+)
+"""The prepared pre-preflight authority record's own one fixed, lexical,
+repository-relative path -- the second of those two blobs."""
+
+_SUPERSESSION_HEAD_COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
+
+_SUPERSESSION_GIT_OBJECT_ID_PATTERN = re.compile(r"[0-9a-f]{40,64}")
+
+_SUPERSESSION_RUN_KEY_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+_SUPERSESSION_REGULAR_BLOB_MODES: frozenset[str] = frozenset({"100644", "100755"})
+"""The only two git tree modes a hash-bound artifact may ever be read
+through. `120000` (a symlink blob whose content is a path) and `160000` (a
+gitlink) both redirect the identity somewhere this runner never verified,
+and a tree is not a file at all."""
+
+_SUPERSESSION_GIT_TIMEOUT_SECONDS = 60
+
+_SUPERSESSION_GIT_ENV_ALLOWLIST: tuple[str, ...] = (
+    "COMSPEC",
+    "LD_LIBRARY_PATH",
+    "PATH",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "WINDIR",
+)
+"""The only ambient environment names a supersession git subprocess ever
+inherits -- purely what is needed to find and launch the executable and to
+give it a scratch directory. Deliberately contains no git name of any kind,
+no `HOME`/`USERPROFILE`/`XDG_CONFIG_HOME` (which would reintroduce global
+git configuration by the back door), and nothing else."""
+
+_SUPERSESSION_GIT_FORBIDDEN_ENV_PREFIX = "GIT"
+"""No environment name beginning with this prefix is ever passed to a
+supersession git subprocess -- `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_INDEX_FILE`, `GIT_NAMESPACE`,
+`GIT_REPLACE_REF_BASE`, the whole `GIT_CONFIG*` family, and every other
+`GIT*` name alike."""
+
+_SUPERSESSION_GIT_HERMETIC_ENV: dict[str, str] = {
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_OPTIONAL_LOCKS": "0",
+}
+"""The only `GIT*` names a supersession subprocess ever carries, with
+*constructed* values that are never read from `os.environ`.
+
+Removing every ambient `GIT_*` name stops the operator choosing which
+configuration git reads; it does not stop git reading any. A probe under
+the bare allowlist still loaded `C:/Program Files/Git/etc/gitconfig`, and a
+system or global configuration file can define `core.alternateRefsCommand`,
+a clean/smudge filter, a partial-clone promisor, or an `include.path`
+pulling in anything at all -- each of which decides a provenance answer as
+completely as the object store does. `GIT_CONFIG_NOSYSTEM` and a null
+system/global configuration file therefore make the subprocess hermetic by
+construction. `GIT_TERMINAL_PROMPT` and `GIT_OPTIONAL_LOCKS` are the same
+posture applied to behaviour rather than configuration: a provenance check
+never blocks on a credential prompt and never takes or refreshes a lock in
+a repository it is only reading. These are set *after* the ambient
+`GIT`-prefixed filter, so an ambient `GIT_CONFIG_GLOBAL` is replaced by the
+trusted value rather than merely deleted or inherited."""
+
+_SUPERSESSION_GIT_GLOBAL_ARGS: tuple[str, ...] = (
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "-c",
+    "protocol.allow=never",
+)
+"""The global git arguments every supersession invocation carries, before
+its subcommand.
+
+`--no-replace-objects` stops a planted `refs/replace/*` entry substituting
+one object's content for another's behind a verified object id.
+`--no-lazy-fetch` stops a missing object in a partial clone being fetched
+from a promisor remote mid-check -- which is the one documented way a
+read-only plumbing read could answer a hash-bound identity from the
+network, and is therefore where this module's actual network guarantee
+comes from, together with the fixed set of local read-only subcommands
+`_supersession_git` is ever called with.
+
+`protocol.allow=never` is defence in depth on top of that, and is claimed
+as no more than that: it sets the *fallback* policy for protocols that have
+no policy of their own, and git resolves a specific `protocol.<name>.allow`
+in preference to it, so a configuration reaching git with (say)
+`protocol.https.allow=always` set would still permit that one transport.
+Passing it as `-c` puts it above any file-based value of the same
+fallback key -- which is exactly what a hostile configuration file would
+edit -- and the constructed hermetic environment leaves the repository's
+own already-confined configuration as the only file git reads at all; it
+does not make the denial unconditional, and nothing here depends on it
+being unconditional.
+
+An older git that does not understand one of these exits nonzero and every
+provenance check refuses fail-closed."""
+
+_SUPERSESSION_GIT_CONFIG_FILE_NAMES: tuple[str, ...] = ("config", "config.worktree")
+"""The repository-local configuration files git reads out of a metadata
+directory. Both are already confined against redirection as consumed
+metadata children; their *contents* are additionally checked for the
+directives below."""
+
+_SUPERSESSION_GIT_REFUSED_CONFIG_SECTION_PATTERN = re.compile(r"\[[ \t]*include", re.IGNORECASE)
+"""Any `[include]` or `[includeIf "..."]` section header, in any spelling or
+case, refuses. An include names a further configuration file by content
+alone -- the `GIT_CONFIG_GLOBAL` redirection the constructed environment
+already refuses, arriving instead through a file inside the repository. The
+named path is never read, resolved, or followed: following it even to
+report it would be the redirection itself, so the directive's mere textual
+presence refuses. A commented-out `[include` refuses too; over-refusing a
+comment is the safe side of this line."""
+
+_SUPERSESSION_GIT_REFUSED_CONFIG_KEY_NAMES: tuple[str, ...] = (
+    "alternaterefscommand",
+    "alternaterefsprefixes",
+    "fsmonitor",
+    "gitproxy",
+    "packobjectshook",
+    "partialclone",
+    "promisor",
+    "sshcommand",
+)
+"""Repository-local configuration keys that redirect where objects or refs
+come from, or hand git a command to run, matched case-insensitively as
+substrings of the raw file. `alternateRefsCommand`/`alternateRefsPrefixes`,
+`fsmonitor`, `gitProxy`, `packObjectsHook` and `sshCommand` each name an
+external program; `partialClone` and `promisor` mark objects as fetchable
+from a remote rather than present locally. None of them belongs in this
+project's configuration, and any of them appearing there refuses rather
+than being neutralised by a `-c` override the same file could out-rank."""
+
+_SUPERSESSION_GIT_OBJECT_ID_HASHES: dict[int, str] = {40: "sha1", 64: "sha256"}
+"""Git's two object-id widths and the hash each is computed with, used to
+re-derive an object id from the bytes git returned for it."""
+
+_SUPERSESSION_CONFINEMENT_THREAT_BOUNDARY = (
+    "The confinement walk refuses redirections that are *present* when it "
+    "runs: a symlink or Windows reparse point at any component of the git "
+    "metadata directory, of any metadata child git consumes, or of any "
+    "existing path beneath the object store. Each path is judged from one "
+    "single non-following observation, so no second, unchecked stat can "
+    "disagree with the first. What is deliberately NOT closed is concurrent "
+    "replacement by an adversary running as the same user: between the "
+    "observation of a directory and the enumeration of that same path, and "
+    "again between the completed walk and the git subprocess that consumes "
+    "those paths, a same-user process can swap a directory for a junction "
+    "and restore it. Closing that window needs handle-based, non-following "
+    "directory traversal held across the subprocess (openat/O_NOFOLLOW, or "
+    "NtCreateFile with FILE_OPEN_REPARSE_POINT and restrictive sharing), "
+    "which portable Python does not expose. The mitigation that does hold "
+    "regardless is byte-level: every blob this runner reads is re-hashed "
+    "and must reproduce the object id it was requested under, because git "
+    "itself does not check that -- a `git cat-file blob <oid>` against a "
+    "loose object whose content was replaced returns the replacement "
+    "without complaint. A same-user adversary with concurrent write access "
+    "to this machine can in any case edit this runner, the record, or the "
+    "git executable on PATH, so that adversary is outside the governance "
+    "trust model rather than inside a gap this walk could close."
+)
+"""The explicit trust/threat boundary of the redirection confinement walk --
+stated rather than papered over, and referenced by the Phase 9 evidence
+package so the residual is adjudicated rather than assumed absent."""
+
+_SUPERSESSION_GIT_DIR_POINTER_PREFIX = "gitdir: "
+"""The one prefix a linked worktree's `.git` *file* may use to name its git
+metadata directory."""
+
+_SUPERSESSION_GIT_METADATA_DIR_NAME = ".git"
+"""The one entry name at a repository root that ever names git metadata --
+a directory in a normal checkout, a pointer file in a linked worktree."""
+
+_SUPERSESSION_LINKED_WORKTREE_CONTAINER_NAME = ".worktrees"
+"""The one directory a linked worktree of this project may live directly
+under: this repository's layout is `<project>/.worktrees/<name>`, so the
+expected common metadata root is derived from it purely lexically
+(`<project>/.git`) rather than discovered, asked of git, or believed from
+the pointer file itself."""
+
+_SUPERSESSION_GIT_WORKTREES_DIR_NAME = "worktrees"
+"""The one subdirectory of the common metadata directory that holds linked
+worktree metadata -- a pointer target must be a *direct* child of it."""
+
+_SUPERSESSION_GIT_COMMONDIR_FILE_NAME = "commondir"
+"""A linked worktree metadata directory's own name for its common metadata
+directory -- required, and required to be spelled exactly
+`_SUPERSESSION_GIT_CANONICAL_COMMONDIR_LINE`."""
+
+_SUPERSESSION_GIT_CANONICAL_COMMONDIR_LINE = "../.."
+"""The *one* raw `commondir` spelling this runner accepts -- the one git
+itself writes for a linked worktree, whose metadata directory is always
+`<common>/worktrees/<name>`.
+
+Accepting any equivalent spelling means normalising one, and normalising a
+`..` before inspecting it is a way past the confinement check rather than
+part of it. The raw value `../../redirect/..` collapses lexically to this
+repository's own `<project>/.git`, so every per-component redirection check
+then runs against a path the `redirect` component has already vanished
+from -- while git resolves the original path through the filesystem and
+reads whatever `redirect` points at. This project's layout is fixed, so
+there is exactly one correct spelling and every other one refuses,
+including spellings that name the right directory."""
+
+_SUPERSESSION_GIT_CANONICAL_COMMONDIR_FILE_BYTES: tuple[bytes, ...] = (
+    b"../..",
+    b"../..\n",
+    b"../..\r\n",
+)
+"""The complete, explicitly enumerated set of raw `commondir` *file
+contents* this runner accepts -- compared byte-for-byte before the file is
+decoded, split into lines, or whitespace-filtered in any way.
+
+Deciding the canonical form from a parsed line is deciding it from this
+module's parser rather than from git's, and the two do not agree. Python's
+`str.splitlines()` breaks on `\\v`, `\\f`, `\\x1c`, `\\x1d`, `\\x1e`,
+`\\x85`, `U+2028` and `U+2029`; git's `commondir` reader breaks on none of
+them, stripping only trailing `\\n`/`\\r`. The raw bytes
+`b"../..\\xe2\\x80\\xa8\\n"` therefore decode to `"../..\\u2028\\n"`, whose
+`splitlines()` yields `["../..", ""]` -- so a line-based checker sees the
+canonical `"../.."` and confines `<project>/.git`, while git resolves
+`"../..\\u2028"`, an entirely different directory nothing was ever checked
+against. Comparing the undecoded bytes first removes the parser from the
+decision: only these three spellings exist, and each means exactly `../..`
+under git's own trailing-CR/LF rule as well as this one."""
+
+_SUPERSESSION_POINTER_TRAILING_LINE_END_BYTES = b"\r\n"
+"""The only bytes stripped from the end of a git pointer file, matching
+git's own loop (`while (len && (buf[len-1] == '\\n' || buf[len-1] ==
+'\\r')) buf[--len] = 0;`) exactly. Stripping less would refuse the files
+git writes; stripping more -- any whitespace, any Unicode separator --
+would accept a pointer whose path git reads differently from this
+runner."""
+
+_SUPERSESSION_POINTER_REFUSED_TEXT_CHARS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029\x00")
+"""Every character whose presence anywhere in a pointer file's remaining
+content refuses outright. These are exactly the characters `str.splitlines`
+treats as a line break (plus NUL, which truncates a path at the OS
+boundary) and that git treats as ordinary path bytes. Refusing rather than
+splitting on them is what keeps the two parsers from ever disagreeing: a
+pointer file that means one path to git and another to Python has no
+answer, so it is given none."""
+
+_SUPERSESSION_GIT_RECIPROCAL_POINTER_FILE_NAME = "gitdir"
+"""A linked worktree metadata directory's own back-pointer -- required, and
+required to name exactly this repository root's fixed lexical `.git` file,
+so the association is proven in both directions rather than asserted by the
+worktree alone."""
+
+_SUPERSESSION_GIT_OBJECT_STORE_DIR_NAME = "objects"
+"""The one child of a common metadata directory that holds every object a
+provenance answer is ever read out of."""
+
+_SUPERSESSION_GIT_OBJECT_INFO_DIR_NAME = "info"
+"""The object store's own metadata subdirectory -- where an alternates file
+would live if one existed."""
+
+_SUPERSESSION_GIT_REFUSED_ALTERNATES_FILE_NAMES: tuple[str, ...] = (
+    "alternates",
+    "http-alternates",
+)
+"""Object-store files whose mere *existence* refuses, whatever they
+contain. Each names further object stores by content alone -- exactly the
+`GIT_ALTERNATE_OBJECT_DIRECTORIES` redirection the constructed environment
+already refuses, arriving instead through a file on disk. A `cat-file`
+answered from an alternate is answered from bytes this runner never
+confined, so neither file is ever parsed, emptiness-checked, or
+compared: it is refused on sight."""
+
+_SUPERSESSION_GIT_CONSUMED_METADATA_CHILD_NAMES: tuple[str, ...] = (
+    "HEAD",
+    "config",
+    "config.worktree",
+    "index",
+    "info",
+    "packed-refs",
+    "refs",
+    "shallow",
+)
+"""The metadata children git itself consumes on the way to a provenance
+answer, checked -- with every existing path beneath them -- before any git
+subprocess is launched. HEAD names the commit; `config`/`config.worktree`
+can define filters, replacement refs and alternate-ref commands; `index`
+substitutes the staged tree; `info` carries `exclude`/`attributes`;
+`packed-refs` and `refs/` resolve every ref. A redirection at any of them
+decides the answer just as completely as one inside the object store.
+Deliberately excludes `objects` (checked separately and in full by
+`_refuse_redirecting_object_store`) and the linked-worktree
+`commondir`/`gitdir` pointers (each already checked, read and matched
+against this repository's own lexically derived paths)."""
+
+_SUPERSESSION_REDIRECTION_WALK_MAX_DEPTH = 64
+"""How far below a confined root the redirection walk will descend before
+refusing. A git object store is three levels deep at most
+(`objects/info/commit-graphs/<graph>`) and a ref namespace rarely more, so
+this is a fail-closed backstop against a pathological tree, never a working
+limit -- and it keeps an unfollowed but genuinely deep directory from
+turning a confinement check into an unbounded traversal."""
+
+_SUPERSESSION_REDIRECTION_WALK_MAX_ENTRIES = 500_000
+"""How many paths one confinement walk will check before refusing. The
+refusal is the point: a walk that quietly stopped early would report the
+part it did check as clean, which is exactly the answer an attacker who can
+plant half a million files would be buying."""
+
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _refuse_symlink_or_reparse_component(path: Path) -> os.stat_result | None:
+    """Refuses one path component that redirects elsewhere -- a POSIX
+    symlink or any Windows reparse point (symlink, junction, mount point).
+    A component that does not exist yet is not an error here: absence is
+    the caller's own refusal to make, and is reported as `None`.
+
+    Returns the *one* non-following observation the refusal was decided on,
+    so a caller that then needs to know whether this path is a directory
+    takes that decision from the same observation rather than from a second,
+    later `lstat` that could see a different object entirely."""
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise HoldoutSupersessionError(
+            f"{path}: could not check this path component for redirection: {exc} -- refusing"
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise HoldoutSupersessionError(
+            f"{path}: this path component is a symlink -- a hash-bound artifact identity is "
+            "never read through a redirection; refusing"
+        )
+    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+        raise HoldoutSupersessionError(
+            f"{path}: this path component is a Windows reparse point (symlink, junction, or "
+            "mount point) -- a hash-bound artifact identity is never read through a "
+            "redirection; refusing"
+        )
+    return info
+
+
+def _refuse_redirection_in_every_component(path: Path) -> None:
+    """Refuses a redirection at *any* component of `path`, from its anchor
+    down to its own leaf.
+
+    Checking only the leaf is not a containment check: a junction planted at
+    `<project>/.git/worktrees` leaves every lexical relationship below it
+    intact while sending each read to bytes this runner never confined. A
+    path is only inside this repository if every step of the way there is."""
+    for component in (*reversed(path.parents), path):
+        _refuse_symlink_or_reparse_component(component)
+
+
+def _refuse_redirection_in_tree(path: Path, *, context: str, what: str) -> None:
+    """Refuses a redirection at `path` *or at any existing path beneath it*,
+    walking with `lstat` and never following a single link.
+
+    Checking only the named child is not a confinement check either: git
+    reads `objects/pack/<name>.pack`, `objects/<fanout>/<rest>` and
+    `refs/heads/<branch>` as whole trees, so a junction planted several
+    levels down redirects exactly as effectively as one at the root while
+    leaving every path above it genuinely local. A path that does not exist
+    is not an error here -- absence is the caller's own refusal to make --
+    and because nothing is ever followed, the walk stays inside one real
+    directory tree.
+
+    The walk is *bounded* in depth and in entry count, and both bounds
+    refuse rather than truncate: an unbounded confinement check can be
+    pointed at a pathological tree and made to run forever, while a check
+    that silently gave up partway through would report the part it did
+    reach as clean -- a redirection two entries past the cutoff would then
+    be indistinguishable from no redirection at all. It is also iterative
+    rather than recursive, so a deep tree refuses as a
+    `HoldoutSupersessionError` instead of escaping `main()`'s clean-refusal
+    contract as a `RecursionError`.
+
+    Two properties of *how* it walks are part of the refusal, not details:
+
+    * Each path is judged from **one** non-following observation. Deciding
+      "not a redirection" from one `lstat` and "this is a directory,
+      enumerate it" from a second, later one is a race with a name: a
+      directory swapped for a junction between the two satisfies both,
+      because a junction reports `S_ISDIR`, and the enumeration then
+      follows it. One observation cannot disagree with itself.
+    * Enumeration **streams** against the remaining budget. Materialising
+      and sorting a whole directory before the counter sees it means the
+      very check whose bound exists to refuse an enormous directory has
+      already read all of it; entries are pulled one at a time and the walk
+      refuses the moment the budget would be exceeded.
+
+    What this cannot close is stated in
+    `_SUPERSESSION_CONFINEMENT_THREAT_BOUNDARY`: a same-user process that
+    replaces a checked directory concurrently -- between the observation and
+    the enumeration, or between this walk and the git subprocess that reads
+    the same paths -- is outside what portable Python can defend against,
+    and is answered instead by re-hashing every blob against the object id
+    it was requested under."""
+    pending: list[tuple[Path, int]] = [(path, 0)]
+    checked = 0
+    while pending:
+        current, depth = pending.pop()
+        info = _refuse_symlink_or_reparse_component(current)
+        checked += 1
+        if checked > _SUPERSESSION_REDIRECTION_WALK_MAX_ENTRIES:
+            raise HoldoutSupersessionError(
+                f"{context}: {what} at {path} holds too many entries to confine (more than "
+                f"{_SUPERSESSION_REDIRECTION_WALK_MAX_ENTRIES}) -- the walk refuses rather "
+                "than stopping early and reporting the part it reached as clean"
+            )
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            continue
+        if depth >= _SUPERSESSION_REDIRECTION_WALK_MAX_DEPTH:
+            raise HoldoutSupersessionError(
+                f"{context}: {what} at {current} is nested too deep to confine (more than "
+                f"{_SUPERSESSION_REDIRECTION_WALK_MAX_DEPTH} levels below {path}) -- refusing"
+            )
+        try:
+            with closing(os.scandir(current)) as entries:
+                for entry in entries:
+                    if checked + len(pending) >= _SUPERSESSION_REDIRECTION_WALK_MAX_ENTRIES:
+                        raise HoldoutSupersessionError(
+                            f"{context}: {what} at {path} holds too many entries to confine "
+                            f"(more than {_SUPERSESSION_REDIRECTION_WALK_MAX_ENTRIES}) -- the "
+                            "walk refuses as soon as the budget is exceeded rather than "
+                            "reading the rest of the directory first"
+                        )
+                    pending.append((Path(entry.path), depth + 1))
+        except OSError as exc:
+            raise HoldoutSupersessionError(
+                f"{context}: could not enumerate {what} {current}: {exc} -- refusing"
+            ) from exc
+
+
+def _refuse_redirecting_git_metadata_children(git_dir: Path, *, context: str) -> None:
+    """Refuses a redirection anywhere in the metadata git will read out of
+    `git_dir` -- HEAD, the configuration it honours, the index, `info`, and
+    the refs it resolves through, each with everything beneath it.
+
+    Pinning the metadata *directory* only fixes which directory answers; it
+    says nothing about whether the individual files inside it are this
+    repository's. A junction at `HEAD` or at `config` hands the commit --
+    or a filter, a replacement ref, an `alternateRefsCommand` -- to bytes
+    chosen by whoever planted it, with the pinned directory still lexically
+    intact."""
+    for name in _SUPERSESSION_GIT_CONSUMED_METADATA_CHILD_NAMES:
+        _refuse_redirection_in_tree(git_dir / name, context=context, what="git metadata")
+    _refuse_redirecting_git_config(git_dir, context=context)
+
+
+def _refuse_redirecting_git_config(git_dir: Path, *, context: str) -> None:
+    """Refuses a repository-local git configuration that redirects where
+    configuration, objects or refs come from -- without ever following it.
+
+    `_supersession_git_env` makes the *system* and *global* configuration
+    hermetic, but git still reads the repository's own `config` and
+    `config.worktree`, and those files are inside the tree an attacker who
+    can plant a junction can also write. An `[include]` or `[includeIf]`
+    directive there reintroduces the whole `GIT_CONFIG_GLOBAL` redirection
+    through a file; `core.alternateRefsCommand`, `core.fsmonitor`,
+    `core.sshCommand`, `core.gitProxy` and `uploadpack.packObjectsHook`
+    each hand git a command to run; `extensions.partialClone` and a
+    `promisor` remote mark objects as fetchable from the network rather
+    than present locally.
+
+    None of it is parsed with git and none of it is followed: an include's
+    named path is never read, because reading it -- even to report what it
+    said -- would be exactly the redirection being refused. The check is a
+    textual one over the raw bytes, so it over-refuses a commented-out
+    directive, which is the safe side of the line."""
+    for name in _SUPERSESSION_GIT_CONFIG_FILE_NAMES:
+        config_file = git_dir / name
+        info = _refuse_symlink_or_reparse_component(config_file)
+        if info is None or not stat.S_ISREG(info.st_mode):
+            continue
+        try:
+            text = config_file.read_bytes().decode("utf-8", "replace")
+        except OSError as exc:
+            raise HoldoutSupersessionError(
+                f"{context}: unreadable git configuration {config_file}: {exc} -- refusing"
+            ) from exc
+        if _SUPERSESSION_GIT_REFUSED_CONFIG_SECTION_PATTERN.search(text) is not None:
+            raise HoldoutSupersessionError(
+                f"{context}: {config_file} carries a git configuration include directive -- an "
+                "include names a further configuration file by content alone, so a provenance "
+                "answer could be decided by settings this runner never saw; the named path is "
+                "never read or followed and the directive's presence refuses"
+            )
+        lowered = text.lower()
+        for key in _SUPERSESSION_GIT_REFUSED_CONFIG_KEY_NAMES:
+            if key in lowered:
+                raise HoldoutSupersessionError(
+                    f"{context}: {config_file} names the redirecting git configuration key "
+                    f"{key!r} -- repository-local configuration may not hand git a command to "
+                    "run or mark this repository's objects as fetchable from elsewhere; "
+                    "refusing"
+                )
+
+
+def _refuse_redirecting_object_store(objects_dir: Path, *, context: str) -> None:
+    """Confines the one object store every provenance answer is read out
+    of: no redirection at its root or at any existing path beneath it, and
+    no alternates file naming further stores.
+
+    Both halves are necessary. A verified object id is only meaningful if
+    the bytes behind it came from this repository, and there are two ways
+    they may not have: the store's own paths can be redirected (a junction
+    at `objects`, at `objects/pack`, or at a single `.pack`/`.idx`/
+    multi-pack-index/commit-graph file), or the store can *legitimately*
+    delegate to another one through `objects/info/alternates` or its
+    `http-alternates` sibling. The first is refused by walking every
+    existing path with `lstat`; the second by refusing those two names on
+    sight, without ever reading them."""
+    _refuse_redirection_in_tree(objects_dir, context=context, what="git object store")
+    info_dir = objects_dir / _SUPERSESSION_GIT_OBJECT_INFO_DIR_NAME
+    for name in _SUPERSESSION_GIT_REFUSED_ALTERNATES_FILE_NAMES:
+        alternates = info_dir / name
+        try:
+            alternates.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise HoldoutSupersessionError(
+                f"{context}: could not check for the object store alternates file "
+                f"{alternates}: {exc} -- refusing"
+            ) from exc
+        raise HoldoutSupersessionError(
+            f"{context}: {alternates} exists -- an object store alternates file names further "
+            "object stores, so a verified object id could be answered from bytes this runner "
+            "never confined; its contents are never consulted and its mere presence refuses"
+        )
+
+
+def _supersession_fixed_repo_path(root: Path, relative_posix: str) -> Path:
+    """Joins one *fixed lexical* repository-relative path onto `root`
+    without ever resolving it, refusing any component that redirects.
+
+    Deliberately never `Path.resolve`: resolving silently follows exactly
+    the redirection this refuses, so anyone able to plant a symlink or a
+    Windows junction at any component could point a hash-bound identity at
+    bytes outside this repository and the resolved path would still look
+    like it lived inside it. `relative_posix` must be a plain
+    forward-slash-separated relative path: no anchor, no drive, no
+    backslash, and no empty, `.`, or `..` component."""
+    parts = relative_posix.split("/")
+    if (
+        not relative_posix
+        or "\\" in relative_posix
+        or PurePosixPath(relative_posix).is_absolute()
+        or ":" in relative_posix
+        or any(part in ("", ".", "..") for part in parts)
+    ):
+        raise HoldoutSupersessionError(
+            f"{relative_posix!r} is not a fixed lexical repository-relative path -- refusing"
+        )
+    current = root
+    _refuse_symlink_or_reparse_component(current)
+    for part in parts:
+        current = current / part
+        _refuse_symlink_or_reparse_component(current)
+    return current
+
+
+def _supersession_git_env() -> dict[str, str]:
+    """The complete, explicitly constructed environment every supersession
+    git subprocess runs under -- an allowlist, never `os.environ` and never
+    a copy of it with a few names deleted.
+
+    Ambient git environment variables do not merely configure git, they
+    *redefine which repository it is*: `GIT_DIR`, `GIT_COMMON_DIR` and
+    `GIT_WORK_TREE` repoint it entirely; `GIT_OBJECT_DIRECTORY` and
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES` add object stores an attacker
+    controls, so a `cat-file blob <oid>` could be answered from bytes this
+    runner never verified; `GIT_INDEX_FILE` substitutes an index;
+    `GIT_NAMESPACE` and `GIT_REPLACE_REF_BASE` swap the ref/replacement
+    namespace; and the `GIT_CONFIG*` family injects arbitrary configuration
+    (including `core.alternateRefsCommand` and filter definitions) from a
+    file the operator chose. A hash-bound identity check that inherits any
+    of those is not a check at all, so *no ambient* `GIT`-prefixed name is
+    ever carried through: the allowlist contains only what is needed to
+    locate and launch the executable, and the filtering comprehension
+    re-filters it so that even a future edit to the allowlist cannot
+    reintroduce git influence.
+
+    Deleting names is necessary but not sufficient. With every `GIT_*` name
+    removed, git still reads the system and global configuration files it
+    finds for itself -- a probe under the bare allowlist loaded
+    `C:/Program Files/Git/etc/gitconfig` -- and those files can define a
+    filter, `core.alternateRefsCommand`, a promisor remote, or an
+    `include.path` naming anything at all. `_SUPERSESSION_GIT_HERMETIC_ENV`
+    is therefore overlaid *last*, with constructed constant values that are
+    never read from `os.environ`: an ambient `GIT_CONFIG_GLOBAL` is not
+    merely dropped, it is replaced by a null configuration file."""
+    env = {
+        name: os.environ[name]
+        for name in _SUPERSESSION_GIT_ENV_ALLOWLIST
+        if isinstance(os.environ.get(name), str)
+    }
+    hermetic = {
+        name: value
+        for name, value in env.items()
+        if not name.upper().startswith(_SUPERSESSION_GIT_FORBIDDEN_ENV_PREFIX)
+    }
+    hermetic.update(_SUPERSESSION_GIT_HERMETIC_ENV)
+    return hermetic
+
+
+def _supersession_pointer_file_bytes(path: Path, *, context: str, what: str) -> bytes:
+    """The raw, undecoded contents of one git pointer file.
+
+    Separated from parsing so a caller that knows the exact byte spelling it
+    will accept -- `commondir` does -- can compare against it *before* any
+    decoding or splitting has had a chance to normalise a hostile spelling
+    into an accepted one."""
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise HoldoutSupersessionError(f"{context}: unreadable {what}: {exc} -- refusing") from exc
+
+
+def _supersession_single_pointer_line(path: Path, *, context: str, what: str) -> str:
+    """The content of one git pointer file, parsed exactly as git parses
+    one: on raw bytes, stripping only trailing CR/LF, then decoded strictly
+    as UTF-8.
+
+    Deliberately never `str.splitlines()`. Python breaks lines on `\\v`,
+    `\\f`, `\\x1c`, `\\x1d`, `\\x1e`, `\\x85`, `U+2028` and `U+2029`; git
+    breaks on none of them. A pointer file ending `b"..\\xe2\\x80\\xa8\\n"`
+    therefore *loses* its `U+2028` to a `splitlines()`-based reader -- which
+    then confines and approves one directory while git resolves and reads
+    another. Nor is a blank line filtered out: git reads a `.git` pointer
+    whole and requires it to begin with `gitdir: `, so discarding a leading
+    blank line would accept a file git itself rejects.
+
+    So every byte that survives git's own trailing-CR/LF strip must survive
+    here too, and any remaining break character, NUL, empty content or
+    non-UTF-8 byte refuses instead of being repaired: a metadata pointer
+    with two candidate readings has no reading."""
+    raw = _supersession_pointer_file_bytes(path, context=context, what=what)
+    stripped = raw.rstrip(_SUPERSESSION_POINTER_TRAILING_LINE_END_BYTES)
+    if not stripped:
+        raise HoldoutSupersessionError(f"{context}: {what} is empty -- refusing")
+    try:
+        text = stripped.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HoldoutSupersessionError(f"{context}: unreadable {what}: {exc} -- refusing") from exc
+    if not _SUPERSESSION_POINTER_REFUSED_TEXT_CHARS.isdisjoint(text):
+        raise HoldoutSupersessionError(
+            f"{context}: {what} carries an embedded line break, Unicode line separator or NUL, "
+            "which git reads as part of the path it names and this runner would not -- refusing"
+        )
+    return text
+
+
+def _supersession_lexical_metadata_path(raw: str, *, base: Path, context: str, what: str) -> Path:
+    """One git metadata path named by a pointer file, joined onto `base`
+    when relative and normalised *purely lexically*.
+
+    Deliberately never `Path.resolve`: resolving follows exactly the
+    symlinks and Windows reparse points this module refuses, so a
+    containment decision taken on a resolved path would be taken on
+    somebody else's path. Callers check every component of the result for
+    redirection separately.
+
+    Every component the *raw* path traverses is checked for a redirection
+    **before** any parent component is collapsed. Normalising first is a way
+    past the check rather than part of it: `<gitdir>/redirect/..` collapses
+    lexically to `<gitdir>`, so a per-component check run on the normalised
+    result runs on a path `redirect` has already vanished from -- while git
+    resolves the original path through the filesystem and reads whatever
+    `redirect` is a junction to. Walking the uncollapsed components means a
+    redirecting directory is refused at the moment it is stepped into, and
+    only then is the equivalent lexical path derived."""
+    target = raw.strip()
+    if not target or "\x00" in target:
+        raise HoldoutSupersessionError(
+            f"{context}: {what} names an empty or malformed path -- refusing"
+        )
+    candidate = Path(target)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    parts = candidate.parts
+    if not parts:
+        raise HoldoutSupersessionError(
+            f"{context}: {what} names an empty or malformed path -- refusing"
+        )
+    walked = Path(parts[0])
+    _refuse_symlink_or_reparse_component(walked)
+    for part in parts[1:]:
+        if part == ".":
+            continue
+        walked = walked.parent if part == ".." else walked / part
+        _refuse_symlink_or_reparse_component(walked)
+    return Path(os.path.normpath(str(candidate)))
+
+
+def _supersession_plain_checkout_git_dir(dot_git: Path, *, context: str) -> Path:
+    """A normal checkout's *own* `.git` directory -- which is both its git
+    directory and its common metadata directory, and the only one this
+    runner will ever accept for it.
+
+    Requires a real object store here *and* refuses a `commondir` file
+    outright. Those are two separate refusals, not one: git honours a
+    `commondir` in preference to the `objects` directory sitting right
+    beside it, so a local object store is no evidence that the local store
+    is the one being read. Whichever way round they appear, a `commondir`
+    in a plain `.git` directory hands the object store to a path named by
+    on-disk content -- precisely the redirection this function exists to
+    refuse.
+
+    The metadata children git reads and the whole object store are then
+    confined before the directory is returned, so no `HEAD`, `config`,
+    `refs`, pack file or fanout directory on the way to a provenance answer
+    can be a symlink or a Windows reparse point."""
+    _refuse_redirection_in_every_component(dot_git)
+    _refuse_redirecting_git_metadata_children(dot_git, context=context)
+    if not (dot_git / "HEAD").is_file():
+        raise HoldoutSupersessionError(
+            f"{context}: {dot_git} is not a git metadata directory containing HEAD -- refusing"
+        )
+    objects_dir = dot_git / _SUPERSESSION_GIT_OBJECT_STORE_DIR_NAME
+    if not objects_dir.is_dir():
+        raise HoldoutSupersessionError(
+            f"{context}: {dot_git} has no objects directory -- a normal checkout's own .git "
+            "directory is its common metadata directory and must hold its own object store; "
+            "refusing"
+        )
+    commondir_file = dot_git / _SUPERSESSION_GIT_COMMONDIR_FILE_NAME
+    _refuse_symlink_or_reparse_component(commondir_file)
+    if commondir_file.exists():
+        raise HoldoutSupersessionError(
+            f"{context}: {commondir_file} exists -- a normal checkout's own .git directory is "
+            "its own common metadata directory, and git would honour this file's named object "
+            f"store in preference to the local {objects_dir} beside it; refusing"
+        )
+    _refuse_redirecting_object_store(objects_dir, context=context)
+    return dot_git
+
+
+def _supersession_expected_common_git_dir(repo_root: Path, *, context: str) -> Path:
+    """The common metadata directory a linked worktree at `repo_root` is
+    *required* to belong to, derived lexically from this repository's own
+    layout and from nothing else.
+
+    This project's worktrees live at `<project>/.worktrees/<name>`, so the
+    expected common metadata root is `<project>/.git`. Deriving it from the
+    repository root -- rather than reading it out of the pointer file, or
+    asking git -- is what makes the later checks a containment decision
+    instead of a consistency one: a perfectly self-consistent foreign
+    repository still fails, because it is not *this* `<project>/.git`.
+
+    The metadata children git reads out of this directory are confined
+    here, because they are read on the way to every provenance answer. The
+    object store is deliberately *not* walked here: it is confined by
+    `_supersession_linked_worktree_git_dir` only once the pointer, the
+    `commondir` and the reciprocal `gitdir` have been matched exactly, so a
+    store belonging to somebody else is refused by identity -- the honest
+    refusal -- rather than by a filesystem walk of it."""
+    container = repo_root.parent
+    if container.name != _SUPERSESSION_LINKED_WORKTREE_CONTAINER_NAME:
+        raise HoldoutSupersessionError(
+            f"{context}: {repo_root} is not a linked worktree of this repository -- a .git "
+            "pointer file is only ever honoured at "
+            f"<project>/{_SUPERSESSION_LINKED_WORKTREE_CONTAINER_NAME}/<name>, never wherever "
+            "the pointer itself happens to lead; refusing"
+        )
+    common_dir = container.parent / _SUPERSESSION_GIT_METADATA_DIR_NAME
+    _refuse_redirection_in_every_component(common_dir)
+    _refuse_redirecting_git_metadata_children(common_dir, context=context)
+    objects_dir = common_dir / _SUPERSESSION_GIT_OBJECT_STORE_DIR_NAME
+    if not common_dir.is_dir() or not (common_dir / "HEAD").is_file() or not objects_dir.is_dir():
+        raise HoldoutSupersessionError(
+            f"{context}: {common_dir} is not this repository's common git metadata directory "
+            "(an existing directory with HEAD and an object store) -- refusing"
+        )
+    return common_dir
+
+
+def _supersession_linked_worktree_git_dir(repo_root: Path, dot_git: Path, *, context: str) -> Path:
+    """The one git metadata directory a linked worktree at `repo_root` is
+    pinned to, proven to belong to this exact repository in all three
+    directions before it is ever used.
+
+    The `.git` pointer file must be a single `gitdir: <path>` line whose
+    lexically normalised target is a *direct* child of
+    `<project>/.git/worktrees/` -- not a grandchild, not the common
+    directory itself, and not a foreign store however internally consistent
+    that store is. The target's own `commondir` must then name exactly that
+    same `<project>/.git`, and its reciprocal `gitdir` file must name
+    exactly this worktree's fixed lexical `.git` file, so neither side of
+    the association can be asserted unilaterally. Every component of the
+    pointer target, of the named common directory, and of the named
+    reciprocal path is checked for a symlink or Windows reparse point,
+    because each lexical relationship above holds just as well through a
+    junction pointing anywhere at all. The metadata this worktree's own
+    directory supplies (HEAD, its per-worktree configuration, its index and
+    refs) is confined here, and the common object store every object is
+    actually read from is confined last of all, once all three legs of the
+    agreement have been matched exactly -- proving which directory answers
+    says nothing about whether the files inside it are local, and walking a
+    store before knowing it is ours would refuse a stranger's store for the
+    wrong reason."""
+    line = _supersession_single_pointer_line(dot_git, context=context, what=".git pointer file")
+    if not line.startswith(_SUPERSESSION_GIT_DIR_POINTER_PREFIX):
+        raise HoldoutSupersessionError(
+            f"{context}: .git is not a single 'gitdir: <path>' pointer line -- refusing"
+        )
+    git_dir = _supersession_lexical_metadata_path(
+        line[len(_SUPERSESSION_GIT_DIR_POINTER_PREFIX) :],
+        base=repo_root,
+        context=context,
+        what=".git pointer",
+    )
+    common_dir = _supersession_expected_common_git_dir(repo_root, context=context)
+    worktrees_dir = common_dir / _SUPERSESSION_GIT_WORKTREES_DIR_NAME
+    if git_dir.parent != worktrees_dir:
+        raise HoldoutSupersessionError(
+            f"{context}: the .git pointer target {git_dir} is not a direct child of "
+            f"{worktrees_dir} -- this repository's provenance is never answered by git "
+            "metadata outside its own common metadata root; refusing"
+        )
+    _refuse_redirection_in_every_component(git_dir)
+    _refuse_redirecting_git_metadata_children(git_dir, context=context)
+    if not git_dir.is_dir() or not (git_dir / "HEAD").is_file():
+        raise HoldoutSupersessionError(
+            f"{context}: {git_dir} is not a git metadata directory containing HEAD -- refusing"
+        )
+    commondir_file = git_dir / _SUPERSESSION_GIT_COMMONDIR_FILE_NAME
+    _refuse_symlink_or_reparse_component(commondir_file)
+    if not commondir_file.is_file():
+        raise HoldoutSupersessionError(
+            f"{context}: {git_dir} has no commondir file -- a linked worktree's metadata "
+            "directory must name the common metadata directory it belongs to; refusing"
+        )
+    commondir_bytes = _supersession_pointer_file_bytes(
+        commondir_file, context=context, what="commondir file"
+    )
+    if commondir_bytes not in _SUPERSESSION_GIT_CANONICAL_COMMONDIR_FILE_BYTES:
+        raise HoldoutSupersessionError(
+            f"{context}: the commondir file {commondir_file} holds the raw bytes "
+            f"{commondir_bytes!r}, not one of the explicitly accepted byte spellings "
+            f"{_SUPERSESSION_GIT_CANONICAL_COMMONDIR_FILE_BYTES!r} of this project's one "
+            f"canonical raw form {_SUPERSESSION_GIT_CANONICAL_COMMONDIR_LINE!r} -- the "
+            "bytes are compared before any decoding or line splitting, because git strips only "
+            "trailing CR/LF while Python's splitlines() also breaks on U+2028, U+2029, U+0085 "
+            "and the C0 separators, so a parsed line can name a directory git never resolves "
+            "to; refusing"
+        )
+    commondir_line = _supersession_single_pointer_line(
+        commondir_file, context=context, what="commondir file"
+    )
+    if commondir_line != _SUPERSESSION_GIT_CANONICAL_COMMONDIR_LINE:
+        raise HoldoutSupersessionError(
+            f"{context}: the commondir file {commondir_file} names the common metadata "
+            f"directory as {commondir_line!r}, not this project's one canonical raw form "
+            f"{_SUPERSESSION_GIT_CANONICAL_COMMONDIR_LINE!r} -- an equivalent spelling would "
+            "have to be normalised to be compared, and normalising a parent component erases "
+            "a directory git itself resolves through; refusing"
+        )
+    named_common_dir = git_dir.parent.parent
+    _refuse_redirection_in_every_component(named_common_dir)
+    if named_common_dir != common_dir:
+        raise HoldoutSupersessionError(
+            f"{context}: the commondir file {commondir_file} names the common metadata "
+            f"directory {named_common_dir}, not this repository's own {common_dir} -- refusing"
+        )
+    reciprocal_file = git_dir / _SUPERSESSION_GIT_RECIPROCAL_POINTER_FILE_NAME
+    _refuse_symlink_or_reparse_component(reciprocal_file)
+    if not reciprocal_file.is_file():
+        raise HoldoutSupersessionError(
+            f"{context}: {git_dir} has no reciprocal gitdir file -- the association between a "
+            "worktree and its metadata is never asserted by the worktree alone; refusing"
+        )
+    named_worktree_dot_git = _supersession_lexical_metadata_path(
+        _supersession_single_pointer_line(
+            reciprocal_file, context=context, what="reciprocal gitdir file"
+        ),
+        base=git_dir,
+        context=context,
+        what="reciprocal gitdir file",
+    )
+    _refuse_redirection_in_every_component(named_worktree_dot_git)
+    if named_worktree_dot_git != dot_git:
+        raise HoldoutSupersessionError(
+            f"{context}: {reciprocal_file} names the worktree {named_worktree_dot_git}, not "
+            f"this repository's own {dot_git} -- refusing"
+        )
+    _refuse_redirecting_object_store(
+        common_dir / _SUPERSESSION_GIT_OBJECT_STORE_DIR_NAME, context=context
+    )
+    return git_dir
+
+
+def _supersession_fixed_git_dir(repo_root: Path) -> Path:
+    """The one git metadata directory this repository is pinned to, derived
+    *lexically* from `repo_root`'s own `.git` entry and confined to this
+    exact repository.
+
+    Git's default behaviour is to discover a repository by walking parents
+    (and to let `GIT_DIR` override that outright). Both are refused here: a
+    provenance check that can be answered by an enclosing repository, or by
+    one an ambient variable names, authenticates the wrong object store.
+    `repo_root/.git` is therefore read directly, and there are exactly two
+    accepted shapes:
+
+    * a real `.git` *directory* -- a normal checkout, pinned to that exact
+      directory as its own common metadata
+      (`_supersession_plain_checkout_git_dir`); or
+    * a `.git` *pointer file* -- a linked worktree at
+      `<project>/.worktrees/<name>`, as this Phase 9 worktree is, pinned
+      only to a direct child of the lexically derived
+      `<project>/.git/worktrees/` that names that same common directory and
+      names this worktree back (`_supersession_linked_worktree_git_dir`).
+
+    Structural plausibility is never enough on its own: an attacker-planted
+    `C:\\attacker\\.git\\worktrees\\wt` can satisfy every internal
+    consistency rule git itself applies, and is refused here anyway because
+    it is not this project's metadata. Nothing on any accepted path may
+    redirect -- every component is checked for a symlink or Windows reparse
+    point, as is every metadata child git reads and every existing path
+    beneath the common object store, which may additionally carry no
+    alternates file -- and nothing is ever `Path.resolve`d, since resolving
+    would follow precisely those redirections."""
+    context = f"{repo_root}: fixed git metadata"
+    fixed_root = Path(os.path.normpath(str(repo_root)))
+    _refuse_redirection_in_every_component(fixed_root)
+    dot_git = fixed_root / _SUPERSESSION_GIT_METADATA_DIR_NAME
+    _refuse_symlink_or_reparse_component(dot_git)
+    if dot_git.is_dir():
+        return _supersession_plain_checkout_git_dir(dot_git, context=context)
+    if dot_git.is_file():
+        return _supersession_linked_worktree_git_dir(fixed_root, dot_git, context=context)
+    raise HoldoutSupersessionError(
+        f"{context}: no .git directory or pointer file at {dot_git} -- repository "
+        "provenance is never answered by parent discovery or by an ambient GIT_DIR; refusing"
+    )
+
+
+def _supersession_git_run(
+    repo_root: Path, *args: str, context: str
+) -> subprocess.CompletedProcess[bytes]:
+    """Runs one read-only git plumbing command against the repository
+    `repo_root` is *pinned* to, in binary mode, and returns its completed
+    process -- never text mode (which would decode and newline-translate the
+    very bytes being authenticated), never a filter, never an index flag,
+    never a network or mutating operation.
+
+    The repository is named explicitly (`--git-dir`/`--work-tree` from
+    `_supersession_fixed_git_dir`) rather than discovered, the environment
+    is rebuilt from an allowlist that carries no *ambient* git influence at
+    all and is then made hermetic by construction
+    (`_supersession_git_env`), and `_SUPERSESSION_GIT_GLOBAL_ARGS` is
+    passed on every invocation: `--no-replace-objects` so a planted
+    `refs/replace/*` entry cannot substitute one object's content for
+    another's behind a verified object id, `--no-lazy-fetch` so a missing
+    object is never fetched from a promisor remote mid-check, and
+    `-c protocol.allow=never` as a defence-in-depth fallback transport
+    denial (a specific `protocol.<name>.allow` still takes precedence over
+    it, so it is not an unconditional one -- see
+    `_SUPERSESSION_GIT_GLOBAL_ARGS`).
+
+    Both ways a `subprocess.run` call can fail without returning -- an OS
+    error (git missing, permission denied) and a timeout -- are wrapped
+    fail-closed in `HoldoutSupersessionError` here, so no caller ever sees a
+    bare subprocess exception escape past `main()`'s own clean-refusal
+    contract."""
+    git_dir = _supersession_fixed_git_dir(repo_root)
+    try:
+        return subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "--git-dir",
+                str(git_dir),
+                "--work-tree",
+                str(repo_root),
+                *_SUPERSESSION_GIT_GLOBAL_ARGS,
+                *args,
+            ],
+            capture_output=True,
+            check=False,
+            timeout=_SUPERSESSION_GIT_TIMEOUT_SECONDS,
+            cwd=str(repo_root),
+            env=_supersession_git_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HoldoutSupersessionError(
+            f"{context}: git {args[0]!r} timed out after "
+            f"{_SUPERSESSION_GIT_TIMEOUT_SECONDS}s -- refusing"
+        ) from exc
+    except OSError as exc:
+        raise HoldoutSupersessionError(
+            f"{context}: repository provenance check could not run git: {exc} -- refusing"
+        ) from exc
+
+
+def _supersession_git(repo_root: Path, *args: str, context: str) -> bytes:
+    """`_supersession_git_run` plus a fail-closed nonzero-exit refusal --
+    used for every command whose only acceptable outcome is success."""
+    completed = _supersession_git_run(repo_root, *args, context=context)
+    if completed.returncode != 0:
+        raise HoldoutSupersessionError(
+            f"{context}: git {args[0]!r} exited {completed.returncode} -- refusing"
+        )
+    return completed.stdout
+
+
+def _supersession_git_tree_entry(
+    repo_root: Path, commit: str, relative_posix: str, *, context: str
+) -> str | None:
+    """The single regular-file blob object id `relative_posix` has at
+    `commit`, or `None` when that path is not tracked there at all.
+
+    `git ls-tree -z --full-tree` is read straight out of the named commit's
+    own tree -- never the index, never the working tree. The entry's mode
+    must be a regular file (`100644`/`100755`): a `120000` symlink blob, a
+    `160000` gitlink, or a subtree all refuse rather than silently
+    authenticating a redirection."""
+    listing = _supersession_git(
+        repo_root, "ls-tree", "-z", "--full-tree", commit, "--", relative_posix, context=context
+    )
+    records = [record for record in listing.split(b"\x00") if record]
+    if not records:
+        return None
+    if len(records) != 1:
+        raise HoldoutSupersessionError(
+            f"{context}: {relative_posix} is not a single tracked entry at commit {commit} "
+            "-- refusing"
+        )
+    header = records[0].partition(b"\t")[0]
+    fields = header.split()
+    if len(fields) != 3:
+        raise HoldoutSupersessionError(
+            f"{context}: malformed git ls-tree record for {relative_posix} at commit {commit} "
+            "-- refusing"
+        )
+    mode, object_type, object_id = (field.decode("ascii", "replace") for field in fields)
+    if mode not in _SUPERSESSION_REGULAR_BLOB_MODES or object_type != "blob":
+        raise HoldoutSupersessionError(
+            f"{context}: {relative_posix} at commit {commit} has git mode {mode!r} and type "
+            f"{object_type!r} -- only a regular file blob is ever read (never a 120000 symlink "
+            "blob, a 160000 gitlink, or a tree); refusing"
+        )
+    if _SUPERSESSION_GIT_OBJECT_ID_PATTERN.fullmatch(object_id) is None:
+        raise HoldoutSupersessionError(
+            f"{context}: malformed git object id {object_id!r} for {relative_posix} at commit "
+            f"{commit} -- refusing"
+        )
+    return object_id
+
+
+def _supersession_git_cat_blob(repo_root: Path, object_id: str, *, context: str) -> bytes:
+    """The raw bytes of one git blob, re-hashed here and refused unless they
+    reproduce the exact object id they were requested under.
+
+    Git does not do this for its caller. A `git cat-file blob <oid>` against
+    a loose object whose stored content has been replaced returns the
+    replacement and exits zero -- verified directly against the git in use
+    here -- so "the object id was verified, therefore the bytes are that
+    object's" is a claim this runner has to establish itself. Re-deriving
+    the id from git's own `blob <size>\\0<payload>` framing establishes it:
+    an object store that was redirected, replaced, or tampered with after
+    `_refuse_redirecting_object_store` walked it can no longer answer a
+    verified object id with anything except that object id's real bytes.
+
+    This is the byte-level half of
+    `_SUPERSESSION_CONFINEMENT_THREAT_BOUNDARY`: it holds regardless of any
+    concurrent same-user replacement the confinement walk cannot close."""
+    payload = _supersession_git(repo_root, "cat-file", "blob", object_id, context=context)
+    algorithm = _SUPERSESSION_GIT_OBJECT_ID_HASHES.get(len(object_id))
+    if algorithm is None:
+        raise HoldoutSupersessionError(
+            f"{context}: git object id {object_id!r} is not one of git's two known object id "
+            f"widths ({sorted(_SUPERSESSION_GIT_OBJECT_ID_HASHES)}) -- its bytes cannot be "
+            "authenticated against it; refusing"
+        )
+    framed = b"blob " + str(len(payload)).encode("ascii") + b"\x00" + payload
+    digest = hashlib.new(algorithm, framed).hexdigest()
+    if digest != object_id:
+        raise HoldoutSupersessionError(
+            f"{context}: the bytes git returned for object {object_id} do not hash to that "
+            f"object id (they hash to {digest}) -- git does not check this itself, and bytes "
+            "that are not the object they were requested under can never authenticate a "
+            "hash-bound artifact; refusing"
+        )
+    return payload
+
+
+def _supersession_git_blob(
+    repo_root: Path, commit: str, relative_posix: str, *, context: str
+) -> bytes:
+    """The exact raw blob bytes `relative_posix` has at `commit`.
+
+    Equivalent to `git show <commit>:<path>` but read as
+    `git cat-file blob <oid>` of the exact object id `git ls-tree` reported,
+    so nothing decodes, newline-translates, applies a clean/smudge filter,
+    or consults the index between the object store and this comparison."""
+    object_id = _supersession_git_tree_entry(repo_root, commit, relative_posix, context=context)
+    if object_id is None:
+        raise HoldoutSupersessionError(
+            f"{context}: {relative_posix} is not tracked at commit {commit} -- refusing"
+        )
+    return _supersession_git_cat_blob(repo_root, object_id, context=context)
+
+
+class TrustedArtifactProvenance(NamedTuple):
+    """One trusted local artifact's own repository provenance -- the exact
+    HEAD commit it was checked against (captured once), whether it is
+    tracked there at all, and whether its raw HEAD blob bytes are
+    byte-for-byte identical to the exact on-disk bytes the caller already
+    hashed."""
+
+    head_commit: str
+    tracked_at_head: bool
+    identical_to_head: bool
+
+
+def _git_trusted_artifact_provenance(
+    relative_posix: str, on_disk_bytes: bytes
+) -> TrustedArtifactProvenance:
+    """The production repository-provenance check for one fixed, lexical,
+    repository-relative path beneath `_SUPERSESSION_REBIND_ARTIFACT_ROOT`.
+
+    Captures HEAD exactly once, then answers whether that one path is
+    tracked at that exact commit and whether its raw blob bytes there equal
+    `on_disk_bytes` -- the very bytes the caller already hashed, so nothing
+    can change between the hash and the comparison. Deliberately never
+    `git diff` (which consults the index and applies eol/clean filters, so a
+    CRLF-for-LF rewrite reads as "clean" while the bytes differ), never a
+    resolved/realpath, never any normalization at all. Read-only git
+    plumbing only -- never a network operation, never a mutation, never a
+    remote. The test suite substitutes a git-independent stub for this via
+    the module-level `_SUPERSESSION_TRUSTED_ARTIFACT_PROVENANCE` seam;
+    production execution always verifies the real path, bytes, and
+    provenance."""
+    repo_root = Path(_SUPERSESSION_REBIND_ARTIFACT_ROOT)
+    context = f"{relative_posix}: repository provenance check"
+    head = (
+        _supersession_git(repo_root, "rev-parse", "HEAD", context=context)
+        .decode("ascii", "replace")
+        .strip()
+    )
+    if _SUPERSESSION_HEAD_COMMIT_PATTERN.fullmatch(head) is None:
+        raise HoldoutSupersessionError(
+            f"{context}: git rev-parse returned {head!r}, which is not a full 40-hex commit "
+            "-- refusing"
+        )
+    object_id = _supersession_git_tree_entry(repo_root, head, relative_posix, context=context)
+    if object_id is None:
+        return TrustedArtifactProvenance(
+            head_commit=head, tracked_at_head=False, identical_to_head=False
+        )
+    blob = _supersession_git_cat_blob(repo_root, object_id, context=context)
+    return TrustedArtifactProvenance(
+        head_commit=head, tracked_at_head=True, identical_to_head=blob == on_disk_bytes
+    )
+
+
+_SUPERSESSION_TRUSTED_ARTIFACT_PROVENANCE: Callable[[str, bytes], TrustedArtifactProvenance] = (
+    _git_trusted_artifact_provenance
+)
+"""The one repository-provenance verifier the execution boundary uses --
+a module-level seam (never a caller parameter), so no call site can supply
+a permissive verifier of its own."""
+
+
+class ImplementationCommitProvenance(NamedTuple):
+    """Whether a rebind's named predecessor implementation commit really is
+    an ancestor of the captured HEAD that contains the later rebind
+    artifact, and whether the runner and prepared-record blobs it already
+    carries are byte-identical both to their current on-disk bytes and to
+    the same paths' blobs at that captured HEAD -- and, for the prepared
+    record, to the exact authenticated record bytes this invocation ran
+    its whole authority chain against."""
+
+    is_ancestor: bool
+    runner_blob_identical: bool
+    prepared_record_blob_identical: bool
+
+
+def _git_implementation_commit_provenance(
+    implementation_commit: str, head_commit: str, prepared_record_bytes: bytes
+) -> ImplementationCommitProvenance:
+    """The production predecessor-implementation-commit check.
+
+    A rebind artifact is itself committed in `head_commit`, so it can never
+    assert that commit's own digest; it names instead the already-existing
+    implementation commit that already contains the final runner and the
+    final prepared record. This proves that claim three ways for each of
+    those two fixed paths: the named commit is an ancestor of the captured
+    HEAD, and its raw blob bytes equal both the current on-disk bytes and
+    the blob at that HEAD. Read-only git plumbing only.
+
+    `prepared_record_bytes` is the *exact* pre-preflight authority record
+    the current invocation actually authenticated, threaded down from
+    `authorize_holdout_supersession_execution`, and the prepared-record leg
+    must equal it too. Without that fourth term the three git/disk terms
+    can all agree on a record that is not the one under authority at all:
+    the fixed on-disk record could be stale but perfectly stable (identical
+    at the implementation commit, at HEAD, and on disk) while the operator
+    pointed `--holdout-supersession-record` at some *other*, separately
+    valid record, and the rebind would then bind a predecessor commit for
+    bytes this pass never ran under."""
+    repo_root = Path(_SUPERSESSION_REBIND_ARTIFACT_ROOT)
+    context = f"rebind implementation commit {implementation_commit}"
+    for label, value in (
+        ("implementation commit", implementation_commit),
+        ("head commit", head_commit),
+    ):
+        if not isinstance(value, str) or _SUPERSESSION_HEAD_COMMIT_PATTERN.fullmatch(value) is None:
+            raise HoldoutSupersessionError(
+                f"{context}: {label} {value!r} is not a full 40-hex commit -- refusing"
+            )
+    if not isinstance(prepared_record_bytes, bytes) or not prepared_record_bytes:
+        raise HoldoutSupersessionError(
+            f"{context}: the authenticated prepared-record bytes are missing or not bytes -- "
+            "refusing"
+        )
+    ancestry = _supersession_git_run(
+        repo_root,
+        "merge-base",
+        "--is-ancestor",
+        implementation_commit,
+        head_commit,
+        context=context,
+    )
+    if ancestry.returncode not in (0, 1):
+        raise HoldoutSupersessionError(
+            f"{context}: git 'merge-base --is-ancestor' exited {ancestry.returncode} -- refusing"
+        )
+    if ancestry.returncode != 0:
+        return ImplementationCommitProvenance(
+            is_ancestor=False, runner_blob_identical=False, prepared_record_blob_identical=False
+        )
+    identical: list[bool] = []
+    for relative_posix, authenticated in (
+        (_SUPERSESSION_RUNNER_REPO_RELATIVE_PATH, None),
+        (_SUPERSESSION_PREPARED_RECORD_REPO_RELATIVE_PATH, prepared_record_bytes),
+    ):
+        on_disk_path = _supersession_fixed_repo_path(repo_root, relative_posix)
+        try:
+            on_disk = on_disk_path.read_bytes()
+        except OSError as exc:
+            raise HoldoutSupersessionError(
+                f"{context}: unreadable {relative_posix}: {exc} -- refusing"
+            ) from exc
+        at_implementation = _supersession_git_blob(
+            repo_root, implementation_commit, relative_posix, context=context
+        )
+        at_head = _supersession_git_blob(repo_root, head_commit, relative_posix, context=context)
+        matches = at_implementation == on_disk and at_implementation == at_head
+        if authenticated is not None:
+            matches = matches and at_implementation == authenticated
+        identical.append(matches)
+    return ImplementationCommitProvenance(
+        is_ancestor=True,
+        runner_blob_identical=identical[0],
+        prepared_record_blob_identical=identical[1],
+    )
+
+
+_SUPERSESSION_IMPLEMENTATION_COMMIT_PROVENANCE: Callable[
+    [str, str, bytes], ImplementationCommitProvenance
+] = _git_implementation_commit_provenance
+"""The one predecessor-implementation-commit verifier the execution
+boundary uses -- a module-level seam, never a caller parameter."""
+
+_SUPERSESSION_BOUND_RUN_KEY_ENTRIES: tuple[dict[str, object], ...] = (
+    {
+        "strategy_name": "gld_trend_following",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+        "sealed_run_key_digest": "2bb3f6076733f448d59cd171e921f4b6b2ed9fbdf177dd86658f5b2d7289407b",
+    },
+    {
+        "strategy_name": "uso_trend_following",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+        "sealed_run_key_digest": "445dd142b751bb04a16fee5b9fe59185d356bbd6ee0b84435fbda83debe6d318",
+    },
+    {
+        "strategy_name": "uso_trend_following",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+        "sealed_run_key_digest": "46b1ce6688df4e83c42a4299d87720521db996e9c47539f480a9452cd0df0832",
+    },
+    {
+        "strategy_name": "qqq_mean_reversion",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+        "sealed_run_key_digest": "56ee00ff640e1f5580c6bb673cdaf71b6bb29c444aeaa4dfb4831faf7d0b6637",
+    },
+    {
+        "strategy_name": "btc_momentum_breakout",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+        "sealed_run_key_digest": "6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be",
+    },
+    {
+        "strategy_name": "gld_trend_following",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+        "sealed_run_key_digest": "73267bd451f9f8a9012ca60b9b55674c0c39284753a4c70e2f6b0fbcc13dc187",
+    },
+    {
+        "strategy_name": "qqq_mean_reversion",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+        "sealed_run_key_digest": "849a15321b93cdcee008100db33b6327d6e10afc27f122d8829d3333d70a1f1d",
+    },
+    {
+        "strategy_name": "spy_mean_reversion",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+        "sealed_run_key_digest": "9dc7ffca737fd5b2df99b4ec3feb7fcde461b44d9269dcd98b4d11fbb519e691",
+    },
+    {
+        "strategy_name": "btc_momentum_breakout",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+        "sealed_run_key_digest": "a5300136b93c0ea46c60c40c6d64dbac1051b25f8830dcad8c7605524c7d3999",
+    },
+    {
+        "strategy_name": "btc_momentum_breakout",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "415b9aae2a3570b4acf3cdba2a799f7325a1251f033adc85ff6dd60425c3ad6a",
+        "sealed_run_key_digest": "a6539567e1fe7eb8cbfd6d8ffde24b8e85df9e0e7475d264395f37da1788ccc0",
+    },
+    {
+        "strategy_name": "spy_mean_reversion",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+        "sealed_run_key_digest": "acd35f9ea99ec64948129ba17d180eda63e7d697d34691aafe85ee0448cf7fdb",
+    },
+    {
+        "strategy_name": "gld_trend_following",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "599c6e4c85dcd63bf2962d4889d279f1ac88adb08cf816782ef4b4d34b219208",
+        "sealed_run_key_digest": "b835a0d6ade9d1bf50784d0929abb2a81fbf53cfe4a7b327688f32e222fcdd12",
+    },
+    {
+        "strategy_name": "spy_mean_reversion",
+        "cost_multiplier": 1,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "59291f3fd42474fd4171ef3107e9f28027b1579390ae34f234f98b938c81f437",
+        "sealed_run_key_digest": "d10f7a1e15a1751b0d781bd94704cde34ea1b722e17844d8985cd5b9aff6f3a3",
+    },
+    {
+        "strategy_name": "qqq_mean_reversion",
+        "cost_multiplier": 2,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "6d0f21b42267de0d28148610d0252c13faa7c19e08b5118972ccd84ab7104bb3",
+        "sealed_run_key_digest": "e0573c2fd9edcc0395e52eab885a103065e751e7ea2c272db1f4cac580f951a1",
+    },
+    {
+        "strategy_name": "uso_trend_following",
+        "cost_multiplier": 3,
+        "fold_index": 5,
+        "run_stage": "final_holdout",
+        "score_start": "2025-08-01T00:00:00Z",
+        "score_end": "2026-08-01T00:00:00Z",
+        "candidate_hash": "78f3b2db69a90a5d3504bbf3219aee4d8048f307b39ef4c87d9b5cfffa1cb0f4",
+        "sealed_run_key_digest": "fe8e7c892d69f64e4ef2970c2dd59ab91d4a1aa5e41c0398ca51a05ef6f7a237",
+    },
+)
+"""The exact same 15 approved final_holdout run keys as
+`_SUPERSESSION_APPROVED_RUN_KEY_DIGESTS`, carried verbatim from
+`reports/phase9/task8_option_e_cowork_adjudication_approval.json`'s own
+`bindings.bound_run_keys.entries` -- but with every field Cowork's approval
+independently re-derived and bound for each key (never only the bare
+digest), so the PRE-PREFLIGHT authority record below can be built without
+ever reading the real final-holdout seal."""
+
+
+class HoldoutSupersessionError(RunValidationInputError):
+    """Raised for any Task 8 Option E supersession refusal. Subclasses
+    `RunValidationInputError` so `main`'s existing CLI-refusal handling
+    (one clean stderr line, exit 1, never a traceback) covers this path
+    without any separate wiring."""
+
+
+class ReconstructedHoldoutRunKey(NamedTuple):
+    """One of the exact 15 reconstructed final-holdout run keys --
+    `original_digest` is the sealed (pre-supersession) `run_key.digest`,
+    preserved for evidence/audit even though `run_key.digest` itself is now
+    a different value (the same identity with `engine_version` swapped)."""
+
+    original_digest: str
+    fold_index: int
+    run_key: ValidationRunKey
+
+
+def _supersession_seal_bytes(manifest_sha256: str) -> tuple[dict, bytes]:
+    seal_path = _checked_registry_file_path(
+        _seal_registry_path(manifest_sha256), create_parents=False
+    )
+    if not seal_path.is_file():
+        raise HoldoutSupersessionError(
+            f"no existing final-holdout seal for dataset {manifest_sha256} -- the Option E "
+            "supersession requires an already-sealed plan, never a fresh selection"
+        )
+    raw = _read_checked_registry_bytes(seal_path)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HoldoutSupersessionError(f"{seal_path}: corrupt holdout seal: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HoldoutSupersessionError(f"{seal_path}: holdout seal is not a JSON object")
+    return payload, raw
+
+
+def verify_and_reconstruct_holdout_supersession(
+    *,
+    manifest_sha256: str,
+    validation_policy_sha256: str,
+    worker_count: int | None,
+    current_engine_version: str,
+    expected_dataset_manifest_sha256: str = _SUPERSESSION_DATASET_MANIFEST_SHA256,
+    expected_original_seal_payload_sha256: str = _SUPERSESSION_ORIGINAL_SEAL_PAYLOAD_SHA256,
+    expected_sealed_engine_version: str = _SUPERSESSION_SEALED_ENGINE_VERSION,
+    expected_target_engine_version: str = _SUPERSESSION_TARGET_ENGINE_VERSION,
+    expected_validation_policy_sha256: str = _SUPERSESSION_VALIDATION_POLICY_SHA256,
+    expected_worker_count: int = _SUPERSESSION_WORKER_COUNT,
+    expected_run_key_digests: frozenset[str] = _SUPERSESSION_APPROVED_RUN_KEY_DIGESTS,
+) -> tuple[dict, tuple[ReconstructedHoldoutRunKey, ...]]:
+    """Loads the existing sealed final-holdout plan for `manifest_sha256`,
+    fails closed unless every bound identity is exact-equal to the supplied
+    expected values (approval condition C-1), and returns the sealed
+    payload together with exactly 15 `ReconstructedHoldoutRunKey` values --
+    byte-identical to their sealed originals except `engine_version`, the
+    one field this supersession is ever authorized to change (approval
+    condition C-4). Never writes anything, never launches a runner, and
+    never constructs a `ValidationRunRequest`. It is nonetheless the one
+    production seal read, so it is reachable only through
+    `_reconstruct_authorized_holdout_supersession`, downstream of the
+    Cowork rebind gate -- `--preflight-only` authenticates that rebind
+    before this is ever called."""
+    if manifest_sha256 != expected_dataset_manifest_sha256:
+        raise HoldoutSupersessionError(
+            f"dataset_manifest_sha256 {manifest_sha256!r} does not match the exact bound "
+            f"approved dataset identity {expected_dataset_manifest_sha256!r} -- refusing"
+        )
+    if validation_policy_sha256 != expected_validation_policy_sha256:
+        raise HoldoutSupersessionError(
+            f"validation_policy_sha256 {validation_policy_sha256!r} does not match the exact "
+            f"bound approved policy identity {expected_validation_policy_sha256!r} -- refusing"
+        )
+    if worker_count != expected_worker_count:
+        raise HoldoutSupersessionError(
+            f"validation policy worker_count {worker_count!r} does not match the exact bound "
+            f"approved worker_count {expected_worker_count!r} -- refusing"
+        )
+    if current_engine_version != expected_target_engine_version:
+        raise HoldoutSupersessionError(
+            f"current engine_version {current_engine_version!r} does not match the exact bound "
+            f"approved target engine identity {expected_target_engine_version!r} -- this "
+            "authorization has lapsed (approval condition C-1); refusing before reading any seal"
+        )
+
+    seal_payload, raw = _supersession_seal_bytes(manifest_sha256)
+    observed_seal_sha256 = hashlib.sha256(raw).hexdigest()
+    if observed_seal_sha256 != expected_original_seal_payload_sha256:
+        raise HoldoutSupersessionError(
+            f"sealed holdout plan sha256 {observed_seal_sha256!r} does not match the exact "
+            f"bound approved original seal {expected_original_seal_payload_sha256!r} -- the seal "
+            "has changed since Cowork's approval; refusing"
+        )
+    if seal_payload.get("engine_version") != expected_sealed_engine_version:
+        raise HoldoutSupersessionError(
+            f"sealed engine_version {seal_payload.get('engine_version')!r} does not match the "
+            f"exact bound sealed engine identity {expected_sealed_engine_version!r} -- refusing"
+        )
+    if seal_payload.get("validation_policy_sha256") != expected_validation_policy_sha256:
+        raise HoldoutSupersessionError(
+            "sealed validation_policy_sha256 does not match the exact bound approved policy "
+            "identity -- refusing"
+        )
+    if seal_payload.get("dataset_manifest_sha256") != expected_dataset_manifest_sha256:
+        raise HoldoutSupersessionError(
+            "sealed dataset_manifest_sha256 does not match the exact bound approved dataset "
+            "identity -- refusing"
+        )
+
+    strategies = seal_payload.get("strategies")
+    if not isinstance(strategies, dict) or not strategies:
+        raise HoldoutSupersessionError("sealed holdout plan has no strategies -- refusing")
+
+    reconstructed: list[ReconstructedHoldoutRunKey] = []
+    seen_digests: set[str] = set()
+    for strategy_name in sorted(strategies):
+        entry = strategies[strategy_name]
+        if not isinstance(entry, dict):
+            raise HoldoutSupersessionError(f"strategy {strategy_name!r}: malformed seal entry")
+        planned_runs = entry.get("planned_holdout_runs")
+        if not isinstance(planned_runs, list) or not planned_runs:
+            raise HoldoutSupersessionError(
+                f"strategy {strategy_name!r}: no planned_holdout_runs in the sealed plan"
+            )
+        for planned in planned_runs:
+            if not isinstance(planned, dict):
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: malformed planned_holdout_runs entry"
+                )
+            original_digest = planned.get("run_key_digest")
+            fold_index = planned.get("fold_index")
+            original_run_key_payload = planned.get("run_key")
+            if (
+                not isinstance(original_digest, str)
+                or not isinstance(fold_index, int)
+                or not isinstance(original_run_key_payload, dict)
+            ):
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: malformed planned_holdout_runs run_key entry"
+                )
+            try:
+                original_key = ValidationRunKey.model_validate(original_run_key_payload)
+            except ValidationError as exc:
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: sealed run_key failed validation: {exc}"
+                ) from exc
+            if original_key.digest != original_digest:
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: sealed run_key_digest {original_digest!r} "
+                    f"does not match its own embedded run_key's canonical digest "
+                    f"{original_key.digest!r} -- refusing"
+                )
+            if original_digest not in expected_run_key_digests:
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: sealed run_key_digest {original_digest!r} is "
+                    "not one of the exact 15 approved final_holdout run keys -- refusing"
+                )
+            if original_digest in seen_digests:
+                raise HoldoutSupersessionError(
+                    f"sealed run_key_digest {original_digest!r} is duplicated in the sealed "
+                    "plan -- refusing"
+                )
+            seen_digests.add(original_digest)
+            if original_key.run_stage != "final_holdout":
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: sealed run_key run_stage "
+                    f"{original_key.run_stage!r} is not final_holdout -- refusing"
+                )
+            if original_key.engine_version != expected_sealed_engine_version:
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: sealed run_key engine_version "
+                    f"{original_key.engine_version!r} does not match the exact bound sealed "
+                    f"engine identity {expected_sealed_engine_version!r} -- refusing"
+                )
+            if original_key.strategy_name != strategy_name:
+                raise HoldoutSupersessionError(
+                    f"strategy {strategy_name!r}: sealed run_key strategy_name "
+                    f"{original_key.strategy_name!r} does not match its own containing entry "
+                    "-- refusing"
+                )
+
+            provisional = original_key.model_copy(
+                update={"engine_version": current_engine_version, "digest": "0" * 64}
+            )
+            new_digest = _validation_run_key_digest(provisional)
+            reconstructed_key = original_key.model_copy(
+                update={"engine_version": current_engine_version, "digest": new_digest}
+            )
+            reconstructed.append(
+                ReconstructedHoldoutRunKey(original_digest, fold_index, reconstructed_key)
+            )
+
+    if len(reconstructed) != 15:
+        raise HoldoutSupersessionError(
+            "holdout supersession requires exactly 15 reconstructed final_holdout run keys, "
+            f"got {len(reconstructed)} -- refusing"
+        )
+    if seen_digests != expected_run_key_digests:
+        raise HoldoutSupersessionError(
+            "sealed plan's own final_holdout run_key_digest set does not exactly equal the 15 "
+            "approved run keys -- refusing"
+        )
+    return seal_payload, tuple(sorted(reconstructed, key=lambda item: item.original_digest))
+
+
+_SUPERSESSION_BINDING_CONDITIONS: tuple[dict[str, str], ...] = (
+    {
+        "id": "C-1",
+        "condition": (
+            "This authorization is bound to the identities recorded above. If, at "
+            "implementation or execution time, any of the 87 engine-closure files, "
+            "config/validation.yaml, scripts/run_validation.py, the original seal payload, or "
+            "the dataset manifest differs from the value bound here, this authorization lapses "
+            "automatically and re-adjudication is required before proceeding."
+        ),
+    },
+    {
+        "id": "C-2",
+        "condition": (
+            "The supersession record must itself carry the "
+            "engine_level_holdout_exposure_disclosure and its non-downgradeable protection, "
+            "not merely reference them, so the disclosure travels with the authorizing "
+            "document."
+        ),
+    },
+    {
+        "id": "C-3",
+        "condition": (
+            "Writes are permitted only to the new supersession seal and its own completion "
+            "namespace. The original seal file and its completion directory must remain "
+            "byte-unchanged and empty; they must never be backfilled or reinterpreted."
+        ),
+    },
+    {
+        "id": "C-4",
+        "condition": (
+            "Deterministic preflight must run and succeed. The only identity divergence this "
+            "approval excuses is engine_version 346272da... -> f9f52f49.... If preflight "
+            "refuses for any other reason, stop and re-adjudicate; do not bypass, weaken, or "
+            "special-case the ordinary fail-closed refusal for this or any other dataset."
+        ),
+    },
+    {
+        "id": "C-5",
+        "condition": (
+            "The pre-execution marker must be published before each authorized run and must "
+            "never be created retroactively or backfilled for a run already attempted."
+        ),
+    },
+    {
+        "id": "C-6",
+        "condition": (
+            "This is one execution pass, not a retry budget. If any of the 15 runs crashes or "
+            "is interrupted, preserve all evidence, stop, and treat it as a new incident "
+            "requiring fresh adjudication. Do not re-run under this authorization."
+        ),
+    },
+    {
+        "id": "C-7",
+        "condition": (
+            "Results are evidence only. Task 8 completion, ready_for_cowork_audit, the "
+            "consolidated Phase 9 audit, and Gate A each remain separate determinations, in "
+            "that order."
+        ),
+    },
+)
+
+_SUPERSESSION_ENGINE_LEVEL_DISCLOSURE_STATEMENT = (
+    "Engine changes (the v6 ledger OHLC low>close correction, the v7 multi-fill "
+    "weighted-average divisibility correction, and the Option D "
+    "ProtectiveExitHandoffInterveningStrategySignalMismatchError remediation) were made in "
+    "response to crashes observed while replaying data spanning the sealed final-holdout "
+    "window 2025-08-01T00:00:00Z..2026-08-01T00:00:00Z (diagnostic time "
+    "2026-03-02T17:00:00Z, reports/phase9/_debug_repro_attempt4_result.json). This exposure "
+    "is engine-level, not selection-level or parameter-level: it lives in shared ledger "
+    "normalization, multi-fill accounting, and protective-exit/admission authority code, not "
+    "in any one candidate's own selection. Freezing candidate hashes before execution binds "
+    "and forecloses SELECTION contamination but does not, and cannot, erase or bound "
+    "ENGINE-level exposure. Its magnitude is unquantifiable and must never be described, in "
+    "this or any downstream document, code change, commit message, or communication, as zero, "
+    "absent, uncontaminated, clean, harmless, or otherwise downgraded. This protection is "
+    "non-downgradeable, equivalent to "
+    "holdout_consumption_status.may_be_asserted_never_opened_or_never_consumed, whose "
+    "assertion flag is set false here; only additive findings are ever permitted."
+)
+
+_SUPERSESSION_APPEND_ONLY_NOTE = (
+    "This record is additive evidence only. It never edits, retracts, or reinterprets "
+    "the original immutable final-holdout seal, reports/phase9/"
+    "task8_holdout_incident_proposal.json, task8_option_e_mark_authorization.json, "
+    "task8_option_e_cowork_adjudication.json, or "
+    "task8_option_e_cowork_adjudication_approval.json."
+)
+
+_SUPERSESSION_RUNNER_SHA256_NOTE = (
+    "Implementing this supersession changed scripts/run_validation.py's own bytes, "
+    "and therefore its own sha256, away from the value Cowork's approval bound "
+    "(approval_time). Execution under this record is withheld pending a fresh "
+    "Cowork adjudication that rebinds the post_implementation value. That rebind is "
+    "enforced at runtime, not merely documented, and it gates every privileged path rather "
+    "than only the write-bearing one: reading and reconstructing from the sealed "
+    "final-holdout window is itself privileged, so the read-only --preflight-only path and "
+    "the callable execution boundary both authenticate the rebind BEFORE any production "
+    "seal byte is read. Both refuse "
+    "unless the committed, repository-tracked Cowork rebind artifact at "
+    "reports/phase9/task8_option_e_cowork_rebind_approval.json exists, hashes to an "
+    "independently supplied expected sha256, is byte-identical to its raw HEAD blob, names an "
+    "already-existing predecessor implementation commit that is a strict ancestor of that HEAD "
+    "and already carries this exact runner and this exact prepared record byte-identically, "
+    "and binds this exact post_implementation runner sha256 together with this record's own "
+    "payload digest and the full approved scope. This record never asserts the digest of the "
+    "commit that contains it -- a file can never do that, which is exactly why the rebind "
+    "artifact names an already-existing predecessor implementation commit instead of its own "
+    "containing commit."
+)
+
+_SUPERSESSION_RECONSTRUCTION_STATUS_REASON = (
+    "This implementation/finalization session was explicitly instructed to never run the "
+    "real Task 8 Option E supersession CLI or verify_and_reconstruct_holdout_supersession "
+    "against the real production final-holdout seal under data/phase9/holdout-seals/, even "
+    "in --preflight-only / read-only form. Consequently each run_key's own true "
+    "post-supersession reconstructed_run_key_digest (the sealed run_key with only "
+    "engine_version swapped sealed_engine_version -> target_engine_version, per approval "
+    "condition C-4) is not independently re-derived here and is recorded as null rather "
+    "than fabricated -- recording an invented digest in a capital-safety evidence document "
+    "would itself be an integrity defect. The sealed_run_key_digest values above are "
+    "carried verbatim from reports/phase9/task8_option_e_cowork_adjudication_approval."
+    "json's own bindings.bound_run_keys.entries "
+    "(_SUPERSESSION_BOUND_RUN_KEY_ENTRIES), independently re-verified here (set-equal, 15 "
+    "of 15) against _SUPERSESSION_APPROVED_RUN_KEY_DIGESTS before this record was built. "
+    "The real reconstruction and the one authorized execution pass remain a separate, "
+    "later, explicitly-authorized step -- and per binding condition C-1, this record's own "
+    "runner_sha256.post_implementation already differs from runner_sha256.approval_time, so "
+    "that later step requires a fresh Cowork re-adjudication before any real preflight or "
+    "execution may be attempted."
+)
+
+
+_SUPERSESSION_PRE_PREFLIGHT_RECORD_KIND = (
+    "task8_option_e_holdout_supersession_pre_preflight_authority_record"
+)
+_SUPERSESSION_PRE_PREFLIGHT_RECORD_SCHEMA = "A_pre_preflight_authority"
+
+_SUPERSESSION_EXECUTION_EVIDENCE_RECORD_KIND = (
+    "task8_option_e_holdout_supersession_execution_evidence_record"
+)
+_SUPERSESSION_EXECUTION_EVIDENCE_RECORD_SCHEMA = "B_execution_evidence"
+"""The two supersession record schemas' own discriminators. Schema A is the
+reproducible pre-preflight *authority* record (no real seal, every
+reconstructed digest null); schema B is the post-preflight *execution
+evidence* record reconstructed from the real seal. They are never
+interchangeable and nothing ever compares one schema's bytes or digest
+against the other's, so they deliberately share neither `kind` nor
+`record_schema` -- a record of the wrong schema can never be mistaken for
+the right one merely because every other field was made to agree."""
+
+
+def build_pre_preflight_supersession_authority_record(
+    *, post_implementation_runner_sha256: str
+) -> dict[str, object]:
+    """The deterministic, append-only Task 8 Option E PRE-PREFLIGHT
+    supersession authority record (schema-A) -- reproducible entirely from
+    committed Mark/Cowork approvals and the exact 15 bound sealed run keys
+    (`_SUPERSESSION_BOUND_RUN_KEY_ENTRIES`), never from the real final-
+    holdout seal. Every `run_keys` entry's own `reconstructed_run_key_digest`
+    is always `None` here: a real post-supersession reconstructed digest is
+    post-preflight/execution evidence (`build_holdout_supersession_record`,
+    schema-B), never fabricated in this pre-preflight authority record. Every
+    `_SUPERSESSION_*` module constant is referenced directly here (never
+    bound as a default parameter value), so a caller with hash-bound
+    authority to change one of them -- a real re-adjudication, or a test
+    exercising an entirely synthetic bound identity -- is observed here too,
+    the same call. Deliberately excludes its own digest -- see
+    `pre_preflight_supersession_authority_payload_sha256`."""
+    entries = sorted(
+        _SUPERSESSION_BOUND_RUN_KEY_ENTRIES, key=lambda entry: entry["sealed_run_key_digest"]
+    )
+    if len(entries) != 15 or len({entry["sealed_run_key_digest"] for entry in entries}) != 15:
+        raise HoldoutSupersessionError(
+            "_SUPERSESSION_BOUND_RUN_KEY_ENTRIES must contain exactly 15 unique sealed "
+            "run_key_digest values -- refusing to build a pre-preflight authority record"
+        )
+    return {
+        "schema_version": 1,
+        "kind": _SUPERSESSION_PRE_PREFLIGHT_RECORD_KIND,
+        "record_schema": _SUPERSESSION_PRE_PREFLIGHT_RECORD_SCHEMA,
+        "append_only_note": _SUPERSESSION_APPEND_ONLY_NOTE,
+        "binding_conditions": [dict(condition) for condition in _SUPERSESSION_BINDING_CONDITIONS],
+        "bindings": {
+            "dataset_manifest_sha256": _SUPERSESSION_DATASET_MANIFEST_SHA256,
+            "original_seal_payload_sha256": _SUPERSESSION_ORIGINAL_SEAL_PAYLOAD_SHA256,
+            "sealed_engine_version": _SUPERSESSION_SEALED_ENGINE_VERSION,
+            "target_engine_version": _SUPERSESSION_TARGET_ENGINE_VERSION,
+            "validation_policy_sha256": _SUPERSESSION_VALIDATION_POLICY_SHA256,
+            "worker_count": _SUPERSESSION_WORKER_COUNT,
+        },
+        "dual_authority": {
+            "cowork_adjudication_approval": {
+                "path": _SUPERSESSION_COWORK_APPROVAL_PATH,
+                "sha256": _SUPERSESSION_COWORK_APPROVAL_SHA256,
+            },
+            "mark_authorization": {
+                "path": _SUPERSESSION_MARK_AUTHORIZATION_PATH,
+                "sha256": _SUPERSESSION_MARK_AUTHORIZATION_SHA256,
+            },
+        },
+        "engine_level_holdout_exposure_disclosure": {
+            "may_be_asserted_zero_absent_or_downgraded": False,
+            "non_downgradeable": True,
+            "statement": _SUPERSESSION_ENGINE_LEVEL_DISCLOSURE_STATEMENT,
+        },
+        "execution_status": "not_yet_performed",
+        "rebind_requirement": {
+            "artifact_path": _SUPERSESSION_REBIND_ARTIFACT_PATH,
+            "enforced_at_execution_boundary": True,
+            "enforced_before_any_production_seal_access": True,
+            "expected_artifact_sha256_supplied_independently": True,
+            "predecessor_implementation_commit_required": True,
+            "predecessor_implementation_commit_bound_paths": [
+                _SUPERSESSION_RUNNER_REPO_RELATIVE_PATH,
+                _SUPERSESSION_PREPARED_RECORD_REPO_RELATIVE_PATH,
+            ],
+            "repository_provenance_required": "tracked_and_byte_identical_to_raw_head_blob",
+            "trust_root_note": _SUPERSESSION_REBIND_TRUST_ROOT_NOTE,
+        },
+        "reconstruction_status": {
+            "execution_performed_this_session": False,
+            "reconstruction_performed_this_session": False,
+            "reason": _SUPERSESSION_RECONSTRUCTION_STATUS_REASON,
+        },
+        "run_keys": [
+            {
+                "strategy_name": entry["strategy_name"],
+                "cost_multiplier": entry["cost_multiplier"],
+                "fold_index": entry["fold_index"],
+                "run_stage": entry["run_stage"],
+                "score_start": entry["score_start"],
+                "score_end": entry["score_end"],
+                "candidate_hash": entry["candidate_hash"],
+                "sealed_run_key_digest": entry["sealed_run_key_digest"],
+                "reconstructed_run_key_digest": None,
+            }
+            for entry in entries
+        ],
+        "runner_sha256": {
+            "approval_time": _SUPERSESSION_APPROVAL_TIME_RUNNER_SHA256,
+            "post_implementation": post_implementation_runner_sha256,
+            "note": _SUPERSESSION_RUNNER_SHA256_NOTE,
+        },
+    }
+
+
+def pre_preflight_supersession_authority_payload_sha256(record_core: Mapping[str, object]) -> str:
+    """The one documented, non-circular canonical digest of a PRE-PREFLIGHT
+    supersession authority record's own core payload (schema-A) -- computed
+    over `record_core` exactly as returned by
+    `build_pre_preflight_supersession_authority_record` (which never
+    includes this digest itself). Deliberately a distinct function from
+    `holdout_supersession_payload_sha256` (schema-B, post-preflight/
+    execution evidence): the two schemas are never interchangeable, and
+    nothing ever compares one schema's bytes against the other's."""
+    return hashlib.sha256(_canonical_json_bytes(record_core)).hexdigest()
+
+
+def render_pre_preflight_supersession_authority_record(record_core: Mapping[str, object]) -> bytes:
+    """Human-readable, deterministic pretty-printed bytes for the checked-in
+    pre-preflight authority record file -- sorted keys, 2-space indent, a
+    single trailing LF newline. `main()`'s own byte-for-byte comparison
+    (`_authenticate_supersession_prepared_record`) uses these exact bytes, so a
+    fresh reconstruction and the checked-in file are byte-identical whenever
+    `record_core` and `post_implementation_runner_sha256` agree."""
+    record = dict(record_core)
+    record["supersession_payload_sha256"] = pre_preflight_supersession_authority_payload_sha256(
+        record_core
+    )
+    return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def build_holdout_supersession_record(
+    seal_payload: Mapping[str, object],
+    reconstructed: Sequence[ReconstructedHoldoutRunKey],
+    *,
+    approval_time_runner_sha256: str,
+    post_implementation_runner_sha256: str,
+    original_seal_payload_sha256: str = _SUPERSESSION_ORIGINAL_SEAL_PAYLOAD_SHA256,
+    sealed_engine_version: str = _SUPERSESSION_SEALED_ENGINE_VERSION,
+    target_engine_version: str = _SUPERSESSION_TARGET_ENGINE_VERSION,
+    cowork_approval_path: str = _SUPERSESSION_COWORK_APPROVAL_PATH,
+    cowork_approval_sha256: str = _SUPERSESSION_COWORK_APPROVAL_SHA256,
+    mark_authorization_path: str = _SUPERSESSION_MARK_AUTHORIZATION_PATH,
+    mark_authorization_sha256: str = _SUPERSESSION_MARK_AUTHORIZATION_SHA256,
+    worker_count: int = _SUPERSESSION_WORKER_COUNT,
+) -> dict[str, object]:
+    """The append-only Task 8 Option E dual-authority supersession record
+    core payload -- carries the engine-level holdout exposure disclosure
+    itself (approval condition C-2), both authorizing artifacts by path and
+    sha256 (dual authority), the exact 15 reconstructed run keys (each
+    original sealed digest alongside its new engine-swapped digest), and
+    binding conditions C-1..C-7 verbatim. Deliberately excludes its own
+    digest -- `holdout_supersession_payload_sha256` hashes this exact
+    return value; nothing here ever asserts the digest of itself (no
+    self-reference, the same lesson this codebase's own seal/run_key digest
+    conventions already apply). Fails closed unless `reconstructed` is
+    exactly 15 unique original sealed run keys -- this is the record
+    builder's own independent enforcement of the exact-15 invariant, never
+    merely inherited from whatever already validated its caller's own
+    `reconstructed` sequence."""
+    if len(reconstructed) != 15:
+        raise HoldoutSupersessionError(
+            "holdout supersession record requires exactly 15 reconstructed final_holdout run "
+            f"keys, got {len(reconstructed)} -- refusing"
+        )
+    if len({item.original_digest for item in reconstructed}) != 15:
+        raise HoldoutSupersessionError(
+            "holdout supersession record's reconstructed run keys contain a duplicate original "
+            "sealed run_key_digest -- refusing"
+        )
+    return {
+        "schema_version": 1,
+        "kind": _SUPERSESSION_EXECUTION_EVIDENCE_RECORD_KIND,
+        "record_schema": _SUPERSESSION_EXECUTION_EVIDENCE_RECORD_SCHEMA,
+        "append_only_note": _SUPERSESSION_APPEND_ONLY_NOTE,
+        "dual_authority": {
+            "mark_authorization": {
+                "path": mark_authorization_path,
+                "sha256": mark_authorization_sha256,
+            },
+            "cowork_adjudication_approval": {
+                "path": cowork_approval_path,
+                "sha256": cowork_approval_sha256,
+            },
+        },
+        "engine_level_holdout_exposure_disclosure": {
+            "non_downgradeable": True,
+            "may_be_asserted_zero_absent_or_downgraded": False,
+            "statement": _SUPERSESSION_ENGINE_LEVEL_DISCLOSURE_STATEMENT,
+        },
+        "bindings": {
+            "original_seal_payload_sha256": original_seal_payload_sha256,
+            "sealed_engine_version": sealed_engine_version,
+            "target_engine_version": target_engine_version,
+            "validation_policy_sha256": seal_payload.get("validation_policy_sha256"),
+            "worker_count": worker_count,
+            "dataset_manifest_sha256": seal_payload.get("dataset_manifest_sha256"),
+        },
+        "runner_sha256": {
+            "approval_time": approval_time_runner_sha256,
+            "post_implementation": post_implementation_runner_sha256,
+            "note": _SUPERSESSION_RUNNER_SHA256_NOTE,
+        },
+        "binding_conditions": [dict(condition) for condition in _SUPERSESSION_BINDING_CONDITIONS],
+        "run_keys": [
+            {
+                "strategy_name": item.run_key.strategy_name,
+                "cost_multiplier": item.run_key.cost_multiplier,
+                "fold_index": item.fold_index,
+                "run_stage": item.run_key.run_stage,
+                "sealed_run_key_digest": item.original_digest,
+                "reconstructed_run_key_digest": item.run_key.digest,
+                "reconstructed_run_key": json.loads(item.run_key.model_dump_json()),
+            }
+            for item in reconstructed
+        ],
+    }
+
+
+def holdout_supersession_payload_sha256(record_core: Mapping[str, object]) -> str:
+    """The one documented, non-circular canonical digest of a supersession
+    record's own core payload -- computed over `record_core` exactly as
+    returned by `build_holdout_supersession_record` (which never includes
+    this digest itself), the disjoint marker/completion namespace key for
+    `execute_holdout_supersession`."""
+    return hashlib.sha256(_canonical_json_bytes(record_core)).hexdigest()
+
+
+def _supersession_pre_execution_marker_path(payload_sha256: str, run_key_digest: str) -> Path:
+    """The disjoint pre-execution marker namespace for one supersession
+    run -- deliberately never `_holdout_pre_execution_marker_path`'s own
+    `{manifest_sha256}.pre-execution` namespace, keyed instead by this
+    supersession's own payload digest so it can never collide with, or be
+    mistaken for, the original per-dataset holdout namespace."""
+    for label, digest in (
+        ("payload_sha256", payload_sha256),
+        ("run_key_digest", run_key_digest),
+    ):
+        _require_sha256(label, digest)
+    return (
+        _HOLDOUT_SEAL_REGISTRY_ROOT
+        / f"supersession-{payload_sha256}.pre-execution"
+        / f"{run_key_digest}.json"
+    )
+
+
+def _supersession_completion_path(payload_sha256: str, run_key_digest: str) -> Path:
+    """The disjoint completion namespace for one supersession run -- see
+    `_supersession_pre_execution_marker_path`'s own docstring."""
+    for label, digest in (
+        ("payload_sha256", payload_sha256),
+        ("run_key_digest", run_key_digest),
+    ):
+        _require_sha256(label, digest)
+    return (
+        _HOLDOUT_SEAL_REGISTRY_ROOT
+        / f"supersession-{payload_sha256}.completed"
+        / f"{run_key_digest}.json"
+    )
+
+
+def _refuse_if_any_supersession_marker_or_completion_exists(
+    payload_sha256: str, run_keys: Sequence[ValidationRunKey]
+) -> None:
+    """This is one execution pass, not a retry budget (approval condition
+    C-6): unlike the ordinary per-dataset holdout namespace (which tolerates
+    an idempotent resume from an already-published marker/completion), any
+    pre-existing marker or completion anywhere in this exact supersession's
+    own disjoint namespace means a prior attempt already happened -- refuse
+    the whole pass before publishing anything for any of the 15 runs."""
+    for run_key in run_keys:
+        raw_marker_path = _supersession_pre_execution_marker_path(payload_sha256, run_key.digest)
+        # `raw_marker_path.parent.is_dir()` is checked before ever calling
+        # `_checked_registry_file_path(..., create_parents=False)` on it --
+        # the same guard `_require_existing_holdout_pre_execution_marker`
+        # already uses -- because that call's own `_checked_root` requires
+        # the parent to already exist; a namespace with no prior attempt at
+        # all (the common case) has no `.pre-execution`/`.completed`
+        # directory yet, which must read as "absent", never as an error.
+        if raw_marker_path.parent.is_dir():
+            marker_path = _checked_registry_file_path(raw_marker_path, create_parents=False)
+            if marker_path.is_file():
+                raise HoldoutSupersessionError(
+                    f"a pre-execution marker already exists for run {run_key.digest} under "
+                    f"supersession payload {payload_sha256} -- this is one execution pass, not "
+                    "a retry budget (approval condition C-6); refusing before any publication"
+                )
+        raw_completion_path = _supersession_completion_path(payload_sha256, run_key.digest)
+        if raw_completion_path.parent.is_dir():
+            completion_path = _checked_registry_file_path(raw_completion_path, create_parents=False)
+            if completion_path.is_file():
+                raise HoldoutSupersessionError(
+                    f"a completion already exists for run {run_key.digest} under supersession "
+                    f"payload {payload_sha256} -- this is one execution pass, not a retry "
+                    "budget (approval condition C-6); refusing before any publication"
+                )
+
+
+def _publish_supersession_pre_execution_marker(
+    payload_sha256: str, run_key: ValidationRunKey
+) -> None:
+    """Publishes one supersession run's own pre-execution marker,
+    immediately before that run's own subprocess is ever allowed to touch
+    its first holdout bar (approval condition C-5) -- unlike the ordinary
+    per-dataset marker publisher, a pre-existing marker here is never an
+    idempotent resume: it always refuses (approval condition C-6, one pass,
+    no retry)."""
+    if run_key.run_stage != "final_holdout":
+        raise HoldoutSupersessionError(
+            "supersession pre-execution marker requires run_stage == 'final_holdout', got "
+            f"{run_key.run_stage!r} -- refusing before any filesystem mutation"
+        )
+    path = _checked_registry_file_path(
+        _supersession_pre_execution_marker_path(payload_sha256, run_key.digest),
+        create_parents=True,
+    )
+    payload = {
+        "schema_version": 1,
+        "supersession_payload_sha256": payload_sha256,
+        "run_key_digest": run_key.digest,
+        "engine_version": run_key.engine_version,
+        "strategy_name": run_key.strategy_name,
+        "cost_multiplier": run_key.cost_multiplier,
+        "fold_sha256": run_key.fold_sha256,
+        "score_start": run_key.score_start.isoformat() if run_key.score_start is not None else None,
+        "score_end": run_key.score_end.isoformat() if run_key.score_end is not None else None,
+        "published_at_utc": datetime.now(UTC).isoformat(),
+    }
+    canonical_bytes = _canonical_json_bytes(payload)
+    try:
+        _atomic_create_once(path, canonical_bytes)
+    except FileExistsError as exc:
+        raise HoldoutSupersessionError(
+            f"a pre-execution marker already exists for run {run_key.digest} under "
+            f"supersession payload {payload_sha256} -- this is one execution pass, not a retry "
+            "budget (approval condition C-6); refusing"
+        ) from exc
+
+
+_SUPERSESSION_REBIND_KIND = "task8_option_e_holdout_supersession_rebind_approval"
+
+_SUPERSESSION_REBIND_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "kind",
+        "rebind_artifact_path",
+        "governing_record_payload_sha256",
+        "runner_sha256",
+        "implementation_commit",
+        "mark_authorization_sha256",
+        "cowork_adjudication_approval_sha256",
+        "sealed_engine_version",
+        "target_engine_version",
+        "validation_policy_sha256",
+        "dataset_manifest_sha256",
+        "original_seal_payload_sha256",
+        "worker_count",
+        "run_key_digests",
+        "authorizes_one_execution_pass",
+    }
+)
+
+
+def verify_holdout_supersession_rebind_approval(
+    rebind_approval: Mapping[str, object],
+    *,
+    governing_record_payload_sha256: str,
+    current_runner_sha256: str,
+    captured_head_commit: str,
+    expected_mark_authorization_sha256: str,
+    expected_cowork_approval_sha256: str,
+    expected_sealed_engine_version: str,
+    expected_target_engine_version: str,
+    expected_validation_policy_sha256: str,
+    expected_dataset_manifest_sha256: str,
+    expected_original_seal_payload_sha256: str,
+    expected_worker_count: int,
+    expected_run_key_digests: frozenset[str],
+) -> None:
+    """The semantic half of the execution boundary's rebind enforcement --
+    never merely documentary (approval condition C-1's own
+    lapse-on-divergence rule, applied here to `scripts/run_validation.py`
+    having changed since Cowork's approval). The *bytes* half (fixed path,
+    independently supplied expected sha256, repository provenance) lives in
+    `load_and_verify_holdout_supersession_rebind_artifact`, which is the
+    only supported way to reach this function in production: there is no
+    mapping-only execution API.
+
+    Fails closed unless `rebind_approval` is an exact-shaped object (no
+    extra, missing, or reordered-away keys) that names the one fixed
+    artifact path, and binds the exact authenticated pre-preflight
+    authority record payload digest, the exact current runner sha256, an
+    already-existing *predecessor* implementation commit, both
+    dual-authority artifact digests, the exact bound
+    engine/policy/dataset/seal/worker scope, the exact 15 approved sealed
+    run keys, and an explicit `authorizes_one_execution_pass: true` flag --
+    one rebind authorizes one execution pass, never a standing approval.
+
+    `implementation_commit` deliberately replaces the old `head_commit`
+    field, which was an impossible self-reference: a committed, repository-
+    tracked rebind artifact lives *inside* the captured HEAD, so requiring
+    it to also name that HEAD required the artifact to assert the digest of
+    its own containing commit -- a thing no file can ever do. What it names
+    instead is the commit that already existed when Cowork issued the
+    rebind: the one containing the final runner and the final prepared
+    record. Only its shape and its non-identity with the captured HEAD are
+    semantic; that it really is an ancestor carrying byte-identical blobs is
+    proved separately, against git, by
+    `load_and_verify_holdout_supersession_rebind_artifact`."""
+    if not isinstance(rebind_approval, dict):
+        raise HoldoutSupersessionError(
+            "holdout supersession rebind approval must be a JSON object -- refusing"
+        )
+    if set(rebind_approval) != _SUPERSESSION_REBIND_REQUIRED_KEYS:
+        raise HoldoutSupersessionError(
+            "holdout supersession rebind approval has extra or missing keys -- refusing"
+        )
+    if rebind_approval.get("schema_version") != 1:
+        raise HoldoutSupersessionError(
+            "holdout supersession rebind approval schema_version mismatch -- refusing"
+        )
+    if rebind_approval.get("kind") != _SUPERSESSION_REBIND_KIND:
+        raise HoldoutSupersessionError(
+            "holdout supersession rebind approval kind mismatch -- refusing"
+        )
+    if rebind_approval.get("rebind_artifact_path") != _SUPERSESSION_REBIND_ARTIFACT_PATH:
+        raise HoldoutSupersessionError(
+            "rebind approval rebind_artifact_path does not name the one fixed append-only "
+            f"Cowork rebind artifact {_SUPERSESSION_REBIND_ARTIFACT_PATH!r} -- refusing"
+        )
+    implementation_commit = rebind_approval.get("implementation_commit")
+    if (
+        not isinstance(implementation_commit, str)
+        or _SUPERSESSION_HEAD_COMMIT_PATTERN.fullmatch(implementation_commit) is None
+    ):
+        raise HoldoutSupersessionError(
+            f"rebind approval implementation_commit {implementation_commit!r} is not a full "
+            "40-hex commit id -- refusing"
+        )
+    if implementation_commit == captured_head_commit:
+        raise HoldoutSupersessionError(
+            "rebind approval implementation_commit names the very commit that contains this "
+            "rebind artifact -- no file can assert the digest of its own containing commit; it "
+            "must name the already-existing predecessor implementation commit that carries the "
+            "final runner and the final prepared record; refusing"
+        )
+    if rebind_approval.get("governing_record_payload_sha256") != governing_record_payload_sha256:
+        raise HoldoutSupersessionError(
+            "rebind approval governing_record_payload_sha256 does not match the exact current "
+            "governing record payload digest -- refusing"
+        )
+    if rebind_approval.get("runner_sha256") != current_runner_sha256:
+        raise HoldoutSupersessionError(
+            "rebind approval runner_sha256 does not match the exact current runner sha256 -- "
+            "this rebind is stale; refusing"
+        )
+    for label, expected in (
+        ("mark_authorization_sha256", expected_mark_authorization_sha256),
+        ("cowork_adjudication_approval_sha256", expected_cowork_approval_sha256),
+        ("sealed_engine_version", expected_sealed_engine_version),
+        ("target_engine_version", expected_target_engine_version),
+        ("validation_policy_sha256", expected_validation_policy_sha256),
+        ("dataset_manifest_sha256", expected_dataset_manifest_sha256),
+        ("original_seal_payload_sha256", expected_original_seal_payload_sha256),
+        ("worker_count", expected_worker_count),
+    ):
+        if rebind_approval.get(label) != expected:
+            raise HoldoutSupersessionError(
+                f"rebind approval {label} does not match the exact bound scope -- refusing"
+            )
+    run_key_digests = rebind_approval.get("run_key_digests")
+    if not isinstance(run_key_digests, list) or len(run_key_digests) != 15:
+        raise HoldoutSupersessionError(
+            "rebind approval run_key_digests must list exactly 15 unique run key digests -- "
+            "refusing"
+        )
+    if not all(
+        isinstance(digest, str) and _SUPERSESSION_RUN_KEY_DIGEST_PATTERN.fullmatch(digest)
+        for digest in run_key_digests
+    ):
+        raise HoldoutSupersessionError(
+            "rebind approval run_key_digests must contain only 64-hex run key digest strings "
+            "-- refusing"
+        )
+    if len(set(run_key_digests)) != 15:
+        raise HoldoutSupersessionError(
+            "rebind approval run_key_digests must list exactly 15 unique run key digests -- "
+            "refusing"
+        )
+    if frozenset(run_key_digests) != expected_run_key_digests:
+        raise HoldoutSupersessionError(
+            "rebind approval run_key_digests do not exactly equal the bound approved run key "
+            "scope -- refusing"
+        )
+    if rebind_approval.get("authorizes_one_execution_pass") is not True:
+        raise HoldoutSupersessionError(
+            "rebind approval must explicitly set authorizes_one_execution_pass true -- refusing"
+        )
+
+
+def load_and_verify_holdout_supersession_rebind_artifact(
+    *,
+    expected_artifact_sha256: str,
+    governing_record_payload_sha256: str,
+    authenticated_prepared_record_bytes: bytes,
+    current_runner_sha256: str,
+    expected_mark_authorization_sha256: str,
+    expected_cowork_approval_sha256: str,
+    expected_sealed_engine_version: str,
+    expected_target_engine_version: str,
+    expected_validation_policy_sha256: str,
+    expected_dataset_manifest_sha256: str,
+    expected_original_seal_payload_sha256: str,
+    expected_worker_count: int,
+    expected_run_key_digests: frozenset[str],
+) -> tuple[Mapping[str, object], str, str]:
+    """The bytes half of the execution boundary's rebind enforcement, and
+    the only production way a rebind approval ever enters this module.
+
+    There is deliberately no mapping-only API: a caller cannot hand over an
+    in-memory approval it fabricated. The artifact must exist at the one
+    fixed *lexical* repository-relative path
+    `_SUPERSESSION_REBIND_ARTIFACT_PATH` -- joined without resolution and
+    refusing any symlink or Windows reparse-point component, since absence
+    always refuses but a redirection would silently authenticate bytes from
+    somewhere this runner never checked. Its exact bytes must hash to
+    `expected_artifact_sha256` (supplied independently by the operator,
+    never read from the artifact itself), and those same bytes must pass the
+    module-level repository-provenance check: HEAD captured once, the path
+    tracked there as a regular-file blob, and that raw blob byte-for-byte
+    identical to the bytes just hashed.
+
+    Only then is its content checked semantically by
+    `verify_holdout_supersession_rebind_approval`, and only then is the
+    predecessor implementation commit it names proved against git -- a
+    strict ancestor of that captured HEAD whose runner blob is
+    byte-identical to the current runner and whose prepared-record blob is
+    byte-identical both to the fixed on-disk record and to
+    `authenticated_prepared_record_bytes`, the exact record bytes this
+    invocation authenticated at preflight. The artifact never names its own
+    containing commit; that was an impossible self-reference.
+
+    See `_SUPERSESSION_REBIND_TRUST_ROOT_NOTE` for the unavoidable trust
+    root this reduces to. Returns the verified approval together with the
+    captured HEAD commit and the verified predecessor implementation
+    commit."""
+    try:
+        _require_sha256("expected rebind artifact sha256", expected_artifact_sha256)
+    except ValueError as exc:
+        raise HoldoutSupersessionError(
+            f"the independently supplied expected rebind artifact sha256 is malformed: {exc}"
+        ) from exc
+
+    artifact_path = _supersession_fixed_repo_path(
+        Path(_SUPERSESSION_REBIND_ARTIFACT_ROOT), _SUPERSESSION_REBIND_ARTIFACT_PATH
+    )
+    if not artifact_path.is_file():
+        raise HoldoutSupersessionError(
+            f"no Cowork rebind artifact at {_SUPERSESSION_REBIND_ARTIFACT_PATH} -- Task 8 "
+            "Option E execution requires a committed, repository-tracked rebind approval "
+            "issued after this runner's own bytes changed; refusing"
+        )
+    try:
+        raw = artifact_path.read_bytes()
+    except OSError as exc:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: unreadable Cowork rebind artifact: {exc}"
+        ) from exc
+    observed_artifact_sha256 = hashlib.sha256(raw).hexdigest()
+    if observed_artifact_sha256 != expected_artifact_sha256:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: rebind artifact sha256 {observed_artifact_sha256!r} does not "
+            "match the independently supplied expected artifact sha256 "
+            f"{expected_artifact_sha256!r} -- refusing"
+        )
+
+    provenance = _SUPERSESSION_TRUSTED_ARTIFACT_PROVENANCE(_SUPERSESSION_REBIND_ARTIFACT_PATH, raw)
+    if not isinstance(provenance, TrustedArtifactProvenance):
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: repository provenance check returned a non-provenance value -- "
+            "refusing"
+        )
+    if _SUPERSESSION_HEAD_COMMIT_PATTERN.fullmatch(provenance.head_commit) is None:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: repository provenance check returned a malformed HEAD commit "
+            f"{provenance.head_commit!r} -- refusing"
+        )
+    if not provenance.tracked_at_head:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: the Cowork rebind artifact is not tracked in this repository at "
+            f"commit {provenance.head_commit} -- an uncommitted approval is self-attested; "
+            "refusing"
+        )
+    if not provenance.identical_to_head:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: the Cowork rebind artifact's exact bytes differ from its raw "
+            f"committed HEAD blob at commit {provenance.head_commit} -- refusing"
+        )
+
+    try:
+        rebind_approval = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: corrupt Cowork rebind artifact: {exc}"
+        ) from exc
+    verify_holdout_supersession_rebind_approval(
+        rebind_approval,
+        governing_record_payload_sha256=governing_record_payload_sha256,
+        current_runner_sha256=current_runner_sha256,
+        captured_head_commit=provenance.head_commit,
+        expected_mark_authorization_sha256=expected_mark_authorization_sha256,
+        expected_cowork_approval_sha256=expected_cowork_approval_sha256,
+        expected_sealed_engine_version=expected_sealed_engine_version,
+        expected_target_engine_version=expected_target_engine_version,
+        expected_validation_policy_sha256=expected_validation_policy_sha256,
+        expected_dataset_manifest_sha256=expected_dataset_manifest_sha256,
+        expected_original_seal_payload_sha256=expected_original_seal_payload_sha256,
+        expected_worker_count=expected_worker_count,
+        expected_run_key_digests=expected_run_key_digests,
+    )
+
+    implementation_commit = rebind_approval["implementation_commit"]
+    implementation = _SUPERSESSION_IMPLEMENTATION_COMMIT_PROVENANCE(
+        implementation_commit, provenance.head_commit, authenticated_prepared_record_bytes
+    )
+    if not isinstance(implementation, ImplementationCommitProvenance):
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: the predecessor implementation commit check returned a "
+            "non-provenance value -- refusing"
+        )
+    if not implementation.is_ancestor:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: the rebind's implementation commit {implementation_commit} is "
+            f"not an ancestor of the verified HEAD commit {provenance.head_commit} -- a rebind "
+            "binds an already-existing predecessor commit, never a future or unrelated one; "
+            "refusing"
+        )
+    if not implementation.runner_blob_identical:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: {_SUPERSESSION_RUNNER_REPO_RELATIVE_PATH} at implementation "
+            f"commit {implementation_commit} is not byte-identical to this runner's current "
+            "bytes and to its blob at the verified HEAD -- the rebind does not name the commit "
+            "that contains this implementation; refusing"
+        )
+    if not implementation.prepared_record_blob_identical:
+        raise HoldoutSupersessionError(
+            f"{artifact_path}: {_SUPERSESSION_PREPARED_RECORD_REPO_RELATIVE_PATH} at "
+            f"implementation commit {implementation_commit} is not byte-identical to the "
+            "fixed on-disk prepared record, to its blob at the verified HEAD, and to the exact "
+            "authenticated prepared-record bytes this invocation ran under -- refusing"
+        )
+    return rebind_approval, provenance.head_commit, implementation_commit
+
+
+def _verify_supersession_dual_authority_bytes() -> tuple[str, str]:
+    """Re-hashes the exact on-disk bytes of both committed authorizing
+    artifacts -- Mark's authorization and Cowork's original adjudication
+    approval -- against their hash-bound identities, so the execution
+    boundary binds *content*, never only a path. Returns
+    `(mark_authorization_sha256, cowork_adjudication_approval_sha256)`."""
+    verified: list[str] = []
+    for label, relative, expected in (
+        (
+            "mark_authorization",
+            _SUPERSESSION_MARK_AUTHORIZATION_PATH,
+            _SUPERSESSION_MARK_AUTHORIZATION_SHA256,
+        ),
+        (
+            "cowork_adjudication_approval",
+            _SUPERSESSION_COWORK_APPROVAL_PATH,
+            _SUPERSESSION_COWORK_APPROVAL_SHA256,
+        ),
+    ):
+        path = _REPO_ROOT / relative
+        if not path.is_file():
+            raise HoldoutSupersessionError(
+                f"{label}: no authorizing artifact at {relative} -- refusing"
+            )
+        try:
+            observed = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise HoldoutSupersessionError(
+                f"{label}: unreadable authorizing artifact {relative}: {exc}"
+            ) from exc
+        if observed != expected:
+            raise HoldoutSupersessionError(
+                f"{label}: {relative} sha256 {observed!r} does not match the exact bound "
+                f"authorizing identity {expected!r} -- refusing"
+            )
+        verified.append(observed)
+    return verified[0], verified[1]
+
+
+def _supersession_instant(label: str, value: object) -> datetime:
+    """Parses one bound UTC instant from an approved record entry, tolerating
+    both the `...Z` and `...+00:00` spellings of the same instant -- the
+    approval's own bound entries and a sealed `ValidationRunKey`'s own
+    `isoformat()` do not agree on spelling, and a *spelling* difference must
+    never read as an identity divergence (nor the reverse: the parsed
+    instants must be exactly equal)."""
+    if not isinstance(value, str):
+        raise HoldoutSupersessionError(f"approved run key {label} is not a string -- refusing")
+    text = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise HoldoutSupersessionError(
+            f"approved run key {label} {value!r} is not a valid ISO-8601 instant -- refusing"
+        ) from exc
+    if parsed.tzinfo is None:
+        raise HoldoutSupersessionError(
+            f"approved run key {label} {value!r} has no UTC offset -- refusing"
+        )
+    return parsed.astimezone(UTC)
+
+
+def _verify_reconstruction_matches_prepared_record(
+    prepared_record: Mapping[str, object],
+    reconstructed: Sequence[ReconstructedHoldoutRunKey],
+) -> None:
+    """Authenticates a reconstruction against the immutable prepared
+    authority record -- the execution boundary's own independent proof that
+    what it is about to run is exactly the approved scope, never a
+    caller-selected one.
+
+    Requires three-way exact set equality between the immutable approved 15
+    sealed digests (`_SUPERSESSION_APPROVED_RUN_KEY_DIGESTS`), the prepared
+    record's own 15 entries, and the reconstruction -- so extra, fewer,
+    repeated, or substituted keys all refuse, and ordering is irrelevant
+    because nothing is compared positionally. For each key it then requires
+    every approved field (strategy/cost/fold/stage/window/candidate) to
+    match exactly, and requires the *only* divergence from the sealed
+    identity to be the approved engine substitution: the reconstructed key
+    must carry the target engine version, its digest must be its own
+    canonical digest, and swapping the sealed engine version back in must
+    reproduce the sealed digest bit-for-bit."""
+    approved = frozenset(_SUPERSESSION_APPROVED_RUN_KEY_DIGESTS)
+    if len(approved) != 15:
+        raise HoldoutSupersessionError(
+            f"the approved sealed run key scope is not exactly 15 digests (got {len(approved)}) "
+            "-- refusing"
+        )
+    entries = prepared_record.get("run_keys")
+    if not isinstance(entries, list) or len(entries) != 15:
+        raise HoldoutSupersessionError(
+            "the prepared authority record does not carry exactly 15 approved run keys -- "
+            "refusing"
+        )
+    entries_by_digest: dict[str, Mapping[str, object]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise HoldoutSupersessionError(
+                "the prepared authority record has a malformed run key entry -- refusing"
+            )
+        digest = entry.get("sealed_run_key_digest")
+        if not isinstance(digest, str) or digest in entries_by_digest:
+            raise HoldoutSupersessionError(
+                "the prepared authority record has a missing or repeated sealed run key digest "
+                "-- refusing"
+            )
+        entries_by_digest[digest] = entry
+    if frozenset(entries_by_digest) != approved:
+        raise HoldoutSupersessionError(
+            "the prepared authority record's own sealed run key digests do not exactly equal "
+            "the immutable approved 15 -- refusing"
+        )
+    if len(reconstructed) != 15:
+        raise HoldoutSupersessionError(
+            "holdout supersession execution requires exactly 15 reconstructed final_holdout run "
+            f"keys, got {len(reconstructed)} -- refusing"
+        )
+    observed = frozenset(item.original_digest for item in reconstructed)
+    if len(observed) != 15 or observed != approved:
+        raise HoldoutSupersessionError(
+            "the reconstructed sealed run key digests do not exactly equal the immutable "
+            "approved 15 (extra, missing, or repeated keys) -- refusing"
+        )
+
+    for item in reconstructed:
+        entry = entries_by_digest[item.original_digest]
+        run_key = item.run_key
+        for label, approved_value, observed_value in (
+            ("strategy_name", entry.get("strategy_name"), run_key.strategy_name),
+            ("cost_multiplier", entry.get("cost_multiplier"), run_key.cost_multiplier),
+            ("fold_index", entry.get("fold_index"), item.fold_index),
+            ("run_stage", entry.get("run_stage"), run_key.run_stage),
+            ("candidate_hash", entry.get("candidate_hash"), run_key.candidate_hash),
+        ):
+            if approved_value != observed_value:
+                raise HoldoutSupersessionError(
+                    f"reconstructed run key {item.original_digest}: {label} {observed_value!r} "
+                    f"does not match the approved bound value {approved_value!r} -- refusing"
+                )
+        for label, bound, actual in (
+            ("score_start", entry.get("score_start"), run_key.score_start),
+            ("score_end", entry.get("score_end"), run_key.score_end),
+        ):
+            if actual is None or _supersession_instant(label, bound) != actual.astimezone(UTC):
+                raise HoldoutSupersessionError(
+                    f"reconstructed run key {item.original_digest}: {label} {actual!r} does not "
+                    f"match the approved bound window value {bound!r} -- refusing"
+                )
+        if run_key.engine_version != _SUPERSESSION_TARGET_ENGINE_VERSION:
+            raise HoldoutSupersessionError(
+                f"reconstructed run key {item.original_digest}: engine_version "
+                f"{run_key.engine_version!r} is not the exact approved target engine identity "
+                f"{_SUPERSESSION_TARGET_ENGINE_VERSION!r} -- refusing"
+            )
+        recomputed = _validation_run_key_digest(run_key.model_copy(update={"digest": "0" * 64}))
+        if recomputed != run_key.digest:
+            raise HoldoutSupersessionError(
+                f"reconstructed run key {item.original_digest}: its own digest {run_key.digest!r} "
+                f"is not its canonical digest {recomputed!r} -- refusing"
+            )
+        resealed = _validation_run_key_digest(
+            run_key.model_copy(
+                update={
+                    "engine_version": _SUPERSESSION_SEALED_ENGINE_VERSION,
+                    "digest": "0" * 64,
+                }
+            )
+        )
+        if resealed != item.original_digest:
+            raise HoldoutSupersessionError(
+                f"reconstructed run key {item.original_digest}: swapping the sealed engine "
+                f"identity back in yields {resealed!r}, so more than engine_version was changed "
+                "-- refusing"
+            )
+
+
+class HoldoutSupersessionRebindAuthority(NamedTuple):
+    """Everything the rebind gate authenticated *before* the production
+    final-holdout seal is opened at all.
+
+    Every field here is derived from committed repository bytes and fixed
+    module constants alone -- the prepared authority record's own bytes,
+    both dual-authority artifacts' bytes, and the committed Cowork rebind
+    artifact's bytes -- so the whole gate runs without reading, reconstructing
+    from, or otherwise touching `data/phase9/holdout-seals/`. That is the
+    point: the prepared record states that this runner's bytes differ from
+    the bytes Cowork's approval bound, so a fresh rebind is required before
+    *any* real preflight, not merely before execution."""
+
+    prepared_record: Mapping[str, object]
+    authenticated_record_bytes: bytes
+    payload_sha256: str
+    current_runner_sha256: str
+    mark_authorization_sha256: str
+    cowork_approval_sha256: str
+    rebind_approval: Mapping[str, object]
+    head_commit: str
+    implementation_commit: str
+
+
+class HoldoutSupersessionExecutionAuthority(NamedTuple):
+    """Everything the execution boundary authenticated for itself before a
+    single byte is written -- no element of it was supplied by a caller."""
+
+    seal_payload: Mapping[str, object]
+    reconstructed: tuple[ReconstructedHoldoutRunKey, ...]
+    prepared_record: Mapping[str, object]
+    payload_sha256: str
+    execution_evidence_record: Mapping[str, object]
+    execution_evidence_payload_sha256: str
+    rebind_approval: Mapping[str, object]
+    current_runner_sha256: str
+    head_commit: str
+    implementation_commit: str
+
+
+def authorize_holdout_supersession_execution(
+    *,
+    manifest_sha256: str,
+    validation_policy_sha256: str,
+    worker_count: int | None,
+    current_engine_version: str,
+    holdout_supersession_record_path: Path,
+    expected_rebind_artifact_sha256: str,
+) -> HoldoutSupersessionExecutionAuthority:
+    """The whole pre-execution authority chain, in one place, deriving every
+    authority value itself rather than accepting one, and in the one order
+    that keeps the production final-holdout seal shut until authority
+    exists:
+
+    1. `_run_holdout_supersession_preflight` runs
+       `authorize_holdout_supersession_rebind` *first* -- proving the
+       on-disk authority record is byte-identical to what the production
+       builder regenerates from the committed constants and this runner's
+       own current bytes, re-hashing both dual-authority artifacts, and
+       authenticating the committed Cowork rebind artifact -- and only then
+       reconstructs the 15 run keys from the real seal against those same
+       fixed module constants (never caller-supplied expectations). No
+       production seal byte is read until every one of those checks has
+       passed.
+    2. The namespace digest is derived *solely* from that authenticated
+       immutable prepared record -- there is no caller-selectable namespace.
+    3. `_verify_reconstruction_matches_prepared_record` re-authenticates the
+       reconstruction field-by-field against the approved 15 and the one
+       approved engine substitution.
+    4. The execution evidence record must bind the exact dual-authority
+       digests step 1 re-hashed -- Mark's authorization by content, not only
+       by path.
+
+    The rebind gate itself (step 1) locates the committed Cowork artifact at
+    its one fixed lexical path (no symlink or reparse-point component),
+    hashes it against an independently supplied expected digest,
+    byte-compares it to its raw blob at a once-captured HEAD, binds it
+    semantically to the current runner, the prepared record's own payload
+    digest, both dual-authority digests, the full approved scope and
+    one-pass authorization, and proves it names an already-existing
+    predecessor implementation commit whose runner and prepared-record blobs
+    are byte-identical to the current ones -- and, for the record, to the
+    exact authenticated bytes, so a stale-but-stable fixed record can never
+    stand in for the record actually under authority.
+
+    Writes nothing and launches nothing: it is safe to call purely to prove
+    that execution *would* be authorized."""
+    (
+        seal_payload,
+        reconstructed,
+        rebind_authority,
+    ) = _run_holdout_supersession_preflight(
+        manifest_sha256=manifest_sha256,
+        validation_policy_sha256=validation_policy_sha256,
+        worker_count=worker_count,
+        current_engine_version=current_engine_version,
+        holdout_supersession_record_path=holdout_supersession_record_path,
+        expected_rebind_artifact_sha256=expected_rebind_artifact_sha256,
+    )
+    prepared_record = rebind_authority.prepared_record
+    payload_sha256 = rebind_authority.payload_sha256
+    current_runner_sha256 = rebind_authority.current_runner_sha256
+    _verify_reconstruction_matches_prepared_record(prepared_record, reconstructed)
+
+    execution_evidence_record = build_holdout_supersession_record(
+        seal_payload,
+        reconstructed,
+        approval_time_runner_sha256=_SUPERSESSION_APPROVAL_TIME_RUNNER_SHA256,
+        post_implementation_runner_sha256=current_runner_sha256,
+    )
+    evidence_dual_authority = execution_evidence_record["dual_authority"]
+    for label, verified_sha256 in (
+        ("mark_authorization", rebind_authority.mark_authorization_sha256),
+        ("cowork_adjudication_approval", rebind_authority.cowork_approval_sha256),
+    ):
+        if evidence_dual_authority[label].get("sha256") != verified_sha256:
+            raise HoldoutSupersessionError(
+                f"the execution governing record's {label} sha256 does not match the verified "
+                "bytes of that authorizing artifact -- refusing"
+            )
+    execution_evidence_payload_sha256 = holdout_supersession_payload_sha256(
+        execution_evidence_record
+    )
+
+    return HoldoutSupersessionExecutionAuthority(
+        seal_payload=seal_payload,
+        reconstructed=tuple(reconstructed),
+        prepared_record=prepared_record,
+        payload_sha256=payload_sha256,
+        execution_evidence_record=execution_evidence_record,
+        execution_evidence_payload_sha256=execution_evidence_payload_sha256,
+        rebind_approval=rebind_authority.rebind_approval,
+        current_runner_sha256=current_runner_sha256,
+        head_commit=rebind_authority.head_commit,
+        implementation_commit=rebind_authority.implementation_commit,
+    )
+
+
+class SupersessionRunResult(NamedTuple):
+    """One supersession run's own receipt bundled with the exact completion
+    evidence written to disk for it -- the engine-level holdout exposure
+    disclosure and `execution_status` always travel with the receipt
+    (approval condition C-2); a bare receipt is never presentable on its
+    own as clean evidence."""
+
+    receipt: ValidationRunReceipt
+    completion_payload: Mapping[str, object]
+
+
+def _supersession_completion_payload(
+    receipt: ValidationRunReceipt,
+    verified: VerifiedBacktestArtifacts,
+    *,
+    payload_sha256: str,
+    execution_evidence_payload_sha256: str,
+    head_commit: str,
+    implementation_commit: str,
+) -> dict[str, object]:
+    """The disjoint supersession completion payload -- the ordinary
+    `_holdout_completion_payload` core plus this record's own mutable
+    `execution_status`, the authenticated authority chain this pass ran
+    under, and the full engine-level holdout exposure disclosure, so the
+    persisted evidence itself (never only the governing record it
+    superseded) always carries the non-downgradeable disclosure."""
+    base = _holdout_completion_payload(receipt, verified, seal_sha256=payload_sha256)
+    return {
+        **base,
+        "execution_status": "performed",
+        "supersession_authority": {
+            "prepared_record_payload_sha256": payload_sha256,
+            "execution_evidence_record_payload_sha256": execution_evidence_payload_sha256,
+            "rebind_artifact_path": _SUPERSESSION_REBIND_ARTIFACT_PATH,
+            "rebind_head_commit": head_commit,
+            "rebind_implementation_commit": implementation_commit,
+        },
+        "engine_level_holdout_exposure_disclosure": {
+            "non_downgradeable": True,
+            "may_be_asserted_zero_absent_or_downgraded": False,
+            "statement": _SUPERSESSION_ENGINE_LEVEL_DISCLOSURE_STATEMENT,
+        },
+    }
+
+
+def execute_holdout_supersession(
+    *,
+    holdout_supersession_record_path: Path,
+    expected_rebind_artifact_sha256: str,
+    manifest_sha256: str,
+    validation_policy_sha256: str,
+    worker_count: int | None,
+    current_engine_version: str,
+    build_request: Callable[[ValidationRunKey], ValidationRunRequest],
+    runner: object,
+    output_dir: Path,
+) -> tuple[SupersessionRunResult, ...]:
+    """Executes exactly the approved supersession run keys, one pass, no
+    retry, entirely inside the disjoint `supersession-{payload_sha256}`
+    namespace -- never the original per-dataset seal/marker/completion
+    namespace those functions above own (approval condition C-3).
+
+    Takes *paths and an expected digest only*. There is deliberately no
+    `seal_payload`, `reconstructed`, `rebind_approval`, `payload_sha256`, or
+    `governing_record` parameter: the entire authority chain -- the
+    authenticated immutable prepared record, the reconstruction from the
+    real seal, the approved-15/engine-substitution re-authentication, both
+    dual-authority artifacts' exact bytes, and the committed Cowork rebind
+    artifact -- is derived and verified here by
+    `authorize_holdout_supersession_execution`, so a caller can neither
+    select the scope it runs nor the namespace it runs in. The namespace
+    digest comes solely from the authenticated prepared record.
+
+    `build_request` materializes one already-verified `ValidationRunKey`'s
+    own `ValidationRunRequest` (config/data/runtime-config bytes) --
+    caller-injected so this function never re-derives materialization
+    itself, keeping it independently testable (a stub
+    `build_request`/`runner`) without any real dataset I/O or subprocess
+    launch, and reusable verbatim by real CLI wiring once execution is
+    authorized; every materialized request is still checked against the
+    exact authenticated run key before any marker is published. Every
+    returned `SupersessionRunResult` carries its own completion payload
+    (authority chain, disclosure, and `execution_status` included) beside
+    its receipt -- a bare receipt is never returned alone."""
+    authority = authorize_holdout_supersession_execution(
+        manifest_sha256=manifest_sha256,
+        validation_policy_sha256=validation_policy_sha256,
+        worker_count=worker_count,
+        current_engine_version=current_engine_version,
+        holdout_supersession_record_path=holdout_supersession_record_path,
+        expected_rebind_artifact_sha256=expected_rebind_artifact_sha256,
+    )
+    payload_sha256 = authority.payload_sha256
+    run_keys = tuple(item.run_key for item in authority.reconstructed)
+    _refuse_if_any_supersession_marker_or_completion_exists(payload_sha256, run_keys)
+
+    requests: list[ValidationRunRequest] = []
+    for run_key in run_keys:
+        request = build_request(run_key)
+        if request.run_key != run_key:
+            raise HoldoutSupersessionError(
+                f"materialized request run_key does not match the exact reconstructed "
+                f"supersession run_key {run_key.digest} -- refusing"
+            )
+        _publish_supersession_pre_execution_marker(payload_sha256, run_key)
+        requests.append(request)
+
+    receipts, verified_by_digest, ineligibilities = _run_batch(runner, output_dir, tuple(requests))
+    if ineligibilities:
+        raise HoldoutSupersessionError(
+            "a supersession final-holdout run was capital-safety ineligible -- this is one "
+            "execution pass with no retry; preserve all evidence and treat as a new incident "
+            "requiring fresh adjudication (approval condition C-6)"
+        )
+    if len(receipts) != len(requests):
+        raise HoldoutSupersessionError(
+            "supersession batch returned an incomplete disposition -- refusing to publish any "
+            "completion"
+        )
+
+    results: list[SupersessionRunResult] = []
+    for receipt in receipts:
+        digest = receipt.run_key.digest
+        verified = verified_by_digest[digest]
+        if type(verified) is not VerifiedBacktestArtifacts:
+            raise HoldoutSupersessionError(
+                f"supersession run {digest} did not produce exact verified backtest artifacts"
+            )
+        completion_payload = _supersession_completion_payload(
+            receipt,
+            verified,
+            payload_sha256=payload_sha256,
+            execution_evidence_payload_sha256=authority.execution_evidence_payload_sha256,
+            head_commit=authority.head_commit,
+            implementation_commit=authority.implementation_commit,
+        )
+        completion_path = _supersession_completion_path(payload_sha256, digest)
+        _publish_holdout_completion(completion_path, completion_payload)
+        results.append(SupersessionRunResult(receipt, completion_payload))
+
+    return tuple(sorted(results, key=lambda result: result.receipt.run_key.digest))
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="run_validation.py",
@@ -3587,7 +6625,255 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runtime-config-dir", required=True)
     parser.add_argument("--backtest-config", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help=(
+            "Task 8 Option E: validate --holdout-supersession-record's own exact "
+            "pre-preflight authority record, authenticate the committed Cowork rebind "
+            "artifact, and only then verify and reconstruct the 15 approved final_holdout "
+            "supersession run keys against the exact bound identities and exit -- zero "
+            "writes, never runs Pass A1/A2 or any validation-runner subprocess. Requires "
+            "both --holdout-supersession-record and --holdout-supersession-rebind-sha256: "
+            "reading the sealed final-holdout window is itself privileged, so it is gated "
+            "on the same fresh rebind execution is."
+        ),
+    )
+    parser.add_argument(
+        "--holdout-supersession-record",
+        required=False,
+        default=None,
+        help=(
+            "Task 8 Option E: path to an already-generated, code-generated pre-preflight "
+            "supersession authority record (build_pre_preflight_supersession_authority_"
+            "record) to validate before --preflight-only ever reads the real seal. Always "
+            "given together with --holdout-supersession-rebind-sha256, either with "
+            "--preflight-only (read-only) or without it (an actual execution attempt)."
+        ),
+    )
+    parser.add_argument(
+        "--holdout-supersession-rebind-sha256",
+        required=False,
+        default=None,
+        help=(
+            "Task 8 Option E: the independently supplied expected sha256 of the committed, "
+            "repository-tracked Cowork rebind approval artifact "
+            + _SUPERSESSION_REBIND_ARTIFACT_PATH
+            + ", authorizing exactly one real execution pass of "
+            "--holdout-supersession-record. "
+            "The artifact's own path is fixed and is never a CLI input -- only this expected "
+            "digest is, and it is deliberately delivered out of band rather than read from "
+            "the artifact. Required whenever --holdout-supersession-record is given, "
+            "including with --preflight-only: the prepared record's own binding condition "
+            "C-1 withholds ANY real preflight or execution until a fresh Cowork rebind "
+            "exists, and a real preflight reads and reconstructs from the sealed "
+            "final-holdout window. --preflight-only still never performs or authorizes "
+            "execution, and even a fully verified rebind does not yet enable real execution "
+            "in this CLI -- see main()'s own fail-closed refusal."
+        ),
+    )
     return parser
+
+
+def _current_runner_sha256() -> str:
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def _authenticate_supersession_prepared_record(
+    holdout_supersession_record_path: Path,
+) -> tuple[dict[str, object], bytes, str, str]:
+    """Validates that `holdout_supersession_record_path`'s own on-disk bytes
+    are exactly the current, freshly-computed PRE-PREFLIGHT supersession
+    authority record (`build_pre_preflight_supersession_authority_record`,
+    schema-A) -- any divergence at all (tampered bytes, a tampered digest, a
+    changed bound identity, or `scripts/run_validation.py` itself having
+    changed since this record was last regenerated, i.e. the harness is not
+    freshly rebound) refuses here. Never compares against the distinct
+    post-preflight/execution-evidence schema
+    (`build_holdout_supersession_record`, schema-B). Once the exact expected
+    bytes are confirmed, this also re-verifies that
+    `_SUPERSESSION_BOUND_RUN_KEY_ENTRIES`' own sealed_run_key_digest values
+    still exactly equal `_SUPERSESSION_APPROVED_RUN_KEY_DIGESTS` -- the
+    latter, not a set re-derived from the former, is the authoritative
+    expected set later passed to the real, real-seal-reading
+    `verify_and_reconstruct_holdout_supersession` (approval condition C-4).
+
+    Reads nothing but the caller's record path and this runner's own bytes:
+    no production seal, no git subprocess, no writes. Returns the freshly
+    rendered record core, the *exact authenticated record bytes* it just
+    compared (what binds every later provenance check to this invocation's
+    own record rather than to whatever happens to sit at the fixed
+    repository path), that record's canonical payload digest, and this
+    runner's current sha256."""
+    record_path = _require_local_file(
+        holdout_supersession_record_path, "--holdout-supersession-record"
+    )
+    on_disk_bytes = record_path.read_bytes()
+    current_runner_sha256 = _current_runner_sha256()
+    expected_core = build_pre_preflight_supersession_authority_record(
+        post_implementation_runner_sha256=current_runner_sha256
+    )
+    expected_bytes = render_pre_preflight_supersession_authority_record(expected_core)
+    if on_disk_bytes != expected_bytes:
+        raise HoldoutSupersessionError(
+            f"{record_path}: does not match the exact expected pre-preflight supersession "
+            "authority record -- tampered bytes/digest, a changed bound identity, or "
+            "scripts/run_validation.py has changed since this record was last regenerated "
+            "(the harness is not freshly rebound); refusing before reading any seal"
+        )
+    bound_run_key_digests = frozenset(
+        entry["sealed_run_key_digest"] for entry in _SUPERSESSION_BOUND_RUN_KEY_ENTRIES
+    )
+    if bound_run_key_digests != _SUPERSESSION_APPROVED_RUN_KEY_DIGESTS:
+        raise HoldoutSupersessionError(
+            "_SUPERSESSION_BOUND_RUN_KEY_ENTRIES sealed_run_key_digest values do not exactly "
+            "equal _SUPERSESSION_APPROVED_RUN_KEY_DIGESTS -- refusing before reading any seal"
+        )
+    payload_sha256 = pre_preflight_supersession_authority_payload_sha256(expected_core)
+    return expected_core, on_disk_bytes, payload_sha256, current_runner_sha256
+
+
+def authorize_holdout_supersession_rebind(
+    *,
+    holdout_supersession_record_path: Path,
+    expected_rebind_artifact_sha256: str,
+) -> HoldoutSupersessionRebindAuthority:
+    """The complete rebind authority gate, and the *only* gate any real
+    preflight or execution passes through before the production
+    final-holdout seal is opened.
+
+    The prepared record itself states the reason this exists: implementing
+    the supersession changed this runner's bytes away from the bytes
+    Cowork's approval bound, so a fresh Cowork adjudication/rebind is
+    required before ANY real preflight or execution -- not merely before the
+    write-bearing execution pass. Reading and reconstructing from the sealed
+    final-holdout window is itself a privileged act against a
+    capital-safety-sealed artifact, so it happens only downstream of this.
+
+    In order, all from committed repository bytes and fixed module
+    constants:
+
+    1. `_authenticate_supersession_prepared_record` -- the on-disk prepared
+       record is byte-identical to what the production builder regenerates
+       from the committed constants and this runner's own current bytes, and
+       the bound run keys still equal the approved 15.
+    2. `_verify_supersession_dual_authority_bytes` -- Mark's authorization
+       and Cowork's original adjudication approval are re-hashed from their
+       exact on-disk bytes.
+    3. `load_and_verify_holdout_supersession_rebind_artifact` -- the
+       committed Cowork rebind artifact at its one fixed lexical path is
+       hashed against the independently supplied expected digest,
+       byte-compared to its raw blob at a once-captured HEAD, bound
+       semantically to this exact runner sha256, this record's own payload
+       digest, both dual-authority digests, the full approved scope and one
+       -- and only one -- execution pass, and proved to name a strict
+       predecessor implementation commit already carrying this exact runner
+       and this exact prepared record byte-identically.
+
+    Writes nothing, launches no validation runner, and never touches
+    `_HOLDOUT_SEAL_REGISTRY_ROOT`. An invalid, absent, stale, or tampered
+    rebind therefore refuses strictly before any production seal access."""
+    (
+        prepared_record,
+        authenticated_record_bytes,
+        payload_sha256,
+        current_runner_sha256,
+    ) = _authenticate_supersession_prepared_record(holdout_supersession_record_path)
+    mark_authorization_sha256, cowork_approval_sha256 = _verify_supersession_dual_authority_bytes()
+    (
+        rebind_approval,
+        head_commit,
+        implementation_commit,
+    ) = load_and_verify_holdout_supersession_rebind_artifact(
+        expected_artifact_sha256=expected_rebind_artifact_sha256,
+        governing_record_payload_sha256=payload_sha256,
+        authenticated_prepared_record_bytes=authenticated_record_bytes,
+        current_runner_sha256=current_runner_sha256,
+        expected_mark_authorization_sha256=mark_authorization_sha256,
+        expected_cowork_approval_sha256=cowork_approval_sha256,
+        expected_sealed_engine_version=_SUPERSESSION_SEALED_ENGINE_VERSION,
+        expected_target_engine_version=_SUPERSESSION_TARGET_ENGINE_VERSION,
+        expected_validation_policy_sha256=_SUPERSESSION_VALIDATION_POLICY_SHA256,
+        expected_dataset_manifest_sha256=_SUPERSESSION_DATASET_MANIFEST_SHA256,
+        expected_original_seal_payload_sha256=_SUPERSESSION_ORIGINAL_SEAL_PAYLOAD_SHA256,
+        expected_worker_count=_SUPERSESSION_WORKER_COUNT,
+        expected_run_key_digests=frozenset(_SUPERSESSION_APPROVED_RUN_KEY_DIGESTS),
+    )
+    return HoldoutSupersessionRebindAuthority(
+        prepared_record=prepared_record,
+        authenticated_record_bytes=authenticated_record_bytes,
+        payload_sha256=payload_sha256,
+        current_runner_sha256=current_runner_sha256,
+        mark_authorization_sha256=mark_authorization_sha256,
+        cowork_approval_sha256=cowork_approval_sha256,
+        rebind_approval=rebind_approval,
+        head_commit=head_commit,
+        implementation_commit=implementation_commit,
+    )
+
+
+def _reconstruct_authorized_holdout_supersession(
+    *,
+    manifest_sha256: str,
+    validation_policy_sha256: str,
+    worker_count: int | None,
+    current_engine_version: str,
+) -> tuple[dict, tuple[ReconstructedHoldoutRunKey, ...]]:
+    """The one production seal read: reconstructs the 15 approved run keys
+    from the real final-holdout seal against the fixed module constants
+    (never caller-supplied expectations). Deliberately a separate, private
+    function with no authority arguments at all, so the *only* way to reach
+    it is downstream of `authorize_holdout_supersession_rebind` -- there is
+    no code path that reads the production seal without the rebind gate
+    having already passed. Zero writes."""
+    return verify_and_reconstruct_holdout_supersession(
+        manifest_sha256=manifest_sha256,
+        validation_policy_sha256=validation_policy_sha256,
+        worker_count=worker_count,
+        current_engine_version=current_engine_version,
+        expected_dataset_manifest_sha256=_SUPERSESSION_DATASET_MANIFEST_SHA256,
+        expected_original_seal_payload_sha256=_SUPERSESSION_ORIGINAL_SEAL_PAYLOAD_SHA256,
+        expected_sealed_engine_version=_SUPERSESSION_SEALED_ENGINE_VERSION,
+        expected_target_engine_version=_SUPERSESSION_TARGET_ENGINE_VERSION,
+        expected_validation_policy_sha256=_SUPERSESSION_VALIDATION_POLICY_SHA256,
+        expected_worker_count=_SUPERSESSION_WORKER_COUNT,
+        expected_run_key_digests=_SUPERSESSION_APPROVED_RUN_KEY_DIGESTS,
+    )
+
+
+def _run_holdout_supersession_preflight(
+    *,
+    manifest_sha256: str,
+    validation_policy_sha256: str,
+    worker_count: int | None,
+    current_engine_version: str,
+    holdout_supersession_record_path: Path,
+    expected_rebind_artifact_sha256: str,
+) -> tuple[dict, tuple[ReconstructedHoldoutRunKey, ...], HoldoutSupersessionRebindAuthority]:
+    """Authority first, seal second -- the ordering both the CLI's
+    `--preflight-only` branch and the callable execution boundary share.
+
+    `authorize_holdout_supersession_rebind` must fully succeed before
+    `_reconstruct_authorized_holdout_supersession` reads a single byte of
+    the production final-holdout seal, so an absent, stale, malformed,
+    wrong-digest, wrong-binding or non-predecessor rebind refuses with the
+    seal still shut. Zero writes and no subprocess validation-runner launch
+    in every case; the only subprocesses involved at all are the read-only
+    git plumbing calls the rebind gate itself makes.
+
+    Returns the real seal payload, the reconstructed run keys, and the
+    rebind authority that permitted the read."""
+    rebind_authority = authorize_holdout_supersession_rebind(
+        holdout_supersession_record_path=holdout_supersession_record_path,
+        expected_rebind_artifact_sha256=expected_rebind_artifact_sha256,
+    )
+    seal_payload, reconstructed = _reconstruct_authorized_holdout_supersession(
+        manifest_sha256=manifest_sha256,
+        validation_policy_sha256=validation_policy_sha256,
+        worker_count=worker_count,
+        current_engine_version=current_engine_version,
+    )
+    return seal_payload, reconstructed, rebind_authority
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3609,6 +6895,98 @@ def main(argv: Sequence[str] | None = None) -> int:
             _reject_url_and_resolve(args.backtest_config, "--backtest-config"), "--backtest-config"
         )
         output_dir = _reject_url_and_resolve(args.output, "--output")
+
+        if (
+            args.preflight_only
+            or args.holdout_supersession_record is not None
+            or args.holdout_supersession_rebind_sha256 is not None
+        ):
+            # Task 8 Option E supersession: entirely separate from the
+            # ordinary Pass A1/A2/final-holdout pipeline below -- never
+            # calls run_validation, never re-selects a candidate, never
+            # writes to the ordinary per-dataset seal/marker/completion
+            # namespace. Any one of the three supersession options is
+            # sufficient to enter this guard processing -- an invalid
+            # combination must refuse here, never fall through below.
+            if args.preflight_only and args.holdout_supersession_record is None:
+                raise RunValidationInputError(
+                    "--preflight-only and --holdout-supersession-record must be given "
+                    "together -- refusing"
+                )
+            if args.preflight_only and args.holdout_supersession_rebind_sha256 is None:
+                raise RunValidationInputError(
+                    "--preflight-only requires --holdout-supersession-rebind-sha256 -- a "
+                    "real preflight reads and reconstructs from the sealed final-holdout "
+                    "window, and binding condition C-1 withholds any real preflight until a "
+                    "fresh Cowork rebind exists; refusing"
+                )
+            if (
+                args.holdout_supersession_rebind_sha256 is not None
+                and args.holdout_supersession_record is None
+            ):
+                raise RunValidationInputError(
+                    "--holdout-supersession-rebind-sha256 requires --holdout-supersession-"
+                    "record -- refusing"
+                )
+            record_path = _reject_url_and_resolve(
+                args.holdout_supersession_record, "--holdout-supersession-record"
+            )
+            policy = _load_validation_config(validation_config_path)
+            manifest = _load_dataset_manifest(dataset_manifest_path)
+            policy_sha256 = _policy_sha256(policy)
+            manifest_sha256 = _manifest_sha256(manifest)
+            current_engine_version = _engine_version()
+            if args.preflight_only:
+                # Authority first, seal second: the committed Cowork rebind
+                # artifact is authenticated inside
+                # _run_holdout_supersession_preflight before it reads or
+                # reconstructs anything from the production final-holdout
+                # seal. Still zero writes and no validation-runner
+                # subprocess, and it never performs or authorizes execution.
+                _, reconstructed, _ = _run_holdout_supersession_preflight(
+                    manifest_sha256=manifest_sha256,
+                    validation_policy_sha256=policy_sha256,
+                    worker_count=policy.worker_count,
+                    current_engine_version=current_engine_version,
+                    holdout_supersession_record_path=record_path,
+                    expected_rebind_artifact_sha256=args.holdout_supersession_rebind_sha256,
+                )
+                print(
+                    "holdout supersession preflight succeeded: "
+                    f"{len(reconstructed)} exact final_holdout run keys reconstructed; zero "
+                    "writes performed"
+                )
+                return 0
+
+            # Actual execution attempt (--preflight-only not given): the
+            # fresh Cowork runner-hash rebind is mandatory (approval
+            # condition C-1) and is enforced for real here, not merely
+            # documented -- the whole authority chain runs through
+            # authorize_holdout_supersession_execution, exactly as
+            # execute_holdout_supersession itself does. Real execution
+            # wiring (a real ValidationRunner/build_request over real
+            # historical data) does not exist in this CLI yet, so even a
+            # fully authorized rebind still refuses below: fail-closed for
+            # now, reachable only once that wiring lands.
+            if args.holdout_supersession_rebind_sha256 is None:
+                raise HoldoutSupersessionError(
+                    "Task 8 Option E execution requires --holdout-supersession-rebind-sha256 "
+                    "-- no independently supplied expected digest for the committed Cowork "
+                    f"rebind artifact {_SUPERSESSION_REBIND_ARTIFACT_PATH} was given; refusing"
+                )
+            authorize_holdout_supersession_execution(
+                manifest_sha256=manifest_sha256,
+                validation_policy_sha256=policy_sha256,
+                worker_count=policy.worker_count,
+                current_engine_version=current_engine_version,
+                holdout_supersession_record_path=record_path,
+                expected_rebind_artifact_sha256=args.holdout_supersession_rebind_sha256,
+            )
+            raise HoldoutSupersessionError(
+                "Task 8 Option E real execution wiring is not yet implemented in this CLI -- "
+                "a fully authorized rebind is necessary but not sufficient until that wiring "
+                "lands; refusing"
+            )
 
         result_dir = run_validation(
             validation_config_path=validation_config_path,
