@@ -1,9 +1,9 @@
 # PROJECT.md — Permanent Project Memory
 
-> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 is NOT `ready_for_cowork_audit`.** Option D remediation is committed and pushed at exact commit `bd30fde2e48b624535de39515eb6605ddbad6ac6` (engine identity `f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174`); final gates, exact reviews, and a conservative risk-outcome adjudication are green (see §84). The sealed 15-run final-holdout plan remains fail-closed and unexecuted, and the original seal remains immutable. Mark selected Option E after completed Option D and authorized requesting Cowork adjudication of one append-only dual-authority supersession record (15 run keys, that same engine identity, `worker_count: 14` policy, no candidate/parameter/fold/window/policy-semantic/cost changes). Cowork independently verified 10 of 11 required checks against audited HEAD `eb2043fc63cb696befc815666b84c9d598f2a990` and **rejected** the request on one remediable finding (BF-1): no governing artifact yet discloses the engine-level contamination pathway from in-holdout-window debugging crashes (v6, v7, Option D fixes). No code change, re-run, or new gate is required — only an evidence subsection and resubmission; evidence-only remediation is underway. Supersession implementation/execution, Gate A, paper, and live remain unauthorized until Cowork adjudicates and approves the remediated record.
-> **Last updated:** 2026-09-09 (Cowork adjudicated Mark's Option E request against HEAD `eb2043fc...` and rejected it solely on BF-1, missing engine-level contamination disclosure; 10/11 checks passed; evidence-only remediation and resubmission pending — see §84.)
+> **Status:** ✅ **Phase 8 is complete.** Cowork approved exact audited commit `5d036f951f939801b6fdcce34221e776ccb16a92` with 0 Critical, 0 Important, and 3 non-blocking Minor findings; tag `phase-8-complete` points to that commit. Phases 1–7 remain complete. 🚧 **Phase 9 is NOT `ready_for_cowork_audit`.** Cowork's Option E adjudication approval (recorded on the record) approved the BF-1-remediated Option E design plus one later execution pass subject to conditions C-1..C-7. Claude has since implemented that approved Option E dual-authority supersession authority under strict TDD; it is committed and pushed at exact HEAD `4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a` (see §85). The prepared supersession record at that HEAD is inert (`record_schema: A_pre_preflight_authority`, `execution_status: not_yet_performed`, all 15 `reconstructed_run_key_digest` values null) and its own `runner_sha256.post_implementation` no longer matches the value Cowork's prior approval bound, so a fresh Cowork rebind approval is required before any preflight, reconstruction, or execution may occur. No production seal was read or reconstructed, no deterministic real preflight, holdout execution, Gate A, paper, live, or account/order action occurred. Phase 9 remains `human_required`, awaiting Cowork's rebind approval.
+> **Last updated:** 2026-09-13 (Claude committed and pushed the Cowork-approved Option E supersession implementation at exact HEAD `4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a`; the prepared record is inert pending a fresh Cowork rebind approval of this exact commit before any execution — see §85.)
 
-> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Option D code is committed/pushed at `bd30fde2e48b624535de39515eb6605ddbad6ac6` with matching engine identity `f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174`. Final gates, exact reviews, and the conservative risk-outcome adjudication are recorded in §84. The sealed 15-run final-holdout plan remains fail-closed and unexecuted after remediation; the original seal remains immutable. Phase 9 is not `ready_for_cowork_audit`. Cowork's independent adjudication of Mark's Option E request (`reports/phase9/task8_option_e_cowork_adjudication.json`) verified 10 of 11 checks and rejected only on BF-1 (missing engine-level contamination disclosure); Mark's authorization, engine identity, policy hash, and all 15 run keys remain valid and unchanged. Evidence-only remediation of BF-1 is underway/pending resubmission to Cowork; no supersession implementation, holdout replay, Gate A, paper, or live authorization exists.
+> **Current checkpoint:** Phase 8 is sealed at `phase-8-complete`. Option D code remains at `bd30fde2e48b624535de39515eb6605ddbad6ac6`. Cowork's Option E adjudication approval authorized implementation plus one later execution pass subject to conditions C-1..C-7; Claude implemented and committed/pushed that design at exact HEAD `4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a` (§85). The prepared supersession record at that HEAD remains a pre-preflight authority record only — inert, `execution_status: not_yet_performed`, all reconstructed digests null — and its runner-identity binding to the prior Cowork approval has lapsed because implementation changed `scripts/run_validation.py`'s bytes. No Cowork rebind artifact exists yet. The sealed 15-run final-holdout plan remains fail-closed and unexecuted; the original seal remains immutable and untouched. Phase 9 is not `ready_for_cowork_audit`; status remains `human_required` pending Cowork's rebind approval of this exact commit before any preflight, reconstruction, or execution proceeds.
 
 > **Latest green checkpoint (2026-09-08):** Final gates for Option D: Packet B **918 passed, 2 skipped, 2 deselected** in normal and optimized; exact all-five **1 passed** in both; broader tests/backtest **1,887 passed, 5 skipped, 2 deselected**; capital-neighbor **776 passed, 1 skipped** in both; authority/runner **274 passed** in both; static analysis clean. Exact reviews: marker 0 Critical/0 Important/0 Minor; capital 0 Critical/0 Important/1 documentation-only Minor; evidence-integrity 0 Critical/0 Important. These are implementation and remediation gates, not a new Cowork audit verdict or Task 8/holdout completion; Phase 9 remains not `ready_for_cowork_audit`.
 
@@ -2568,3 +2568,43 @@ existing authorization and all bindings (engine identity, `worker_count: 14` pol
 keys, dataset identities) remain valid and unchanged. This entry does not claim Task 8 completion,
 Option E approval, supersession/holdout replay execution, `ready_for_cowork_audit` status, or any
 Gate A, paper, or live authorization.
+
+## 85. Phase 9 Option E supersession implementation committed; Cowork rebind pending (2026-09-13)
+
+Cowork's Option E adjudication approval artifact (on the record) approved the BF-1-remediated
+Option E design plus one later execution pass, subject to binding conditions C-1..C-7. Claude
+Sonnet High then implemented that approved design under strict TDD, closed-scope, without reading
+or reconstructing from the real production final-holdout seal. Implementation is committed and
+pushed at exact HEAD `4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a`, touching exactly four reviewed
+paths:
+
+- `scripts/run_validation.py` — sha256 `2ddd42e876904ba771a3e9a4614dad7fa8a0a914a5cba171bd1247df87c1e698`
+- `tests/test_architecture_boundaries.py` — sha256 `321c569d52e784a7ca8122135655af9ec7d74c6802640c0d921d354d6f5e6081`
+- `tests/backtest/test_phase9_holdout_supersession.py` — sha256 `af13973eea984d78efdbddf1a7bbee26e0f8849d097dc14cf8a8432bda9272a0`
+- `reports/phase9/task8_option_e_supersession_record.json` — sha256 `a6e21aa0ab707e6d3c8a3ac0cc2bb88c3ee264c94f96c97b73df22218f44ee10`
+  (`supersession_payload_sha256` `08ec3a512e0cea047569231ca35824c3150a8e97de8897eea996458bfc32d8dc`)
+
+The prepared record is inert: `record_schema` `A_pre_preflight_authority`, `execution_status`
+`not_yet_performed`, and all 15 `reconstructed_run_key_digest` values null. No Cowork rebind
+artifact exists. No production seal was read or reconstructed, no deterministic real preflight,
+holdout execution, Gate A, paper, live, or account/order action occurred.
+
+Claude's final implementation gates: the focused two-file suite passed 543/1 skipped under both
+normal Python and `python -O`, before a final one-line `is_imported` guard correction to
+`tests/test_architecture_boundaries.py`; after that correction the narrow guard suite passed
+119/119 under both modes, with Ruff and Black clean. The full 543-test suite was not rerun after
+that final one-line test-only correction.
+
+Independent Codex Astra (xhigh effort) review chronology: prior findings I-1, I-2, I-3, I-4, M-1,
+M-3 closed; M-2 underwent successive exact-counterexample remediation; the final review at these
+exact final hashes returned **APPROVE_COMMIT_ELIGIBILITY** with zero findings. Astra independently
+measured the final hashes and statically verified the final import-binding fix; its sandbox cannot
+execute Python, so the test counts above are Claude's evidence, not independently rerun by Astra.
+
+**Next required boundary:** Cowork must create and approve
+`reports/phase9/task8_option_e_cowork_rebind_approval.json` (tracked at a later HEAD), binding this
+exact implementation commit `4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a`, the exact runner and
+prepared-record payload bytes above, all previously approved scope/identities, and the same
+one-pass authority; the expected artifact sha256 must be delivered independently/out of band per
+the record's own `rebind_requirement`. Status remains `human_required`, not
+`ready_for_cowork_audit`; Task 8 is incomplete; Gate A, paper, and live remain unauthorized.
