@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "kind": "task8_option_e_execution_driver_independent_codex_review",
+  "created_at_utc": "2026-09-13T15:58:53.3927417Z",
+  "status": "approved_for_cowork_execution_path_adjudication",
+  "implementation_commit": "1ccb1153102b8a4d102351f05c737decfeb142ec",
+  "reviewer": {
+    "provider": "openai_codex",
+    "model": "gpt-6-astra",
+    "reasoning_effort": "xhigh",
+    "session_id": "01a09b7a-0d49-7913-b6d7-5846e54c08f2",
+    "independent_of_implementer": true,
+    "read_only": true
+  },
+  "reviewed_files": {
+    "scripts/run_phase9_option_e_supersession.py": "88db56193ad98d74f3772c2f64e2568a40377dadb5ef1870dcc11f1111919603",
+    "tests/backtest/test_phase9_option_e_execution_driver.py": "ad1cbeab2a1dddbf72fcdf137d73de2c72f8d791d1aa00f53a81f98593495559"
+  },
+  "verdict": "APPROVE",
+  "findings": {
+    "critical": [],
+    "important": [],
+    "minor": []
+  },
+  "prior_findings_closed": [
+    "private reconstruction before authenticated authority",
+    "invented input layout",
+    "missing score windows",
+    "inverted output roots",
+    "filesystem mutation before authority",
+    "mock-only test coverage",
+    "naive substring import guard"
+  ],
+  "independent_gate_evidence": {
+    "focused_normal": "27 passed",
+    "focused_optimized": "27 passed with the standard pytest -O warning",
+    "ruff": "PASS",
+    "black_check": "PASS"
+  },
+  "verified_properties": [
+    "authenticated authority precedes every seal-derived read and every preparation write",
+    "exactly 15 unique authenticated run keys are materialized and revalidated before the marker-capable executor is called",
+    "worker_count is fixed at 14 and no caller override exists",
+    "candidate, parameter, fold, replay window, score window, policy semantics, and cost multiplier are reconstructed from authenticated fixed inputs",
+    "the runner receives output/runs-store while the executor receives the output root",
+    "the driver exposes no retry or alternate namespace option",
+    "no direct broker, account, order, paper, live, credential, or network path is imported or called"
+  ],
+  "bound_files_modified": {
+    "scripts/run_validation.py": false,
+    "config/validation.yaml": false,
+    "reports/phase9/task8_option_e_supersession_record.json": false
+  },
+  "production_execution_performed": false,
+  "holdout_consumed": false,
+  "gate_a_authorized": false,
+  "paper_trading_authorized": false,
+  "live_trading_authorized": false,
+  "residual_risks": [
+    "Production authority, production data, and end-to-end execution were deliberately not exercised by the review.",
+    "Concurrent same-user filesystem replacement remains the already-documented confinement limitation."
+  ]
+}

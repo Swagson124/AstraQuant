@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "kind": "task8_option_e_execution_driver_cowork_adjudication_request",
+  "created_at_utc": "2026-09-13T15:58:53.3927417Z",
+  "status": "pending_cowork_adjudication",
+  "implementation_commit": "1ccb1153102b8a4d102351f05c737decfeb142ec",
+  "driver": {
+    "path": "scripts/run_phase9_option_e_supersession.py",
+    "sha256": "88db56193ad98d74f3772c2f64e2568a40377dadb5ef1870dcc11f1111919603"
+  },
+  "tests": {
+    "path": "tests/backtest/test_phase9_option_e_execution_driver.py",
+    "sha256": "ad1cbeab2a1dddbf72fcdf137d73de2c72f8d791d1aa00f53a81f98593495559"
+  },
+  "existing_authority": {
+    "cowork_rebind_approval_path": "reports/phase9/task8_option_e_cowork_rebind_approval.json",
+    "cowork_rebind_approval_sha256": "5dd548bd6661ef4f5bf91e7d212b9cecc8e321da34c490282ba4ac77e46a9ca6",
+    "implementation_commit_bound_by_rebind": "4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a",
+    "engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "validation_policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "worker_count": 14,
+    "dataset_manifest_sha256": "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df",
+    "original_seal_raw_sha256": "2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629",
+    "authorized_run_key_count": 15
+  },
+  "requested_adjudication": {
+    "approve_driver_and_exact_invocation": true,
+    "approve_one_execution_pass_if_all_existing_authority_checks_and_driver_preparation_checks_succeed": true,
+    "approve_any_repeat_or_retry": false,
+    "approve_candidate_parameter_fold_window_policy_or_cost_change": false,
+    "approve_gate_a": false,
+    "approve_paper_trading": false,
+    "approve_live_trading": false
+  },
+  "exact_invocation": [
+    "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe",
+    "scripts/run_phase9_option_e_supersession.py",
+    "--holdout-supersession-rebind-sha256",
+    "5dd548bd6661ef4f5bf91e7d212b9cecc8e321da34c490282ba4ac77e46a9ca6"
+  ],
+  "execution_environment": {
+    "working_directory": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
+    "PYTHONPATH": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src",
+    "network_access_required": false,
+    "credential_access_required": false,
+    "broker_account_order_paper_live_access": false
+  },
+  "required_cowork_checks": [
+    "recompute both reviewed file hashes from the exact implementation commit",
+    "confirm the current branch contains the existing rebind approval and unchanged bound files",
+    "confirm authority is authenticated before any seal-derived preparation",
+    "confirm all 15 requests are fully materialized and exactly matched before the single executor call",
+    "confirm output and work namespaces are fixed, absent, and non-redirected",
+    "confirm no retry, path, worker, candidate, fold, window, cost, broker, paper, or live override exists",
+    "confirm a crash or partial result remains a new incident and is not resumable under this authority"
+  ],
+  "codex_review_path": "reports/phase9/task8_option_e_execution_driver_codex_review.json",
+  "production_execution_performed": false,
+  "holdout_consumed": false
+}
