@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "kind": "task8_option_e_execution_incident_cowork_adjudication",
+  "decision": "APPROVE_IMPLEMENTATION_ONLY_WITH_CONDITIONS",
+  "status": "remediation_authorized_holdout_evidence_ruled_insufficient",
+  "adjudicated_by": "Cowork Claude (independent Phase 9 auditor)",
+  "adjudicated_at_utc": "2026-09-14",
+  "append_only_note": "Additive evidence only. It edits, retracts or reinterprets nothing. The original immutable seal, the 15 pre-execution markers, the 12 receipts, the 3 terminal records and sidecars, the incident record, the 224-entry file manifest, the Codex review, and every prior Cowork verdict remain byte-unchanged and were re-hashed as part of this adjudication.",
+  "actions_taken": "Read-only. No validation, holdout, paper or live run was executed; no seal was read or reconstructed; no credential, network, broker, account or order endpoint was contacted; no repository file other than this verdict was written.",
+  "bindings": {
+    "adjudicated_commit": "64e2413",
+    "execution_head": "154b92605967b4087290473b5954e54b7896186b",
+    "approved_handoff_commit": "bb3cd9d866b6d3b1ef040f130f2b5d6135869058",
+    "driver_implementation_commit": "1ccb1153102b8a4d102351f05c737decfeb142ec",
+    "request_artifact": {
+      "path": "reports/phase9/task8_option_e_execution_incident_cowork_request.json",
+      "sha256": "36d08109cb5f764442c1194a395c29af0860b35a2882cd01cbcb5ed02957350f"
+    },
+    "incident_record": {
+      "path": "reports/phase9/task8_option_e_execution_incident.json",
+      "sha256": "b1aac68dc838631131670d796fbb5a7828be982a3e5b06b0a83e680609dce955",
+      "matched_claim": true
+    },
+    "file_manifest": {
+      "path": "reports/phase9/task8_option_e_execution_incident_file_manifest.json",
+      "sha256": "baa942d950121b10ad5f8eb7ac20656fd1cd04dcab858df06ce2fa459fde6ce7",
+      "matched_claim": true,
+      "entries": 224,
+      "total_bytes": 138551282
+    },
+    "codex_review": {
+      "path": "reports/phase9/task8_option_e_execution_incident_codex_review.json",
+      "sha256": "5c268de675dd8c368ec8b8867f3baab2720fd31c72cf0a206d8654d8326dd632",
+      "matched_claim": true,
+      "verdict": "INCIDENT_CONFIRMED_REMEDIATION_REQUIRED"
+    },
+    "execution_driver_cowork_approval": {
+      "path": "reports/phase9/task8_option_e_execution_driver_cowork_approval.json",
+      "sha256": "dbb0ef50dd7ea4c476acf41e961660f3be31733385eab3930cc339c16f156600",
+      "matched_claim": true
+    },
+    "rebind_approval_sha256": "5dd548bd6661ef4f5bf91e7d212b9cecc8e321da34c490282ba4ac77e46a9ca6",
+    "engine_identity_of_this_evidence": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "validation_policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "worker_count": 14,
+    "dataset_manifest_sha256": "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df",
+    "original_seal_payload_sha256": "2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629",
+    "supersession_record_sha256": "a6e21aa0ab707e6d3c8a3ac0cc2bb88c3ee264c94f96c97b73df22218f44ee10",
+    "runner_sha256_at_execution": "2ddd42e876904ba771a3e9a4614dad7fa8a0a914a5cba171bd1247df87c1e698"
+  },
+  "independent_verification": {
+    "filesystem_corroboration": [
+      "data/phase9/holdout-seals/supersession-08ec3a51....pre-execution/ contains exactly 15 marker files, one per authorized run key.",
+      "No supersession-08ec3a51....completed directory exists anywhere: zero completion markers were published, as claimed.",
+      "The original seal's completion namespace eebfb5cb....completed/2b1c8ee6.../ remains empty, and the seal payload still hashes to 2b1c8ee6... (Cowork's sixth independent observation).",
+      "data/phase9-option-e-output and data/phase9-option-e-work both exist, consistent with one preparation and one executor call.",
+      "All three supporting artifact digests asserted in the request were recomputed and match exactly."
+    ],
+    "accounting_confirmed": "15 authorized run keys = 12 durable receipts + 3 capital-safety terminal records. Zero unaccounted. Exit code 1 with the runner's own C-6 message. retry_attempted false.",
+    "not_verified_by_cowork": [
+      "Git ancestry and committed-blob comparison were unavailable this session: the device workspace mount has been broken since a 2026-09-08 Windows update, so verification was by staged-file hashing and directory inspection rather than git plumbing.",
+      "Cowork did not re-execute any gate suite and did not open the 224 evidence files individually; the manifest digest was verified, its contents were not re-derived."
+    ]
+  },
+  "ruling_1_implementation_scope": {
+    "question": "Does Cowork approve the closed-scope synthetic-only implementation authority exactly as requested?",
+    "decision": "APPROVE",
+    "rationale": "The defect is real, shared, and capital-relevant. A liquidity-constrained positive partial parent fill is recorded PARTIALLY_FILLED while episode and protection materialization wait for FILLED, so real open exposure exists with no authenticated episode and no quantity-matched protective target. In a live account that is an unprotected position. It must be fixed before paper or live trading whatever Phase 9 decides. The system's refusal was correct behaviour, not a false positive: the router declined to attribute the exit to a stale 2021 episode, the relationship checker refused, the runner emitted a narrow terminal record, and the CLI stopped under C-6 without publishing completions. The requested scope is genuinely closed - six production files, six test files, documentation, synthetic/non-holdout tests only, no candidate, parameter, fold, window, cost, data or policy-semantic change - and the request explicitly rejects the tempting shortcut by recording one_line_episode_materialization_safe as false. The seven required semantics are the correct list and the required gates include recomputing the engine closure identity.",
+    "codex_trace_assessment": "Codex's CRITICAL finding P9-T8-OE-C6-1 is specific and checkable, and its citation of phase7b_close_reservation_models.py:405 - that partial-fill episode opening has no production writer - indicates this was a known, documented gap rather than a surprise. Cowork did not re-derive each line citation."
+  },
+  "ruling_1_binding_conditions": [
+    {
+      "id": "R-1",
+      "condition": "No existing fail-closed control may be weakened, special-cased, bypassed or narrowed: the relationship checker, stale-episode attribution refusal, intervening-trigger check, orphan-trigger reconstruction, and every capital-safety refusal must survive remediation with their existing semantics intact. A remediation that makes the observed refusal stop firing by relaxing the check rather than by closing the lifecycle gap is a rejection, not a fix."
+    },
+    {
+      "id": "R-2",
+      "condition": "Synthetic and non-holdout fixtures only. No test or development run may read data/task8-authorized-2026-08-22-v2 series data, replay any part of the 2025-08-01..2026-08-01 window, or re-execute any of the 15 authorized run key digests. The holdout is not a debugging surface."
+    },
+    {
+      "id": "R-3",
+      "condition": "Never materialize a full-size protective child against a partial fill. Active protective authority must equal actual open quantity at every instant, including the window between a first partial fill and any later fill, and overlapping OTO-child, strategy-exit and pending-partial-close sell authority must remain impossible."
+    },
+    {
+      "id": "R-4",
+      "condition": "All incident evidence is immutable: the 12 receipts, the 3 terminal records, the 3 sidecars, the 15 pre-execution markers, the 224-entry manifest, the output and work namespaces, and the original seal. No retroactive completion marker may ever be published for any of the 15 keys, and no run key digest may be reassigned or reused."
+    },
+    {
+      "id": "R-5",
+      "condition": "The new engine closure identity must be computed and recorded together with its full file list and per-file digests, and the record must preserve f9f52f49... as the identity under which the 12 receipts and 3 terminal records were produced, so the two are never conflated."
+    },
+    {
+      "id": "R-6",
+      "condition": "The Option E execution authority is exhausted and may not be reused, extended, or reinterpreted. Any further holdout execution requires fresh explicit authorization from Mark followed by a separate Cowork execution adjudication, and the identity-laundering prohibition continues to bar any new dataset or policy identity minted over the 2025-08-01..2026-08-01 window."
+    },
+    {
+      "id": "R-7",
+      "condition": "The zero-trade result described in ruling 3 must be investigated and explained before remediation is declared complete, because it bears directly on whether the preserved receipts mean anything and on whether a second latent defect exists."
+    }
+  ],
+  "ruling_2_authority_and_evidence": {
+    "question": "Does Cowork agree the prior execution authority is exhausted and that the 12 receipts and 3 terminal records must remain immutable with no retroactive completion markers?",
+    "decision": "AGREED_WITHOUT_QUALIFICATION",
+    "rationale": "Condition C-6 fired exactly as written and the machinery behaved exactly as approved. One pass, no retry, 15 markers published before execution, zero completion markers, the original seal untouched, and all 15 keys accounted for. Cowork confirmed each of those from the filesystem rather than from the report. A retroactive completion marker would be fabrication of evidence for a run that did not complete, and is prohibited permanently, not merely pending further authorization.",
+    "characterisation_endorsed": "Cowork endorses Codex finding P9-T8-OE-C6-2: BTC must be described as technically ineligible and inconclusive under the current engine, never as economically unprofitable or inherently unsafe. The three terminal records say the engine could not safely evaluate BTC at that bar. They say nothing whatever about the strategy's merit."
+  },
+  "ruling_3_post_remediation_guidance": {
+    "question": "After remediation, must all 15 keys be rerun under one new engine identity, may only the three BTC keys be considered, or may BTC remain parked while the four unaffected strategies proceed?",
+    "status": "GUIDANCE_ONLY_NO_EXECUTION_AUTHORIZED",
+    "decision": "None of the three options as posed. BTC must be parked for Phase 9. The 12 receipts must be preserved but must NOT be promoted to Gate A evidence. The blocking reason is evidentiary before it is procedural.",
+    "finding_A_the_twelve_receipts_contain_almost_no_evidence": {
+      "observed": [
+        "spy_mean_reversion: 0 trades in all three cost variants. Sharpe undefined, reason 'zero variance'.",
+        "qqq_mean_reversion: 0 trades in all three cost variants. Sharpe undefined, reason 'zero variance'.",
+        "gld_trend_following: 4 trades, total return approximately -3.16% to -3.20%, Sharpe approximately -1.38 to -1.39, negative at every cost multiplier.",
+        "uso_trend_following: 6 trades, total return approximately +3.70% to +3.76%, Sharpe approximately +0.57.",
+        "Total across all twelve completed holdout runs: 30 trades."
+      ],
+      "assessment": "Two of the four surviving strategies produced no trades at all over a full twelve-month holdout year. One is negative on every cost multiplier. The fourth is positive on six trades, which carries essentially no statistical information: a six-trade Sharpe is not an estimate, it is noise. config/validation.yaml sets minimum_oos_round_trips to 100. Cowork has not confirmed whether that threshold is accounted across all out-of-sample folds or against the final holdout alone, and that should be checked against the validation-report logic rather than assumed - but on either accounting, thirty trades in total and zero for both mean-reversion strategies cannot support a Gate A decision.",
+      "consequence": "'Park BTC and let the other four proceed' would proceed to nothing. There is no body of holdout evidence here for those four strategies to carry forward."
+    },
+    "finding_B_zero_trades_requires_explanation_before_it_is_treated_as_a_result": {
+      "concern": "Both mean-reversion strategies emitted zero signals across roughly a year of 15-minute bars while running entry_threshold_sigma 1.5 (SPY) and 1.8 (QQQ) bands. That is a surprising enough outcome that it must be explained before it is read as a statement about the strategies.",
+      "possibilities": [
+        "the selected candidate parameters make entries effectively unreachable on this data",
+        "a bar-gating, warm-up or fold-boundary condition suppressed signals in the holdout fold specifically",
+        "a second latent defect in the holdout replay path",
+        "a genuine regime fact, which would itself be a finding worth recording explicitly"
+      ],
+      "why_it_matters_for_this_ruling": "A run that produced zero trades exercised almost none of the execution-lifecycle code being remediated. It therefore provides no basis at all for arguing that the remediation is inert for SPY and QQQ. Whatever those two receipts are evidence of, it is not evidence that their engine path is unaffected by this change."
+    },
+    "finding_C_engine_identity": {
+      "observed": "All six production paths in the requested scope - backtest/execution.py, execution/admission/execution_lifecycle_store.py, execution/admission/phase7b_close_reservation_models.py, execution/admission/oto_protection_store.py, execution/admission/store.py, execution/admission_gateway.py - are members of the 87-file engine closure and are shared by every strategy. The new engine identity will therefore differ from f9f52f49..., and every sealed run key binds engine_version.",
+      "assessment": "The 12 receipts are truthful records of what engine f9f52f49 produced. They are not, after remediation, holdout evidence for the engine that would actually ship. The four non-BTC strategies did not avoid this defect by design; they avoided it by not encountering a qualifying partial fill in this window. That is circumstance, not immunity."
+    },
+    "finding_D_rerunning_the_same_window_is_the_worst_option": {
+      "assessment": "Re-running any of the 15 keys over 2025-08-01..2026-08-01 under a new engine is a second scoring of a window the framework already treats as fail-closed and already forbids laundering a fresh identity over. Each engine fix re-run compounds the engine-level exposure already disclosed non-downgradeably in the supersession record, and establishes exactly the iterate-against-the-holdout pattern this whole control structure exists to prevent. The earliest genuinely non-overlapping holdout window remains approximately 2027-08-01."
+    },
+    "recommended_path": [
+      "Park btc_momentum_breakout for Phase 9. It has no valid holdout evidence and its only holdout observation is a capital-safety terminal record.",
+      "Preserve the 12 receipts as incident evidence and as the sole holdout observation under engine f9f52f49. Do not promote them to Gate A evidence and do not re-run them.",
+      "Investigate the zero-trade result under R-7 on training folds and synthetic data, never on the holdout.",
+      "If an equivalence argument for the remediation is wanted, make it on non-holdout data: re-run the four non-BTC strategies across the training folds under both the old and new engine identities and show byte-identical artifacts. That costs nothing in holdout purity and is the cheapest honest way to establish whether the change is inert for them.",
+      "Then put the real question to Mark as a Phase 9 scope decision rather than resolving it with another execution: the holdout has been spent and returned insufficient evidence, so the choices are to park the strategies as the design anticipated, to revisit strategy or parameter design and accept that a genuinely fresh holdout window is roughly a year away, or to redefine what Phase 9 must deliver. None of those is Cowork's to choose."
+    ],
+    "what_this_guidance_does_not_do": "It authorizes no execution of any kind, does not park or approve any strategy on Mark's behalf, and does not advance Task 8 completion, ready_for_cowork_audit, the consolidated Phase 9 audit, or Gate A."
+  },
+  "cross_artifact_observation": {
+    "id": "X-1",
+    "finding": "The incident's exit_decision_time 2026-03-02T17:00:00Z, protective_close_reservation_id cr-37c2d487772d5b11a8f82ba8ab33b33e and closure_position_episode_id pe-28c7a63703fd68a5264513e115de3980 are identical to those recorded in reports/phase9/_debug_repro_attempt4_result.json, the debug reproduction that predated Option D.",
+    "assessment": "This is the same lineage and the same bar. Option D converted an unhandled ProtectiveExitHandoffInterveningStrategySignalMismatchError into a clean, authenticated, fail-closed terminal record, which is real and valuable work and is exactly what it was scoped to do. It did not close the partial-fill lifecycle gap underneath, and so this outcome was in principle foreseeable from that preserved artifact. Cowork cited this same timestamp and its position inside the holdout window in blocking finding BF-1 of reports/phase9/task8_option_e_cowork_adjudication.json.",
+    "implication": "Remediation should be validated against this exact preserved lineage as a synthetic fixture - reconstructed, never replayed from holdout data - so that a fix is demonstrated against the case that actually occurred rather than against a constructed analogue."
+  },
+  "authorizations_granted": {
+    "closed_scope_synthetic_only_implementation": true,
+    "scope": "Exactly the six production paths, six test paths and documentation paths enumerated in reports/phase9/task8_option_e_execution_incident_cowork_request.json:requested_authorization, subject to conditions R-1 through R-7."
+  },
+  "authorizations_withheld": {
+    "holdout_retry_or_additional_execution": false,
+    "reuse_of_exhausted_option_e_authority": false,
+    "retroactive_completion_markers": false,
+    "candidate_parameter_fold_window_cost_data_or_policy_semantic_change": false,
+    "weakening_or_special_casing_any_safety_check": false,
+    "gate_a": false,
+    "paper_trading": false,
+    "live_trading": false,
+    "broker_account_or_order_endpoints": false,
+    "network_or_credential_access": false,
+    "task8_completion_declaration": false,
+    "phase9_ready_for_cowork_audit_declaration": false
+  },
+  "cowork_statement": "The control structure worked. One authorized pass ran, a real capital-safety defect was caught before it could produce an unprotected position, the system failed closed rather than proceeding, all fifteen keys were accounted for, no completion was published, no retry was attempted, and the original seal is untouched. Cowork verified each of those from the filesystem rather than from the report, and approves the closed-scope synthetic-only remediation subject to conditions R-1 through R-7, because a partial fill that leaves real exposure without matched protection must be fixed before any paper or live trading regardless of what Phase 9 decides. On the third question Cowork declines all three framings. The decisive fact is not which run keys to re-run under which engine identity; it is that the holdout has now been spent and what it returned is not evidence anyone can build a Gate A decision on. Two of five strategies produced zero trades in a full year, one was negative at every cost multiplier, one was positive on six trades, and the fifth could not be evaluated at all. Thirty trades in total. That is a result Phase 9's own design anticipated and named - clearly unviable or low-sample strategies are parked or marked insufficient - and it should be reported to Mark plainly as the outcome of the experiment rather than treated as an obstacle to be engineered around. Remediate the defect because it is a real defect. Do not remediate it in order to get a second look at this holdout.",
+  "next_required_step": "Codex or Claude implements the closed-scope remediation under R-1 through R-7 with synthetic fixtures only, records the new engine closure identity, and returns to Cowork for independent review. Separately and before any further execution is contemplated, Mark should be given the twelve-run result set and the zero-trade finding directly, because the Phase 9 scope decision that follows from them is his and not Codex's or Cowork's."
+}
