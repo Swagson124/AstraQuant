@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_option_e_c6_incident_cowork_adjudication_request",
+  "status": "PENDING_COWORK_ADJUDICATION",
+  "requested_at": "2026-09-14T02:48:01.8357511Z",
+  "requestor": "Codex orchestration and independent capital-safety review on behalf of Mark",
+  "incident_binding": {
+    "incident_path": "reports/phase9/task8_option_e_execution_incident.json",
+    "incident_sha256": "b1aac68dc838631131670d796fbb5a7828be982a3e5b06b0a83e680609dce955",
+    "file_manifest_path": "reports/phase9/task8_option_e_execution_incident_file_manifest.json",
+    "file_manifest_sha256": "baa942d950121b10ad5f8eb7ac20656fd1cd04dcab858df06ce2fa459fde6ce7",
+    "entries_payload_sha256": "906f24372128f6e8eeb4a6bee6595ba5ced2d24bbab6f50f5022d1840c4f1623",
+    "codex_review_path": "reports/phase9/task8_option_e_execution_incident_codex_review.json",
+    "codex_review_sha256": "5c268de675dd8c368ec8b8867f3baab2720fd31c72cf0a206d8654d8326dd632",
+    "execution_head": "154b92605967b4087290473b5954e54b7896186b",
+    "execution_driver_approval_sha256": "dbb0ef50dd7ea4c476acf41e961660f3be31733385eab3930cc339c16f156600",
+    "engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "worker_count": 14
+  },
+  "facts": {
+    "single_execution_pass_count": 1,
+    "retry_attempted": false,
+    "authorized_run_keys": 15,
+    "durable_receipts": 12,
+    "capital_safety_terminal_records": 3,
+    "unaccounted_keys": 0,
+    "affected_strategy": "btc_momentum_breakout",
+    "affected_cost_multipliers": [
+      1,
+      2,
+      3
+    ],
+    "reason_code": "partial_fill_entry_no_episode_protective_exit_relationship_mismatch",
+    "old_authority_exhausted": true,
+    "supersession_completion_records_published": 0,
+    "original_seal_preserved": true,
+    "incident_namespaces_preserved": true
+  },
+  "root_cause": {
+    "classification": "shared execution-lifecycle implementation defect",
+    "summary": "A liquidity-constrained positive partial parent fill is recorded as PARTIALLY_FILLED while episode/protection materialization waits for FILLED. The later strategy exit therefore has real exposure but no current authenticated episode or live quantity-matched protective target. The router correctly refuses to attach the exit to a stale 2021 episode, and the validation path correctly fails closed.",
+    "safety_rejection_correct": true,
+    "parameter_or_cost_defect": false,
+    "one_line_episode_materialization_safe": false,
+    "engine_level_holdout_influence": "Observed while replaying the holdout window; the magnitude and downstream influence are unquantifiable and must never be represented as zero or clean out-of-sample evidence."
+  },
+  "requested_authorization": {
+    "decision": "APPROVE_IMPLEMENTATION_ONLY",
+    "objective": "Implement the complete partial-entry position-episode and quantity-matched protection lifecycle using synthetic/non-holdout tests only.",
+    "production_allowed_paths": [
+      "src/tradebot/backtest/execution.py",
+      "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+      "src/tradebot/execution/admission/oto_protection_store.py",
+      "src/tradebot/execution/admission/store.py",
+      "src/tradebot/execution/admission_gateway.py"
+    ],
+    "test_allowed_paths": [
+      "tests/test_oto_protection_store.py",
+      "tests/test_execution_lifecycle_store.py",
+      "tests/test_admission_gateway.py",
+      "tests/backtest/test_execution.py",
+      "tests/backtest/test_runner.py",
+      "tests/backtest/test_partial_fill_protection_lifecycle.py"
+    ],
+    "documentation_allowed_paths": [
+      "reports/phase9/**",
+      "automation/claude/phase9-state.json",
+      "PROJECT.md"
+    ],
+    "required_semantics": [
+      "Open and reciprocally link an episode on the first authenticated positive entry fill.",
+      "Keep active protective authority exactly equal to actual open quantity.",
+      "Safely preserve, adjust, cancel, or complete the unfilled parent remainder without under-protection.",
+      "Handle later parent fills atomically without temporary under-protection.",
+      "Route same-bar and later exits through authenticated partial-entry close authority.",
+      "Prevent overlapping OTO-child, strategy-exit, and pending-partial-close sell authority.",
+      "Preserve existing stale-episode, intervening-trigger, relationship, and fail-closed checks."
+    ],
+    "required_gates": [
+      "Synthetic regression fails before implementation and passes afterward.",
+      "Focused normal and Python -O suites pass.",
+      "Relevant execution, admission, risk, and backtest neighbor suites pass.",
+      "Ruff and Black checks pass.",
+      "Independent Codex capital-safety review reports no unresolved critical or important finding.",
+      "New engine closure identity is computed and recorded."
+    ],
+    "post_implementation_boundary": "Return to Cowork for independent review and a separate determination. Implementation approval does not authorize any holdout execution."
+  },
+  "explicitly_withheld": [
+    "Any retry or reuse of the exhausted Option E execution authority",
+    "Any additional holdout execution",
+    "Any retroactive supersession completion marker",
+    "Any mutation or deletion of the original seal, 12 receipts, three sidecars, three terminal records, or incident evidence",
+    "Any candidate, parameter, fold, window, cost, data, or policy-semantic change",
+    "Any weakening or special-casing of the relationship checker",
+    "Gate A",
+    "Paper trading",
+    "Live trading",
+    "Broker, account, or order endpoints",
+    "Network or credential access"
+  ],
+  "future_human_boundary": "Any additional holdout execution requires fresh explicit Mark authorization after remediation and before a new Cowork execution adjudication.",
+  "cowork_questions": [
+    "Does Cowork approve the closed-scope synthetic-only implementation authority exactly as requested?",
+    "Does Cowork agree that the prior execution authority is exhausted and that the 12 receipts plus three terminal records must remain immutable evidence with no retroactive completion markers?",
+    "After remediation, must all 15 keys be rerun under one new engine identity, may only the three BTC keys be considered under a new identity, or may BTC remain parked while the four unaffected strategies proceed? This third determination is requested as guidance only and does not authorize execution."
+  ],
+  "authorization_booleans": {
+    "implementation": false,
+    "holdout_execution": false,
+    "gate_a": false,
+    "paper": false,
+    "live": false,
+    "broker_account_order": false
+  }
+}

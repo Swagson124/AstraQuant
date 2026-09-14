@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_option_e_execution_incident_independent_codex_review",
+  "reviewed_at": "2026-09-14T02:48:01.8107031Z",
+  "reviewer": {
+    "provider": "OpenAI Codex",
+    "model": "gpt-6-astra",
+    "reasoning_effort": "xhigh",
+    "session_id": "01a09dbf-edf9-7052-9b42-55d41fbd0542",
+    "independent_of_execution_implementation": true
+  },
+  "verdict": "INCIDENT_CONFIRMED_REMEDIATION_REQUIRED",
+  "scope": {
+    "incident_path": "reports/phase9/task8_option_e_execution_incident.json",
+    "incident_sha256": "b1aac68dc838631131670d796fbb5a7828be982a3e5b06b0a83e680609dce955",
+    "file_manifest_path": "reports/phase9/task8_option_e_execution_incident_file_manifest.json",
+    "file_manifest_sha256": "baa942d950121b10ad5f8eb7ac20656fd1cd04dcab858df06ce2fa459fde6ce7",
+    "source_inspection_only": true,
+    "holdout_execution_performed": false,
+    "files_edited": false,
+    "network_or_broker_access": false
+  },
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "id": "P9-T8-OE-C6-1",
+      "title": "Partial entry fills create positive exposure without a routable position episode or active quantity-matched protection",
+      "classification": "shared engine implementation gap, not a BTC parameter/cost defect and not a false-positive safety stop",
+      "trace": [
+        "src/tradebot/core/engine.py:210 advances execution before the next signal",
+        "src/tradebot/backtest/execution.py:1619 and :1805 permit liquidity-constrained partial parent fills",
+        "src/tradebot/backtest/execution.py:1815 keeps the OTO protective child HELD until full parent fill",
+        "src/tradebot/execution/admission/execution_lifecycle_store.py:286 and :295 record PARTIALLY_FILLED but materialize episode/protection only for FILLED",
+        "src/tradebot/execution/admission/phase7b_close_reservation_models.py:405 records that partial-fill episode opening has no production writer",
+        "src/tradebot/execution/admission_gateway.py:354 and :467 cannot route the later exit through a current episode and correctly reject stale-episode attribution",
+        "src/tradebot/execution/admission/protective_exit_handoff_store.py:6123 enforces the relationship refusal",
+        "src/tradebot/backtest/runner.py:2656, :2786, and :3204 authenticate and emit the narrow capital-safety incident",
+        "scripts/run_validation.py:6581 correctly stops Option E under C-6 without publishing completions"
+      ],
+      "required_action": "Remediate the full partial-entry lifecycle with synthetic-only TDD; do not weaken the safety checker or simply materialize a mismatched full-size protective child."
+    },
+    {
+      "severity": "IMPORTANT",
+      "id": "P9-T8-OE-C6-2",
+      "title": "The safety rejection is correct",
+      "classification": "expected fail-closed behavior exposed a preceding lifecycle defect",
+      "evidence": [
+        "All three BTC cost variants have positive partial fills, released_quantity 0, no fresh episode, and the same stale 2021 closure.",
+        "The three outcomes are concurrent members of one authorized 15-key batch, not three retries.",
+        "Twelve non-BTC receipts plus three BTC terminal records account for all 15 authorized keys."
+      ],
+      "required_action": "Describe BTC as technically ineligible/inconclusive under the current engine, not economically unprofitable or inherently unsafe."
+    },
+    {
+      "severity": "IMPORTANT",
+      "id": "P9-T8-OE-C6-3",
+      "title": "The previous execution authority is exhausted",
+      "classification": "binding Cowork condition C-6",
+      "required_action": "No retry, no reuse of the Option E authority, no retroactive completion markers, and no additional holdout run without fresh Mark authorization and fresh Cowork approval."
+    }
+  ],
+  "permissible_remediation": {
+    "objective": "Create a position episode on the first authenticated positive entry fill; maintain active protection for exactly real open quantity; safely handle remaining parent quantity and later fills; route exits without overlapping sell authority; preserve stale-episode and relationship checks.",
+    "synthetic_only": true,
+    "holdout_data_forbidden": true,
+    "holdout_execution_forbidden": true,
+    "completion_markers_forbidden": true
+  },
+  "recommended_next_step": "Request Cowork authorization for closed-scope synthetic-only remediation before any Gate A or paper-trading determination."
+}

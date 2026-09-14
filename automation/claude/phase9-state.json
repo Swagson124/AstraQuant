@@ -5,8 +5,8 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "1ccb1153102b8a4d102351f05c737decfeb142ec",
-  "last_completed_head_subject": "feat: add closed-scope option-e execution driver",
+  "last_completed_head": "154b92605967b4087290473b5954e54b7896186b",
+  "last_completed_head_subject": "docs: record option-e execution driver approval",
   "completed_gates": [
     "phase-9-task-9-documentation-and-audit-ready-closure",
     "phase8-consolidated-cowork-audit",
@@ -25,12 +25,16 @@
     "phase9-task8-bf1-evidence-remediation-and-cowork-option-e-reapproval",
     "phase9-task8-option-e-supersession-implementation-committed-4523cc7",
     "phase9-task8-cowork-rebind-approval-received-5dd548b",
-    "phase9-task8-option-e-execution-driver-reviewed-and-committed-1ccb115"
+    "phase9-task8-option-e-execution-driver-reviewed-and-committed-1ccb115",
+    "phase9-task8-option-e-execution-driver-cowork-approved-dbb0ef5",
+    "phase9-task8-option-e-single-pass-accounted-12-receipts-3-terminal-c6-incident"
   ],
-  "next_task": "phase-9-task-8-cowork-adjudication-of-exact-option-e-execution-driver",
+  "next_task": "phase-9-task-8-c6-incident-cowork-adjudication-for-synthetic-only-partial-fill-lifecycle-remediation",
   "remaining_roadmap": [
-    "phase-9-task-8-cowork-adjudication-of-exact-option-e-execution-driver",
-    "phase-9-task-8-option-e-supersession-execution-only-after-cowork-rebind-approval",
+    "phase-9-task-8-c6-incident-cowork-adjudication-for-synthetic-only-partial-fill-lifecycle-remediation",
+    "phase-9-task-8-partial-fill-lifecycle-remediation-only-if-cowork-approved",
+    "phase-9-task-8-post-remediation-independent-review-and-cowork-determination",
+    "phase-9-task-8-closure-with-no-additional-holdout-execution-unless-fresh-mark-and-cowork-authority",
     "phase-9-task-9-documentation-and-exact-candidate-reseal",
     "phase-9-consolidated-cowork-audit"
   ],
@@ -38,13 +42,16 @@
     "P9-B2/P9-B3: exact audit candidate must be the final sealing HEAD, with no later commits.",
     "P9-I1: independent review/documentation evidence must acknowledge the existing rejected Cowork verdict history (BF-1) alongside the subsequent approval.",
     "P9-I4 is closed: Cowork's rebind approval at reports/phase9/task8_option_e_cowork_rebind_approval.json (sha256 5dd548bd6661ef4f5bf91e7d212b9cecc8e321da34c490282ba4ac77e46a9ca6) binds implementation commit 4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a and the post-implementation identities.",
-    "The closed-scope execution driver at commit 1ccb1153102b8a4d102351f05c737decfeb142ec passed independent Codex review and focused gates. Because it is a new marker-capable orchestration path outside Cowork's earlier file binding, Cowork must adjudicate the exact driver and invocation before the single authorized pass is executed.",
-    "Mark's read-only historical-data authorization (local credentials, BTC venue 'us'; account/order/paper/live endpoints excluded) and the engine identity/policy/dataset/15-run-key bindings from Cowork's Option E adjudication approval remain valid and unchanged; they are not outstanding items."
+    "P9-T8-OE-C6-1: the single authorized Option E pass exposed a shared engine lifecycle gap: positive partial entry fills are recorded before a current position episode and active quantity-matched protective authority exist. All three BTC cost variants failed closed with partial_fill_entry_no_episode_protective_exit_relationship_mismatch.",
+    "The safety rejection was correct. Twelve non-BTC receipts and three BTC terminal records account for all 15 authorized keys; no supersession completion records were published and none may be backfilled.",
+    "Cowork condition C-6 exhausted the prior execution authority. No retry or additional holdout execution is authorized. The preserved incident requires Cowork adjudication before synthetic-only engine remediation may begin.",
+    "Mark's prior read-only historical-data authorization does not authorize any additional execution. Any future holdout run requires fresh explicit Mark authorization and a new Cowork execution approval."
   ],
   "human_boundaries": [
     "Read-only historical-data credential access (local credentials, BTC venue 'us') is already authorized by Mark; account/order/paper/live endpoints remain excluded.",
-    "Option E supersession implementation and replay execution require BOTH Mark's authorization (on record) AND a separate Cowork adjudication approval of the exact same record; neither alone is sufficient.",
-    "The new closed-scope execution driver and exact invocation require Cowork adjudication before the one authorized pass may begin.",
+    "The prior Option E execution authority is exhausted under Cowork condition C-6; retry, resume, additional execution, and retroactive completion markers are forbidden.",
+    "Cowork must adjudicate the exact C-6 incident and the requested synthetic-only partial-fill lifecycle remediation scope before implementation begins.",
+    "Any future holdout execution requires fresh explicit Mark authorization plus a separate Cowork approval bound to a new append-only namespace and exact identities.",
     "Cowork must audit the exact completed Phase 9 candidate.",
     "Gate A remains Mark's explicit decision after validation and Cowork approval.",
     "Paper trading and live trading are unauthorized; live also requires explicit in-session confirmation."
@@ -54,5 +61,5 @@
     "human_required",
     "complete"
   ],
-  "notes": "The 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8 historical execution/evidence was never completed. Option D capital-safety remediation is complete at commit bd30fde2e48b624535de39515eb6605ddbad6ac6 (engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174; PROJECT.md §84). Mark selected Option E and authorized requesting Cowork adjudication of one append-only dual-authority supersession record (15 run keys, that engine identity, worker_count: 14 policy, no candidate/parameter/fold/window/policy-semantic/cost changes). Cowork's first adjudication (against HEAD eb2043fc63cb696befc815666b84c9d598f2a990) rejected the request solely on BF-1 (missing engine-level contamination disclosure), 10/11 checks passed. That BF-1 disclosure was remediated as evidence-only. Cowork's Option E adjudication approval artifact then approved the BF-1-remediated design plus one later execution pass, subject to binding conditions C-1..C-7. Claude Sonnet High implemented that approved design under strict TDD; it is committed and pushed at exact HEAD 4523cc7d6fbcac38b35a8a42ba0a3ed2a406e82a, touching exactly scripts/run_validation.py, tests/test_architecture_boundaries.py, tests/backtest/test_phase9_holdout_supersession.py, and reports/phase9/task8_option_e_supersession_record.json (PROJECT.md §85). The prepared record is inert (record_schema A_pre_preflight_authority, execution_status not_yet_performed, all 15 reconstructed_run_key_digest values null); no production seal was read/reconstructed and no deterministic real preflight, holdout execution, Gate A, paper, live, or account/order action occurred. Cowork's fresh rebind approval is now present and closes the post-implementation runner-binding defect. A closed-scope execution driver was independently reviewed, committed, and pushed at 1ccb1153102b8a4d102351f05c737decfeb142ec; no production execution occurred. Because that new driver is a marker-capable orchestration path outside the earlier approval's file binding, it requires Cowork adjudication before the one authorized pass. Independent Codex Astra (xhigh) review at these exact final hashes returned APPROVE_COMMIT_ELIGIBILITY with zero findings (statically verified; Astra's sandbox cannot execute Python, so test counts are Claude's evidence). Phase 9 remains human_required, not ready_for_cowork_audit, pending Cowork adjudication of the exact execution driver and invocation. The original seal remains immutable and untouched."
+  "notes": "The 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8 historical execution/evidence was never completed. Option D capital-safety remediation is complete at commit bd30fde2e48b624535de39515eb6605ddbad6ac6 (engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174; PROJECT.md §84). Mark selected Option E and authorized requesting Cowork adjudication of one append-only dual-authority supersession record (15 run keys, that engine identity, worker_count: 14 policy, no candidate/parameter/fold/window/policy-semantic/cost changes). Cowork approved the BF-1-remediated design, rebind, and exact execution driver subject to C-1..C-7. The exact approved driver ran once from execution HEAD 154b92605967b4087290473b5954e54b7896186b and exited nonzero under C-6 after accounting for all 15 keys: 12 durable non-BTC receipts and three BTC capital-safety terminal records. All three BTC cost variants exposed the same shared engine defect, partial_fill_entry_no_episode_protective_exit_relationship_mismatch, at the same 2026-03-02 partial-entry/exit sequence. No retry occurred, no completion records were published, and the exhausted authority cannot be reused. The original seal, 12 receipts, three sidecars, three terminal records, and 224-file incident namespace inventory remain preserved and hash-bound. Independent Codex Astra xhigh review confirmed the safety rejection is correct and the root cause is a missing partial-entry episode/protection lifecycle, not a parameter or cost defect. Phase 9 remains human_required, not ready_for_cowork_audit, pending Cowork adjudication of implementation-only, synthetic/non-holdout remediation. Gate A, paper, live, broker/account/order endpoints, and any additional holdout execution remain unauthorized."
 }

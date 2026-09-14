@@ -1,0 +1,1137 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_option_e_execution_incident_file_manifest",
+  "recorded_at": "2026-09-14T02:43:34.4037439Z",
+  "roots": [
+    "data/phase9-option-e-output",
+    "data/phase9-option-e-work"
+  ],
+  "canonicalization": {
+    "method": "UTF-8 bytes of PowerShell ConvertTo-Json -Compress over the entries array at depth 4; entry property order is path, bytes, sha256; entries sorted ordinally by source FullName",
+    "entries_payload_sha256": "906f24372128f6e8eeb4a6bee6595ba5ced2d24bbab6f50f5022d1840c4f1623"
+  },
+  "file_count": 224,
+  "total_bytes": 138551282,
+  "entries": [
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/config.json",
+      "bytes": 224,
+      "sha256": "6721c5bac4b34d3a116e36d5853bca79f7bf918cf37c709f471b32e705974d7a"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/equity_curve.jsonl",
+      "bytes": 40254,
+      "sha256": "a9445c8a559f269398d703ab23ac80a9088e92c0bb0fde1fba5065a59fe41def"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/execution_results.jsonl",
+      "bytes": 2391,
+      "sha256": "59656c3018630cf8b3c306cd7d527f4c544b501b83740a2180e105913984fcf2"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/manifest.json",
+      "bytes": 962,
+      "sha256": "4dcf443c9e0068689f98f270ab564e4d034adc8641a4e80a43c8791bd744beec"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/metrics.json",
+      "bytes": 3297,
+      "sha256": "25a4ac42e8226a6c5448f12d797a967b1459a0c4c9cad6385f3d16723dcfbc12"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/provenance.json",
+      "bytes": 1142,
+      "sha256": "1f0afd2e1f7ca92086194e4732b553f2014a11141e67b1b21cbd2b02c49f5610"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/receipt.json",
+      "bytes": 1356,
+      "sha256": "e3871a05446a5f2baa3e8dd10cd5d63ee7b20514e0ed75ec55517d8defeee58b"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/round_trip_trades.jsonl",
+      "bytes": 1108,
+      "sha256": "62c7c73866f66362ab6cb5594a4fb974088e6d0ff3e06641816c661bb0907ed1"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/strategy_comparison.json",
+      "bytes": 149,
+      "sha256": "3522e7b8e6d11b6c47dd404006176d23d580859e954c617b521f25bb32b27e80"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/07adf9246def963fcc856711e6b61da203fd053ec2dee1cc136e8d4e933804b3/validation_run_key.json",
+      "bytes": 1181,
+      "sha256": "d21f8f019571cf7f0a632cf498b10fa4e6d559b7dfd256e382b9195ddd4f3028"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/config.json",
+      "bytes": 224,
+      "sha256": "04f67c3347750804750ba56b1cb14d28a9856bedcab09c68197ea1dd5219e259"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/equity_curve.jsonl",
+      "bytes": 40854,
+      "sha256": "11ba730a04a540fcb78e5f348b16bb03d0cd65726a9a6e0bc3a182cbaa6237c5"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/execution_results.jsonl",
+      "bytes": 14571,
+      "sha256": "890cc1f63b6b4af76ea85cb790ae520deb1537bb4ffb46499fae67d32589d5c6"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/manifest.json",
+      "bytes": 962,
+      "sha256": "0af12a996c3a2219d6efc669e46c126e0d54c3627431bca79659eb951490d2e9"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/metrics.json",
+      "bytes": 3374,
+      "sha256": "353d9a2ffe01753562271d9e84d3b1f005f090b74c20ea8df0c3b71d941ea8f1"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/provenance.json",
+      "bytes": 1142,
+      "sha256": "c31beeb7fb12cd60dffe6cd71c32c25e9251a406bbaef2660a0016a695310f44"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/receipt.json",
+      "bytes": 1356,
+      "sha256": "58db02f166b67b524b34f36582a1f35e4d197127fef1f444bc07c8934e902302"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/round_trip_trades.jsonl",
+      "bytes": 1656,
+      "sha256": "6ddb1e58e5d4f689a0e3d54ae1388e6b25d715ec43436bd3cdbb3ab430686a2b"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/strategy_comparison.json",
+      "bytes": 152,
+      "sha256": "ab02850792204e91a0b3a98c0635fd5c4292d5b2ccc7fb178c83be4a85f5bbe6"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/1e07c224e2cb26b48cfb20db7d7df6ce676b1b85c5807fc8d152ff8b05e7e8bb/validation_run_key.json",
+      "bytes": 1181,
+      "sha256": "cb10ad20aca01bb54332288c6438bc6d2f6ac3c0ba173227db2ede088b4f82d5"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/config.json",
+      "bytes": 224,
+      "sha256": "6721c5bac4b34d3a116e36d5853bca79f7bf918cf37c709f471b32e705974d7a"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/equity_curve.jsonl",
+      "bytes": 533164,
+      "sha256": "27f6073bd93c54cc1102efab40b8981ea688d6b217414298013b93f5948ef42e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/execution_results.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/manifest.json",
+      "bytes": 962,
+      "sha256": "28bbd0c9e39c025a63afc70e35122aa5f07e9861549444c7dc5e0e4c1805f538"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/metrics.json",
+      "bytes": 1409,
+      "sha256": "19a8f11637f5c51d08789f6e0dbc4eff69d6fd180fbedc6f916944f8069cb509"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/provenance.json",
+      "bytes": 1177,
+      "sha256": "04702a338ade1892440b85baf47dc396c0965167d8f780822dc63a0cc477eaed"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/receipt.json",
+      "bytes": 1355,
+      "sha256": "6fd45357d4c73da6f17c2b2f1cebf551a55a2377713a2c16b21f81a93b796911"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/round_trip_trades.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/strategy_comparison.json",
+      "bytes": 15,
+      "sha256": "7a0b7943ccd293821e69c3413abdfebf3d74e3d9a2a92c2f362a7fcbab72f8b3"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/41043c60cc78b0ffb07163d565524108bff7fa5a9faa6a843a8c4e04b137ffcc/validation_run_key.json",
+      "bytes": 1180,
+      "sha256": "cfbad62f843ba510e8a419448c70fd668d38b17b2c59951554ccc891948bc0b6"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/config.json",
+      "bytes": 224,
+      "sha256": "7f8c3347339a278b9d60936cff955f1569befae05d5f416f2f641dbf864c05a1"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/equity_curve.jsonl",
+      "bytes": 40254,
+      "sha256": "dbfd0a8000759e96781740daf28dc81ae127a59f3316132bfef0beab9c018969"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/execution_results.jsonl",
+      "bytes": 2390,
+      "sha256": "a29ffdfb494beea1df5649a32561a55581c5fecad5fff8900145480fa6f8023c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/manifest.json",
+      "bytes": 962,
+      "sha256": "7409175be2ea0ab8edba6dbddd2a7ac4ca2cad491093fa61aa28f49bb43ef83e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/metrics.json",
+      "bytes": 3301,
+      "sha256": "fbe878107049ac2feb8df90f351ab81afb3d02a786edb16edd7861b4c9abd5c6"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/provenance.json",
+      "bytes": 1142,
+      "sha256": "1f0afd2e1f7ca92086194e4732b553f2014a11141e67b1b21cbd2b02c49f5610"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/receipt.json",
+      "bytes": 1356,
+      "sha256": "21b0837f6ed8981a640958dec6dcbf20f5d8ca39fdb4f898a1252267ba581e3c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/round_trip_trades.jsonl",
+      "bytes": 1107,
+      "sha256": "0e3eb9f32df3e9e6edc3ac771b7d6c52b41b054f7357e0e59633f7fcca615f43"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/strategy_comparison.json",
+      "bytes": 149,
+      "sha256": "355599be3f9469ba7bc59003a025948792e1de0c003011dd0d23554383d49fd2"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/6388c7bafa13edf937253f429adb9792f46479b0be0c617e8b5c1c9161f782b2/validation_run_key.json",
+      "bytes": 1181,
+      "sha256": "31f8219546de5c289de7c103869695cb2cea221acdd8de64b7315e6d7b07ff7c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/config.json",
+      "bytes": 224,
+      "sha256": "7f8c3347339a278b9d60936cff955f1569befae05d5f416f2f641dbf864c05a1"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/equity_curve.jsonl",
+      "bytes": 40854,
+      "sha256": "edaf962e30e269edacc7e1f6ea3813d7205cdc85bd30c86840cf72ea526f2625"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/execution_results.jsonl",
+      "bytes": 14555,
+      "sha256": "56b0292cf2f0f6e07ebbd0a9f9f96df6d671562fdb07065ce9e6d4e7875e2f5c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/manifest.json",
+      "bytes": 962,
+      "sha256": "9df4e0f247629d98e8c0549a65327fdaaef3a8c0f3d7b7c8227f5e629dd0ebbf"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/metrics.json",
+      "bytes": 3386,
+      "sha256": "91bc2915058e7b2436b825ffee2d3b534eee907a82ae8adaa22c5208741d76a3"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/provenance.json",
+      "bytes": 1142,
+      "sha256": "c31beeb7fb12cd60dffe6cd71c32c25e9251a406bbaef2660a0016a695310f44"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/receipt.json",
+      "bytes": 1356,
+      "sha256": "1a421ebf028bb6e969c2b0528dd9a00551fe78dbda9f04f921ba687005541a0c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/round_trip_trades.jsonl",
+      "bytes": 1656,
+      "sha256": "bf68b6098d133709b1565047b8c76a39a93d6afdc38ed61ae3191dd3f5bd5e89"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/strategy_comparison.json",
+      "bytes": 153,
+      "sha256": "9b1b4b58c3f743270a774920e89cb2a59ca3a8f9df061723ca40ae75c11020d4"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/7f3a16b1098ef066b8040f19b20da43214a38bbc733356668d661dcd84384768/validation_run_key.json",
+      "bytes": 1181,
+      "sha256": "e7838aaecf79797b3f9c19685a51ddf244dfcbdca6ea5c2725bde0723ba4bc84"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/config.json",
+      "bytes": 224,
+      "sha256": "7f8c3347339a278b9d60936cff955f1569befae05d5f416f2f641dbf864c05a1"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/equity_curve.jsonl",
+      "bytes": 533164,
+      "sha256": "27f6073bd93c54cc1102efab40b8981ea688d6b217414298013b93f5948ef42e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/execution_results.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/manifest.json",
+      "bytes": 962,
+      "sha256": "7f740eb1d5919496556df2c6bf8aacc704b09e9394aa00d560032669084fb77c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/metrics.json",
+      "bytes": 1409,
+      "sha256": "19a8f11637f5c51d08789f6e0dbc4eff69d6fd180fbedc6f916944f8069cb509"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/provenance.json",
+      "bytes": 1177,
+      "sha256": "04702a338ade1892440b85baf47dc396c0965167d8f780822dc63a0cc477eaed"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/receipt.json",
+      "bytes": 1355,
+      "sha256": "f0f470783ba0bd178a726fddb47af35f95d8a7bb289b869cbe4c3e0d3706c2e2"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/round_trip_trades.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/strategy_comparison.json",
+      "bytes": 15,
+      "sha256": "7a0b7943ccd293821e69c3413abdfebf3d74e3d9a2a92c2f362a7fcbab72f8b3"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/a793536ab35e479b5a5b9924a00d20b20071fa5d61589f182f06990e28a0faee/validation_run_key.json",
+      "bytes": 1180,
+      "sha256": "da6642dd68642163563818e833c5e6c51b51528c6b76f39c5c5bca22ab3acd5e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/config.json",
+      "bytes": 224,
+      "sha256": "04f67c3347750804750ba56b1cb14d28a9856bedcab09c68197ea1dd5219e259"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/equity_curve.jsonl",
+      "bytes": 533164,
+      "sha256": "27f6073bd93c54cc1102efab40b8981ea688d6b217414298013b93f5948ef42e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/execution_results.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/manifest.json",
+      "bytes": 962,
+      "sha256": "bf02f5f53cd86344def5f76d22f25724e9dc7c2cbca68f2024964b1cf9b5b5cd"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/metrics.json",
+      "bytes": 1409,
+      "sha256": "19a8f11637f5c51d08789f6e0dbc4eff69d6fd180fbedc6f916944f8069cb509"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/provenance.json",
+      "bytes": 1177,
+      "sha256": "04702a338ade1892440b85baf47dc396c0965167d8f780822dc63a0cc477eaed"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/receipt.json",
+      "bytes": 1355,
+      "sha256": "02e8baccbb00474375a1f6500fdff54f4805fbb0c449606cc805b546cce996b4"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/round_trip_trades.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/strategy_comparison.json",
+      "bytes": 15,
+      "sha256": "7a0b7943ccd293821e69c3413abdfebf3d74e3d9a2a92c2f362a7fcbab72f8b3"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/b77a37e5dce1c27f2c351827c0ae4c40eba361ca82787f928a678d43e6a89f74/validation_run_key.json",
+      "bytes": 1180,
+      "sha256": "245a34faa01f928642c56ff96bc2a9dfd6684d9096f5eb66546dd277be4515d5"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/config.json",
+      "bytes": 224,
+      "sha256": "04f67c3347750804750ba56b1cb14d28a9856bedcab09c68197ea1dd5219e259"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/equity_curve.jsonl",
+      "bytes": 533164,
+      "sha256": "27f6073bd93c54cc1102efab40b8981ea688d6b217414298013b93f5948ef42e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/execution_results.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/manifest.json",
+      "bytes": 962,
+      "sha256": "4c4680aa1a1b3bffdc7d3c468fe568d8d08de6cf7a360cfadab7a84735c0080c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/metrics.json",
+      "bytes": 1409,
+      "sha256": "19a8f11637f5c51d08789f6e0dbc4eff69d6fd180fbedc6f916944f8069cb509"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/provenance.json",
+      "bytes": 1177,
+      "sha256": "38912cd29b3ad70c117753b90fb6f19e20ebfac96c61f638c21efe2d15e0299e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/receipt.json",
+      "bytes": 1355,
+      "sha256": "cb7a3d31b822cc25a5daf5379b48a4d82569113b988ce91b5ed94551e9ddf531"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/round_trip_trades.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/strategy_comparison.json",
+      "bytes": 15,
+      "sha256": "7a0b7943ccd293821e69c3413abdfebf3d74e3d9a2a92c2f362a7fcbab72f8b3"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/bc4cc7a6e094b7af75803bcf761f25fd24263cc8140c8c5d10ddc3ac32b780b0/validation_run_key.json",
+      "bytes": 1180,
+      "sha256": "4e74e2791b97994bc7ad2dbb4a4b0d7d6865211a4302a2a49a296558fd266811"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/config.json",
+      "bytes": 224,
+      "sha256": "6721c5bac4b34d3a116e36d5853bca79f7bf918cf37c709f471b32e705974d7a"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/equity_curve.jsonl",
+      "bytes": 533164,
+      "sha256": "27f6073bd93c54cc1102efab40b8981ea688d6b217414298013b93f5948ef42e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/execution_results.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/manifest.json",
+      "bytes": 962,
+      "sha256": "1fc788ce5ca3281ae97d4955532927739ddfac09e8598db851c12c175c11f10e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/metrics.json",
+      "bytes": 1409,
+      "sha256": "19a8f11637f5c51d08789f6e0dbc4eff69d6fd180fbedc6f916944f8069cb509"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/provenance.json",
+      "bytes": 1177,
+      "sha256": "38912cd29b3ad70c117753b90fb6f19e20ebfac96c61f638c21efe2d15e0299e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/receipt.json",
+      "bytes": 1355,
+      "sha256": "6f59b6ba48d6164e71333974f59fa27f51e99ece61b84f7030269e477e793e13"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/round_trip_trades.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/strategy_comparison.json",
+      "bytes": 15,
+      "sha256": "7a0b7943ccd293821e69c3413abdfebf3d74e3d9a2a92c2f362a7fcbab72f8b3"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/be0fcd41741f77bffbcc9fa9fe855e05ea6d11a8ab82e811b711d7ab53f7371d/validation_run_key.json",
+      "bytes": 1180,
+      "sha256": "c1c7c8cd193bad7bf9c9c8e5aef9180c322154b3c8cb68adea2a1da3a0eba2bc"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/config.json",
+      "bytes": 224,
+      "sha256": "04f67c3347750804750ba56b1cb14d28a9856bedcab09c68197ea1dd5219e259"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/equity_curve.jsonl",
+      "bytes": 40254,
+      "sha256": "becd548e219e72207b9b63173164dcd304b0fd4e85db704ab7b8d0b0495d5bc2"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/execution_results.jsonl",
+      "bytes": 2391,
+      "sha256": "a4eaaec6523e982eef194dbdcf590ebd93510a4e9e625a265bb1ce70cdab19d9"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/manifest.json",
+      "bytes": 962,
+      "sha256": "48f9b04ac76b06bc7a254f208702e7932e2ff5e84bf14e8e4915fe6bbab6803c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/metrics.json",
+      "bytes": 3300,
+      "sha256": "de51c1fed377dd8e7d7178456634180425bff7199d5293215b18e9c39a15cf24"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/provenance.json",
+      "bytes": 1142,
+      "sha256": "1f0afd2e1f7ca92086194e4732b553f2014a11141e67b1b21cbd2b02c49f5610"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/receipt.json",
+      "bytes": 1356,
+      "sha256": "c9b03d8e73ebb27807e66e00e8745a5d8084fb264fba4d4b95b5737acfea4092"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/round_trip_trades.jsonl",
+      "bytes": 1108,
+      "sha256": "c1890b5744c402c5e233a665a845bc9f2c661d87ef2c5460a26a6af88cc96d8f"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/strategy_comparison.json",
+      "bytes": 149,
+      "sha256": "86ad22c69eb9351ce4fad7097011d5e380eb123818bd6ed3c665cc73e1658e84"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/d978be4cfa9505d98a552fd6fff4a9c4049fd658fe18e1571ef45db212aece28/validation_run_key.json",
+      "bytes": 1181,
+      "sha256": "78956f4f018ef0542160ffb6d5e56c024aef1bba981a2fce8e932185a95a3f8d"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/config.json",
+      "bytes": 224,
+      "sha256": "7f8c3347339a278b9d60936cff955f1569befae05d5f416f2f641dbf864c05a1"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/equity_curve.jsonl",
+      "bytes": 533164,
+      "sha256": "27f6073bd93c54cc1102efab40b8981ea688d6b217414298013b93f5948ef42e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/execution_results.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/manifest.json",
+      "bytes": 962,
+      "sha256": "9b61bd29bb86117edf412b41f97091b809901bc216a26fab1569c814f7ea57a1"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/metrics.json",
+      "bytes": 1409,
+      "sha256": "19a8f11637f5c51d08789f6e0dbc4eff69d6fd180fbedc6f916944f8069cb509"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/provenance.json",
+      "bytes": 1177,
+      "sha256": "38912cd29b3ad70c117753b90fb6f19e20ebfac96c61f638c21efe2d15e0299e"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/receipt.json",
+      "bytes": 1355,
+      "sha256": "6c691991e01f1777ddcddca04beac411bed918f9cfc64f667b11b72df6455100"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/round_trip_trades.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/strategy_comparison.json",
+      "bytes": 15,
+      "sha256": "7a0b7943ccd293821e69c3413abdfebf3d74e3d9a2a92c2f362a7fcbab72f8b3"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/dda4aa10994a7b7e219f694a24c246e1b89bcb3c28ac99e672476926cc377d48/validation_run_key.json",
+      "bytes": 1180,
+      "sha256": "b4730b8001239bc6a47efa73b343e2e6d1bc95c32401e6f72579effa3f02bf43"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/config.json",
+      "bytes": 224,
+      "sha256": "6721c5bac4b34d3a116e36d5853bca79f7bf918cf37c709f471b32e705974d7a"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/control_activations.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/equity_curve.jsonl",
+      "bytes": 40854,
+      "sha256": "60d353adf1a1858e519bb391f6ec69d1f033a95b2d9dcaf24dc08a18c92b813c"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/execution_results.jsonl",
+      "bytes": 14571,
+      "sha256": "296696b1d18b20fff3b2801806c4c4dda7a30f429461165d8015be60e45bd7d9"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/manifest.json",
+      "bytes": 962,
+      "sha256": "b0532dee7460dfed841c7ff34f556f269533bdd4cfa6f3bce59bf174ce640efa"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/metrics.json",
+      "bytes": 3368,
+      "sha256": "a508115b54f814bab80fa04239b2f7ecff931e36dcc061d19bde808f617a23a4"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/provenance.json",
+      "bytes": 1142,
+      "sha256": "c31beeb7fb12cd60dffe6cd71c32c25e9251a406bbaef2660a0016a695310f44"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/receipt.json",
+      "bytes": 1356,
+      "sha256": "31b2759120c3a1cdf1a045e34000ca2d023092223730a67c3635cb86bff3552d"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/round_trip_trades.jsonl",
+      "bytes": 1657,
+      "sha256": "e50c70738d973a7a20a2db657b9faef02dbe151d67ce621c2709fb9a5a12a70a"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/strategy_comparison.json",
+      "bytes": 153,
+      "sha256": "0527971458fe77d48e1b3d48258ce4a41a9de1568b43f420171be31d52e2d798"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/runs/f15c48f944fe578252003f20cffbe080f96dbeb6e92e531c8a62929cb05834b6/validation_run_key.json",
+      "bytes": 1181,
+      "sha256": "04b09052420e2d24a3a2d67c5a069a859a431439104ce20e6881d958f84bdb2d"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/staging/4797ca8a47d54c806ed257ba023253cfd616d74efd13772030bd735f3c635655/capital_safety_ineligible.json",
+      "bytes": 1484,
+      "sha256": "a744f38b874867ae0608de57ff91d635f3bbc529ed1141fcbe21aaebf4ae8f0f"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/staging/4b73d3a7a59e1c68e0e1ff317177e31042166d41d751f0f85fcb792401cf50f5/capital_safety_ineligible.json",
+      "bytes": 1484,
+      "sha256": "8780952291a5f09afd10a8537a2a90104ccb31045113d59f8c51f5a8ddeeedc2"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/staging/c604b96b56356ed5d3a60c0dd5687f773a0d75bf30367399761be1db7fef9077/capital_safety_ineligible.json",
+      "bytes": 1484,
+      "sha256": "af9b470a260cdf3aefcef4c86a1ade429e7e760b715419202f8276712055be99"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/terminal/0f259e2bca1d53248371f3cfe632e54f0456d99c910933deecb0f054226b898c__4797ca8a47d54c806ed257ba023253cfd616d74efd13772030bd735f3c635655.json",
+      "bytes": 3123,
+      "sha256": "d763b53da873976f21fc170baed4e15702878a68bbe82cf277c0d7028ae6593f"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/terminal/0f259e2bca1d53248371f3cfe632e54f0456d99c910933deecb0f054226b898c__4b73d3a7a59e1c68e0e1ff317177e31042166d41d751f0f85fcb792401cf50f5.json",
+      "bytes": 5488,
+      "sha256": "3b6fd6ff61828ee614f11a6d6cd122beb1373a28b091572f50421f8a13677f36"
+    },
+    {
+      "path": "data/phase9-option-e-output/runs-store/terminal/0f259e2bca1d53248371f3cfe632e54f0456d99c910933deecb0f054226b898c__c604b96b56356ed5d3a60c0dd5687f773a0d75bf30367399761be1db7fef9077.json",
+      "bytes": 3123,
+      "sha256": "5329ee23b388a0ae5c892c2a9888d802ab655b5281850ed02dfc36986b9187db"
+    },
+    {
+      "path": "data/phase9-option-e-work/051c0efed10fcab92492855265ce0b52cbca28c135807a7745731ffb3c15d318/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "9d6701a662292cddfee3cea4cff74c56af97cf801e23c51713ccb9b0c8edc1a1"
+    },
+    {
+      "path": "data/phase9-option-e-work/051c0efed10fcab92492855265ce0b52cbca28c135807a7745731ffb3c15d318/data.jsonl",
+      "bytes": 9486962,
+      "sha256": "a8abef3464392ba5be0c52dbdbc609fb392bd511b742ad9dd46cc06b0c19b9ec"
+    },
+    {
+      "path": "data/phase9-option-e-work/051c0efed10fcab92492855265ce0b52cbca28c135807a7745731ffb3c15d318/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/051c0efed10fcab92492855265ce0b52cbca28c135807a7745731ffb3c15d318/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/051c0efed10fcab92492855265ce0b52cbca28c135807a7745731ffb3c15d318/runtime-config/strategies/spy_mean_reversion.yaml",
+      "bytes": 245,
+      "sha256": "6de8added2d55ce70c12bc92e9bd21d7d237f4ad036766f82fff1d52c7a1add5"
+    },
+    {
+      "path": "data/phase9-option-e-work/0a6f78f6d3d519e766ec62acaf715707bc5cef9cdb9a65737bf58c81a59ae91f/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "af33834fd3baf2523d44058ae66cc852500853c3c2d997603974e18d29af6ae6"
+    },
+    {
+      "path": "data/phase9-option-e-work/0a6f78f6d3d519e766ec62acaf715707bc5cef9cdb9a65737bf58c81a59ae91f/data.jsonl",
+      "bytes": 722490,
+      "sha256": "4d0650a0a6d36226e4d89cb87ea8124fda16ebe7dc78b1ab30feb4f13ac27b2b"
+    },
+    {
+      "path": "data/phase9-option-e-work/0a6f78f6d3d519e766ec62acaf715707bc5cef9cdb9a65737bf58c81a59ae91f/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/0a6f78f6d3d519e766ec62acaf715707bc5cef9cdb9a65737bf58c81a59ae91f/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/0a6f78f6d3d519e766ec62acaf715707bc5cef9cdb9a65737bf58c81a59ae91f/runtime-config/strategies/gld_trend_following.yaml",
+      "bytes": 210,
+      "sha256": "087d1f9c040b1e92f12b519c4a6584972a62681d7a6331d9d9066396ca19125f"
+    },
+    {
+      "path": "data/phase9-option-e-work/1c2d28eaee1f38bc4fd4519c5fbc1498f3149205e6d791e2a389f8c83058f916/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "c7850648450ec9f667b27975be448aa1f1de84a3b680b9660f34d7b12cc172b0"
+    },
+    {
+      "path": "data/phase9-option-e-work/1c2d28eaee1f38bc4fd4519c5fbc1498f3149205e6d791e2a389f8c83058f916/data.jsonl",
+      "bytes": 722490,
+      "sha256": "4d0650a0a6d36226e4d89cb87ea8124fda16ebe7dc78b1ab30feb4f13ac27b2b"
+    },
+    {
+      "path": "data/phase9-option-e-work/1c2d28eaee1f38bc4fd4519c5fbc1498f3149205e6d791e2a389f8c83058f916/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/1c2d28eaee1f38bc4fd4519c5fbc1498f3149205e6d791e2a389f8c83058f916/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/1c2d28eaee1f38bc4fd4519c5fbc1498f3149205e6d791e2a389f8c83058f916/runtime-config/strategies/gld_trend_following.yaml",
+      "bytes": 210,
+      "sha256": "087d1f9c040b1e92f12b519c4a6584972a62681d7a6331d9d9066396ca19125f"
+    },
+    {
+      "path": "data/phase9-option-e-work/26fb728ffd51c9c347fff9438c852daf15e2c37c5ae949bf783b3525b83d1905/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "c7850648450ec9f667b27975be448aa1f1de84a3b680b9660f34d7b12cc172b0"
+    },
+    {
+      "path": "data/phase9-option-e-work/26fb728ffd51c9c347fff9438c852daf15e2c37c5ae949bf783b3525b83d1905/data.jsonl",
+      "bytes": 9480473,
+      "sha256": "e24ab6fc27904f96eadfbd69c75c796e4469f141fb5e276ca845d5848d4867d2"
+    },
+    {
+      "path": "data/phase9-option-e-work/26fb728ffd51c9c347fff9438c852daf15e2c37c5ae949bf783b3525b83d1905/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/26fb728ffd51c9c347fff9438c852daf15e2c37c5ae949bf783b3525b83d1905/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/26fb728ffd51c9c347fff9438c852daf15e2c37c5ae949bf783b3525b83d1905/runtime-config/strategies/qqq_mean_reversion.yaml",
+      "bytes": 245,
+      "sha256": "abdd73586c83bf326e4373033a4bf0fa68c2ecf3f6ed6991a3a1d4ce804baf5e"
+    },
+    {
+      "path": "data/phase9-option-e-work/3d989ed66bbd7bcc396ebb08a1496715fd288939bac626923e293473bb728ed3/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "9d6701a662292cddfee3cea4cff74c56af97cf801e23c51713ccb9b0c8edc1a1"
+    },
+    {
+      "path": "data/phase9-option-e-work/3d989ed66bbd7bcc396ebb08a1496715fd288939bac626923e293473bb728ed3/data.jsonl",
+      "bytes": 9480473,
+      "sha256": "e24ab6fc27904f96eadfbd69c75c796e4469f141fb5e276ca845d5848d4867d2"
+    },
+    {
+      "path": "data/phase9-option-e-work/3d989ed66bbd7bcc396ebb08a1496715fd288939bac626923e293473bb728ed3/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/3d989ed66bbd7bcc396ebb08a1496715fd288939bac626923e293473bb728ed3/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/3d989ed66bbd7bcc396ebb08a1496715fd288939bac626923e293473bb728ed3/runtime-config/strategies/qqq_mean_reversion.yaml",
+      "bytes": 245,
+      "sha256": "abdd73586c83bf326e4373033a4bf0fa68c2ecf3f6ed6991a3a1d4ce804baf5e"
+    },
+    {
+      "path": "data/phase9-option-e-work/4bde5b746726399321b1ee58eefa5f494f31bbbd65fd8c42ab46bde39aee3722/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "af33834fd3baf2523d44058ae66cc852500853c3c2d997603974e18d29af6ae6"
+    },
+    {
+      "path": "data/phase9-option-e-work/4bde5b746726399321b1ee58eefa5f494f31bbbd65fd8c42ab46bde39aee3722/data.jsonl",
+      "bytes": 9480473,
+      "sha256": "e24ab6fc27904f96eadfbd69c75c796e4469f141fb5e276ca845d5848d4867d2"
+    },
+    {
+      "path": "data/phase9-option-e-work/4bde5b746726399321b1ee58eefa5f494f31bbbd65fd8c42ab46bde39aee3722/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/4bde5b746726399321b1ee58eefa5f494f31bbbd65fd8c42ab46bde39aee3722/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/4bde5b746726399321b1ee58eefa5f494f31bbbd65fd8c42ab46bde39aee3722/runtime-config/strategies/qqq_mean_reversion.yaml",
+      "bytes": 245,
+      "sha256": "abdd73586c83bf326e4373033a4bf0fa68c2ecf3f6ed6991a3a1d4ce804baf5e"
+    },
+    {
+      "path": "data/phase9-option-e-work/501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec/backtest_config.yaml",
+      "bytes": 231,
+      "sha256": "a9a094987d3fac8fb0c58a6a823aa2c12f1dbc618dc367e0c06ce69b00899fee"
+    },
+    {
+      "path": "data/phase9-option-e-work/501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec/data.jsonl",
+      "bytes": 13286592,
+      "sha256": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304"
+    },
+    {
+      "path": "data/phase9-option-e-work/501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/501b0be4cffb4c8be4806bf73c910183eb485cb6fd24673e01d602e714dcc9ec/runtime-config/strategies/btc_momentum_breakout.yaml",
+      "bytes": 239,
+      "sha256": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+    },
+    {
+      "path": "data/phase9-option-e-work/629e1f2d1007a102850ddcc257bd2de38822818ffd287419ac6c491cad62cba6/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "af33834fd3baf2523d44058ae66cc852500853c3c2d997603974e18d29af6ae6"
+    },
+    {
+      "path": "data/phase9-option-e-work/629e1f2d1007a102850ddcc257bd2de38822818ffd287419ac6c491cad62cba6/data.jsonl",
+      "bytes": 9486962,
+      "sha256": "a8abef3464392ba5be0c52dbdbc609fb392bd511b742ad9dd46cc06b0c19b9ec"
+    },
+    {
+      "path": "data/phase9-option-e-work/629e1f2d1007a102850ddcc257bd2de38822818ffd287419ac6c491cad62cba6/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/629e1f2d1007a102850ddcc257bd2de38822818ffd287419ac6c491cad62cba6/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/629e1f2d1007a102850ddcc257bd2de38822818ffd287419ac6c491cad62cba6/runtime-config/strategies/spy_mean_reversion.yaml",
+      "bytes": 245,
+      "sha256": "6de8added2d55ce70c12bc92e9bd21d7d237f4ad036766f82fff1d52c7a1add5"
+    },
+    {
+      "path": "data/phase9-option-e-work/88832a26145905d63d57dd8eb63344a70a03f02a9e4c82ee3228e5192399b3d6/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "c7850648450ec9f667b27975be448aa1f1de84a3b680b9660f34d7b12cc172b0"
+    },
+    {
+      "path": "data/phase9-option-e-work/88832a26145905d63d57dd8eb63344a70a03f02a9e4c82ee3228e5192399b3d6/data.jsonl",
+      "bytes": 9486962,
+      "sha256": "a8abef3464392ba5be0c52dbdbc609fb392bd511b742ad9dd46cc06b0c19b9ec"
+    },
+    {
+      "path": "data/phase9-option-e-work/88832a26145905d63d57dd8eb63344a70a03f02a9e4c82ee3228e5192399b3d6/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/88832a26145905d63d57dd8eb63344a70a03f02a9e4c82ee3228e5192399b3d6/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/88832a26145905d63d57dd8eb63344a70a03f02a9e4c82ee3228e5192399b3d6/runtime-config/strategies/spy_mean_reversion.yaml",
+      "bytes": 245,
+      "sha256": "6de8added2d55ce70c12bc92e9bd21d7d237f4ad036766f82fff1d52c7a1add5"
+    },
+    {
+      "path": "data/phase9-option-e-work/98cdecc909d42103bbc740648a1e74c69a6017c837617b4e0eba52bc41055402/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "c7850648450ec9f667b27975be448aa1f1de84a3b680b9660f34d7b12cc172b0"
+    },
+    {
+      "path": "data/phase9-option-e-work/98cdecc909d42103bbc740648a1e74c69a6017c837617b4e0eba52bc41055402/data.jsonl",
+      "bytes": 711266,
+      "sha256": "2816247a36936c8ee799340bd13edce0f697467b2ef289e6682c5a18e4e7bb40"
+    },
+    {
+      "path": "data/phase9-option-e-work/98cdecc909d42103bbc740648a1e74c69a6017c837617b4e0eba52bc41055402/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/98cdecc909d42103bbc740648a1e74c69a6017c837617b4e0eba52bc41055402/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/98cdecc909d42103bbc740648a1e74c69a6017c837617b4e0eba52bc41055402/runtime-config/strategies/uso_trend_following.yaml",
+      "bytes": 210,
+      "sha256": "5ba1994deb0183ebef408e7d811a4a4e3ea42464f7403a567f15668904ac8fe7"
+    },
+    {
+      "path": "data/phase9-option-e-work/9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253/backtest_config.yaml",
+      "bytes": 231,
+      "sha256": "c00b2e4dc28a061ba233198d3a7a0636d8a004e49a7fe20b27703de422bb84d3"
+    },
+    {
+      "path": "data/phase9-option-e-work/9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253/data.jsonl",
+      "bytes": 13286592,
+      "sha256": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304"
+    },
+    {
+      "path": "data/phase9-option-e-work/9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/9a279c9a2fe67152602c252d04f2a17e839b78867a74c046a670549bf18b7253/runtime-config/strategies/btc_momentum_breakout.yaml",
+      "bytes": 239,
+      "sha256": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+    },
+    {
+      "path": "data/phase9-option-e-work/a80691f144d18cd4440584510e8f0c51f4aa8b28bce552588e625766319b80ed/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "9d6701a662292cddfee3cea4cff74c56af97cf801e23c51713ccb9b0c8edc1a1"
+    },
+    {
+      "path": "data/phase9-option-e-work/a80691f144d18cd4440584510e8f0c51f4aa8b28bce552588e625766319b80ed/data.jsonl",
+      "bytes": 722490,
+      "sha256": "4d0650a0a6d36226e4d89cb87ea8124fda16ebe7dc78b1ab30feb4f13ac27b2b"
+    },
+    {
+      "path": "data/phase9-option-e-work/a80691f144d18cd4440584510e8f0c51f4aa8b28bce552588e625766319b80ed/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/a80691f144d18cd4440584510e8f0c51f4aa8b28bce552588e625766319b80ed/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/a80691f144d18cd4440584510e8f0c51f4aa8b28bce552588e625766319b80ed/runtime-config/strategies/gld_trend_following.yaml",
+      "bytes": 210,
+      "sha256": "087d1f9c040b1e92f12b519c4a6584972a62681d7a6331d9d9066396ca19125f"
+    },
+    {
+      "path": "data/phase9-option-e-work/ab6e082e5d1b8efb91655ab32b34b9df0bec5ff675bc6d808339d994eabf0f13/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "af33834fd3baf2523d44058ae66cc852500853c3c2d997603974e18d29af6ae6"
+    },
+    {
+      "path": "data/phase9-option-e-work/ab6e082e5d1b8efb91655ab32b34b9df0bec5ff675bc6d808339d994eabf0f13/data.jsonl",
+      "bytes": 711266,
+      "sha256": "2816247a36936c8ee799340bd13edce0f697467b2ef289e6682c5a18e4e7bb40"
+    },
+    {
+      "path": "data/phase9-option-e-work/ab6e082e5d1b8efb91655ab32b34b9df0bec5ff675bc6d808339d994eabf0f13/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/ab6e082e5d1b8efb91655ab32b34b9df0bec5ff675bc6d808339d994eabf0f13/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/ab6e082e5d1b8efb91655ab32b34b9df0bec5ff675bc6d808339d994eabf0f13/runtime-config/strategies/uso_trend_following.yaml",
+      "bytes": 210,
+      "sha256": "5ba1994deb0183ebef408e7d811a4a4e3ea42464f7403a567f15668904ac8fe7"
+    },
+    {
+      "path": "data/phase9-option-e-work/cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d/backtest_config.yaml",
+      "bytes": 231,
+      "sha256": "994899ca3d8418a808a2242a5ae9eb8a3a3445a4d70fbaf91fae04fa4fe14b72"
+    },
+    {
+      "path": "data/phase9-option-e-work/cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d/data.jsonl",
+      "bytes": 13286592,
+      "sha256": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304"
+    },
+    {
+      "path": "data/phase9-option-e-work/cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/cc6316bad4b5a3610e7266b128f2375fa65571412b5e01fdd7d8ed2261e2918d/runtime-config/strategies/btc_momentum_breakout.yaml",
+      "bytes": 239,
+      "sha256": "78bab1f44fc3967bef91a79e242d64c95c0fba89999c9d68b31f86a84d01825d"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/calendar/2021.json",
+      "bytes": 21673,
+      "sha256": "ec111c008c70d0f92a9f918db85b97d87ad25f7a1980250d41806dd62eb73ca9"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/calendar/2022.json",
+      "bytes": 21587,
+      "sha256": "ba341b9cf35fb54bf4005e3a260fcdd116d60f02e24869ec17fdd4b9cee747d1"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/calendar/2023.json",
+      "bytes": 21501,
+      "sha256": "4e2f21f9bfa707e1292405fea6b0fb786c15ae5d411d213191a90bf4c90fe43a"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/calendar/2024.json",
+      "bytes": 21673,
+      "sha256": "518dc086249a165e07f4c98d3294ff495e69008c7765d13abc10bcf8b94659b7"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/calendar/2025.json",
+      "bytes": 21501,
+      "sha256": "f50ecb3598ab8fcd092fc578bf866bede0203c8f6577f92bdec13fb62e614b5b"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/calendar/2026.json",
+      "bytes": 21587,
+      "sha256": "64895f7749f6b34ec45f95008ae0c7fcc28488123ee1314596d834652c7422e4"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/series/btc_usd-1-hour-calendar-us.jsonl",
+      "bytes": 13286592,
+      "sha256": "fabe456d8f9d00831c9f22ca08954880942d0fc77bb23176227ef625cc556304"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/series/gld-4-hour-session_open-sip.jsonl",
+      "bytes": 722490,
+      "sha256": "4d0650a0a6d36226e4d89cb87ea8124fda16ebe7dc78b1ab30feb4f13ac27b2b"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/series/qqq-15-minute-session_open-sip.jsonl",
+      "bytes": 9480473,
+      "sha256": "e24ab6fc27904f96eadfbd69c75c796e4469f141fb5e276ca845d5848d4867d2"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/series/spy-15-minute-session_open-sip.jsonl",
+      "bytes": 9486962,
+      "sha256": "a8abef3464392ba5be0c52dbdbc609fb392bd511b742ad9dd46cc06b0c19b9ec"
+    },
+    {
+      "path": "data/phase9-option-e-work/dataset-snapshot/series/uso-4-hour-session_open-sip.jsonl",
+      "bytes": 711266,
+      "sha256": "2816247a36936c8ee799340bd13edce0f697467b2ef289e6682c5a18e4e7bb40"
+    },
+    {
+      "path": "data/phase9-option-e-work/de11491d78ff045fb92d9f2ca1446d951c24a9a06cfed74c69dc201ab4d00c2e/backtest_config.yaml",
+      "bytes": 230,
+      "sha256": "9d6701a662292cddfee3cea4cff74c56af97cf801e23c51713ccb9b0c8edc1a1"
+    },
+    {
+      "path": "data/phase9-option-e-work/de11491d78ff045fb92d9f2ca1446d951c24a9a06cfed74c69dc201ab4d00c2e/data.jsonl",
+      "bytes": 711266,
+      "sha256": "2816247a36936c8ee799340bd13edce0f697467b2ef289e6682c5a18e4e7bb40"
+    },
+    {
+      "path": "data/phase9-option-e-work/de11491d78ff045fb92d9f2ca1446d951c24a9a06cfed74c69dc201ab4d00c2e/runtime-config/risk.yaml",
+      "bytes": 2407,
+      "sha256": "d0843498d412e2754f19b0028eb43a3e8ae29e302e6d44c2883efb5c7606589f"
+    },
+    {
+      "path": "data/phase9-option-e-work/de11491d78ff045fb92d9f2ca1446d951c24a9a06cfed74c69dc201ab4d00c2e/runtime-config/settings.yaml",
+      "bytes": 1461,
+      "sha256": "ed72e931a3cf33449e9dc2374ccae77eb4e7937c72940732aab4b5cb0b0d11bf"
+    },
+    {
+      "path": "data/phase9-option-e-work/de11491d78ff045fb92d9f2ca1446d951c24a9a06cfed74c69dc201ab4d00c2e/runtime-config/strategies/uso_trend_following.yaml",
+      "bytes": 210,
+      "sha256": "5ba1994deb0183ebef408e7d811a4a4e3ea42464f7403a567f15668904ac8fe7"
+    }
+  ]
+}
