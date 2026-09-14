@@ -2639,3 +2639,14 @@ the record's own `rebind_requirement`. Status remains `human_required`, not
 - Cowork declined to select a post-remediation Task 8 framing. The observed evidence is insufficient for Gate A under the existing `minimum_oos_round_trips: 100` policy: SPY and QQQ produced zero trades, GLD produced four losing trades at every cost level, USO produced six profitable trades but remains statistically insufficient, and BTC is technically ineligible under the current engine.
 - Claude Code 2.1.233 is installed but its local authentication currently reports `loggedIn: false`. Codex Astra agents are therefore executing the approved remediation and independent zero-trade analysis without waiting for provider authentication.
 - No holdout execution, retry, Gate A, paper, live, broker/account/order, network, credential, candidate, parameter, fold, window, cost, data, or policy-semantic authority is granted.
+
+### §89 Phase 9 Task 8 partial-fill remediation scope blocker (2026-09-14)
+
+- The first synthetic-only TDD cycle produced three expected RED failures: quantity-matched child activation after a partial parent fill, same-bar strategy exit from partial exposure, and later-bar strategy exit from partial exposure.
+- The approved production path boundary is too narrow for a safe implementation. `phase7b_close_reservation_store.py` owns `pending_entry_partial_close` creation/admission and symbol-wide committed sell-authority accounting. `protective_exit_handoff_store.py` owns the relationship authentication protected by Cowork R-1.
+- Implementing around those stores in `admission_gateway.py` would duplicate or bypass capital authority and violate R-1 and R-3. No production implementation is retained.
+- The complete experimental workspace diff was preserved at `reports/phase9/task8_partial_fill_lifecycle_red_workspace_capture.json` (sha256 `8a775bb20573c96fe4c5fd2de0e1c2e0b9ba1cdfd8277ccd701b23bffb13abdb`). Source and test files were then restored exactly to committed HEAD with Mark's explicit approval.
+- The blocker report is `reports/phase9/task8_partial_fill_lifecycle_implementation_blocker.json` (sha256 `f7e125e60b2b058ddca7d41471166242091eb6d00b49e12bebd8c01c46785e23`).
+- The minimum Cowork amendment request is `reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_request.json` (sha256 `3672ec1c1f121cdd88faf1732ca83f8aaa946da52b54797befc607b6692c2282`). It adds exactly two production paths and three direct test paths; all original R-1 through R-7 restrictions remain binding.
+- R-7 is separately satisfied by `reports/phase9/task8_option_e_zero_trade_explanation.json` (sha256 `a07e202b115aed18705ea6c6253ffb1357cdf5b5cb35ba0b568c6bbe450e1513`).
+- No holdout data was read or executed, no retry occurred, and no Gate A, paper, live, broker/account/order, network, credential, parameter, candidate, fold, window, cost, data, or policy-semantic authority is granted.

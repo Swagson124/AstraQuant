@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_implementation_blocker",
+  "status": "blocked_by_approved_path_boundary",
+  "recorded_at_utc": "2026-09-14",
+  "workspace_head_before_report": "54722cb00b752d51e658074d4ba8be7d36048f5d",
+  "approval": {
+    "path": "reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json",
+    "sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+    "decision": "APPROVE_IMPLEMENTATION_ONLY_WITH_CONDITIONS",
+    "binding_conditions": ["R-1", "R-2", "R-3", "R-4", "R-5", "R-6", "R-7"]
+  },
+  "safety_posture": {
+    "production_changes_retained": false,
+    "holdout_data_read": false,
+    "holdout_or_validation_command_executed": false,
+    "network_or_credentials_accessed": false,
+    "broker_account_order_paper_or_live_endpoint_accessed": false,
+    "incident_evidence_modified": false,
+    "option_e_authority_reused": false,
+    "retroactive_completion_markers_written": false
+  },
+  "red_evidence": {
+    "command": "python -m pytest -q tests/backtest/test_execution.py::test_partial_oto_parent_fill_activates_exact_quantity_matched_child tests/backtest/test_partial_fill_protection_lifecycle.py",
+    "result": "3 failed",
+    "expected_failures": [
+      {
+        "test": "test_partial_oto_parent_fill_activates_exact_quantity_matched_child",
+        "reason": "The OTO protective child remains HELD at full requested quantity after a positive partial parent fill."
+      },
+      {
+        "test": "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[same_bar]",
+        "reason": "A same-bar strategy exit cannot reach authenticated close authority because partial exposure has no active quantity-matched protective child and routable partial-entry episode."
+      },
+      {
+        "test": "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[later_bar]",
+        "reason": "The identical lifecycle gap persists for a later strategy exit while the parent remains partially filled."
+      }
+    ]
+  },
+  "exact_blocker": {
+    "summary": "The complete safe lifecycle cannot be implemented inside the six approved production paths without bypassing an unchanged fail-closed store authority.",
+    "facts": [
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py::resolve_live_target_for_exit intentionally authenticates only a fully filled parent entry: state FILLED, released_quantity 0, filled_quantity equal to original_quantity, and original_quantity equal to the protective close grant.",
+      "That unchanged relationship check correctly rejects a partial parent and is explicitly protected by R-1; admission_gateway.py cannot reinterpret or bypass the rejection.",
+      "src/tradebot/execution/admission/phase7b_close_reservation_store.py owns the authenticated pending_entry_partial_close creation/admission path, but its symbol-wide sell-authority accounting counts the already-active OTO protective stop. It therefore cannot create a second pending partial close while protection remains active, which correctly prevents overlapping sell authority.",
+      "A safe strategy exit needs one atomic store-owned transition that cancels the unfilled BUY remainder, supersedes/releases the exact active protective reservation, and claims exactly one pending_entry_partial_close MARKET SELL for actual open quantity.",
+      "Neither store that owns and validates that transition is in the approved production path list. Reimplementing their SQL and authentication rules inside admission_gateway.py would duplicate authority, create a bypass path, and violate R-1 and R-3."
+    ],
+    "minimum_scope_amendment_requested": {
+      "additional_production_paths": [
+        "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+        "src/tradebot/execution/admission/protective_exit_handoff_store.py"
+      ],
+      "additional_test_paths": [
+        "tests/test_phase7b_close_reservation_admission.py",
+        "tests/test_protective_exit_handoff.py",
+        "tests/test_admission_execution_gateway.py"
+      ],
+      "purpose": "Add one authenticated atomic partial-entry supersession seam and its direct store regressions; do not relax existing full-entry handoff checks."
+    }
+  },
+  "changed_paths": [
+    "tests/backtest/test_execution.py",
+    "tests/backtest/test_partial_fill_protection_lifecycle.py",
+    "reports/phase9/task8_partial_fill_lifecycle_implementation_blocker.json"
+  ],
+  "green_gates": {
+    "status": "not_run_after_confirmed_scope_blocker",
+    "reason": "The retained regressions are intentionally RED and no production remediation remains. Running broad normal, optimized, neighbor, Ruff, or Black gates cannot establish implementation completion."
+  },
+  "remaining_conditions": {
+    "R-7_zero_trade_investigation": "not_started; distinct from this implementation-scope blocker and still mandatory before remediation can be declared complete",
+    "engine_identity": "unchanged because no production changes remain; R-5 recomputation is deferred until a complete approved remediation exists"
+  },
+  "required_human_or_cowork_response": "Approve or reject the minimum append-only scope amendment. No implementation should resume until Cowork explicitly authorizes the additional store and test paths."
+}

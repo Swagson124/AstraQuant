@@ -5,8 +5,8 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "154b92605967b4087290473b5954e54b7896186b",
-  "last_completed_head_subject": "docs: record option-e execution driver approval",
+  "last_completed_head": "54722cb00b752d51e658074d4ba8be7d36048f5d",
+  "last_completed_head_subject": "docs: explain zero scored holdout trades",
   "completed_gates": [
     "phase-9-task-9-documentation-and-audit-ready-closure",
     "phase8-consolidated-cowork-audit",
@@ -28,10 +28,12 @@
     "phase9-task8-option-e-execution-driver-reviewed-and-committed-1ccb115",
     "phase9-task8-option-e-execution-driver-cowork-approved-dbb0ef5",
     "phase9-task8-option-e-single-pass-accounted-12-receipts-3-terminal-c6-incident",
-    "phase9-task8-c6-incident-cowork-remediation-approved-ac2c0ce"
+    "phase9-task8-c6-incident-cowork-remediation-approved-ac2c0ce",
+    "phase9-task8-r7-zero-scored-round-trip-explanation-a07e202"
   ],
-  "next_task": "phase-9-task-8-partial-fill-lifecycle-remediation-under-cowork-r1-through-r7",
+  "next_task": "phase-9-task-8-cowork-adjudication-of-minimum-partial-fill-store-scope-amendment",
   "remaining_roadmap": [
+    "phase-9-task-8-cowork-adjudication-of-minimum-partial-fill-store-scope-amendment",
     "phase-9-task-8-partial-fill-lifecycle-remediation-under-cowork-r1-through-r7",
     "phase-9-task-8-post-remediation-independent-review-and-cowork-determination",
     "phase-9-task-8-closure-with-no-additional-holdout-execution-unless-fresh-mark-and-cowork-authority",
@@ -46,12 +48,14 @@
     "The safety rejection was correct. Twelve non-BTC receipts and three BTC terminal records account for all 15 authorized keys; no supersession completion records were published and none may be backfilled.",
     "Cowork condition C-6 exhausted the prior execution authority. No retry or additional holdout execution is authorized. Cowork approved implementation-only, synthetic/non-holdout remediation under binding conditions R-1 through R-7; the defect remains open until implementation, gates, and independent review complete.",
     "Cowork declined to preselect a Task 8 closure/rerun framing. After remediation, Mark must make the scope decision among parking strategies as insufficient, revisiting strategy/parameter design, or redefining Phase 9 deliverables. The holdout results are 0 trades for SPY and QQQ, about -3.2% on 4 GLD trades, about +3.7% on 6 USO trades, and BTC technically ineligible; minimum_oos_round_trips is 100.",
+    "The approved six-file production boundary is insufficient for a safe fix: the atomic partial-entry supersession authority belongs in phase7b_close_reservation_store.py and protective_exit_handoff_store.py. Three synthetic RED regressions failed as expected; all experimental source/test edits were captured and restored. Cowork must approve the exact two-production-file/three-test-file scope amendment before implementation resumes.",
     "Mark's prior read-only historical-data authorization does not authorize any additional execution. Any future holdout run requires fresh explicit Mark authorization and a new Cowork execution approval."
   ],
   "human_boundaries": [
     "Read-only historical-data credential access (local credentials, BTC venue 'us') is already authorized by Mark; account/order/paper/live endpoints remain excluded.",
     "The prior Option E execution authority is exhausted under Cowork condition C-6; retry, resume, additional execution, and retroactive completion markers are forbidden.",
     "Cowork approved the exact synthetic-only partial-fill lifecycle remediation scope under R-1 through R-7; after implementation, independent capital-safety review and a fresh Cowork determination are required.",
+    "Cowork must approve or reject the minimum append-only scope amendment adding the two store-owned authority modules and three direct test files before implementation resumes.",
     "Any future holdout execution requires fresh explicit Mark authorization plus a separate Cowork approval bound to a new append-only namespace and exact identities.",
     "Cowork must audit the exact completed Phase 9 candidate.",
     "Gate A remains Mark's explicit decision after validation and Cowork approval.",
@@ -62,5 +66,5 @@
     "human_required",
     "complete"
   ],
-  "notes": "The 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8 historical execution/evidence was never completed. Option D capital-safety remediation is complete at commit bd30fde2e48b624535de39515eb6605ddbad6ac6 (engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174; PROJECT.md §84). Mark selected Option E and authorized requesting Cowork adjudication of one append-only dual-authority supersession record (15 run keys, that engine identity, worker_count: 14 policy, no candidate/parameter/fold/window/policy-semantic/cost changes). Cowork approved the BF-1-remediated design, rebind, and exact execution driver subject to C-1..C-7. The exact approved driver ran once from execution HEAD 154b92605967b4087290473b5954e54b7896186b and exited nonzero under C-6 after accounting for all 15 keys: 12 durable non-BTC receipts and three BTC capital-safety terminal records. All three BTC cost variants exposed the same shared engine defect, partial_fill_entry_no_episode_protective_exit_relationship_mismatch, at the same 2026-03-02 partial-entry/exit sequence. No retry occurred, no completion records were published, and the exhausted authority cannot be reused. The original seal, 12 receipts, three sidecars, three terminal records, and 224-file incident namespace inventory remain preserved and hash-bound. Independent Codex Astra xhigh review confirmed the safety rejection is correct and the root cause is a missing partial-entry episode/protection lifecycle, not a parameter or cost defect. Cowork adjudication `ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25` approved implementation-only, synthetic/non-holdout remediation under R-1 through R-7 and agreed without qualification that the old authority is exhausted and evidence immutable. Cowork declined to decide Phase 9 strategy scope: the observed evidence is far below the 100-round-trip policy threshold and requires Mark's later scope decision after the safety defect is remediated and the zero-trade result is explained. Phase 9 remains human_required, not ready_for_cowork_audit. Gate A, paper, live, broker/account/order endpoints, and any additional holdout execution remain unauthorized."
+  "notes": "The 2026-08-22 consolidated Cowork audit rejected the handoff. Task 8 historical execution/evidence was never completed. Option D capital-safety remediation is complete at commit bd30fde2e48b624535de39515eb6605ddbad6ac6 (engine identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174; PROJECT.md §84). Mark selected Option E and authorized requesting Cowork adjudication of one append-only dual-authority supersession record (15 run keys, that engine identity, worker_count: 14 policy, no candidate/parameter/fold/window/policy-semantic/cost changes). Cowork approved the BF-1-remediated design, rebind, and exact execution driver subject to C-1..C-7. The exact approved driver ran once from execution HEAD 154b92605967b4087290473b5954e54b7896186b and exited nonzero under C-6 after accounting for all 15 keys: 12 durable non-BTC receipts and three BTC capital-safety terminal records. All three BTC cost variants exposed the same shared engine defect, partial_fill_entry_no_episode_protective_exit_relationship_mismatch, at the same 2026-03-02 partial-entry/exit sequence. No retry occurred, no completion records were published, and the exhausted authority cannot be reused. The original seal, 12 receipts, three sidecars, three terminal records, and 224-file incident namespace inventory remain preserved and hash-bound. Independent Codex Astra xhigh review confirmed the safety rejection is correct and the root cause is a missing partial-entry episode/protection lifecycle, not a parameter or cost defect. Cowork adjudication `ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25` approved implementation-only, synthetic/non-holdout remediation under R-1 through R-7 and agreed without qualification that the old authority is exhausted and evidence immutable. R-7 is satisfied by `task8_option_e_zero_trade_explanation.json`: SPY/QQQ have zero scored completed round trips, not proven zero signals; configuration mismatch, ordinary warm-up failure, skipped pre-score replay, and an unreachable predicate are ruled out. The first synthetic RED cycle produced three expected failures but proved the safe transition requires two store-authority modules omitted from Cowork's original allowed paths. The full experimental diff is preserved, all experimental source/test edits are restored, and no implementation remains. A minimum append-only amendment request adds only phase7b_close_reservation_store.py, protective_exit_handoff_store.py, and their three direct tests. Phase 9 remains human_required, not ready_for_cowork_audit, pending Cowork scope-amendment adjudication. Gate A, paper, live, broker/account/order endpoints, and any additional holdout execution remain unauthorized."
 }

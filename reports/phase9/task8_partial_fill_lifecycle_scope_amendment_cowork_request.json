@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_scope_amendment_cowork_request",
+  "status": "PENDING_COWORK_ADJUDICATION",
+  "requested_at": "2026-09-14T23:46:23.0308088Z",
+  "requestor": "Codex orchestration and independent capital-safety review on behalf of Mark",
+  "base_authority": {
+    "cowork_adjudication_path": "reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json",
+    "cowork_adjudication_sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+    "decision": "APPROVE_IMPLEMENTATION_ONLY_WITH_CONDITIONS",
+    "binding_conditions": [
+      "R-1",
+      "R-2",
+      "R-3",
+      "R-4",
+      "R-5",
+      "R-6",
+      "R-7"
+    ],
+    "current_head": "54722cb00b752d51e658074d4ba8be7d36048f5d"
+  },
+  "blocker_evidence": {
+    "blocker_report_path": "reports/phase9/task8_partial_fill_lifecycle_implementation_blocker.json",
+    "blocker_report_sha256": "f7e125e60b2b058ddca7d41471166242091eb6d00b49e12bebd8c01c46785e23",
+    "red_workspace_capture_path": "reports/phase9/task8_partial_fill_lifecycle_red_workspace_capture.json",
+    "red_workspace_capture_sha256": "8a775bb20573c96fe4c5fd2de0e1c2e0b9ba1cdfd8277ccd701b23bffb13abdb",
+    "red_result": "3 failed for the expected missing partial-fill lifecycle",
+    "experimental_production_changes_retained": false,
+    "experimental_test_changes_retained": false,
+    "workspace_restored_to_committed_source_and_tests": true
+  },
+  "technical_necessity": [
+    {
+      "path": "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+      "reason": "This store owns creation/admission of pending_entry_partial_close reservations and the symbol-wide committed sell-authority accounting that correctly prevents a second close while OTO protection remains active. The required transition must atomically supersede exact protection and claim one exact partial close within this authority."
+    },
+    {
+      "path": "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "reason": "This store owns and authenticates the full-entry protective-exit relationship checks protected by R-1. A narrow partial-entry supersession seam must be implemented beside that authority rather than bypassed or reimplemented in admission_gateway.py."
+    }
+  ],
+  "scope_amendment_requested": {
+    "decision": "APPROVE_MINIMUM_PATH_AMENDMENT",
+    "additional_production_paths": [
+      "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py"
+    ],
+    "additional_test_paths": [
+      "tests/test_phase7b_close_reservation_admission.py",
+      "tests/test_protective_exit_handoff.py",
+      "tests/test_admission_execution_gateway.py"
+    ],
+    "purpose": "Add one authenticated, atomic partial-entry supersession seam and direct store regressions. Do not relax existing full-entry handoff checks.",
+    "all_previously_approved_paths_remain_unchanged": true,
+    "all_conditions_r1_through_r7_remain_binding": true
+  },
+  "required_semantics": [
+    "Cancel or terminally bind the unfilled BUY parent remainder before a competing close can be claimed.",
+    "Supersede or release exactly the active quantity-matched protective reservation inside the owning store authority.",
+    "Atomically claim exactly one pending_entry_partial_close MARKET SELL for actual open quantity.",
+    "Never permit overlapping OTO-child, strategy-exit, and pending-partial-close sell authority.",
+    "Keep all stale-episode, intervening-trigger, full-entry relationship, and fail-closed checks unchanged.",
+    "Use synthetic fixtures only and preserve all Option E incident evidence."
+  ],
+  "r7_status": {
+    "complete": true,
+    "artifact_path": "reports/phase9/task8_option_e_zero_trade_explanation.json",
+    "artifact_sha256": "a07e202b115aed18705ea6c6253ffb1357cdf5b5cb35ba0b568c6bbe450e1513",
+    "required_wording": "SPY and QQQ produced zero scored completed round trips; existing evidence does not establish zero emitted signals."
+  },
+  "explicitly_withheld": [
+    "Any holdout dataset read or execution",
+    "Any retry, resume, or reuse of exhausted Option E authority",
+    "Any retroactive completion marker",
+    "Any mutation or deletion of original seal, receipts, sidecars, terminal records, incident reports, or namespaces",
+    "Any weakening or special-casing of fail-closed checks",
+    "Any candidate, parameter, fold, window, cost, data, or policy-semantic change",
+    "Gate A",
+    "Paper trading",
+    "Live trading",
+    "Broker, account, or order endpoints",
+    "Network or credential access",
+    "Any production or test path beyond the original approval plus this exact amendment"
+  ],
+  "post_implementation_boundary": "After synthetic implementation, deterministic gates, new engine identity, and independent Codex capital-safety review, stop for a fresh Cowork determination. This amendment does not authorize holdout execution.",
+  "authorization_booleans": {
+    "path_amendment": false,
+    "implementation": false,
+    "holdout_execution": false,
+    "gate_a": false,
+    "paper": false,
+    "live": false
+  }
+}
