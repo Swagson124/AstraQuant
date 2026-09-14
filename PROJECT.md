@@ -2629,3 +2629,13 @@ the record's own `rebind_requirement`. Status remains `human_required`, not
 - Independent review is in `reports/phase9/task8_option_e_execution_incident_codex_review.json` (sha256 `5c268de675dd8c368ec8b8867f3baab2720fd31c72cf0a206d8654d8326dd632`).
 - A fresh Cowork request selects the safest remediation path: implementation-only, synthetic/non-holdout TDD for the complete partial-entry episode/protection lifecycle. It does not request or authorize holdout execution. The request is `reports/phase9/task8_option_e_execution_incident_cowork_request.json` (sha256 `36d08109cb5f764442c1194a395c29af0860b35a2882cd01cbcb5ed02957350f`).
 - Phase 9 remains `human_required`. Task 8 is incomplete. Gate A, paper trading, live trading, broker/account/order endpoints, retroactive completion markers, and every additional holdout execution remain unauthorized.
+
+### §88 Phase 9 Task 8 C-6 remediation adjudication (2026-09-13)
+
+- Cowork adjudication is recorded at `reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json` (20,589 bytes; sha256 `ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25`).
+- Ruling 1 approves implementation-only, synthetic/non-holdout remediation of the shared partial-fill lifecycle defect under binding conditions R-1 through R-7.
+- R-1 forbids weakening or special-casing any fail-closed checker. R-2 forbids holdout data as a debugging surface. R-3 requires protection to match actual partial-fill exposure, never the full requested parent quantity. R-4 preserves all incident evidence and permanently forbids retroactive completion markers. R-5 requires the new engine identity to remain distinct from `f9f52f49...`. R-6 confirms Option E authority is exhausted. R-7 requires the zero-trade SPY/QQQ result to be explained before interpretation.
+- Ruling 2 agrees without qualification that the prior authority is exhausted and all evidence is immutable.
+- Cowork declined to select a post-remediation Task 8 framing. The observed evidence is insufficient for Gate A under the existing `minimum_oos_round_trips: 100` policy: SPY and QQQ produced zero trades, GLD produced four losing trades at every cost level, USO produced six profitable trades but remains statistically insufficient, and BTC is technically ineligible under the current engine.
+- Claude Code 2.1.233 is installed but its local authentication currently reports `loggedIn: false`. Codex Astra agents are therefore executing the approved remediation and independent zero-trade analysis without waiting for provider authentication.
+- No holdout execution, retry, Gate A, paper, live, broker/account/order, network, credential, candidate, parameter, fold, window, cost, data, or policy-semantic authority is granted.
