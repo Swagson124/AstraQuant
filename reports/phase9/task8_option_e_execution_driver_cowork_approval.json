@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "kind": "task8_option_e_execution_driver_cowork_approval",
+  "decision": "APPROVE",
+  "status": "execution_driver_and_exact_invocation_approved_one_pass_authorized",
+  "adjudicated_by": "Cowork Claude (independent Phase 9 auditor)",
+  "adjudicated_at_utc": "2026-09-14",
+  "append_only_note": "Additive evidence only. It edits, retracts or reinterprets nothing: the original immutable seal, the incident proposal, Mark's authorization, Cowork's REJECT at task8_option_e_cowork_adjudication.json, Cowork's Option E approval, and Cowork's rebind approval all remain byte-unchanged and were re-hashed as part of this adjudication.",
+  "actions_taken": "Read-only. The production driver was not executed, no holdout data was consumed, no production preflight was run, the seal was not read or reconstructed, and no credential, network, broker, account, order, paper or live endpoint was contacted. The only file written is this verdict.",
+  "bindings": {
+    "handoff_commit": "bb3cd9d866b6d3b1ef040f130f2b5d6135869058",
+    "handoff_commit_subject": "docs: request option-e execution driver adjudication",
+    "driver_implementation_commit": "1ccb1153102b8a4d102351f05c737decfeb142ec",
+    "branch": "codex/phase-9",
+    "local_head_equals_origin_head": true,
+    "reviewed_files": {
+      "scripts/run_phase9_option_e_supersession.py": "88db56193ad98d74f3772c2f64e2568a40377dadb5ef1870dcc11f1111919603",
+      "tests/backtest/test_phase9_option_e_execution_driver.py": "ad1cbeab2a1dddbf72fcdf137d73de2c72f8d791d1aa00f53a81f98593495559"
+    },
+    "request_artifact": {
+      "path": "reports/phase9/task8_option_e_execution_driver_cowork_request.json",
+      "sha256": "a16f84e37317ba30101b64a597273d1fe7e7454705f8d4a4a668e2f875f61a5f",
+      "matched_expected": true
+    },
+    "codex_review_artifact": {
+      "path": "reports/phase9/task8_option_e_execution_driver_codex_review.json",
+      "sha256": "56adf58aa089acfda921109526e5dddc2b25fc04a80abcdbd4e069ce089e88f0",
+      "verdict": "APPROVE",
+      "findings": "0 critical / 0 important / 0 minor"
+    },
+    "existing_rebind_approval": {
+      "path": "reports/phase9/task8_option_e_cowork_rebind_approval.json",
+      "sha256": "5dd548bd6661ef4f5bf91e7d212b9cecc8e321da34c490282ba4ac77e46a9ca6",
+      "unchanged": true,
+      "still_valid": true,
+      "note": "The driver hardcodes this digest as EXPECTED_REBIND_SHA256 and refuses any other value. No new rebind is required because scripts/run_validation.py is byte-unchanged at 2ddd42e8..."
+    },
+    "engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "validation_policy_sha256": "45b87931708f51f632fce3200ffdd05458c346943e0ba31aa4725b9d57627aa4",
+    "worker_count": 14,
+    "dataset_identity": {
+      "canonical_json_sha256": "eebfb5cbabc56d6fd9064876915cdb1c9a184755c82c7f48475d1034c5c2f0df",
+      "raw_file_sha256": "bd01cbe0ea85a61ab8aed94eaa3de06297de52cb7330473c1fcc723187d8e5bd",
+      "note": "The driver uses both conventions correctly and separately: _MANIFEST_FILE_SHA256 against the raw file bytes, _manifest_sha256() against the canonical identity."
+    },
+    "original_seal_payload_sha256": "2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629",
+    "supersession_record_sha256": "a6e21aa0ab707e6d3c8a3ac0cc2bb88c3ee264c94f96c97b73df22218f44ee10",
+    "runner_sha256": "2ddd42e876904ba771a3e9a4614dad7fa8a0a914a5cba171bd1247df87c1e698",
+    "approved_run_key_digests": [
+      "6eaf38eae88b7662e4486326ad235a520bcf2517b138b61f90798a04aa8e19be",
+      "a6539567e1fe7eb8cbfd6d8ffde24b8e85df9e0e7475d264395f37da1788ccc0",
+      "a5300136b93c0ea46c60c40c6d64dbac1051b25f8830dcad8c7605524c7d3999",
+      "2bb3f6076733f448d59cd171e921f4b6b2ed9fbdf177dd86658f5b2d7289407b",
+      "b835a0d6ade9d1bf50784d0929abb2a81fbf53cfe4a7b327688f32e222fcdd12",
+      "73267bd451f9f8a9012ca60b9b55674c0c39284753a4c70e2f6b0fbcc13dc187",
+      "849a15321b93cdcee008100db33b6327d6e10afc27f122d8829d3333d70a1f1d",
+      "e0573c2fd9edcc0395e52eab885a103065e751e7ea2c272db1f4cac580f951a1",
+      "56ee00ff640e1f5580c6bb673cdaf71b6bb29c444aeaa4dfb4831faf7d0b6637",
+      "d10f7a1e15a1751b0d781bd94704cde34ea1b722e17844d8985cd5b9aff6f3a3",
+      "9dc7ffca737fd5b2df99b4ec3feb7fcde461b44d9269dcd98b4d11fbb519e691",
+      "acd35f9ea99ec64948129ba17d180eda63e7d697d34691aafe85ee0448cf7fdb",
+      "46b1ce6688df4e83c42a4299d87720521db996e9c47539f480a9452cd0df0832",
+      "445dd142b751bb04a16fee5b9fe59185d356bbd6ee0b84435fbda83debe6d318",
+      "fe8e7c892d69f64e4ef2970c2dd59ab91d4a1aa5e41c0398ca51a05ef6f7a237"
+    ],
+    "approved_run_key_count": 15,
+    "exact_invocation": [
+      "C:\\\\Projects\\\\TradingBot\\\\.venv\\\\Scripts\\\\python.exe",
+      "scripts/run_phase9_option_e_supersession.py",
+      "--holdout-supersession-rebind-sha256",
+      "5dd548bd6661ef4f5bf91e7d212b9cecc8e321da34c490282ba4ac77e46a9ca6"
+    ],
+    "exact_invocation_working_directory": "C:\\\\Projects\\\\TradingBot\\\\.worktrees\\\\phase-9"
+  },
+  "unchanged_bindings_reverified": {
+    "scripts/run_validation.py": "2ddd42e876904ba771a3e9a4614dad7fa8a0a914a5cba171bd1247df87c1e698",
+    "config/validation.yaml": "3ceec56242200961ad2f56961e5a966069c8c0854b9f609d556c9ea2d1b723fb",
+    "reports/phase9/task8_option_e_supersession_record.json": "a6e21aa0ab707e6d3c8a3ac0cc2bb88c3ee264c94f96c97b73df22218f44ee10",
+    "reports/phase9/task8_option_e_cowork_rebind_approval.json": "5dd548bd6661ef4f5bf91e7d212b9cecc8e321da34c490282ba4ac77e46a9ca6",
+    "reports/phase9/task8_option_e_cowork_adjudication_approval.json": "e37a3515dc8c1553ebf5d153b8fa96bfd593616a1c015c944d67ba27e757db9e",
+    "reports/phase9/task8_option_e_mark_authorization.json": "4e45f94ad7a4cfc8542bb41110654667c71a01ee6bd70512e525759cb54e4fa1",
+    "original_seal": "2b1c8ee6d478233c2208471374d19f1ea80f30a79e512d9e7e67d9e9f9ff5629",
+    "dataset_manifest_raw": "bd01cbe0ea85a61ab8aed94eaa3de06297de52cb7330473c1fcc723187d8e5bd",
+    "engine_closure": "87/87 files byte-identical to the 2026-09-10 approved state; zero drift; aggregate recomputed to f9f52f49..."
+  },
+  "checks": [
+    {
+      "check": 1,
+      "requirement": "Authority authenticated before any seal-derived preparation or filesystem write",
+      "result": "PASS",
+      "how_verified": "run_once orders: fixed-digest equality (line 144) -> path confinement and absence checks (146-149, read-only) -> authorize_holdout_supersession_execution (151). The first seal-derived read is authority.seal_payload inside _plan (79); the first filesystem write is work_root.mkdir (186). Both strictly after authority. rv.authorize_holdout_supersession_execution itself runs authorize_holdout_supersession_rebind first and reads no production seal byte until it passes."
+    },
+    {
+      "check": 2,
+      "requirement": "Exactly 15 authenticated run keys materialized and revalidated before the marker-capable executor",
+      "result": "PASS",
+      "how_verified": "_plan refuses unless len(planned)==15 and 15 unique digests (133-134). Each materialized request is compared to its exact authenticated key (208). The completed batch is then revalidated as a whole and frozen into a MappingProxyType of re-validated models (214-222) before any executor call, and lookup refuses any identity outside that set (228). execute_holdout_supersession independently re-checks request.run_key == run_key before publishing any marker."
+    },
+    {
+      "check": 3,
+      "requirement": "worker_count fixed at 14",
+      "result": "PASS",
+      "how_verified": "Literal 14 at authorize (156), policy assertion policy.worker_count != 14 (170), ValidationRunner(max_workers=14) (232), and execute (238). No parameter, environment variable or CLI option can change it."
+    },
+    {
+      "check": 4,
+      "requirement": "Candidates, parameters, folds, replay windows, score windows, policy semantics and costs cannot be overridden",
+      "result": "PASS",
+      "how_verified": "main exposes exactly one argument, --holdout-supersession-rebind-sha256, constrained by choices=(EXPECTED_REBIND_SHA256,) with allow_abbrev=False. Candidates and folds are rebuilt only from the authenticated seal and each is checked for equality against the exact run key: _fold_sha256(fold)==key.fold_sha256, candidate.candidate_hash==key.candidate_hash, score and replay windows against the key and the policy anchor, run_stage final_holdout, cost_multiplier in (1,2,3), plus policy hash, required (1,2) and diagnostic (3,) cost multipliers, and engine identity (118-131, 168-175). _plan never selects or optimizes."
+    },
+    {
+      "check": 5,
+      "requirement": "Output and work namespaces fixed, fresh and protected from redirection",
+      "result": "PASS",
+      "how_verified": "_OUTPUT and _WORK are module constants. _path() calls _refuse_redirection_in_every_component on the repository root then _supersession_fixed_repo_path, which never calls Path.resolve and refuses any anchor, drive, backslash, empty, '.' or '..' component and any symlink or Windows reparse point at every component. _require_absent refuses every existing leaf: _refuse_symlink_or_reparse_component returns None only on FileNotFoundError/NotADirectoryError, so an existing plain or empty directory is refused too, not just a link. Both namespaces are re-checked immediately before use (185, 231), narrowing the check-to-use window, and work_root.mkdir uses exist_ok=False. _refuse_redirection_in_tree re-walks the materialized tree before the executor call."
+    },
+    {
+      "check": 6,
+      "requirement": "Exactly one executor call and no retry or resume mechanism",
+      "result": "PASS",
+      "how_verified": "execute_holdout_supersession appears exactly once (233) as the return expression. The module contains no loop around it, no try/except, and no retry, resume or attempt construct anywhere. main calls run_once once and returns."
+    },
+    {
+      "check": 7,
+      "requirement": "A crash or partial execution becomes a new incident and cannot be retried under this authority",
+      "result": "PASS",
+      "how_verified": "Two independent layers. Driver: preparation deliberately preserves its scratch directory on failure, and both _require_absent(output_root) and _require_absent(work_root) refuse any second invocation once either namespace exists. Executor: _refuse_if_any_supersession_marker_or_completion_exists refuses if any durable marker or completion is already present, and a capital-safety-ineligible run raises with explicit condition C-6 language instructing evidence preservation and fresh adjudication. An incomplete batch disposition refuses to publish any completion."
+    },
+    {
+      "check": 8,
+      "requirement": "No broker, account, order, paper, live or credential-carrying path",
+      "result": "PASS",
+      "how_verified": "Imports are argparse, hashlib, re, sys, collections.abc, pathlib, types, typing and scripts.run_validation only. A token scan for alpaca, broker, requests, urllib, http, socket, os.environ, getenv, .env, paper, live, account, order_, submit, api_key, secret, token, subprocess and popen returns no functional match. tests/backtest/test_phase9_option_e_execution_driver.py includes test_authority_call_graph_and_forbidden_import_boundary and test_closed_callable_surface."
+    },
+    {
+      "check": 9,
+      "requirement": "The exact invocation in the request artifact is correct",
+      "result": "PASS",
+      "how_verified": "The artifact's exact_invocation passes --holdout-supersession-rebind-sha256 5dd548bd..., which is the sole accepted value of the driver's only argument. Path resolution derives from the script's own location rather than the working directory, so the stated working directory is consistent but not load-bearing. The driver and test hashes recorded in the artifact match Cowork's independent recomputation, and every existing_authority value matches the bindings above."
+    }
+  ],
+  "supporting_but_not_substituting": "An independent Codex (gpt-6-astra, xhigh, read-only) review returned APPROVE with zero findings at these exact hashes, reporting 27 focused tests passing under normal and optimized Python with ruff and black clean, and listing seven prior findings it had already forced closed, among them 'private reconstruction before authenticated authority', 'filesystem mutation before authority' and 'mock-only test coverage'. Cowork treated this as supporting evidence and re-derived every property independently from the source.",
+  "cowork_verification_method": {
+    "performed": [
+      "Recomputed both reviewed file hashes and the request artifact hash from the on-disk bytes.",
+      "Re-hashed all eight existing approval bindings; every one is byte-identical.",
+      "Re-staged and re-hashed all 87 engine-closure files and confirmed zero drift from the 2026-09-10 approved state, then recomputed the aggregate engine identity to f9f52f49.",
+      "Read the driver in full and traced the ordering of authority, seal access and filesystem writes.",
+      "Read the directly called run_validation definitions: authorize_holdout_supersession_execution, execute_holdout_supersession, _supersession_fixed_repo_path, _refuse_symlink_or_reparse_component, _refuse_redirection_in_every_component and _refuse_redirection_in_tree."
+    ],
+    "not_performed": [
+      "The driver was not executed and no gate suite was re-run by Cowork; the 27-test result is Codex's evidence, not Cowork's.",
+      "Git plumbing was unavailable this session (the device workspace mount failed after a 2026-09-08 Windows update), so commit ancestry was established from the branch reflog and refs rather than merge-base, and committed-blob comparison was not performed. The runner re-proves ancestry and blob identity against git at execution time, so a wrong inference here fails closed rather than authorizing anything."
+    ]
+  },
+  "authorizations_granted": {
+    "execute_exactly_one_pass": true,
+    "scope": "One execution pass of exactly the 15 bound run key digests, via the exact invocation recorded above, at handoff commit bb3cd9d866b6d3b1ef040f130f2b5d6135869058, under engine identity f9f52f49..., policy 45b87931... and worker_count 14.",
+    "codex_authorized_to_execute": true
+  },
+  "authorizations_withheld": {
+    "gate_a": false,
+    "paper_trading": false,
+    "live_trading": false,
+    "account_endpoints": false,
+    "order_endpoints": false,
+    "credential_access": false,
+    "network_access": false,
+    "retries_or_repeat_execution": false,
+    "additional_holdout_runs": false,
+    "candidate_parameter_fold_window_policy_or_cost_change": false,
+    "task8_completion_declaration": false,
+    "phase9_ready_for_consolidated_audit_declaration": false
+  },
+  "binding_conditions_carried_forward": "Conditions C-1 through C-7 of reports/phase9/task8_option_e_cowork_adjudication_approval.json (sha256 e37a3515...) remain in force unchanged and are not restated or weakened here. C-1 in particular: if any of the 87 engine-closure files, config/validation.yaml, scripts/run_validation.py, the original seal payload, the dataset manifest, the supersession record, or the rebind approval differs at execution time from the value bound above, this authorization lapses automatically and re-adjudication is required.",
+  "residual_risks_recorded": [
+    {
+      "id": "R-1",
+      "risk": "Concurrent same-user filesystem directory replacement between a confinement check and its use remains open. It is disclosed in the driver's own module docstring and in the Codex review's residual_risks. The driver narrows it by re-checking both namespaces immediately before use and by taking each refusal decision from a single non-following lstat observation, but it cannot be closed from user space on Windows.",
+      "blocking": false
+    },
+    {
+      "id": "R-2",
+      "risk": "scripts/run_phase9_option_e_supersession.py is not part of the 87-file engine closure, so its bytes are not covered by engine_identity. It is bound explicitly by sha256 in this approval instead. A tampered driver cannot forge authority: execute_holdout_supersession re-derives the entire authority chain itself and independently re-checks every materialized request against its authenticated run key before publishing any marker.",
+      "blocking": false
+    },
+    {
+      "id": "R-3",
+      "risk": "Cowork could not re-execute the gate suite this session. The 27-test green result and the ruff/black status are single-source from the Codex review.",
+      "blocking": false
+    }
+  ],
+  "cowork_statement": "Cowork independently verified all nine required properties against the exact handoff commit, re-deriving every binding rather than accepting any asserted value, and separately confirmed that every file the existing approvals bind is byte-unchanged, including all 87 engine-closure files. The driver is a genuinely closed surface: one argument with a single permitted value, every path a fixed module constant reached without resolution, every scientific input reconstructed from the authenticated seal and checked for hash equality against the exact run key, worker_count a literal in all four places it appears, and exactly one call to the marker-capable executor with no retry, resume or exception-swallowing construct anywhere in the module. Authority is authenticated before the first seal-derived read and before the first byte is written, and the executor re-derives that authority a second time on its own rather than trusting the driver. The one-pass property is enforced twice over, by namespace freshness in the driver and by durable marker refusal in the executor, and a capital-safety-ineligible run raises with condition C-6's language rather than retrying. Cowork approves the driver and the exact invocation, and authorizes Codex to execute exactly one pass over the 15 bound run keys. Gate A, paper trading, live trading, retries and every scope change remain withheld. The numbers this pass produces carry the non-downgradeable engine-level exposure already recorded in the supersession record and must be reported with it.",
+  "next_required_step": "Codex commits this verdict, then runs the exact invocation once. Whatever it returns, Task 8 completion, ready_for_cowork_audit, the consolidated Phase 9 Cowork audit and Mark's Gate A decision remain four separate determinations in that order, none of which this approval advances."
+}
