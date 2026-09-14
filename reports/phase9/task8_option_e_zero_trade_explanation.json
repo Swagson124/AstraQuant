@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_option_e_zero_scored_round_trip_explanation",
+  "status": "R7_EXPLANATION_COMPLETE_STATIC_SYNTHETIC_EVIDENCE",
+  "recorded_at": "2026-09-14T03:17:10.7653177Z",
+  "reviewer": {
+    "provider": "OpenAI Codex",
+    "model": "gpt-6-astra",
+    "reasoning_effort": "xhigh",
+    "session_id": "01a09de5-dda7-7340-849f-05221ea82226"
+  },
+  "scope": {
+    "holdout_dataset_opened": false,
+    "option_e_namespace_opened": false,
+    "backtest_or_validation_executed": false,
+    "files_edited_by_reviewer": false,
+    "method": "Committed source, configuration, governance summaries, and existing synthetic tests only"
+  },
+  "required_wording": "SPY and QQQ produced zero scored completed round trips. Existing evidence does not establish that they emitted zero signals.",
+  "proven_facts": [
+    {
+      "fact": "trade_count measures BacktestResult.round_trip_trades, not emitted signals",
+      "references": [
+        "src/tradebot/backtest/metrics.py:406"
+      ]
+    },
+    {
+      "fact": "Only trades whose entry and exit both occur inside [score_start, score_end) are scored; boundary-crossing trades are excluded",
+      "references": [
+        "src/tradebot/backtest/runner.py:898",
+        "src/tradebot/backtest/runner.py:917",
+        "tests/backtest/test_runner.py:1471"
+      ]
+    },
+    {
+      "fact": "Frozen candidate parameters match committed defaults at every cost level",
+      "details": {
+        "spy": "period 20, entry_z 1.5, stop ATR 2.0/14, candidate 59291f3f...",
+        "qqq": "period 20, entry_z 1.8, stop ATR 2.0/14, candidate 6d0f21b4..."
+      },
+      "references": [
+        "config/strategies/spy_mean_reversion.yaml:8",
+        "config/strategies/qqq_mean_reversion.yaml:8",
+        "src/tradebot/backtest/validation_models.py:695",
+        "src/tradebot/backtest/validation_models.py:705"
+      ]
+    },
+    {
+      "fact": "Ordinary 20-bar warm-up cannot explain the result because replay begins in 2021, pre-score bars traverse the real engine, and scoring begins only in the final year",
+      "references": [
+        "src/tradebot/strategies/mean_reversion.py:34",
+        "src/tradebot/strategies/mean_reversion.py:42",
+        "src/tradebot/strategies/mean_reversion.py:76",
+        "src/tradebot/backtest/runner.py:874",
+        "tests/backtest/test_runner.py:1567"
+      ]
+    },
+    {
+      "fact": "The entry predicate is reachable and tested with synthetic dips, including the SPY 1.5 sigma threshold",
+      "references": [
+        "tests/strategies/test_mean_reversion.py:130",
+        "tests/strategies/test_mean_reversion.py:138",
+        "tests/strategies/test_mean_reversion.py:150",
+        "tests/backtest/test_phase9_e2e.py:755",
+        "tests/backtest/test_phase9_e2e.py:779",
+        "tests/backtest/test_phase9_e2e.py:830"
+      ]
+    }
+  ],
+  "classification": [
+    {
+      "explanation": "candidate configuration mismatch",
+      "assessment": "ruled_out"
+    },
+    {
+      "explanation": "ordinary 20-bar warm-up never completed",
+      "assessment": "ruled_out"
+    },
+    {
+      "explanation": "fold skipped pre-score bars",
+      "assessment": "ruled_out"
+    },
+    {
+      "explanation": "unreachable entry predicate",
+      "assessment": "ruled_out"
+    },
+    {
+      "explanation": "parameter selectivity or market regime",
+      "assessment": "plausible_unproven"
+    },
+    {
+      "explanation": "boundary-crossing trades excluded from score",
+      "assessment": "plausible_unproven"
+    },
+    {
+      "explanation": "signals rejected or positions never completed a scored round trip",
+      "assessment": "plausible_unproven"
+    },
+    {
+      "explanation": "latent strategy defect",
+      "assessment": "no_static_evidence_found_not_fully_excluded"
+    },
+    {
+      "explanation": "zero emitted signals",
+      "assessment": "not_established"
+    }
+  ],
+  "interpretation": {
+    "spy_mean_reversion": "insufficient/inconclusive",
+    "qqq_mean_reversion": "insufficient/inconclusive",
+    "must_not_claim": [
+      "economically unprofitable from these zero-trade results",
+      "proven inactive",
+      "zero signals",
+      "clean out-of-sample verdict"
+    ]
+  },
+  "residual_observability_gap": [
+    "No exact QQQ 1.8 sigma synthetic completed-round-trip test combines pre-score warm-up with a score boundary.",
+    "Existing governance evidence does not separately count emitted signals, admitted entries, fills, open-at-end positions, and scored completed round trips."
+  ],
+  "future_synthetic_only_evidence": [
+    "Add exact SPY 1.5 sigma and QQQ 1.8 sigma entry/mean-touch-exit tests after 20 pre-score warm-up bars.",
+    "Add score-boundary observability coverage distinguishing signals, admissions, fills, open-at-end positions, and scored completed round trips."
+  ],
+  "governance": {
+    "parameter_change_authorized": false,
+    "candidate_change_authorized": false,
+    "holdout_execution_authorized": false,
+    "gate_a_authorized": false,
+    "paper_authorized": false,
+    "live_authorized": false
+  }
+}
