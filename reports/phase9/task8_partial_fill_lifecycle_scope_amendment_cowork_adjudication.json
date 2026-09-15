@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "kind": "task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication",
+  "decision": "APPROVE_MINIMUM_PATH_AMENDMENT_WITH_CONDITIONS",
+  "status": "amendment_granted_conditions_r1_r7_remain_binding_plus_a1_a5",
+  "adjudicated_by": "Cowork Claude (independent Phase 9 auditor)",
+  "adjudicated_at_utc": "2026-09-15",
+  "append_only_note": "Additive evidence only. Nothing is edited, retracted or deleted. In particular reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json is preserved byte-unchanged at ac2c0ce2...; the correction recorded under cowork_self_correction below amends a finding in that verdict by append, never by editing it.",
+  "actions_taken": "Read-only. No test, validation, holdout, paper or live operation was executed; no holdout data was read; no credential, network, broker, account or order endpoint was contacted; no repository file other than this verdict was written.",
+  "bindings": {
+    "adjudicated_commit": "e04ff49ea08cfe9884217742c48ed66d32368e99",
+    "commit_at_blocker_authoring": "54722cb00b752d51e658074d4ba8be7d36048f5d",
+    "request_artifact": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_request.json",
+      "sha256": "3672ec1c1f121cdd88faf1732ca83f8aaa946da52b54797befc607b6692c2282",
+      "matched_claim": true
+    },
+    "blocker_report": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_implementation_blocker.json",
+      "sha256": "f7e125e60b2b058ddca7d41471166242091eb6d00b49e12bebd8c01c46785e23",
+      "matched_claim": true
+    },
+    "red_workspace_capture": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_red_workspace_capture.json",
+      "sha256": "8a775bb20573c96fe4c5fd2de0e1c2e0b9ba1cdfd8277ccd701b23bffb13abdb",
+      "matched_claim": true
+    },
+    "r7_zero_trade_explanation": {
+      "path": "reports/phase9/task8_option_e_zero_trade_explanation.json",
+      "sha256": "a07e202b115aed18705ea6c6253ffb1357cdf5b5cb35ba0b568c6bbe450e1513",
+      "matched_claim": true
+    },
+    "base_authority": {
+      "path": "reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json",
+      "sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+      "unchanged": true
+    },
+    "engine_identity_of_record": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174"
+  },
+  "independent_verification": {
+    "confirmed": [
+      "All four supporting artifact digests asserted in the request were recomputed from on-disk bytes and match exactly.",
+      "Cowork's own prior verdict is byte-unchanged at ac2c0ce2..., so the base authority this amendment builds on has not been altered.",
+      "Workspace restoration is real: oto_protection_store.py, test_execution.py, protective_exit_handoff_store.py and phase7b_close_reservation_store.py are all byte-identical to their git index entries. No experimental production or test change was retained.",
+      "tests/backtest/test_partial_fill_protection_lifecycle.py is absent from the index, consistent with the RED regressions being captured rather than committed.",
+      "Both requested production paths are members of the 87-file engine closure, so the R-5 recomputation will cover them and the resulting engine identity will necessarily differ from f9f52f49..."
+    ],
+    "not_verified_by_cowork": [
+      "Cowork did not execute the three RED tests and did not re-derive the captured diff; the 3-failed result is Codex's evidence.",
+      "Git plumbing remains unavailable (device workspace mount broken since the 2026-09-08 Windows update); commit identity and restoration were established by ref/reflog reading and git-index blob comparison rather than by git status or merge-base."
+    ]
+  },
+  "ruling": {
+    "question": "Approve or reject adding exactly two production paths and three test paths to the approved remediation scope.",
+    "decision": "APPROVE",
+    "rationale": "The blocker is technically sound and the alternative is worse. protective_exit_handoff_store.resolve_live_target_for_exit (line 5222, a SELECT-only authoritative resolution) authenticates only a fully filled parent - FILLED, released_quantity 0, filled_quantity equal to original_quantity, original_quantity equal to the protective close grant - and correctly rejects a partial parent. phase7b_close_reservation_store owns create_pending_entry_partial_close_reservation (1628), admit_pending_entry_partial_close_reservation (1940) and the symbol-wide committed sell-quantity accounting (_symbol_wide_committed_sell_quantity_scaled, 378) that correctly refuses a second close while OTO protection is active. The safe transition is atomic and spans both authorities. Denying this amendment would not prevent the change; it would push the implementer to reimplement store SQL and authentication rules inside admission_gateway.py, duplicating authority and creating exactly the bypass path that R-1 and R-3 exist to prevent. Extending the owning stores under condition is the safer of the two available designs, not the more permissive one.",
+    "scope_granted": {
+      "additional_production_paths": [
+        "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+        "src/tradebot/execution/admission/protective_exit_handoff_store.py"
+      ],
+      "additional_test_paths": [
+        "tests/test_phase7b_close_reservation_admission.py",
+        "tests/test_protective_exit_handoff.py",
+        "tests/test_admission_execution_gateway.py"
+      ],
+      "total_production_paths_now": 8,
+      "total_test_paths_now": 9,
+      "all_original_paths_unchanged": true,
+      "r1_through_r7_remain_binding": true
+    },
+    "risk_accepted_and_conditioned": "This amendment places the R-1 protected relationship checker and its 352-case regression suite inside the writable blast radius. The cheapest way to make the three RED tests pass is to relax the full-entry predicate or weaken an existing test. Conditions A-1 through A-3 exist specifically to make that route detectable and disallowed."
+  },
+  "additional_binding_conditions": [
+    {
+      "id": "A-1",
+      "condition": "The existing full-entry predicate in protective_exit_handoff_store.resolve_live_target_for_exit must remain semantically unchanged: parent state FILLED, released_quantity 0, filled_quantity equal to original_quantity, and original_quantity equal to the protective close grant. The partial-entry supersession must be a separate, independently authenticated seam with its own entry condition. Widening, parameterizing, branching or softening the existing predicate so that it admits a partial parent is a rejection, not a remediation. The remediation record must show the before and after form of that predicate explicitly."
+    },
+    {
+      "id": "A-2",
+      "condition": "The three amended test files are additive-only with respect to existing cases. No existing test function may be deleted, renamed away, skipped, xfailed, or have an assertion weakened. Cowork records the baseline at e04ff49 for later verification: tests/test_protective_exit_handoff.py 352 test functions (sha256 16aa794e247f368105f644d44e8dba9cacb7df925d1db28916dab32f27cc3a69), tests/test_phase7b_close_reservation_admission.py 120 (7a8da01451ebea9a0c0cd3d1d47b445c2ca75be9bc1a5fdba166892a5b6a39d1), tests/test_admission_execution_gateway.py 41 (caae6130cd99dce318340d8f6f4f15506bf2ad32f1103acfe540cc088d60d63b). Post-remediation counts must be greater than or equal to these, every pre-existing test name must still be present and passing, and the total pytest skip/xfail marker count across the three files must not rise above its current value of one."
+    },
+    {
+      "id": "A-3",
+      "condition": "Atomicity must be demonstrated, not asserted. Add explicit synthetic regressions proving that across the whole supersession transition there is no instant at which both the OTO protective child and a pending_entry_partial_close hold sell authority for the same symbol, and no instant at which open quantity exists with zero active protective authority. At least one of those regressions must exercise an interruption or crash point between releasing/superseding the protective reservation and claiming the partial close, and must prove the outcome fails closed. This project's recurring defect class is the crash window - the Phase 4 submit-then-crash duplicate-position risk, the v6 and v7 interrupted runs, and this incident - and an untested window between the two halves of this transition would reproduce it in the one place where the position is unprotected."
+    },
+    {
+      "id": "A-4",
+      "condition": "This amendment is exhaustive. Exactly the two production paths and three test paths named above are added; no further path may be touched without a fresh Cowork amendment. If implementation encounters a third owning authority outside this scope, stop and return as was correctly done here. Discovering a blocker and asking is the right behaviour and will not be treated as a failure."
+    },
+    {
+      "id": "A-5",
+      "condition": "The observability gap identified in the R-7 explanation must be closed before any future holdout execution adjudication is requested, though not necessarily before this remediation is declared complete. The pipeline must separately count emitted signals, admitted entries, fills, open-at-end positions, and scored completed round trips, with synthetic coverage at the exact SPY 1.5 sigma and QQQ 1.8 sigma thresholds including pre-score warm-up and a score boundary. Holdout windows are scarce - the next genuinely fresh one is roughly a year away - and running one through a pipeline that cannot distinguish 'no signal' from 'no scored round trip' would spend it on numbers nobody can interpret, exactly as happened here."
+    }
+  ],
+  "cowork_self_correction": {
+    "id": "SC-1",
+    "amends": "reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json (sha256 ac2c0ce2...), ruling_3_post_remediation_guidance.finding_A and finding_B, and the corresponding sentences of its cowork_statement",
+    "method": "Append-only correction. The prior verdict is not edited and remains byte-unchanged.",
+    "what_cowork_overstated": "That verdict said SPY and QQQ 'produced zero trades' and 'produced no trades at all', and finding_B referred to them 'emitting zero signals' across roughly a year of 15-minute bars. That was an overstatement of what the field supports.",
+    "what_the_evidence_actually_supports": "trade_count is BacktestResult.round_trip_trades (src/tradebot/backtest/metrics.py:406), and only trades whose entry and exit both fall inside [score_start, score_end) are scored; boundary-crossing trades are excluded (src/tradebot/backtest/runner.py:898 and :917). The correct statement is: SPY and QQQ produced zero scored completed round trips. Existing evidence does not establish that they emitted zero signals, admitted zero entries, filled zero orders, or held no open-at-end position.",
+    "ruled_out_by_the_r7_analysis": [
+      "candidate configuration mismatch",
+      "ordinary 20-bar warm-up never completing",
+      "fold skipping pre-score bars",
+      "unreachable entry predicate"
+    ],
+    "still_open": [
+      "parameter selectivity or market regime",
+      "boundary-crossing trades excluded from the score",
+      "signals rejected or positions never completing a scored round trip",
+      "a latent strategy defect, for which no static evidence was found and which is not fully excluded"
+    ],
+    "what_stands_unchanged": [
+      "Thirty scored completed round trips across all twelve runs, against a committed minimum_oos_round_trips of 100.",
+      "gld_trend_following negative at every cost multiplier on four scored round trips.",
+      "uso_trend_following positive on six scored round trips, a sample carrying essentially no statistical information.",
+      "btc_momentum_breakout technically ineligible and inconclusive under the current engine.",
+      "The 12 receipts cannot support a Gate A decision, and ruling 3 of the prior verdict - park BTC, do not promote the 12 receipts to Gate A evidence, do not re-run the consumed window - is unaffected."
+    ],
+    "why_the_correction_strengthens_rather_than_weakens_that_conclusion": "A clean zero would at least have been a finding. 'Zero scored round trips, cause not established' means two of the four surviving strategies returned a result that cannot currently be interpreted at all. For Gate A purposes an uninterpretable result is worse than a negative one, because it cannot be acted on in either direction.",
+    "cowork_assessment_of_the_r7_work": "The R-7 explanation is careful and well-sourced. It distinguishes what was ruled out from what remains plausible, declines to claim the strategies are unprofitable or inactive, names its own residual observability gap, and states plainly that a latent defect is unproven rather than excluded. Cowork endorses its required wording and has adopted it above."
+  },
+  "authorizations_granted": {
+    "path_amendment": true,
+    "scope": "Exactly two additional production paths and three additional test paths as enumerated, subject to R-1 through R-7 and A-1 through A-5.",
+    "implementation_may_resume": true
+  },
+  "authorizations_withheld": {
+    "holdout_dataset_read_or_execution": false,
+    "retry_resume_or_reuse_of_option_e_authority": false,
+    "retroactive_completion_markers": false,
+    "mutation_of_seal_receipts_sidecars_terminal_records_or_namespaces": false,
+    "weakening_or_special_casing_any_fail_closed_check": false,
+    "candidate_parameter_fold_window_cost_data_or_policy_semantic_change": false,
+    "any_path_beyond_the_original_approval_plus_this_amendment": false,
+    "gate_a": false,
+    "paper_trading": false,
+    "live_trading": false,
+    "broker_account_or_order_endpoints": false,
+    "network_or_credential_access": false,
+    "task8_completion_declaration": false,
+    "phase9_ready_for_cowork_audit_declaration": false
+  },
+  "cowork_statement": "The amendment is granted. The blocker report is the correct behaviour under a closed scope: the implementer hit a boundary, stopped, preserved the experimental diff, restored the workspace to committed state, and asked rather than widening its own authority or routing around the obstacle in the gateway. Cowork verified the restoration independently rather than taking it on report. The technical argument holds - the safe transition is atomic across two store authorities, neither of which was in scope, and the only way to implement it within the original six paths would have been to reimplement their authentication rules somewhere that does not own them, which is the bypass pattern this project keeps paying for. Granting the amendment is therefore the conservative choice, but it does put the protected relationship checker and its 352-case suite inside the writable set, so A-1 through A-3 pin the predicate, freeze the test baseline, and require the crash-window case to be proven rather than assumed. Separately, Cowork corrects its own prior finding: SPY and QQQ produced zero scored completed round trips, not zero trades and not zero signals, and Cowork stated that too strongly in the previous verdict. The correction is recorded by append, the prior verdict is untouched, and the conclusion it supported is unchanged and if anything firmer - two of four surviving strategies returned results that currently cannot be interpreted, which is a weaker basis for Gate A than a clean negative would have been.",
+  "next_required_step": "Implementation may resume within the amended scope under R-1 through R-7 and A-1 through A-5, using synthetic fixtures only. On completion, recompute and record the new engine closure identity covering all eight production paths, obtain independent Codex capital-safety review, and return to Cowork for a fresh determination. No holdout execution is authorized by this verdict, and any future execution still requires fresh explicit authorization from Mark followed by a separate Cowork execution adjudication."
+}
