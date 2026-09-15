@@ -61,7 +61,10 @@ from tradebot.execution.admission.phase7b_close_reservation_store import (
 from tradebot.execution.admission.phase7b_entry_reservation_store import (
     Phase7BEntryReservationStore,
 )
-from tradebot.execution.admission.phase7b_schema import migrate_phase7b_schema
+from tradebot.execution.admission.phase7b_schema import (
+    migrate_phase7b_partial_entry_protection_v7,
+    migrate_phase7b_schema,
+)
 from tradebot.execution.admission.phase7b_signal_intake_models import RiskPolicySnapshotInput
 from tradebot.execution.admission.phase7b_signal_intake_store import Phase7BSignalIntakeStore
 from tradebot.execution.admission.phase7b_unit_of_work import UnitOfWorkAlreadyActiveError
@@ -72,6 +75,9 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema_v4,
     migrate_phase8_execution_schema_v5,
     migrate_phase8_execution_schema_v6,
+    migrate_phase8_execution_schema_v7,
+    migrate_phase8_execution_schema_v8,
+    migrate_phase8_execution_schema_v9,
 )
 from tradebot.execution.admission.risk_context_service import (
     AdmissionVerdict,
@@ -1122,6 +1128,89 @@ def test_execution_lifecycle_partial_then_full_entry_uses_exact_cumulative_fills
     assert case.conn.total_changes == before
     assert replay.batch_id == first.batch_id
     assert replay.is_replay is True
+
+
+def test_repeated_partial_entry_growth_returns_current_durable_and_child_quantity(
+    oto_runtime_case,
+):
+    case = oto_runtime_case
+    _upgrade_oto_case_to_phase8_v6(case)
+    migrate_phase8_execution_schema_v7(case.conn)
+    migrate_phase8_execution_schema_v8(case.conn)
+    migrate_phase8_execution_schema_v9(case.conn)
+    migrate_phase7b_partial_entry_protection_v7(case.conn)
+    case.run_signal_t1_entry_t2a_t2b()
+    first_at = _BAR_END + timedelta(minutes=1)
+    first_parent = case.filled_parent_order().model_copy(
+        update={
+            "status": OrderStatus.PARTIALLY_FILLED,
+            "filled_quantity": 4.0,
+            "updated_at": first_at,
+        }
+    )
+    first_fill = case.opening_fill().model_copy(update={"quantity": 4.0, "filled_at": first_at})
+    first_child = case.live_child_order().model_copy(
+        update={"quantity": 4.0, "updated_at": first_at}
+    )
+    case.journal.record_order(
+        first_parent,
+        build_canonical_identity(case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+        case.strategy_id,
+    )
+    case.journal.record_fill(first_fill)
+    case.journal.record_order(
+        first_child,
+        f"{case.parent_client_order_id}|stop_child",
+        case.strategy_id,
+    )
+    store = OtoProtectionLifecycleStore(case.conn)
+    first = store.materialize_from_entry_fill(
+        parent_client_order_id=case.parent_client_order_id,
+        opening_fill_id=case.opening_fill_id,
+        expires_at=case.expires_at,
+    )
+    assert first.covered_quantity == 4
+
+    second_at = first_at + timedelta(minutes=1)
+    second_parent = first_parent.model_copy(
+        update={"filled_quantity": 7.0, "updated_at": second_at}
+    )
+    second_fill = Fill(
+        client_order_id=case.parent_client_order_id,
+        fill_id="fill-parent-growth-2",
+        symbol=_SYMBOL,
+        side=OrderSide.BUY,
+        quantity=3.0,
+        price=450.0,
+        filled_at=second_at,
+    )
+    second_child = first_child.model_copy(update={"quantity": 7.0, "updated_at": second_at})
+    case.journal.record_order(
+        second_parent,
+        build_canonical_identity(case.strategy_id, _SYMBOL, OrderSide.BUY, _BAR_END),
+        case.strategy_id,
+    )
+    case.journal.record_fill(second_fill)
+    case.journal.record_order(
+        second_child,
+        f"{case.parent_client_order_id}|stop_child",
+        case.strategy_id,
+    )
+
+    grown = store.materialize_from_entry_fill(
+        parent_client_order_id=case.parent_client_order_id,
+        opening_fill_id=case.opening_fill_id,
+        expires_at=case.expires_at,
+    )
+    durable = case.row("protective_stops", grown.protective_stop_id)
+    child = case.conn.execute(
+        "SELECT quantity FROM orders WHERE client_order_id=?",
+        (grown.child_client_order_id,),
+    ).fetchone()
+
+    assert grown.covered_quantity == 7
+    assert durable["covered_quantity"] == grown.covered_quantity
+    assert child["quantity"] == float(grown.covered_quantity)
 
 
 def test_execution_lifecycle_partial_protective_fill_reduces_coverage(oto_runtime_case):

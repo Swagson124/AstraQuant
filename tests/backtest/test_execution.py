@@ -3316,6 +3316,27 @@ def test_recover_oto_preserves_the_recorded_pair_after_a_partial_fill():
     assert recovered.filled_quantity == 0.0
 
 
+def test_partial_oto_parent_fill_activates_exact_quantity_matched_child():
+    handler = _handler()
+    result = _submit_test_oto(handler)
+    handler.on_bar(_bar(start=T0, end=T1, open_=100, high=101, low=99, close=100.5, volume=4))
+    parent = handler.get_order("parent-1")
+    child = handler.get_order(result.child.child_client_order_id)
+    assert parent.status == OrderStatus.PARTIALLY_FILLED
+    assert parent.filled_quantity == pytest.approx(4.0)
+    assert child.status == OrderStatus.SUBMITTED
+    assert child.quantity == pytest.approx(4.0)
+    assert child.filled_quantity == pytest.approx(0.0)
+    handler.on_bar(_bar(start=T1, end=T2, open_=100, high=101, low=99, close=100.5, volume=6))
+    parent = handler.get_order("parent-1")
+    child = handler.get_order(result.child.child_client_order_id)
+    assert parent.status == OrderStatus.FILLED
+    assert parent.filled_quantity == pytest.approx(10.0)
+    assert child.status == OrderStatus.SUBMITTED
+    assert child.quantity == pytest.approx(10.0)
+    assert child.filled_quantity == pytest.approx(0.0)
+
+
 @pytest.mark.parametrize("bad_id", ("parent\n1", "parent\t1", "parent\x001"))
 def test_submit_oto_rejects_internal_whitespace_and_control_characters_in_ids(bad_id):
     handler = _handler()

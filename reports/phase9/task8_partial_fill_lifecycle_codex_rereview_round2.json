@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_codex_rereview_round2",
+  "review_date": "2026-09-15",
+  "reviewer": {
+    "role": "independent_capital_safety_specification_reviewer",
+    "agent": "Codex"
+  },
+  "scope": {
+    "repository": "C:/Projects/TradingBot/.worktrees/phase-9",
+    "baseline_approval_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "review_type": "scoped_fix_round_2_rereview",
+    "finding_under_review": "P9-T8-PFL-R1-C1",
+    "production_or_test_code_edited": false,
+    "commit_or_push_performed": false,
+    "tests_or_formatters_rerun": false
+  },
+  "reviewed_artifacts": {
+    "prior_rereview": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_codex_rereview_round1.json",
+      "expected_sha256": "68381a9e5096988fe45cfdd5a86ecd514bd22215ba19006449a04d5190709d4c",
+      "observed_sha256": "68381a9e5096988fe45cfdd5a86ecd514bd22215ba19006449a04d5190709d4c",
+      "verified": true
+    },
+    "protective_exit_handoff_store": {
+      "path": "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "expected_sha256": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931",
+      "observed_sha256": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931",
+      "verified": true
+    },
+    "admission_gateway": {
+      "path": "src/tradebot/execution/admission_gateway.py",
+      "expected_sha256": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170",
+      "observed_sha256": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170",
+      "verified": true
+    },
+    "partial_fill_regression": {
+      "path": "tests/backtest/test_partial_fill_protection_lifecycle.py",
+      "expected_sha256": "29b165e62dc8bbfe541e3c7594ce726b48673cc0d82dcfcaf2f38c496c45dca0",
+      "observed_sha256": "29b165e62dc8bbfe541e3c7594ce726b48673cc0d82dcfcaf2f38c496c45dca0",
+      "verified": true
+    },
+    "implementation_report": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json",
+      "expected_sha256": "4db8a24bda83ed56568b903d24573e1d5f16a51a09d6aff5c93b7e6abcc4ca61",
+      "observed_sha256": "4db8a24bda83ed56568b903d24573e1d5f16a51a09d6aff5c93b7e6abcc4ca61",
+      "verified": true
+    },
+    "engine_identity_artifact": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "expected_sha256": "d483ed030daf5cb42c29b0c26fa249d8e3415c6f9af35423ac555cb89d0e0fe0",
+      "observed_sha256": "d483ed030daf5cb42c29b0c26fa249d8e3415c6f9af35423ac555cb89d0e0fe0",
+      "verified": true
+    }
+  },
+  "finding_disposition": {
+    "id": "P9-T8-PFL-R1-C1",
+    "prior_severity": "CRITICAL",
+    "disposition": "ADDRESSED",
+    "rationale": "Before any handler call, prepare now commits a deterministic expected_client_order_id and its strategy_signal_v1 and parent-trigger provenance in the RESERVED close while claimed_client_order_id remains null and no orders row exists. On restart, reconstruction recomputes that identity and authenticates the RESERVED state, parent, superseded protective close, active stop, submitted target, exact quantity/scales, strategy, symbol, fixed SELL/MARKET economics, target TIF, and trigger envelopes. The reconstruction transaction ends before the gateway invokes replace_protection. The handler's authenticated replay path accepts only the same target ownership, exact replacement instruction/order shape, canceled old target, and single-submission indexes, then returns the existing submitted replacement without appending another submission. Exact confirmed evidence is subsequently claimed and journaled by the existing confirmation path.",
+    "evidence": [
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:4930",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:4950",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:5001",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:5050",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:5059",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission_gateway.py:368",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission_gateway.py:378",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/execution.py:1007",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/execution.py:1043",
+      "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/execution.py:1065",
+      "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:198",
+      "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:225",
+      "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:276",
+      "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:291"
+    ],
+    "verification_points": {
+      "submitted_replacement_authenticatable_after_crash": true,
+      "replay_cannot_submit_second_sell": true,
+      "old_stop_overlap_introduced": false,
+      "durable_identity_and_economics_fail_closed_on_drift": true,
+      "database_transaction_spans_handler_call": false,
+      "regression_executes_interruption_and_replay": true
+    }
+  },
+  "scope_integrity": {
+    "round_2_changed_production_closure_entries": [
+      "tradebot.execution.admission.protective_exit_handoff_store",
+      "tradebot.execution.admission_gateway"
+    ],
+    "ninth_production_owner_added": false,
+    "protected_file_change_detected": false,
+    "assessment": "The regenerated identity artifact records only the two expected round-2 production closure changes. The current baseline-relative tracked production surface remains the previously approved seven production files."
+  },
+  "engine_identity_verification": {
+    "authoritative_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "production_helper_import_path": "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/validation_runner.py",
+    "recorded_source_file_count": 87,
+    "recorded_source_digest_mismatches": [],
+    "production_helper_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "independently_reconstructed_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "all_match": true
+  },
+  "new_findings": [],
+  "claimed_gate_results": {
+    "tdd": "RED 1 failed, then green",
+    "covering": "635 passed, 1 skipped",
+    "full_normal": "2036 passed, 1 skipped",
+    "full_optimized": "2036 passed, 1 skipped, expected warning",
+    "quality": "ruff, black check, and git diff check clean",
+    "review_status": "Reported by the append-only implementation artifact; not rerun during this scoped re-review."
+  },
+  "authority_exclusions": {
+    "holdout_data_accessed": false,
+    "network_accessed": false,
+    "credentials_accessed": false,
+    "broker_account_order_endpoints_accessed": false,
+    "paper_or_live_systems_accessed": false,
+    "external_systems_touched": false
+  },
+  "residual_risks": [
+    "The claimed test and quality gates were inspected in the implementation report but were not rerun in this scoped review.",
+    "The crash regression models broker persistence with the same in-memory execution handler while closing the interrupted database connection and re-entering the production gateway route; the reviewed handler replay contract is what enforces single submission in that model."
+  ],
+  "verdict": {
+    "decision": "APPROVE",
+    "summary": "P9-T8-PFL-R1-C1 is addressed. No new Critical or Important breakage was found in the round-2 fix."
+  }
+}

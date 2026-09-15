@@ -604,6 +604,12 @@ def _synchronize_entry_reservation(
     expected_parent_state = "filled" if remaining == 0 else "partially_filled"
     if parent["status"] != expected_parent_state:
         raise OtoProtectionEvidenceError("parent status disagrees with exact fill economics")
+    if (
+        entry["state"] == derived_state
+        and entry["filled_quantity"] == filled
+        and entry["remaining_quantity"] == remaining
+    ):
+        return entry
     conn.execute(
         "UPDATE entry_reservations SET state = ?, filled_quantity = ?, remaining_quantity = ? "
         "WHERE entry_reservation_id = ?",
@@ -678,7 +684,7 @@ def _load_and_validate_oto_authority(
         raise OtoProtectionNotFoundError("contingent protective authorization is absent")
     if cpa["state"] != "CONVERTED":
         raise OtoProtectionStateError(f"contingent authorization is {cpa['state']!r}")
-    if cpa["position_episode_id"] is not None:
+    if cpa["position_episode_id"] not in {None, episode["position_episode_id"]}:
         raise OtoProtectionConflictError("contingent authorization already names an episode")
     expected = conn.execute(
         "SELECT * FROM oto_expected_children WHERE contingent_authorization_id = ?",
@@ -750,7 +756,8 @@ def _load_and_validate_oto_authority(
         raise OtoProtectionEvidenceError("OTO authority quantity does not cover the opening fill")
     authorized = _require_db_int("cpa.authorized_quantity", cpa["authorized_quantity"])
     released = _require_db_int("cpa.released_quantity", cpa["released_quantity"])
-    if authorized != filled + released:
+    remaining = _require_db_int("entry.remaining_quantity", entry["remaining_quantity"])
+    if authorized != filled + remaining + released:
         raise OtoProtectionEvidenceError("contingent authorization accounting is inconsistent")
     if (
         cpa["parent_client_order_id"] != entry["claimed_client_order_id"]
@@ -821,6 +828,103 @@ def _load_and_validate_oto_authority(
     return linked_cpa, expected, child_link, child, expected_limit
 
 
+def _synchronize_partial_entry_protection(
+    conn: sqlite3.Connection,
+    entry: sqlite3.Row,
+    episode: sqlite3.Row,
+    parent: sqlite3.Row,
+) -> None:
+    """Resize every mutable OTO authority owner to the authenticated open quantity."""
+
+    quantity_scale = _require_db_int("entry.quantity_scale", entry["quantity_scale"])
+    price_scale = _require_db_int("entry.price_scale", entry["price_scale"])
+    filled = _require_db_int("entry.filled_quantity", entry["filled_quantity"])
+    original = _require_db_int("entry.original_quantity", entry["original_quantity"])
+    remaining = _require_db_int("entry.remaining_quantity", entry["remaining_quantity"])
+    released = _require_db_int("entry.released_quantity", entry["released_quantity"])
+    if filled <= 0 or filled + remaining + released != original:
+        raise OtoProtectionEvidenceError("partial-entry quantity chain is inconsistent")
+    avg_price = _scaled_numeric(
+        "orders.filled_avg_price", parent["filled_avg_price"], price_scale, positive=True
+    )
+    cpa = conn.execute(
+        "SELECT * FROM contingent_protective_authorizations WHERE entry_reservation_id=?",
+        (entry["entry_reservation_id"],),
+    ).fetchone()
+    if (
+        cpa is None
+        or cpa["state"] not in {"FULLY_ACTIVE", "CONVERTED"}
+        or cpa["authorized_quantity"] != original
+        or cpa["released_quantity"] != released
+        or cpa["position_episode_id"] not in {None, episode["position_episode_id"]}
+    ):
+        raise OtoProtectionEvidenceError("contingent authority cannot be resized safely")
+    expected = conn.execute(
+        "SELECT * FROM oto_expected_children WHERE contingent_authorization_id=?",
+        (cpa["contingent_authorization_id"],),
+    ).fetchone()
+    if expected is None:
+        raise OtoProtectionNotFoundError("expected OTO child specification is absent")
+    child_link = conn.execute(
+        "SELECT * FROM oto_children WHERE expected_child_spec_id=?",
+        (expected["expected_child_spec_id"],),
+    ).fetchone()
+    if child_link is None:
+        raise OtoProtectionNotFoundError("resolved OTO child link is absent")
+    child = conn.execute(
+        "SELECT * FROM orders WHERE client_order_id=?",
+        (child_link["child_client_order_id"],),
+    ).fetchone()
+    if child is None or child["status"] not in {*_LIVE_CHILD_STATUSES, "held"}:
+        raise OtoProtectionStateError("resolved OTO child is not live")
+    child_filled = _scaled_numeric(
+        "child orders.filled_quantity", child["filled_quantity"], quantity_scale, positive=False
+    )
+    if child_filled > filled:
+        raise OtoProtectionEvidenceError("protective child fill exceeds partial entry fill")
+
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET state='CONVERTED', "
+        "activated_quantity=?, converted_quantity=?, position_episode_id=? "
+        "WHERE contingent_authorization_id=?",
+        (filled, filled, episode["position_episode_id"], cpa["contingent_authorization_id"]),
+    )
+    conn.execute(
+        "UPDATE oto_expected_children SET max_quantity=? WHERE expected_child_spec_id=?",
+        (filled, expected["expected_child_spec_id"]),
+    )
+    conn.execute(
+        "UPDATE position_episodes SET max_attributed_quantity_reached=?, "
+        "actual_avg_entry_price=? WHERE position_episode_id=?",
+        (filled, avg_price, episode["position_episode_id"]),
+    )
+    conn.execute(
+        "UPDATE orders SET quantity=?, status='submitted' WHERE client_order_id=?",
+        (float(from_scaled_int(filled, quantity_scale)), child_link["child_client_order_id"]),
+    )
+
+    close_id = build_oto_close_reservation_id(expected["expected_child_spec_id"])
+    close = conn.execute(
+        "SELECT * FROM close_reservations WHERE close_reservation_id=?", (close_id,)
+    ).fetchone()
+    if close is None:
+        return
+    close_filled = _require_db_int("close.filled_quantity", close["filled_quantity"])
+    close_released = _require_db_int("close.released_quantity", close["released_quantity"])
+    close_remaining = filled - close_filled - close_released
+    if close_remaining < 0 or close["reservation_kind"] != "protective_stop":
+        raise OtoProtectionEvidenceError("existing protection cannot be resized safely")
+    conn.execute(
+        "UPDATE close_reservations SET requested_quantity=?, granted_quantity=?, "
+        "remaining_quantity=? WHERE close_reservation_id=?",
+        (filled, filled, close_remaining, close_id),
+    )
+    conn.execute(
+        "UPDATE protective_stops SET covered_quantity=? WHERE close_reservation_id=?",
+        (close_remaining, close_id),
+    )
+
+
 def _materialize_close_and_stop(
     conn: sqlite3.Connection,
     entry: sqlite3.Row,
@@ -844,40 +948,80 @@ def _materialize_close_and_stop(
     close_id = build_oto_close_reservation_id(expected["expected_child_spec_id"])
     stop_id = build_oto_protective_stop_id(expected["expected_child_spec_id"])
     event_at_iso = event_at.isoformat()
-    conn.execute(
-        """
-        INSERT INTO close_reservations (
-            close_reservation_id, trigger_key, position_episode_id,
-            parent_entry_reservation_id, originating_contingent_authorization_id,
-            reservation_kind, strategy_id, symbol, quantity_scale, price_scale,
-            requested_quantity, granted_quantity, remaining_quantity, state,
-            created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
-        """,
-        (
-            close_id,
-            entry["trigger_key"],
-            episode["position_episode_id"],
-            entry["entry_reservation_id"],
-            cpa["contingent_authorization_id"],
-            entry["strategy_id"],
-            entry["symbol"],
-            quantity_scale,
-            price_scale,
-            covered,
-            covered,
-            covered,
-            event_at_iso,
-            expires_at.isoformat(),
-        ),
+    identity_values = (
+        child_link["child_client_order_id"],
+        "oto_child_v1",
+        1,
+        "oto_expected_child",
+        expected["expected_child_spec_id"],
     )
-    conn.execute(
-        "UPDATE close_reservations SET expected_client_order_id = ?, "
-        "client_order_id_scheme = 'oto_child_v1', client_order_id_scheme_version = 1, "
-        "identity_source_type = 'oto_expected_child', identity_source_id = ? "
-        "WHERE close_reservation_id = ?",
-        (child_link["child_client_order_id"], expected["expected_child_spec_id"], close_id),
-    )
+    if entry["state"] == "PARTIALLY_FILLED":
+        conn.execute(
+            """
+            INSERT INTO close_reservations (
+                close_reservation_id, trigger_key, position_episode_id,
+                parent_entry_reservation_id, originating_contingent_authorization_id,
+                reservation_kind, strategy_id, symbol, quantity_scale, price_scale,
+                requested_quantity, granted_quantity, remaining_quantity, state,
+                created_at, expires_at, expected_client_order_id,
+                client_order_id_scheme, client_order_id_scheme_version,
+                identity_source_type, identity_source_id
+            ) VALUES (?, ?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?,
+                      ?, ?, ?, ?, ?)
+            """,
+            (
+                close_id,
+                entry["trigger_key"],
+                episode["position_episode_id"],
+                entry["entry_reservation_id"],
+                cpa["contingent_authorization_id"],
+                entry["strategy_id"],
+                entry["symbol"],
+                quantity_scale,
+                price_scale,
+                covered,
+                covered,
+                covered,
+                event_at_iso,
+                expires_at.isoformat(),
+                *identity_values,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO close_reservations (
+                close_reservation_id, trigger_key, position_episode_id,
+                parent_entry_reservation_id, originating_contingent_authorization_id,
+                reservation_kind, strategy_id, symbol, quantity_scale, price_scale,
+                requested_quantity, granted_quantity, remaining_quantity, state,
+                created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, 'protective_stop', ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+            """,
+            (
+                close_id,
+                entry["trigger_key"],
+                episode["position_episode_id"],
+                entry["entry_reservation_id"],
+                cpa["contingent_authorization_id"],
+                entry["strategy_id"],
+                entry["symbol"],
+                quantity_scale,
+                price_scale,
+                covered,
+                covered,
+                covered,
+                event_at_iso,
+                expires_at.isoformat(),
+            ),
+        )
+        conn.execute(
+            "UPDATE close_reservations SET expected_client_order_id = ?, "
+            "client_order_id_scheme = 'oto_child_v1', client_order_id_scheme_version = 1, "
+            "identity_source_type = 'oto_expected_child', identity_source_id = ? "
+            "WHERE close_reservation_id = ?",
+            (*identity_values[0:1], identity_values[4], close_id),
+        )
     conn.execute(
         "UPDATE close_reservations SET claimed_client_order_id = expected_client_order_id, "
         "claimed_at = ?, state = 'CLAIMED' WHERE close_reservation_id = ?",
@@ -1022,6 +1166,36 @@ def _materialize_from_entry_fill_on_connection(
         replay_fills = _load_and_validate_parent_fills(
             conn, replay_parent, existing.opening_fill_id
         )
+        replay_entry = _synchronize_entry_reservation(
+            conn, replay_entry, replay_parent, replay_fills
+        )
+        replay_episode = conn.execute(
+            "SELECT * FROM position_episodes WHERE position_episode_id=?",
+            (existing.position_episode_id,),
+        ).fetchone()
+        if replay_episode is None:
+            raise OtoProtectionEvidenceError("materialized position episode is absent")
+        close = conn.execute(
+            "SELECT granted_quantity FROM close_reservations WHERE close_reservation_id=?",
+            (existing.close_reservation_id,),
+        ).fetchone()
+        if close is None:
+            raise OtoProtectionEvidenceError("materialized close reservation is absent")
+        filled = _scaled_numeric(
+            "orders.filled_quantity",
+            replay_parent["filled_quantity"],
+            replay_entry["quantity_scale"],
+            positive=True,
+        )
+        if close["granted_quantity"] > filled:
+            raise OtoProtectionEvidenceError("protective authority exceeds current entry fill")
+        if close["granted_quantity"] < filled:
+            _synchronize_partial_entry_protection(conn, replay_entry, replay_episode, replay_parent)
+            existing = _load_existing_record(conn, parent_client_order_id)
+            if existing is None:
+                raise OtoProtectionEvidenceError(
+                    "synchronized OTO protection record could not be read back"
+                )
         _verify_replay_synchronization(conn, replay_entry, replay_parent, replay_fills, existing)
         return _verify_exact_replay(existing, opening_fill_id, expires_at)
     entry, parent = _load_and_validate_parent(conn, parent_client_order_id)
@@ -1034,6 +1208,8 @@ def _materialize_from_entry_fill_on_connection(
     episode = _open_position_episode(conn, entry, parent, fills)
     if ids is not None:
         _raise_conflict_if_competing_close_obligation(conn, ids)
+    if entry["filled_quantity"] < entry["original_quantity"]:
+        _synchronize_partial_entry_protection(conn, entry, episode, parent)
     authority = _load_and_validate_oto_authority(conn, entry, episode)
     return _materialize_close_and_stop(conn, entry, episode, authority, expires_at, event_at)
 

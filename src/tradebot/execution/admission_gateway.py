@@ -365,6 +365,33 @@ class AdmissionExecutionGateway:
         conn = self._risk_context_service.open_execution_connection()
         try:
             store = ProtectiveExitHandoffStore(conn, self._handler, config_dir=self._config_dir)
+            prepared_partial = store.reconstruct_prepared_partial_entry_exit(
+                trigger_key=trigger_key
+            )
+            if prepared_partial is not None:
+                (
+                    partial_close_id,
+                    parent_client_order_id,
+                    target_client_order_id,
+                    replacement,
+                ) = prepared_partial
+                replacement_result = self._handler.replace_protection(
+                    target_client_order_id=target_client_order_id,
+                    replacement=replacement,
+                )
+                store.confirm_partial_entry_exit(
+                    close_reservation_id=partial_close_id,
+                    parent_client_order_id=parent_client_order_id,
+                    result=replacement_result,
+                )
+                return AdmissionRouteReceipt(
+                    signal_action=signal.action,
+                    trigger_key=trigger_key,
+                    outcome="HANDOFF_CONFIRMED",
+                    handoff_id=replacement.instruction_id,
+                    protective_client_order_id=target_client_order_id,
+                    replacement_outcome=replacement_result.outcome,
+                )
             try:
                 resolved = store.resolve_live_target_for_exit(trigger_key=trigger_key)
             except ProtectiveExitHandoffNoLiveTargetError:
@@ -514,6 +541,36 @@ class AdmissionExecutionGateway:
                     trigger_key=trigger_key,
                     outcome=outcome,
                     handoff_id=existing.handoff_id if existing is not None else None,
+                )
+
+            if store.is_partial_entry_target(
+                protective_close_reservation_id=resolved.protective_close_reservation_id
+            ):
+                partial_close_id, parent_client_order_id, replacement = (
+                    store.prepare_partial_entry_exit(
+                        trigger_key=trigger_key,
+                        protective_close_reservation_id=resolved.protective_close_reservation_id,
+                        target=resolved.target,
+                        evaluated_at=evaluated_at,
+                        expires_at=expiry,
+                    )
+                )
+                replacement_result = self._handler.replace_protection(
+                    target_client_order_id=resolved.target.client_order_id,
+                    replacement=replacement,
+                )
+                store.confirm_partial_entry_exit(
+                    close_reservation_id=partial_close_id,
+                    parent_client_order_id=parent_client_order_id,
+                    result=replacement_result,
+                )
+                return AdmissionRouteReceipt(
+                    signal_action=signal.action,
+                    trigger_key=trigger_key,
+                    outcome="HANDOFF_CONFIRMED",
+                    handoff_id=replacement.instruction_id,
+                    protective_client_order_id=resolved.target.client_order_id,
+                    replacement_outcome=replacement_result.outcome,
                 )
 
             existing = resolved.existing_handoff

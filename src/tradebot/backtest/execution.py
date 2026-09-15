@@ -862,6 +862,12 @@ class SimulatedExecutionHandler:
         )
         parent = self._orders[parent_id]
         self._validated_execution_bookkeeping(parent_id, parent)
+        parent_quantity_decimal = self._order_quantity_decimal[parent_id]
+        parent_filled_decimal = self._filled_quantity_decimal[parent_id]
+        partial_entry_parent = (
+            parent.status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.CANCELED)
+            and Decimal(0) < parent_filled_decimal < parent_quantity_decimal
+        )
         if (
             target.status
             in (
@@ -870,9 +876,11 @@ class SimulatedExecutionHandler:
                 OrderStatus.FILLED,
             )
             and parent.status is not OrderStatus.FILLED
+            and not partial_entry_parent
         ):
             raise ValueError(
-                "replace_protection: live/filled OTO child requires an exactly FILLED parent"
+                "replace_protection: live/filled OTO child requires an authenticated filled or "
+                "partial-entry parent"
             )
         if target.status is OrderStatus.HELD and parent.status is OrderStatus.FILLED:
             raise ValueError(
@@ -894,12 +902,27 @@ class SimulatedExecutionHandler:
             or quantity_scale != child_evidence.quantity_scale
             or price_scale != child_evidence.price_scale
             or Decimal(str(target.quantity)) != target_quantity_decimal
-            or to_scaled_int(
-                target_quantity_decimal,
-                child_evidence.quantity_scale,
-                RoundingDirection.FLOOR,
+            or (
+                partial_entry_parent
+                and (
+                    target_quantity_decimal != parent_filled_decimal
+                    or to_scaled_int(
+                        parent_quantity_decimal,
+                        child_evidence.quantity_scale,
+                        RoundingDirection.FLOOR,
+                    )
+                    != child_evidence.quantity
+                )
             )
-            != child_evidence.quantity
+            or (
+                not partial_entry_parent
+                and to_scaled_int(
+                    target_quantity_decimal,
+                    child_evidence.quantity_scale,
+                    RoundingDirection.FLOOR,
+                )
+                != child_evidence.quantity
+            )
             or to_scaled_int(
                 Decimal(str(target.stop_price)),
                 child_evidence.price_scale,
@@ -988,6 +1011,7 @@ class SimulatedExecutionHandler:
             replacement_owner == target_client_order_id
             and target.status is OrderStatus.CANCELED
             and parent.status is not OrderStatus.FILLED
+            and not partial_entry_parent
         ):
             raise ValueError(
                 "replace_protection: confirmed replacement replay requires its OTO parent "
@@ -1175,6 +1199,10 @@ class SimulatedExecutionHandler:
         # canceled-without-replacement state (module contract, enforced by
         # the dedicated architecture test).
         self._orders[target_client_order_id] = canceled_target
+        if parent.status is OrderStatus.PARTIALLY_FILLED:
+            self._orders[parent_id] = _replace_order(
+                parent, status=OrderStatus.CANCELED, updated_at=now
+            )
         self._orders[replacement_client_order_id] = replacement_order
         self._instructions[replacement_client_order_id] = replacement
         self._replacement_target_by_client_id[replacement_client_order_id] = target_client_order_id
@@ -1404,14 +1432,29 @@ class SimulatedExecutionHandler:
         bars have legitimately advanced the simulator's current order state."""
         actual_parent = self._orders.get(record.parent_client_order_id)
         actual_child = self._orders.get(record.child_client_order_id)
+        actual_child_shape = None if actual_child is None else _order_identity_shape(actual_child)
+        child_shape_without_quantity = (
+            None if actual_child_shape is None else actual_child_shape[:5] + actual_child_shape[6:]
+        )
+        recorded_child_shape_without_quantity = record.child_shape[:5] + record.child_shape[6:]
+        expected_live_child_quantity = (
+            None
+            if actual_parent is None
+            else (
+                record.child_shape[5]
+                if actual_child is not None and actual_child.status is OrderStatus.HELD
+                else actual_parent.filled_quantity
+            )
+        )
         if (
             actual_parent is None
             or actual_child is None
             or _order_identity_shape(actual_parent) != record.parent_shape
-            or _order_identity_shape(actual_child) != record.child_shape
+            or child_shape_without_quantity != recorded_child_shape_without_quantity
+            or actual_child.quantity != expected_live_child_quantity
         ):
             raise ValueError(
-                "submit_oto: internal OTO evidence for client_order_id "
+                "submit_oto: internal OTO parent evidence for client_order_id "
                 f"{record.parent_client_order_id!r} is inconsistent with its stored orders"
             )
         return OtoParentSubmissionResult(
@@ -1505,6 +1548,7 @@ class SimulatedExecutionHandler:
         # calls the ledger, and nothing here is committed yet (Finding 2:
         # atomic bar rejection).
         pending_orders = dict(self._orders)
+        pending_order_quantity = dict(self._order_quantity_decimal)
         pending_filled_quantity = dict(self._filled_quantity_decimal)
         pending_weighted_numerator_units = dict(self._weighted_price_numerator_units)
         pending_cumulative_commission = dict(self._cumulative_commission_decimal)
@@ -1523,6 +1567,7 @@ class SimulatedExecutionHandler:
                 remaining_volume_units,
                 quantity_scale,
                 pending_orders=pending_orders,
+                pending_order_quantity=pending_order_quantity,
                 pending_filled_quantity=pending_filled_quantity,
                 pending_weighted_numerator_units=pending_weighted_numerator_units,
                 pending_cumulative_commission=pending_cumulative_commission,
@@ -1539,6 +1584,7 @@ class SimulatedExecutionHandler:
                 pending_cumulative_commission[client_order_id] = plan.new_cumulative_commission
                 for child_id, activated_order in plan.activated_children.items():
                     pending_orders[child_id] = activated_order
+                    pending_order_quantity[child_id] = Decimal(str(activated_order.quantity))
                 remaining_volume_units -= consumed_units
 
         # Phase 2 -- prove the whole batch, then commit. `preflight_bar`
@@ -1565,6 +1611,7 @@ class SimulatedExecutionHandler:
             self._execution_results.append(plan.execution_result)
             for child_id, activated_order in plan.activated_children.items():
                 self._orders[child_id] = activated_order
+                self._order_quantity_decimal[child_id] = Decimal(str(activated_order.quantity))
 
         equity_point = self._ledger.mark(ledger_bar)
         self._equity_curve.append(equity_point)
@@ -1582,6 +1629,7 @@ class SimulatedExecutionHandler:
         quantity_scale: int,
         *,
         pending_orders: dict[str, Order],
+        pending_order_quantity: dict[str, Decimal],
         pending_filled_quantity: dict[str, Decimal],
         pending_weighted_numerator_units: dict[str, int],
         pending_cumulative_commission: dict[str, Decimal],
@@ -1617,7 +1665,7 @@ class SimulatedExecutionHandler:
             return None, 0, activated
 
         remaining_order_qty = _exact_difference(
-            self._order_quantity_decimal[client_order_id],
+            pending_order_quantity[client_order_id],
             pending_filled_quantity[client_order_id],
         )
         if remaining_order_qty <= 0:
@@ -1802,7 +1850,7 @@ class SimulatedExecutionHandler:
         )
         avg_price = from_scaled_int(avg_price_units, price_scale)
 
-        is_fully_filled = new_cumulative_qty == self._order_quantity_decimal[client_order_id]
+        is_fully_filled = new_cumulative_qty == pending_order_quantity[client_order_id]
         new_status = OrderStatus.FILLED if is_fully_filled else OrderStatus.PARTIALLY_FILLED
         new_order = _replace_order(
             order,
@@ -1813,13 +1861,34 @@ class SimulatedExecutionHandler:
         )
 
         activated_children: dict[str, Order] = {}
-        if is_fully_filled:
+        if client_order_id in self._children_by_parent and (
+            is_fully_filled or client_order_id in self._oto_by_parent
+        ):
             for child_id in self._children_by_parent.get(client_order_id, ()):
                 child = pending_orders[child_id]
-                if child.status is OrderStatus.HELD:
-                    activated_children[child_id] = _replace_order(
-                        child, status=OrderStatus.SUBMITTED, updated_at=bar.start
+                child_filled = pending_filled_quantity[child_id]
+                if child.status in (OrderStatus.HELD, OrderStatus.SUBMITTED) and child_filled == 0:
+                    child_quantity = (
+                        float(new_cumulative_qty)
+                        if client_order_id in self._oto_by_parent
+                        else child.quantity
                     )
+                    activated_children[child_id] = _replace_order(
+                        child,
+                        quantity=child_quantity,
+                        status=OrderStatus.SUBMITTED,
+                        updated_at=bar.start,
+                    )
+        else:
+            for parent_id, child_ids in self._children_by_parent.items():
+                if client_order_id not in child_ids:
+                    continue
+                parent = pending_orders[parent_id]
+                if parent.status is OrderStatus.PARTIALLY_FILLED:
+                    activated_children[parent_id] = _replace_order(
+                        parent, status=OrderStatus.CANCELED, updated_at=bar.start
+                    )
+                break
 
         plan = _FillPlan(
             client_order_id=client_order_id,

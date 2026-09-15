@@ -39,6 +39,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from tradebot.core.config import DEFAULT_CONFIG_DIR
 from tradebot.core.identity import (
     build_bar_identity,
@@ -65,12 +67,18 @@ from tradebot.execution.admission.phase7b_close_reservation_models import (
 )
 from tradebot.execution.admission.phase7b_close_reservation_store import (
     Phase7BCloseReservationStore,
+    _authenticate_protective_supersession_evidence,
+    _broker_long_quantity_scaled,
     _confirm_protective_exit_supersession_on_connection,
+    _merge_journal_evidence,
+    _parent_fill_and_available_scaled,
     _prepare_protective_exit_supersession_on_connection,
     _resolve_market_type,
     _resolve_time_in_force,
+    _symbol_wide_committed_sell_quantity_scaled,
 )
 from tradebot.execution.admission.phase7b_models import AcquisitionEvidenceInput
+from tradebot.execution.admission.phase7b_schema import new_id
 from tradebot.execution.admission.phase7b_unit_of_work import Phase7BUnitOfWork
 from tradebot.execution.admission.phase8_execution_schema import (
     _is_canonical_identifier_value,
@@ -78,7 +86,10 @@ from tradebot.execution.admission.phase8_execution_schema import (
     build_protective_exit_handoff_canonical_content,
     build_protective_exit_handoff_id,
     build_protective_exit_reconciliation_content,
-    verify_v9_schema_authority,
+    verify_v9_schema_authority_under_phase7b_v7,
+)
+from tradebot.execution.admission.phase8_execution_schema import (
+    verify_v9_schema_authority as _verify_phase8_v9_schema_authority,
 )
 from tradebot.execution.admission.protective_exit_handoff_models import (
     InterveningStrategySignalCausalOrigin,
@@ -185,6 +196,17 @@ def _require_utc_datetime(name: str, value: object) -> datetime:
             f"{name} must be a timezone-aware UTC datetime, got {value!r}"
         )
     return value
+
+
+def _verify_current_schema_authority(conn: sqlite3.Connection) -> None:
+    successor = conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+        ("phase_7b_v7_partial_entry_protection",),
+    ).fetchone()
+    if successor is None:
+        _verify_phase8_v9_schema_authority(conn)
+    else:
+        verify_v9_schema_authority_under_phase7b_v7(conn)
 
 
 def _require_nonempty_str(name: str, value: object) -> str:
@@ -2307,7 +2329,7 @@ class ProtectiveExitHandoffStore:
             raise ProtectiveExitHandoffValidationError(
                 f"handoff_id must be an exact str, got {handoff_id!r}"
             )
-        verify_v9_schema_authority(self._conn)
+        _verify_current_schema_authority(self._conn)
         row = self._conn.execute(
             "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
         ).fetchone()
@@ -3738,7 +3760,7 @@ class ProtectiveExitHandoffStore:
                 "other outcome requires no durable staging before resolve()"
             )
         with self._uow.transaction() as conn:
-            verify_v9_schema_authority(conn)
+            _verify_current_schema_authority(conn)
             row = conn.execute(
                 "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
             ).fetchone()
@@ -3983,7 +4005,7 @@ class ProtectiveExitHandoffStore:
                 "resolve()"
             )
 
-        verify_v9_schema_authority(self._conn)
+        _verify_current_schema_authority(self._conn)
         row = self._conn.execute(
             "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
         ).fetchone()
@@ -4086,7 +4108,7 @@ class ProtectiveExitHandoffStore:
         own local pending_submit -> genuinely SUBMITTED broker-identified
         transition is staged."""
         with self._uow.transaction() as conn:
-            verify_v9_schema_authority(conn)
+            _verify_current_schema_authority(conn)
             target_row = _require_row(
                 conn,
                 "SELECT * FROM orders WHERE client_order_id = ?",
@@ -4166,7 +4188,7 @@ class ProtectiveExitHandoffStore:
         replacement -- only the eventual `resolve()` outcome differs
         (AMBIGUOUS, never CONFIRMED, per `result.outcome`)."""
         with self._uow.transaction() as conn:
-            verify_v9_schema_authority(conn)
+            _verify_current_schema_authority(conn)
             target_row = _require_row(
                 conn,
                 "SELECT * FROM orders WHERE client_order_id = ?",
@@ -4322,7 +4344,7 @@ class ProtectiveExitHandoffStore:
             )
 
         with self._uow.transaction() as conn:
-            verify_v9_schema_authority(conn)
+            _verify_current_schema_authority(conn)
             replacement_row = _require_row(
                 conn,
                 "SELECT * FROM orders WHERE client_order_id = ?",
@@ -4394,7 +4416,7 @@ class ProtectiveExitHandoffStore:
         if state is None:
             raise ProtectiveExitHandoffValidationError("unknown replacement outcome")
         with self._uow.transaction() as conn:
-            verify_v9_schema_authority(conn)
+            _verify_current_schema_authority(conn)
             row = conn.execute(
                 "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
             ).fetchone()
@@ -4603,7 +4625,7 @@ class ProtectiveExitHandoffStore:
             ReplacementOutcome.FILLED_INSTEAD: "FILLED_INSTEAD",
         }[reconciliation.outcome]
         with self._uow.transaction() as conn:
-            verify_v9_schema_authority(conn)
+            _verify_current_schema_authority(conn)
             row = conn.execute(
                 "SELECT * FROM protective_exit_handoffs WHERE handoff_id = ?", (handoff_id,)
             ).fetchone()
@@ -4742,6 +4764,573 @@ class ProtectiveExitHandoffStore:
                 "reconciliation replacement disagrees with durable order"
             )
 
+    def is_partial_entry_target(self, *, protective_close_reservation_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT er.state FROM close_reservations cr JOIN entry_reservations er "
+            "ON er.entry_reservation_id=cr.parent_entry_reservation_id "
+            "WHERE cr.close_reservation_id=? AND cr.reservation_kind='protective_stop'",
+            (protective_close_reservation_id,),
+        ).fetchone()
+        return row is not None and row["state"] == "PARTIALLY_FILLED"
+
+    def prepare_partial_entry_exit(
+        self,
+        *,
+        trigger_key: str,
+        protective_close_reservation_id: str,
+        target: Order,
+        evaluated_at: datetime,
+        expires_at: datetime,
+    ) -> tuple[str, str, AdmittedOrderInstruction]:
+        """Prepare one partial-entry close while leaving current protection live."""
+
+        _validate_prepare_arguments(
+            trigger_key=trigger_key,
+            protective_close_reservation_id=protective_close_reservation_id,
+            target=target,
+            evaluated_at=evaluated_at,
+            expires_at=expires_at,
+        )
+        broker_evidence = self._broker_evidence_adapter.acquire()
+        if not broker_evidence.is_coherent:
+            raise ProtectiveExitHandoffIncoherentBrokerEvidenceError(
+                "partial-entry protective handoff requires coherent broker evidence"
+            )
+        with self._uow.transaction() as conn:
+            _verify_current_schema_authority(conn)
+            protective = _require_row(
+                conn,
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (protective_close_reservation_id,),
+                "partial-entry protective close reservation",
+            )
+            parent = _require_row(
+                conn,
+                "SELECT * FROM entry_reservations WHERE entry_reservation_id=?",
+                (protective["parent_entry_reservation_id"],),
+                "partial-entry parent reservation",
+            )
+            granted = protective["granted_quantity"]
+            if (
+                parent["state"] != "PARTIALLY_FILLED"
+                or parent["filled_quantity"] != granted
+                or parent["released_quantity"] != 0
+                or parent["remaining_quantity"] <= 0
+                or parent["original_quantity"] != granted + parent["remaining_quantity"]
+            ):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "partial-entry parent quantity authority drifted before prepare"
+                )
+            target_client_order_id = _authenticate_protective_supersession_evidence(
+                conn,
+                broker_evidence,
+                protective_close_reservation_id=protective_close_reservation_id,
+                position_episode_id=protective["position_episode_id"],
+                parent_entry_reservation_id=parent["entry_reservation_id"],
+                strategy_id=protective["strategy_id"],
+                symbol=protective["symbol"],
+                quantity_scale=protective["quantity_scale"],
+                price_scale=protective["price_scale"],
+                granted_quantity=granted,
+            )
+            target_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id=?",
+                (target_client_order_id,),
+                "partial-entry protective target order",
+            )
+            _authenticate_caller_target(target, target_row)
+
+            existing = conn.execute(
+                "SELECT * FROM close_reservations WHERE trigger_key=? "
+                "AND reservation_kind='pending_entry_partial_close'",
+                (trigger_key,),
+            ).fetchone()
+            existing_id = "" if existing is None else existing["close_reservation_id"]
+            snapshot = _merge_journal_evidence(conn, broker_evidence)
+            _, parent_available = _parent_fill_and_available_scaled(
+                conn,
+                snapshot,
+                parent,
+                exclude_close_reservation_id=existing_id,
+            )
+            broker_quantity = _broker_long_quantity_scaled(
+                snapshot, protective["symbol"], protective["quantity_scale"]
+            )
+            other_committed = _symbol_wide_committed_sell_quantity_scaled(
+                conn,
+                snapshot,
+                symbol=protective["symbol"],
+                quantity_scale=protective["quantity_scale"],
+                exclude_close_reservation_id=existing_id,
+                extra_exclude_client_order_id=target_client_order_id,
+            )
+            if min(parent_available, broker_quantity - other_committed) != granted:
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "partial-entry safely closable quantity no longer equals protected quantity"
+                )
+
+            if existing is None:
+                close_id = new_id("cr")
+                conn.execute(
+                    "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+                    "position_episode_id, parent_entry_reservation_id, reservation_kind, "
+                    "strategy_id, symbol, quantity_scale, price_scale, requested_quantity, "
+                    "granted_quantity, remaining_quantity, state, supersedes_close_reservation_id, "
+                    "created_at, expires_at) VALUES (?, ?, ?, ?, 'pending_entry_partial_close', "
+                    "?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?)",
+                    (
+                        close_id,
+                        trigger_key,
+                        protective["position_episode_id"],
+                        parent["entry_reservation_id"],
+                        protective["strategy_id"],
+                        protective["symbol"],
+                        protective["quantity_scale"],
+                        protective["price_scale"],
+                        granted,
+                        granted,
+                        granted,
+                        protective_close_reservation_id,
+                        evaluated_at.isoformat(),
+                        expires_at.isoformat(),
+                    ),
+                )
+                reservation = conn.execute(
+                    "SELECT * FROM close_reservations WHERE close_reservation_id=?", (close_id,)
+                ).fetchone()
+            else:
+                reservation = existing
+                close_id = existing_id
+                if (
+                    reservation["parent_entry_reservation_id"] != parent["entry_reservation_id"]
+                    or reservation["supersedes_close_reservation_id"]
+                    != protective_close_reservation_id
+                    or reservation["granted_quantity"] != granted
+                    or reservation["state"] != "RESERVED"
+                ):
+                    raise ProtectiveExitHandoffReplayConflictError(
+                        "partial-entry close preparation replay basis drifted"
+                    )
+            if reservation is None:
+                raise ProtectiveExitHandoffIntegrityError(
+                    "partial-entry close reservation could not be read back"
+                )
+            parent_envelope = _require_row(
+                conn,
+                "SELECT * FROM trigger_signal_envelopes WHERE trigger_key=?",
+                (parent["trigger_key"],),
+                "partial-entry parent envelope",
+            )
+            parent_decision_time = _parse_persisted_utc(
+                parent_envelope["decision_time"],
+                "partial-entry parent decision_time",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+            replacement_id = generate_client_order_id(
+                protective["strategy_id"],
+                protective["symbol"],
+                OrderSide.SELL,
+                parent_decision_time,
+            )
+            expected_identity = (
+                replacement_id,
+                "strategy_signal_v1",
+                1,
+                "trigger_signal_envelope",
+                parent["trigger_key"],
+            )
+            durable_identity = (
+                reservation["expected_client_order_id"],
+                reservation["client_order_id_scheme"],
+                reservation["client_order_id_scheme_version"],
+                reservation["identity_source_type"],
+                reservation["identity_source_id"],
+            )
+            if durable_identity == (None, None, None, None, None):
+                conn.execute(
+                    "UPDATE close_reservations SET expected_client_order_id=?, "
+                    "client_order_id_scheme=?, client_order_id_scheme_version=?, "
+                    "identity_source_type=?, identity_source_id=? "
+                    "WHERE close_reservation_id=?",
+                    (*expected_identity, close_id),
+                )
+                reservation = _require_row(
+                    conn,
+                    "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                    (close_id,),
+                    "partial-entry close reservation after identity assignment",
+                )
+                durable_identity = (
+                    reservation["expected_client_order_id"],
+                    reservation["client_order_id_scheme"],
+                    reservation["client_order_id_scheme_version"],
+                    reservation["identity_source_type"],
+                    reservation["identity_source_id"],
+                )
+            if durable_identity != expected_identity:
+                raise ProtectiveExitHandoffReplayConflictError(
+                    "partial-entry close durable replacement identity drifted"
+                )
+            exit_envelope = _require_row(
+                conn,
+                "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key=?",
+                (trigger_key,),
+                "partial-entry exit envelope",
+            )
+            source_bar_end = _parse_persisted_utc(
+                exit_envelope["decision_time"],
+                "partial-entry exit decision_time",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+            replacement = AdmittedOrderInstruction(
+                instruction_id=replacement_id,
+                parent_instruction_id=None,
+                strategy_id=protective["strategy_id"],
+                symbol=protective["symbol"],
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce(target_row["time_in_force"]),
+                quantity=float(from_scaled_int(granted, protective["quantity_scale"])),
+                limit_price=None,
+                stop_price=None,
+                source_bar_end=source_bar_end,
+            )
+            return close_id, parent["claimed_client_order_id"], replacement
+
+    def reconstruct_prepared_partial_entry_exit(
+        self, *, trigger_key: str
+    ) -> tuple[str, str, str, AdmittedOrderInstruction] | None:
+        """Reconstruct one RESERVED partial close from durable pre-submit identity."""
+
+        with self._uow.transaction() as conn:
+            _verify_current_schema_authority(conn)
+            close = conn.execute(
+                "SELECT * FROM close_reservations WHERE trigger_key=? "
+                "AND reservation_kind='pending_entry_partial_close'",
+                (trigger_key,),
+            ).fetchone()
+            if close is None or close["state"] != "RESERVED":
+                return None
+            parent = _require_row(
+                conn,
+                "SELECT * FROM entry_reservations WHERE entry_reservation_id=?",
+                (close["parent_entry_reservation_id"],),
+                "partial-entry restart parent reservation",
+            )
+            old_close = _require_row(
+                conn,
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (close["supersedes_close_reservation_id"],),
+                "partial-entry restart protective reservation",
+            )
+            target_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id=?",
+                (old_close["claimed_client_order_id"],),
+                "partial-entry restart protective order",
+            )
+            stop = _require_row(
+                conn,
+                "SELECT * FROM protective_stops WHERE close_reservation_id=?",
+                (old_close["close_reservation_id"],),
+                "partial-entry restart protective stop",
+            )
+            parent_envelope = _require_row(
+                conn,
+                "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key=?",
+                (parent["trigger_key"],),
+                "partial-entry restart parent envelope",
+            )
+            parent_decision_time = _parse_persisted_utc(
+                parent_envelope["decision_time"],
+                "partial-entry restart parent decision_time",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+            expected_client_order_id = generate_client_order_id(
+                close["strategy_id"],
+                close["symbol"],
+                OrderSide.SELL,
+                parent_decision_time,
+            )
+            expected_quantity = float(
+                from_scaled_int(close["granted_quantity"], close["quantity_scale"])
+            )
+            if (
+                close["expected_client_order_id"] != expected_client_order_id
+                or close["client_order_id_scheme"] != "strategy_signal_v1"
+                or close["client_order_id_scheme_version"] != 1
+                or close["identity_source_type"] != "trigger_signal_envelope"
+                or close["identity_source_id"] != parent["trigger_key"]
+                or close["claimed_client_order_id"] is not None
+                or parent["state"] != "PARTIALLY_FILLED"
+                or parent["claimed_client_order_id"] is None
+                or parent["filled_quantity"] != close["granted_quantity"]
+                or old_close["state"] != "SUBMITTED"
+                or old_close["reservation_kind"] != "protective_stop"
+                or old_close["granted_quantity"] != close["granted_quantity"]
+                or stop["state"] != "ACTIVE"
+                or stop["covered_quantity"] != close["granted_quantity"]
+                or target_row["status"] != "submitted"
+                or target_row["broker_order_id"] is None
+                or target_row["strategy_id"] != close["strategy_id"]
+                or target_row["symbol"] != close["symbol"]
+                or target_row["side"] != "sell"
+                or target_row["order_type"] not in ("stop", "stop_limit")
+                or target_row["quantity"] != expected_quantity
+                or target_row["filled_quantity"] != 0
+            ):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "partial-entry restart intent does not authenticate its durable authority graph"
+                )
+            exit_envelope = _require_row(
+                conn,
+                "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key=?",
+                (trigger_key,),
+                "partial-entry restart exit envelope",
+            )
+            source_bar_end = _parse_persisted_utc(
+                exit_envelope["decision_time"],
+                "partial-entry restart exit decision_time",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+            replacement = AdmittedOrderInstruction(
+                instruction_id=expected_client_order_id,
+                parent_instruction_id=None,
+                strategy_id=close["strategy_id"],
+                symbol=close["symbol"],
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce(target_row["time_in_force"]),
+                quantity=expected_quantity,
+                limit_price=None,
+                stop_price=None,
+                source_bar_end=source_bar_end,
+            )
+            return (
+                close["close_reservation_id"],
+                parent["claimed_client_order_id"],
+                target_row["client_order_id"],
+                replacement,
+            )
+
+    def confirm_partial_entry_exit(
+        self,
+        *,
+        close_reservation_id: str,
+        parent_client_order_id: str,
+        result: ReplacementResult,
+    ) -> None:
+        """Commit the partial handoff only after one confirmed atomic replacement."""
+
+        if type(result) is not ReplacementResult:
+            raise ProtectiveExitHandoffValidationError(
+                "partial-entry confirmation requires an exact ReplacementResult"
+            )
+        try:
+            canonical_result = ReplacementResult.model_validate(result.model_dump(mode="python"))
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise ProtectiveExitHandoffValidationError(
+                "partial-entry confirmation requires canonical ReplacementResult evidence"
+            ) from exc
+        result = canonical_result
+        if result.outcome is not ReplacementOutcome.CONFIRMED or result.replacement_order is None:
+            raise ProtectiveExitHandoffStateError(
+                "partial-entry close requires a confirmed replacement outcome"
+            )
+        with self._uow.transaction() as conn:
+            _verify_current_schema_authority(conn)
+            close = _require_row(
+                conn,
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (close_reservation_id,),
+                "partial-entry close reservation",
+            )
+            if close["reservation_kind"] != "pending_entry_partial_close":
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "partial-entry confirmation names the wrong reservation kind"
+                )
+            old_close = _require_row(
+                conn,
+                "SELECT * FROM close_reservations WHERE close_reservation_id=?",
+                (close["supersedes_close_reservation_id"],),
+                "superseded protective close reservation",
+            )
+            parent = _require_row(
+                conn,
+                "SELECT * FROM entry_reservations WHERE claimed_client_order_id=?",
+                (parent_client_order_id,),
+                "partial-entry parent reservation",
+            )
+            stop = _require_row(
+                conn,
+                "SELECT * FROM protective_stops WHERE close_reservation_id=?",
+                (old_close["close_reservation_id"],),
+                "partial-entry protective stop",
+            )
+            target_row = _require_row(
+                conn,
+                "SELECT * FROM orders WHERE client_order_id=?",
+                (old_close["claimed_client_order_id"],),
+                "partial-entry protective target order",
+            )
+            parent_envelope = _require_row(
+                conn,
+                "SELECT decision_time FROM trigger_signal_envelopes WHERE trigger_key=?",
+                (parent["trigger_key"],),
+                "partial-entry parent envelope",
+            )
+            parent_decision_time = _parse_persisted_utc(
+                parent_envelope["decision_time"],
+                "partial-entry parent decision_time",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+            replacement_id = generate_client_order_id(
+                close["strategy_id"],
+                close["symbol"],
+                OrderSide.SELL,
+                parent_decision_time,
+            )
+            expected_tif = target_row["time_in_force"]
+            expected_quantity = float(
+                from_scaled_int(close["granted_quantity"], close["quantity_scale"])
+            )
+            target_projection = _order_object_projection(result.target_order)
+            durable_target_projection = _order_row_projection(target_row)
+            target_identity_fields = (
+                "client_order_id",
+                "symbol",
+                "side",
+                "quantity",
+                "order_type",
+                "time_in_force",
+                "limit_price",
+                "stop_price",
+                "broker_order_id",
+                "filled_quantity",
+                "filled_avg_price",
+                "submitted_at",
+            )
+            target_matches_durable = all(
+                target_projection[field] == durable_target_projection[field]
+                for field in target_identity_fields
+            )
+            replacement = result.replacement_order
+            reconciliation = result.reconciliation_evidence
+            created_at = _parse_persisted_utc(
+                close["created_at"],
+                "partial-entry close created_at",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+            expires_at = _parse_persisted_utc(
+                close["expires_at"],
+                "partial-entry close expires_at",
+                ProtectiveExitHandoffRelationshipMismatchError,
+            )
+            if (
+                close["state"] != "RESERVED"
+                or close["reservation_kind"] != "pending_entry_partial_close"
+                or close["parent_entry_reservation_id"] != parent["entry_reservation_id"]
+                or close["position_episode_id"] != old_close["position_episode_id"]
+                or close["parent_entry_reservation_id"] != old_close["parent_entry_reservation_id"]
+                or close["strategy_id"] != old_close["strategy_id"]
+                or close["symbol"] != old_close["symbol"]
+                or close["quantity_scale"] != old_close["quantity_scale"]
+                or close["price_scale"] != old_close["price_scale"]
+                or old_close["reservation_kind"] != "protective_stop"
+                or parent["state"] != "PARTIALLY_FILLED"
+                or parent["filled_quantity"] != close["granted_quantity"]
+                or old_close["remaining_quantity"] != close["granted_quantity"]
+                or stop["state"] != "ACTIVE"
+                or stop["position_episode_id"] != close["position_episode_id"]
+                or stop["parent_entry_reservation_id"] != close["parent_entry_reservation_id"]
+                or stop["covered_quantity"] != close["granted_quantity"]
+                or stop["quantity_scale"] != close["quantity_scale"]
+                or not target_matches_durable
+                or result.target_order.client_order_id != old_close["claimed_client_order_id"]
+                or result.target_order.status
+                in {OrderStatus.HELD, OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED}
+                or replacement.client_order_id != replacement_id
+                or replacement.symbol != close["symbol"]
+                or replacement.side is not OrderSide.SELL
+                or replacement.quantity != expected_quantity
+                or replacement.order_type is not OrderType.MARKET
+                or replacement.time_in_force.value != expected_tif
+                or replacement.status is not OrderStatus.SUBMITTED
+                or replacement.limit_price is not None
+                or replacement.stop_price is not None
+                or replacement.filled_quantity != 0
+                or replacement.filled_avg_price is not None
+                or replacement.submitted_at != result.observed_at
+                or replacement.updated_at != result.observed_at
+                or result.target_order.updated_at != result.observed_at
+                or result.observed_at < created_at
+                or result.observed_at >= expires_at
+                or reconciliation.target_client_order_id != old_close["claimed_client_order_id"]
+                or reconciliation.target_status is not result.target_order.status
+                or reconciliation.replacement_client_order_id != replacement_id
+                or reconciliation.replacement_status is not replacement.status
+            ):
+                raise ProtectiveExitHandoffRelationshipMismatchError(
+                    "partial-entry confirmation evidence disagrees with durable authority"
+                )
+            self._close_reservation_store._admit_ordinary_reserved(
+                conn,
+                close,
+                replacement_id,
+                parent_decision_time,
+                expected_tif,
+                parent["trigger_key"],
+                clock_at=result.observed_at,
+            )
+            observed_at = result.observed_at.isoformat()
+            terminal_status = result.target_order.status.value
+            conn.execute(
+                "UPDATE orders SET status=?, updated_at=? WHERE client_order_id=?",
+                (terminal_status, observed_at, result.target_order.client_order_id),
+            )
+            conn.execute(
+                "UPDATE orders SET status='submitted', broker_order_id=?, submitted_at=?, "
+                "updated_at=? WHERE client_order_id=?",
+                (
+                    result.replacement_order.broker_order_id,
+                    observed_at,
+                    observed_at,
+                    result.replacement_order.client_order_id,
+                ),
+            )
+            parent_remainder = parent["remaining_quantity"]
+            conn.execute(
+                "UPDATE orders SET status=?, updated_at=? WHERE client_order_id=?",
+                (terminal_status, observed_at, parent_client_order_id),
+            )
+            conn.execute(
+                "UPDATE entry_reservations SET remaining_quantity=0, released_quantity=?, "
+                "released_at=?, release_reason='partial_entry_close_parent_remainder_released' "
+                "WHERE entry_reservation_id=?",
+                (parent_remainder, observed_at, parent["entry_reservation_id"]),
+            )
+            conn.execute(
+                "UPDATE contingent_protective_authorizations SET released_quantity=? "
+                "WHERE entry_reservation_id=?",
+                (parent_remainder, parent["entry_reservation_id"]),
+            )
+            conn.execute(
+                "UPDATE close_reservations SET state='SUBMITTED' WHERE close_reservation_id=?",
+                (close_reservation_id,),
+            )
+            conn.execute(
+                "UPDATE close_reservations SET remaining_quantity=0, released_quantity=?, "
+                "released_at=?, release_reason='partial_entry_close_supersession' "
+                "WHERE close_reservation_id=?",
+                (old_close["granted_quantity"], observed_at, old_close["close_reservation_id"]),
+            )
+            conn.execute(
+                "UPDATE protective_stops SET state='SUPERSEDED', covered_quantity=0, updated_at=? "
+                "WHERE protective_stop_id=?",
+                (observed_at, stop["protective_stop_id"]),
+            )
+
     def prepare(
         self,
         *,
@@ -4797,7 +5386,7 @@ class ProtectiveExitHandoffStore:
         expires_at: datetime,
         broker_evidence: BrokerOnlyEvidence,
     ) -> PreparedProtectiveExitHandoff:
-        verify_v9_schema_authority(conn)
+        _verify_current_schema_authority(conn)
 
         reservation_row = conn.execute(
             "SELECT * FROM close_reservations WHERE close_reservation_id = ?",
@@ -5230,7 +5819,7 @@ class ProtectiveExitHandoffStore:
         identity/economics merely because the row it points at exists."""
         trigger_key = _require_nonempty_str("trigger_key", trigger_key)
         conn = self._conn
-        verify_v9_schema_authority(conn)
+        _verify_current_schema_authority(conn)
 
         trigger_row = conn.execute(
             "SELECT * FROM triggers WHERE trigger_key = ?", (trigger_key,)
@@ -5434,7 +6023,7 @@ class ProtectiveExitHandoffStore:
             f"parent_entry_reservation_id {candidate['parent_entry_reservation_id']!r} in "
             "entry_reservations",
         )
-        if (
+        full_entry_authority = not (
             parent_reservation_row["strategy_id"] != strategy_id
             or parent_reservation_row["symbol"] != symbol
             or parent_reservation_row["state"] != "FILLED"
@@ -5447,7 +6036,22 @@ class ProtectiveExitHandoffStore:
             or parent_reservation_row["filled_quantity"]
             != parent_reservation_row["original_quantity"]
             or parent_reservation_row["original_quantity"] != granted_quantity
-        ):
+        )
+        partial_entry_authority = (
+            parent_reservation_row["strategy_id"] == strategy_id
+            and parent_reservation_row["symbol"] == symbol
+            and parent_reservation_row["state"] == "PARTIALLY_FILLED"
+            and parent_reservation_row["position_episode_id"] == candidate["episode_id"]
+            and parent_reservation_row["quantity_scale"] == quantity_scale
+            and parent_reservation_row["price_scale"] == price_scale
+            and parent_reservation_row["claimed_client_order_id"] is not None
+            and parent_reservation_row["filled_quantity"] == granted_quantity
+            and parent_reservation_row["released_quantity"] == 0
+            and parent_reservation_row["remaining_quantity"] > 0
+            and parent_reservation_row["original_quantity"]
+            == granted_quantity + parent_reservation_row["remaining_quantity"]
+        )
+        if not full_entry_authority and not partial_entry_authority:
             raise ProtectiveExitHandoffRelationshipMismatchError(
                 f"entry_reservations {candidate['parent_entry_reservation_id']!r} disagrees "
                 f"with the live protective graph for trigger_key {trigger_key!r}"
@@ -5491,7 +6095,7 @@ class ProtectiveExitHandoffStore:
             f"parent_entry_reservation_id {candidate['parent_entry_reservation_id']!r} in "
             "contingent_protective_authorizations",
         )
-        if (
+        full_cpa_authority = not (
             cpa_row["state"] != "CONVERTED"
             or cpa_row["strategy_id"] != strategy_id
             or cpa_row["symbol"] != symbol
@@ -5503,7 +6107,22 @@ class ProtectiveExitHandoffStore:
             or cpa_row["activated_quantity"] != granted_quantity
             or cpa_row["released_quantity"] != 0
             or cpa_row["converted_quantity"] != granted_quantity
-        ):
+        )
+        partial_cpa_authority = (
+            partial_entry_authority
+            and cpa_row["state"] == "CONVERTED"
+            and cpa_row["strategy_id"] == strategy_id
+            and cpa_row["symbol"] == symbol
+            and cpa_row["position_episode_id"] == candidate["episode_id"]
+            and cpa_row["quantity_scale"] == quantity_scale
+            and cpa_row["parent_client_order_id"] == parent_entry_client_order_id
+            and cpa_row["contingent_authorization_id"] == candidate["contingent_authorization_id"]
+            and cpa_row["authorized_quantity"] == parent_reservation_row["original_quantity"]
+            and cpa_row["activated_quantity"] == granted_quantity
+            and cpa_row["released_quantity"] == 0
+            and cpa_row["converted_quantity"] == granted_quantity
+        )
+        if not full_cpa_authority and not partial_cpa_authority:
             raise ProtectiveExitHandoffRelationshipMismatchError(
                 f"contingent_protective_authorizations {cpa_row['contingent_authorization_id']!r} "
                 f"disagrees with the live protective graph for trigger_key {trigger_key!r}"
@@ -5543,7 +6162,10 @@ class ProtectiveExitHandoffStore:
             f"parent_entry_client_order_id {parent_entry_client_order_id!r} in orders",
         )
         parent_filled_avg_price = parent_order_row["filled_avg_price"]
-        if (
+        expected_parent_quantity_units = float(
+            from_scaled_int(parent_reservation_row["original_quantity"], quantity_scale)
+        )
+        full_parent_order_authority = not (
             parent_order_row["strategy_id"] != strategy_id
             or parent_order_row["symbol"] != symbol
             or parent_order_row["side"] != "buy"
@@ -5559,7 +6181,26 @@ class ProtectiveExitHandoffStore:
             or not math.isfinite(parent_filled_avg_price)
             or parent_filled_avg_price <= 0
             or parent_filled_avg_price > parent_order_row["limit_price"]
-        ):
+        )
+        partial_parent_order_authority = (
+            partial_entry_authority
+            and parent_order_row["strategy_id"] == strategy_id
+            and parent_order_row["symbol"] == symbol
+            and parent_order_row["side"] == "buy"
+            and parent_order_row["status"] == "partially_filled"
+            and parent_order_row["quantity"] == expected_parent_quantity_units
+            and parent_order_row["filled_quantity"] == expected_quantity_units
+            and parent_order_row["order_type"] == "limit"
+            and parent_order_row["time_in_force"] == expected_time_in_force
+            and parent_order_row["stop_price"] is None
+            and parent_order_row["limit_price"] is not None
+            and _is_canonical_identifier_value(parent_order_row["broker_order_id"])
+            and type(parent_filled_avg_price) is float
+            and math.isfinite(parent_filled_avg_price)
+            and parent_filled_avg_price > 0
+            and parent_filled_avg_price <= parent_order_row["limit_price"]
+        )
+        if not full_parent_order_authority and not partial_parent_order_authority:
             raise ProtectiveExitHandoffRelationshipMismatchError(
                 f"parent entry order {parent_entry_client_order_id!r} disagrees with the live "
                 f"protective graph for trigger_key {trigger_key!r}"
@@ -5606,6 +6247,18 @@ class ProtectiveExitHandoffStore:
             raise ProtectiveExitHandoffRelationshipMismatchError(
                 f"parent entry fill aggregate disagrees with opening authority for trigger_key "
                 f"{trigger_key!r}"
+            )
+
+        competing_authority = conn.execute(
+            "SELECT 1 FROM close_reservations WHERE position_episode_id=? "
+            "AND close_reservation_id<>? AND remaining_quantity>0 "
+            "AND state IN ('RESERVED','CLAIMED','SUBMITTED','PARTIALLY_FILLED') LIMIT 1",
+            (candidate["episode_id"], candidate["close_reservation_id"]),
+        ).fetchone()
+        if competing_authority is not None:
+            raise ProtectiveExitHandoffRelationshipMismatchError(
+                f"position episode {candidate['episode_id']!r} already has "
+                "overlapping sell authority"
             )
 
         entry_envelope_row = _require_row(
@@ -5768,7 +6421,7 @@ class ProtectiveExitHandoffStore:
                 f"{source_bar!r}"
             )
         conn = self._conn
-        verify_v9_schema_authority(conn)
+        _verify_current_schema_authority(conn)
 
         trigger_row = conn.execute(
             "SELECT * FROM triggers WHERE trigger_key = ?", (trigger_key,)
@@ -6382,7 +7035,7 @@ class ProtectiveExitHandoffStore:
         Pure SELECT, no DML; idempotent under retry."""
         trigger_key = _require_nonempty_str("trigger_key", trigger_key)
         conn = self._conn
-        verify_v9_schema_authority(conn)
+        _verify_current_schema_authority(conn)
 
         trigger_exists = conn.execute(
             "SELECT 1 FROM triggers WHERE trigger_key = ?", (trigger_key,)

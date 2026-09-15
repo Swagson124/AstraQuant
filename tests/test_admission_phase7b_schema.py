@@ -3597,6 +3597,174 @@ def test_v5_oto_child_identity_assignment_rejected_when_cpa_not_converted(
         )
 
 
+def _mutate_to_live_partial_chain_with_intact_transition_authority(
+    conn: sqlite3.Connection, seeded: _SeededConvertedOto
+) -> None:
+    transition_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+        ("trg_entry_reservation_state_transition",),
+    ).fetchone()["sql"]
+    _mutate_to_partial_chain_with_cpa_release(conn, seeded, cpa_released_quantity=0)
+    conn.execute(transition_sql)
+    conn.commit()
+
+
+def _insert_identity_bound_live_partial_close(
+    conn: sqlite3.Connection,
+    seeded: _SeededConvertedOto,
+    *,
+    close_reservation_id: str = "cr-oto-v7-partial",
+    reservation_kind: str = "protective_stop",
+    quantity: int = 40_000_000,
+) -> None:
+    conn.execute(
+        "INSERT INTO close_reservations (close_reservation_id, trigger_key, "
+        "position_episode_id, parent_entry_reservation_id, "
+        "originating_contingent_authorization_id, reservation_kind, strategy_id, symbol, "
+        "quantity_scale, price_scale, requested_quantity, granted_quantity, "
+        "remaining_quantity, state, created_at, expires_at, expected_client_order_id, "
+        "client_order_id_scheme, client_order_id_scheme_version, identity_source_type, "
+        "identity_source_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', "
+        "?, ?, ?, 'oto_child_v1', 1, 'oto_expected_child', ?)",
+        (
+            close_reservation_id,
+            seeded.trigger_key,
+            seeded.episode_id,
+            seeded.entry_reservation_id,
+            seeded.cpa_id,
+            reservation_kind,
+            seeded.strategy_id,
+            seeded.symbol,
+            seeded.quantity_scale,
+            seeded.price_scale,
+            quantity,
+            quantity,
+            quantity,
+            iso_now(),
+            iso_now(),
+            seeded.child_client_order_id,
+            seeded.expected_child_spec_id,
+        ),
+    )
+
+
+def test_v7_oto_child_insert_accepts_exact_identity_bound_live_partial_entry_shape(
+    conn, seeded_converted_oto
+):
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DDL)
+    _mutate_to_live_partial_chain_with_intact_transition_authority(conn, seeded_converted_oto)
+
+    _insert_identity_bound_live_partial_close(conn, seeded_converted_oto)
+
+    row = conn.execute(
+        "SELECT reservation_kind, granted_quantity, expected_client_order_id "
+        "FROM close_reservations WHERE close_reservation_id='cr-oto-v7-partial'"
+    ).fetchone()
+    assert row["reservation_kind"] == "protective_stop"
+    assert row["granted_quantity"] == 40_000_000
+    assert row["expected_client_order_id"] == seeded_converted_oto.child_client_order_id
+
+
+@pytest.mark.parametrize(
+    "mutation_sql",
+    [
+        "UPDATE entry_reservations SET filled_quantity=39000000, remaining_quantity=61000000",
+        "UPDATE orders SET filled_quantity=0.39 WHERE side='buy'",
+        "UPDATE contingent_protective_authorizations SET activated_quantity=41000000",
+        "UPDATE contingent_protective_authorizations SET converted_quantity=39000000",
+        "UPDATE oto_expected_children SET max_quantity=39000000",
+        "UPDATE position_episodes SET max_attributed_quantity_reached=39000000",
+        "UPDATE orders SET quantity=0.39 WHERE side='sell'",
+    ],
+)
+def test_v7_partial_insert_rejects_every_unequal_quantity_chain_member(
+    conn, seeded_converted_oto, mutation_sql
+):
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DDL)
+    _mutate_to_live_partial_chain_with_intact_transition_authority(conn, seeded_converted_oto)
+    conn.execute(mutation_sql)
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_identity_bound_live_partial_close(conn, seeded_converted_oto)
+
+
+def test_v7_partial_insert_rejects_zero_fill(conn, seeded_converted_oto):
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DDL)
+    _mutate_to_live_partial_chain_with_intact_transition_authority(conn, seeded_converted_oto)
+    conn.execute("DROP TRIGGER trg_entry_reservation_state_transition")
+    conn.execute(
+        "UPDATE entry_reservations SET state='SUBMITTED', filled_quantity=0, "
+        "remaining_quantity=original_quantity"
+    )
+    conn.execute(
+        "UPDATE orders SET status='submitted', filled_quantity=0, filled_avg_price=NULL "
+        "WHERE side='buy'"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_identity_bound_live_partial_close(conn, seeded_converted_oto)
+
+
+def test_v7_partial_insert_rejects_full_fill_instead_of_using_new_branch(
+    conn, seeded_converted_oto
+):
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DDL)
+    _mutate_to_live_partial_chain_with_intact_transition_authority(conn, seeded_converted_oto)
+    conn.execute(
+        "UPDATE entry_reservations SET state='FILLED', filled_quantity=original_quantity, "
+        "remaining_quantity=0"
+    )
+    conn.execute("UPDATE orders SET status='filled', filled_quantity=quantity WHERE side='buy'")
+    conn.execute(
+        "UPDATE contingent_protective_authorizations SET activated_quantity=authorized_quantity, "
+        "converted_quantity=authorized_quantity"
+    )
+    conn.execute("UPDATE oto_expected_children SET max_quantity=100000000")
+    conn.execute("UPDATE position_episodes SET max_attributed_quantity_reached=100000000")
+    conn.execute("UPDATE orders SET quantity=1.0 WHERE side='sell'")
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_identity_bound_live_partial_close(conn, seeded_converted_oto, quantity=100_000_000)
+
+
+def test_v7_partial_insert_rejects_released_quantity(conn, seeded_converted_oto):
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DDL)
+    _mutate_to_live_partial_chain_with_intact_transition_authority(conn, seeded_converted_oto)
+    conn.execute(
+        "UPDATE entry_reservations SET released_quantity=1, remaining_quantity=remaining_quantity-1"
+    )
+    conn.execute("UPDATE contingent_protective_authorizations SET released_quantity=1")
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_identity_bound_live_partial_close(conn, seeded_converted_oto)
+
+
+def test_v7_partial_insert_rejects_wrong_reservation_kind(conn, seeded_converted_oto):
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DDL)
+    _mutate_to_live_partial_chain_with_intact_transition_authority(conn, seeded_converted_oto)
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_identity_bound_live_partial_close(
+            conn, seeded_converted_oto, reservation_kind="strategy_exit"
+        )
+
+
+def test_v7_partial_insert_rejects_active_integrity_hold(conn, seeded_converted_oto):
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+    conn.execute(p.V7_INSERT_SHAPE_TRIGGER_DDL)
+    _mutate_to_live_partial_chain_with_intact_transition_authority(conn, seeded_converted_oto)
+    conn.execute(
+        "INSERT INTO trigger_integrity_holds (hold_id, hold_type, trigger_key, "
+        "observing_attempt_id, observed_terminal_evaluation_id, reason, detail_json, "
+        "created_at, state) VALUES (?, 'MIGRATION_ANOMALY', ?, NULL, NULL, "
+        "'trigger_relationship_unresolvable', '{}', ?, 'ACTIVE')",
+        (new_id("hold"), seeded_converted_oto.trigger_key, now_epoch_us()),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_identity_bound_live_partial_close(conn, seeded_converted_oto)
+
+
 def test_raw_oto_identity_assignment_requires_exact_resolved_chain(conn, seeded_converted_oto):
     close_id = seeded_converted_oto.insert_reserved_close()
     seeded_converted_oto.break_child_resolution()

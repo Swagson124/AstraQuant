@@ -2302,11 +2302,22 @@ def _verify_v5_noop(conn: sqlite3.Connection, ledger_row: sqlite3.Row) -> None:
         "SELECT 1 FROM schema_migrations WHERE migration_version='phase_8_execution_v1'"
     ).fetchone()
     if phase8_successor is not None:
-        from tradebot.execution.admission.phase8_execution_schema import (
-            verify_phase7b_successor,
-        )
+        v7_successor = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+            (MIGRATION_VERSION_V7,),
+        ).fetchone()
+        if v7_successor is None:
+            from tradebot.execution.admission.phase8_execution_schema import (
+                verify_phase7b_successor,
+            )
 
-        verify_phase7b_successor(conn, current_fingerprint, ledger_row)
+            verify_phase7b_successor(conn, current_fingerprint, ledger_row)
+        else:
+            from tradebot.execution.admission.phase8_execution_schema import (
+                verify_v9_schema_authority_under_phase7b_v7,
+            )
+
+            verify_v9_schema_authority_under_phase7b_v7(conn)
         return
     phase7d_evidence = _any_phase7d_ledger_evidence(conn)
     if current_fingerprint == _PHASE7B_V5_OWNED_SCHEMA_FINGERPRINT and not phase7d_evidence:
@@ -2566,7 +2577,19 @@ def _verify_v6_ledger_and_fingerprint(conn: sqlite3.Connection) -> None:
             f"{row['migration_checksum']!r} but source checksum is {MIGRATION_CHECKSUM_V6!r}"
         )
     live = compute_owned_schema_fingerprint_v6(conn)
-    if not (row["schema_fingerprint"] == live == _PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT):
+    if row["schema_fingerprint"] == live == _PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT:
+        return
+    v7_row = conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_version=?", (MIGRATION_VERSION_V7,)
+    ).fetchone()
+    if (
+        v7_row is not None
+        and row["schema_fingerprint"] == _PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT
+        and live == _PHASE7B_V7_SUCCESSOR_V6_SCOPE_FINGERPRINT
+    ):
+        _verify_v7_ledger_and_fingerprint(conn)
+        return
+    else:
         raise MigrationDriftError(
             f"{MIGRATION_VERSION_V6} narrow owned-schema fingerprint {live!r}, ledger "
             f"fingerprint {row['schema_fingerprint']!r}, and pinned fingerprint "
@@ -2706,3 +2729,191 @@ def migrate_phase7b_schema(conn: sqlite3.Connection, *, fail_at: str | None = No
     if "APPLIED" in (v1_result, v2_result, v3_result, v4_result, v5_result, v6_result):
         return "APPLIED"
     return "NOOP_ALREADY_APPLIED"
+
+
+# ---------------------------------------------------------------------------
+# phase_7b_v7 (additive) -- exact live partial-entry protective authority.
+# Applied only after the complete Phase 8 v9 chain is present. The v1-v6
+# entry point above remains the historical predecessor installer so a fresh
+# database reaches Phase 8 v9 before this successor changes Phase 7B's
+# aggregate fingerprint.
+# ---------------------------------------------------------------------------
+
+MIGRATION_VERSION_V7 = "phase_7b_v7_partial_entry_protection"
+V7_REPLACED_TRIGGER_NAMES = frozenset({"trg_close_reservation_insert_shape"})
+V7_INSERT_SHAPE_TRIGGER_DROP_DDL = "DROP TRIGGER trg_close_reservation_insert_shape"
+
+V7_PARTIAL_ENTRY_BRANCH_DDL = """        OR
+        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL
+         AND NEW.consumption_evidence_id IS NULL
+         AND NEW.permanently_quarantined_at IS NULL
+         AND NEW.permanent_quarantine_target_id IS NULL
+         AND NEW.validation_revision = 0 AND NEW.safety_authorization_id IS NULL
+         AND NEW.reservation_kind = 'protective_stop'
+         AND NEW.originating_contingent_authorization_id IS NOT NULL
+         AND NEW.parent_entry_reservation_id IS NOT NULL
+         AND NEW.expected_client_order_id IS NOT NULL
+         AND NEW.client_order_id_scheme = 'oto_child_v1' AND NEW.client_order_id_scheme_version = 1
+         AND NEW.identity_source_type = 'oto_expected_child' AND NEW.identity_source_id IS NOT NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM trigger_integrity_holds
+             WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE'
+         )
+         AND EXISTS (
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'trigger' AND name = 'trg_entry_reservation_state_transition'
+         )
+         AND EXISTS (
+             SELECT 1 FROM contingent_protective_authorizations cpa
+             JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id
+             JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id
+             JOIN oto_expected_children oec
+               ON oec.contingent_authorization_id = cpa.contingent_authorization_id
+             JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id
+             JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id
+             JOIN orders parent_o ON parent_o.client_order_id = er.claimed_client_order_id
+             JOIN fills opening_f ON opening_f.fill_id = pe.opening_fill_id
+             WHERE cpa.contingent_authorization_id = NEW.originating_contingent_authorization_id
+               AND cpa.entry_reservation_id = NEW.parent_entry_reservation_id
+               AND cpa.position_episode_id = NEW.position_episode_id
+               AND cpa.state = 'CONVERTED' AND pe.state = 'OPEN'
+               AND er.trigger_key = NEW.trigger_key
+               AND er.state = 'PARTIALLY_FILLED'
+               AND er.filled_quantity > 0 AND er.filled_quantity < er.original_quantity
+               AND er.released_quantity = 0
+               AND er.remaining_quantity = er.original_quantity - er.filled_quantity
+               AND er.claimed_client_order_id = cpa.parent_client_order_id
+               AND cpa.symbol = NEW.symbol AND cpa.strategy_id = NEW.strategy_id
+               AND cpa.quantity_scale = NEW.quantity_scale
+               AND cpa.authorized_quantity = er.original_quantity
+               AND cpa.released_quantity = 0
+               AND cpa.activated_quantity = er.filled_quantity
+               AND cpa.converted_quantity = er.filled_quantity
+               AND pe.strategy_id = NEW.strategy_id AND pe.symbol = NEW.symbol
+               AND pe.quantity_scale = NEW.quantity_scale
+               AND pe.opening_entry_reservation_id = NEW.parent_entry_reservation_id
+               AND pe.max_attributed_quantity_reached = er.filled_quantity
+               AND oec.parent_client_order_id = cpa.parent_client_order_id
+               AND oec.symbol = NEW.symbol
+               AND oec.quantity_scale = NEW.quantity_scale AND oec.price_scale = NEW.price_scale
+               AND oec.max_quantity = er.filled_quantity
+               AND oc.child_client_order_id = NEW.expected_client_order_id
+               AND oec.expected_child_spec_id = NEW.identity_source_id
+               AND child_o.client_order_id = NEW.expected_client_order_id
+               AND child_o.strategy_id = NEW.strategy_id AND child_o.symbol = NEW.symbol
+               AND child_o.side = oec.side AND child_o.order_type = oec.order_type
+               AND child_o.time_in_force = oec.time_in_force
+               AND child_o.status = 'submitted' AND child_o.filled_quantity = 0
+               AND length(CAST(parent_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128
+               AND length(CAST(child_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128
+               AND parent_o.side = 'buy'
+               AND parent_o.strategy_id = NEW.strategy_id AND parent_o.symbol = NEW.symbol
+               AND parent_o.status = 'partially_filled'
+               AND parent_o.quantity =
+                   CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)
+               AND parent_o.filled_quantity =
+                   CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)
+               AND typeof(parent_o.filled_avg_price) IN ('integer','real')
+               AND parent_o.filled_avg_price > 0 AND parent_o.filled_avg_price < 1.0e308
+               AND opening_f.client_order_id = er.claimed_client_order_id
+               AND opening_f.side = 'buy' AND opening_f.symbol = NEW.symbol
+               AND typeof(opening_f.quantity) IN ('integer','real')
+               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308
+               AND typeof(opening_f.price) IN ('integer','real')
+               AND opening_f.price > 0 AND opening_f.price < 1.0e308
+               AND child_o.quantity = CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)
+               AND child_o.stop_price = CAST(oec.stop_price AS REAL) / POW(10, oec.price_scale)
+               AND ((child_o.order_type = 'stop' AND child_o.limit_price IS NULL)
+                    OR (child_o.order_type = 'stop_limit' AND child_o.limit_price IS NOT NULL))
+               AND NEW.requested_quantity = er.filled_quantity
+               AND NEW.granted_quantity = er.filled_quantity
+               AND NEW.remaining_quantity = er.filled_quantity
+         ))
+"""
+
+_V7_INSERTION_POINT = "    )\n    BEGIN SELECT RAISE"
+if V6_INSERT_SHAPE_TRIGGER_DDL.count(_V7_INSERTION_POINT) != 1:
+    raise AssertionError("phase_7b_v7 insertion point is not unique")
+V7_INSERT_SHAPE_TRIGGER_DDL = V6_INSERT_SHAPE_TRIGGER_DDL.replace(
+    _V7_INSERTION_POINT,
+    V7_PARTIAL_ENTRY_BRANCH_DDL + _V7_INSERTION_POINT,
+)
+if (
+    V7_INSERT_SHAPE_TRIGGER_DDL.replace(V7_PARTIAL_ENTRY_BRANCH_DDL, "", 1)
+    != V6_INSERT_SHAPE_TRIGGER_DDL
+):
+    raise AssertionError("phase_7b_v7 must add exactly one fourth OR branch")
+
+MIGRATION_CHECKSUM_V7 = hashlib.sha256(
+    (V7_INSERT_SHAPE_TRIGGER_DROP_DDL + "\n" + V7_INSERT_SHAPE_TRIGGER_DDL).encode("utf-8")
+).hexdigest()
+
+_PHASE7B_V7_NARROW_OWNED_SCHEMA_FINGERPRINT = (
+    "fe09a4d237f5362b38a754e074aaf29d3d2cc5f0cf7f9ceeccbf404ff528079c"
+)
+_PHASE7B_V7_SUCCESSOR_V6_SCOPE_FINGERPRINT = (
+    "58a6cb0646b4cc30a65afab709b47b1f462ee9f299e01836d93d3d734386d02c"
+)
+
+
+def compute_owned_schema_fingerprint_v7(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name=?",
+        ("trg_close_reservation_insert_shape",),
+    ).fetchone()
+    material = "" if row is None else f"{row['name']}:{row['sql']}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _verify_v7_ledger_and_fingerprint(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V7,),
+    ).fetchone()
+    if row is None or row["migration_checksum"] != MIGRATION_CHECKSUM_V7:
+        raise MigrationDriftError("missing or invalid phase_7b_v7 migration ledger row")
+    live = compute_owned_schema_fingerprint_v7(conn)
+    if not (row["schema_fingerprint"] == live == _PHASE7B_V7_NARROW_OWNED_SCHEMA_FINGERPRINT):
+        raise MigrationDriftError("phase_7b_v7 trigger fingerprint has drifted")
+
+
+def migrate_phase7b_partial_entry_protection_v7(
+    conn: sqlite3.Connection, *, fail_at: str | None = None
+) -> str:
+    """Install or verify the post-Phase-8 exact partial-entry trigger successor."""
+    from tradebot.execution.admission.phase8_execution_schema import (
+        verify_v9_schema_authority,
+        verify_v9_schema_authority_under_phase7b_v7,
+    )
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+            (MIGRATION_VERSION_V7,),
+        ).fetchone()
+        if existing is not None:
+            verify_v9_schema_authority_under_phase7b_v7(conn)
+            conn.execute("COMMIT")
+            return "NOOP_ALREADY_APPLIED"
+        verify_v9_schema_authority(conn)
+        _verify_v6_ledger_and_fingerprint(conn)
+        conn.execute(V7_INSERT_SHAPE_TRIGGER_DROP_DDL)
+        conn.execute(V7_INSERT_SHAPE_TRIGGER_DDL)
+        if fail_at == "v7_after_trigger":
+            raise InjectedMigrationFailure("v7_after_trigger")
+        fingerprint = compute_owned_schema_fingerprint_v7(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, migration_checksum, "
+            "schema_fingerprint, applied_at, application_version) VALUES (?, ?, ?, ?, ?)",
+            (MIGRATION_VERSION_V7, MIGRATION_CHECKSUM_V7, fingerprint, now_epoch_us(), "v5.28"),
+        )
+        if fail_at == "v7_after_ledger":
+            raise InjectedMigrationFailure("v7_after_ledger")
+        verify_v9_schema_authority_under_phase7b_v7(conn)
+        conn.execute("COMMIT")
+        return "APPLIED"
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise

@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_independent_codex_review",
+  "reviewed_at_utc": "2026-09-14",
+  "reviewer": {
+    "provider": "OpenAI Codex",
+    "model": "gpt-6-astra",
+    "role": "independent capital-safety/specification code reviewer"
+  },
+  "baseline": {
+    "approval_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "observed_head": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "head_matches_baseline": true,
+    "reviewed_uncommitted_diff": true
+  },
+  "verdict": "REJECT_CRITICAL_AND_IMPORTANT_FINDINGS",
+  "finding_counts": {
+    "critical": 1,
+    "important": 3,
+    "minor": 1
+  },
+  "scope": {
+    "observed_changed_production_paths": [
+      "src/tradebot/backtest/execution.py",
+      "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "src/tradebot/execution/admission/oto_protection_store.py",
+      "src/tradebot/execution/admission/phase7b_schema.py",
+      "src/tradebot/execution/admission/phase8_execution_schema.py",
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "src/tradebot/execution/admission_gateway.py"
+    ],
+    "observed_changed_test_paths": [
+      "tests/backtest/test_execution.py",
+      "tests/backtest/test_partial_fill_protection_lifecycle.py",
+      "tests/test_admission_phase7b_schema.py",
+      "tests/test_phase8_execution_schema.py"
+    ],
+    "claimed_source_test_path_set_matches": true,
+    "additional_untracked_non_source_test_artifacts_observed": [
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase9-runner/",
+      "reports/phase9/COWORK_SESSION_HANDOFF.md",
+      "reports/phase9/PHASE9_RESEAL_HANDOFF.md",
+      "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json"
+    ],
+    "production_or_test_code_edited_by_reviewer": false,
+    "committed_or_pushed_by_reviewer": false
+  },
+  "authority_exclusions": {
+    "holdout_data_accessed": false,
+    "network_accessed": false,
+    "credentials_accessed": false,
+    "broker_account_or_order_endpoint_accessed": false,
+    "paper_or_live_system_accessed": false,
+    "option_e_authority_reused": false,
+    "tests_or_claimed_gate_suites_rerun": false
+  },
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "id": "P9-T8-PFL-C1",
+      "title": "The durable prepare state contains overlapping protective and pending-close sell authority",
+      "violated_conditions": [
+        "R-3",
+        "A-3"
+      ],
+      "evidence": "prepare_partial_entry_exit commits the new pending_entry_partial_close as CLAIMED, with a pending_submit SELL order, while leaving the existing protective close/order and ACTIVE protective stop intact. The crash regression explicitly asserts ACTIVE positive protection and the simultaneous CLAIMED pending close. A later retry refusing this state does not make the overlap cease to have existed.",
+      "impact": "The candidate violates the binding no-overlap invariant at the exact interruption boundary it is meant to harden. A claimed pending close is durable authority to submit a SELL, while the broker-facing protective SELL remains live; interruption leaves two independently represented close authorities for the same open quantity and requires reconciliation rather than preserving a single authoritative owner.",
+      "references": [
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py",
+          "line": 4934,
+          "detail": "The ordinary admission seam claims the pending partial close before the broker replacement occurs."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission_gateway.py",
+          "line": 531,
+          "detail": "The handler replacement occurs only after prepare_partial_entry_exit has committed."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\tests\\backtest\\test_partial_fill_protection_lifecycle.py",
+          "line": 122,
+          "detail": "The crash test asserts the old stop remains ACTIVE with positive coverage."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\tests\\backtest\\test_partial_fill_protection_lifecycle.py",
+          "line": 124,
+          "detail": "The same committed crash state asserts the pending partial close is CLAIMED."
+        }
+      ],
+      "required_action": "Represent pre-replacement intent in a non-sell-authority handoff state, or otherwise make ownership transfer atomic without a durable state containing both authorities. Add a regression that asserts the complete authority graph, not merely that a subsequent route fails closed. If CLAIMED pending_submit is intended to be redefined as non-authority, obtain a fresh Cowork amendment because that contradicts A-3 and the existing committed-sell accounting semantics."
+    },
+    {
+      "severity": "IMPORTANT",
+      "id": "P9-T8-PFL-I1",
+      "title": "Partial-exit confirmation trusts an unreconstructed handler result before removing protection",
+      "violated_conditions": [
+        "R-1",
+        "R-3"
+      ],
+      "evidence": "confirm_partial_entry_exit does not require an exact ReplacementResult or reconstruct it through ordinary Pydantic validation. Its local checks cover outcome, presence, selected identities, and statuses, but do not re-authenticate replacement quantity, side, symbol, order type, time-in-force, timestamps, reconciliation evidence, or equality to the durable grant before releasing the parent remainder and superseding protection.",
+      "impact": "An unsafe model_construct instance, a faulty handler implementation, or evidence drift between prepare and confirm can cause the store to mark the replacement submitted and remove the old protection without proving that the new broker order protects/closes the same quantity and symbol. This is a fail-open trust boundary immediately before capital-safety authority is transferred.",
+      "references": [
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py",
+          "line": 4990,
+          "detail": "Only outcome and replacement presence are checked before entering the transaction."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py",
+          "line": 5018,
+          "detail": "The durable relationship check omits replacement economics and full canonical reconstruction."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\protective_exit_handoff_store.py",
+          "line": 5054,
+          "detail": "Parent remainder release and authority transfer begin after the incomplete authentication."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\replacement_models.py",
+          "line": 312,
+          "detail": "The normal ReplacementResult validator contains the omitted shape/economics checks, but model_construct can bypass it unless the store reconstructs."
+        }
+      ],
+      "required_action": "Before any DML, require an exact ReplacementResult, reconstruct it through model_validate(model_dump(...)), and re-bind the validated target/replacement projections to the current durable close, stop, parent, and expected quantity. Add hostile unsafe-construction and mismatched-economics negative tests proving zero DML."
+    },
+    {
+      "severity": "IMPORTANT",
+      "id": "P9-T8-PFL-I2",
+      "title": "The recorded engine identity does not match the current production identity helper",
+      "violated_conditions": [
+        "R-5"
+      ],
+      "evidence": "Independent reconstruction from all 87 entries in the identity artifact yields the recorded 25693dd32a5ab89b42ee3746f3228e64fe43cd8cb2ce89edf5b4751603706dad and all listed file digests match current bytes. A fresh call to tradebot.backtest.validation_runner._engine_version(), however, yields 1841ae5de73c2730d0261a578e4bfac4a4b9b5a5ccb96c9aaae4d7a9a88c593a. The helper's current closure has 84 entries; the artifact has three additional identities: tradebot.backtest.capital_safety_protocol, tradebot.execution.admission.execution_batch_receipt, and tradebot.execution.admission.signal_authority_index.",
+      "impact": "The artifact's production_helper_matches_independent_reconstruction=true assertion is false, so the candidate is not bound to the identity the production runner would emit. This blocks R-5 evidence integrity and any later exact-engine adjudication.",
+      "references": [
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\reports\\phase9\\task8_partial_fill_lifecycle_engine_identity.json",
+          "line": 63,
+          "detail": "The artifact records 87 closure files."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\reports\\phase9\\task8_partial_fill_lifecycle_engine_identity.json",
+          "line": 67,
+          "detail": "The artifact claims the production helper matches."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\reports\\phase9\\task8_partial_fill_lifecycle_implementation_report.json",
+          "line": 88,
+          "detail": "The implementation report repeats the false match claim."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\backtest\\validation_runner.py",
+          "line": 375,
+          "detail": "Current production identity helper used for the independent check."
+        }
+      ],
+      "required_action": "Determine why artifact generation and a fresh production-helper process produce different closure sets, make the closure computation deterministic, and regenerate the identity artifact and implementation report from the exact remediated bytes. Do not merely replace the boolean or copy either hash without resolving the closure discrepancy."
+    },
+    {
+      "severity": "IMPORTANT",
+      "id": "P9-T8-PFL-I3",
+      "title": "The required populated-upgrade and row-preservation migration proof is missing",
+      "violated_conditions": [
+        "S-3",
+        "P-4"
+      ],
+      "evidence": "The test named test_phase7b_v7_fresh_populated_upgrade_and_noop_preserve_history creates a prerequisite schema, applies v9 then v7, and compares only pre-existing schema_migrations rows. It seeds no valid lifecycle/domain rows, proves no such row remains byte-identical, and does not compare independently constructed fresh and populated-upgraded databases for convergence.",
+      "impact": "The implementation report claims fresh migration, populated upgrade history preservation, and no-op verification, but the explicit Cowork proof gate for upgraded populated state and no row mutation has not been met. Trigger replacement can therefore reach review without the required evidence that existing valid close/protection history survives unchanged.",
+      "references": [
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\tests\\test_phase8_execution_schema.py",
+          "line": 10062,
+          "detail": "The test advertises fresh and populated upgrade coverage."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\tests\\test_phase8_execution_schema.py",
+          "line": 10069,
+          "detail": "The before snapshot contains only schema_migrations rows."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\tests\\test_phase8_execution_schema.py",
+          "line": 10079,
+          "detail": "The preservation assertion compares only those migration-ledger rows."
+        }
+      ],
+      "required_action": "Add separate fresh and populated-upgrade proofs. Seed representative valid pre-v7 lifecycle rows, snapshot every row and relevant fingerprint, apply v7, assert historical rows are unchanged, assert fresh/upgraded schemas converge, and verify a second migration call is a zero-DML no-op."
+    },
+    {
+      "severity": "MINOR",
+      "id": "P9-T8-PFL-M1",
+      "title": "Protection growth returns a stale OtoProtectionRecord",
+      "violated_conditions": [],
+      "evidence": "The replay path loads existing before synchronizing a larger cumulative parent fill. When the durable close grant is smaller than the new fill it updates the expected child, close reservation, and protective stop, but then returns the pre-update existing record without reloading it. Its covered_quantity can therefore disagree with the now-current database and simulator child quantity.",
+      "impact": "Current ExecutionLifecycleStore consumers use only the returned episode/stop IDs, so this is not independently a demonstrated capital breach. It does make the public lifecycle return value stale and weakens simulator/persistence observability for repeated partial fills.",
+      "references": [
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\oto_protection_store.py",
+          "line": 1155,
+          "detail": "The existing record is captured before synchronization."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\oto_protection_store.py",
+          "line": 1192,
+          "detail": "Durable protection is resized after the record was captured."
+        },
+        {
+          "path": "C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src\\tradebot\\execution\\admission\\oto_protection_store.py",
+          "line": 1195,
+          "detail": "The pre-resize record is returned."
+        }
+      ],
+      "required_action": "Reload and return the exact post-synchronization record, with a repeated-partial-fill persistence test that compares returned coverage, durable coverage, and simulator child quantity."
+    }
+  ],
+  "compliance_matrix": {
+    "R-1": "FAIL: partial confirmation does not reconstruct and fully authenticate handler evidence before authority transfer.",
+    "R-2": "PASS_BY_STATIC_SCOPE: reviewed changes and tests are synthetic/local; this review accessed no holdout or external surface.",
+    "R-3": "FAIL: the committed prepare/crash state contains ACTIVE protection and a CLAIMED pending partial close simultaneously.",
+    "R-4": "PASS_BY_DIFF_SCOPE: no incident receipt, sidecar, terminal record, marker, seal, output, or work namespace is changed by the reviewed diff.",
+    "R-5": "FAIL: recorded identity 25693dd... differs from fresh production-helper identity 1841ae5d....",
+    "R-6": "PASS_BY_SCOPE: no execution/retry authority or Option E action appears in the diff or this review.",
+    "R-7": "PASS_AS_SEPARATE_GOVERNING_EVIDENCE: the zero-trade explanation is bound by the scope adjudication; this remediation does not reinterpret holdout results.",
+    "A-1": "PASS: the full-entry predicate retains its exact prior conditions and the partial predicate is a separate conjunction.",
+    "A-2": "PASS_BY_DIFF: the three amendment-baseline suites are untouched; no deletion, rename, skip, xfail, or assertion change appears there.",
+    "A-3": "FAIL: the crash regression proves fail-closed retry but simultaneously proves the forbidden overlapping-authority state.",
+    "A-4": "PASS: the observed source/test delta stays within the final approved ceiling and the must-change-false store/model paths are untouched.",
+    "A-5": "DEFERRED_BY_ITS_OWN_TERMS: observability counters are required before a future holdout adjudication, not necessarily before this remediation review.",
+    "S-1": "PASS: the v7 trigger text is formed by one checked insertion into the v6 text, preserving the prior three branches.",
+    "S-2": "PASS_FOR_IMPLEMENTATION_SHAPE: the fourth branch is disjoint and explicitly binds positive strict partial fill, zero release, exact quantity-chain equality, protective_stop kind, and no ACTIVE hold.",
+    "S-3": "FAIL_PROOF: versioned trigger replacement is present, but populated-row preservation is not tested.",
+    "S-4": "PASS: the report records old/new schema identities and no out-of-scope Phase 7 fingerprint change was observed in the diff.",
+    "S-5": "PASS_BY_DIFF: schema tests are additive and no skip/xfail change appears.",
+    "S-6": "PASS: no ninth production owner is introduced by the observed diff.",
+    "P-1": "PASS: historical named pins/verifiers remain untouched and a new exact v7 successor pin/verifier is added.",
+    "P-2": "PASS_BY_DIFF: Phase 8-owned DDL/checksum/fingerprint constants and exact three-way v1 equality remain unchanged.",
+    "P-3": "PASS: the new authority verifier accepts exactly one pinned Phase 7B aggregate and rejects unknown Phase 7B successor ledgers.",
+    "P-4": "FAIL_PROOF: negative verifier cases are present, but fresh/populated convergence and populated-row no-mutation coverage are not.",
+    "P-5": "PASS_BY_DIFF: Phase 8 tests are additive and no skip/xfail change appears.",
+    "P-6": "PASS: no ninth must-change authority emerged."
+  },
+  "engine_identity_verification": {
+    "listed_file_count": 87,
+    "listed_digest_mismatches": [],
+    "artifact_reconstruction": "25693dd32a5ab89b42ee3746f3228e64fe43cd8cb2ce89edf5b4751603706dad",
+    "artifact_recorded": "25693dd32a5ab89b42ee3746f3228e64fe43cd8cb2ce89edf5b4751603706dad",
+    "fresh_production_helper": "1841ae5de73c2730d0261a578e4bfac4a4b9b5a5ccb96c9aaae4d7a9a88c593a",
+    "production_helper_matches_artifact": false,
+    "fresh_production_helper_closure_count": 84,
+    "artifact_only_identities": [
+      "tradebot.backtest.capital_safety_protocol",
+      "tradebot.execution.admission.execution_batch_receipt",
+      "tradebot.execution.admission.signal_authority_index"
+    ],
+    "distinct_from_previous_identity": true
+  },
+  "claimed_gate_assessment": {
+    "reported_focused": "22 passed, 745 deselected",
+    "reported_normal": "2025 passed, 1 skipped",
+    "reported_optimized": "2025 passed, 1 skipped, 1 expected PytestConfigWarning",
+    "reported_ruff_black_diff": "clean",
+    "independently_rerun": false,
+    "review_conclusion": "Passing claims do not cure the specification failures above; the identity helper discrepancy independently falsifies one implementation-report verification claim."
+  },
+  "residual_risks": [
+    "This was a static source/diff review plus a local source-only engine-identity reconstruction; the claimed pytest, Ruff, Black, and diff gates were not rerun.",
+    "No real broker or paper environment was exercised, consistent with the review boundary.",
+    "The partial path has only one first-partial-fill end-to-end lifecycle fixture; repeated partial fills are covered in the simulator but not equivalently persisted end to end."
+  ],
+  "required_disposition": "Remediate all Critical and Important findings under the existing synthetic-only authority, regenerate truthful engine-identity evidence, rerun the governing focused and full claimed gates, then obtain a fresh independent capital-safety review. No holdout, Gate A, paper, live, network, credential, broker/account/order endpoint, retry, or Option E authority is granted by this review."
+}

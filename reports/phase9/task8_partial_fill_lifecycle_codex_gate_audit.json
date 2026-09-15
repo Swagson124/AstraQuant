@@ -1,0 +1,325 @@
+{
+  "schema_version": 1,
+  "kind": "task8_partial_fill_lifecycle_codex_gate_audit",
+  "auditor": "Codex independent evidence/gate auditor",
+  "audited_at_utc": "2026-09-15T04:23:44.6444290Z",
+  "verdict": "PASS",
+  "baseline_approval_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+  "observed_head": "fcd728c28e4b5cf1f6499be94c681113405de847",
+  "review_boundary": {
+    "semantic_code_review_repeated": false,
+    "purpose": "Independent evidence and deterministic gate audit of the synthetic partial-fill lifecycle remediation.",
+    "production_or_test_code_edited": false,
+    "commit_or_push_performed": false,
+    "full_2025_test_normal_suite_rerun": false,
+    "full_2025_test_optimized_suite_rerun": false,
+    "full_suite_non_rerun_reason": "The submitted evidence was internally consistent; the audit independently collected the exact ten-suite surface and ran only the focused capital-safety and migration checks in normal and optimized modes."
+  },
+  "approval_artifacts": [
+    {
+      "path": "reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json",
+      "expected_sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+      "actual_sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+      "matches": true
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication.json",
+      "expected_sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+      "actual_sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+      "matches": true
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_schema_scope_amendment_cowork_adjudication.json",
+      "expected_sha256": "3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064",
+      "actual_sha256": "3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064",
+      "matches": true
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_phase8_scope_amendment_cowork_adjudication.json",
+      "expected_sha256": "508975ada09412099177e10fb9c58cc8962cf7e6b08e1b7f2cc0e6d81842abe0",
+      "actual_sha256": "508975ada09412099177e10fb9c58cc8962cf7e6b08e1b7f2cc0e6d81842abe0",
+      "matches": true
+    }
+  ],
+  "changed_path_ceiling": {
+    "source_test_ceiling_exact": true,
+    "all_changed_source_test_paths_within_approved_ceiling": true,
+    "changed_production_path_count": 7,
+    "changed_test_path_count": 4,
+    "changed_production_paths": [
+      "src/tradebot/backtest/execution.py",
+      "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "src/tradebot/execution/admission/oto_protection_store.py",
+      "src/tradebot/execution/admission/phase7b_schema.py",
+      "src/tradebot/execution/admission/phase8_execution_schema.py",
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "src/tradebot/execution/admission_gateway.py"
+    ],
+    "changed_test_paths": [
+      "tests/backtest/test_execution.py",
+      "tests/backtest/test_partial_fill_protection_lifecycle.py",
+      "tests/test_admission_phase7b_schema.py",
+      "tests/test_phase8_execution_schema.py"
+    ],
+    "declared_evidence_paths": [
+      "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json",
+      "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json"
+    ],
+    "ambient_untracked_paths_excluded_from_candidate": [
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase9-runner/SKILL.md",
+      "reports/phase9/COWORK_SESSION_HANDOFF.md",
+      "reports/phase9/PHASE9_RESEAL_HANDOFF.md"
+    ],
+    "note": "The overall worktree contains the four listed ambient untracked paths. They are outside the declared remediation candidate and outside the source/test ceiling; no claim is made about their content."
+  },
+  "changed_file_hashes_match_implementation_report": true,
+  "additive_test_evidence": [
+    {
+      "path": "tests/test_protective_exit_handoff.py",
+      "baseline_sha256": "16aa794e247f368105f644d44e8dba9cacb7df925d1db28916dab32f27cc3a69",
+      "current_sha256": "16aa794e247f368105f644d44e8dba9cacb7df925d1db28916dab32f27cc3a69",
+      "baseline_test_functions": 352,
+      "current_test_functions": 352,
+      "baseline_skip_skipif_xfail_markers": 1,
+      "current_skip_skipif_xfail_markers": 1,
+      "baseline_names_preserved": true
+    },
+    {
+      "path": "tests/test_phase7b_close_reservation_admission.py",
+      "baseline_sha256": "7a8da01451ebea9a0c0cd3d1d47b445c2ca75be9bc1a5fdba166892a5b6a39d1",
+      "current_sha256": "7a8da01451ebea9a0c0cd3d1d47b445c2ca75be9bc1a5fdba166892a5b6a39d1",
+      "baseline_test_functions": 120,
+      "current_test_functions": 120,
+      "baseline_skip_skipif_xfail_markers": 0,
+      "current_skip_skipif_xfail_markers": 0,
+      "baseline_names_preserved": true
+    },
+    {
+      "path": "tests/test_admission_execution_gateway.py",
+      "baseline_sha256": "caae6130cd99dce318340d8f6f4f15506bf2ad32f1103acfe540cc088d60d63b",
+      "current_sha256": "caae6130cd99dce318340d8f6f4f15506bf2ad32f1103acfe540cc088d60d63b",
+      "baseline_test_functions": 41,
+      "current_test_functions": 41,
+      "baseline_skip_skipif_xfail_markers": 0,
+      "current_skip_skipif_xfail_markers": 0,
+      "baseline_names_preserved": true
+    },
+    {
+      "path": "tests/test_admission_phase7b_schema.py",
+      "baseline_sha256": "c31cf52274a436bb26d8867369fe9e896865c330b9c1b2e771272de746899287",
+      "current_sha256": "bec9220bb0cf8fbec564d512ece8bd15313f0c3366b92d3ec5142bfff4f702f6",
+      "baseline_test_functions": 142,
+      "current_test_functions": 149,
+      "added_test_functions": 7,
+      "baseline_skip_skipif_xfail_markers": 0,
+      "current_skip_skipif_xfail_markers": 0,
+      "baseline_names_preserved": true,
+      "tracked_diff_deletions": 0
+    },
+    {
+      "path": "tests/test_phase8_execution_schema.py",
+      "baseline_sha256": "908b9bc3f6a971b495a79f7cec033c47d6cbc060b61bc9cbc70df87a20843bdf",
+      "current_sha256": "40bc710c374ba4010b102c3022c35790e963d7be61c23395c696e94ac71ea404",
+      "baseline_test_functions": 326,
+      "current_test_functions": 332,
+      "added_test_functions": 6,
+      "baseline_skip_skipif_xfail_markers": 0,
+      "current_skip_skipif_xfail_markers": 0,
+      "baseline_names_preserved": true,
+      "tracked_diff_deletions": 0
+    },
+    {
+      "path": "tests/backtest/test_execution.py",
+      "baseline_sha256": "749bc19985e37ac1cae78fd6a822cd33f1f6e33dbe3cddd192fdb814de05a606",
+      "current_sha256": "945573f0eaa4904ff2449a002ea934bc2b7bf0bc4d62a04a67e4bc2522510539",
+      "baseline_test_functions": 178,
+      "current_test_functions": 179,
+      "added_test_functions": 1,
+      "baseline_skip_skipif_xfail_markers": 0,
+      "current_skip_skipif_xfail_markers": 0,
+      "baseline_names_preserved": true,
+      "tracked_diff_deletions": 0
+    },
+    {
+      "path": "tests/backtest/test_partial_fill_protection_lifecycle.py",
+      "baseline_status": "absent",
+      "current_sha256": "8a7043ff22bf7554cfd12f6bb6271c01287338fe7f1b78f9e3c51b6c4b4d86a0",
+      "current_test_functions": 2,
+      "current_collected_cases": 3,
+      "current_skip_skipif_xfail_markers": 0
+    }
+  ],
+  "schema_identity_evidence": {
+    "phase7b_aggregate_before": "7a9a40fa3074ab7ca7bc36db6181d1111ceaf27591991a8d22e9cfbc1d6d7fbb",
+    "phase7b_aggregate_after": "471606d78214e5048baf5f5f391747182c09132cbd443b95bc5f21513b63a19b",
+    "phase7b_v7_migration_checksum": "d017464605644d3db443abd889b54372d4331689ebde04cc7d952556ed834625",
+    "phase7b_v7_narrow_owned_fingerprint": "fe09a4d237f5362b38a754e074aaf29d3d2cc5f0cf7f9ceeccbf404ff528079c",
+    "phase7b_v6_scope_under_v7_fingerprint": "58a6cb0646b4cc30a65afab709b47b1f462ee9f299e01836d93d3d734386d02c",
+    "phase8_migration_checksum_before_and_after": "0625bd315e8fed480d647488913701d034bf04809f9c3e4f56eaec762322301a",
+    "phase8_owned_fingerprint_before_and_after": "08f9e1e42774a4d96a4d671d22cbd187a82b23d354911a3a1bb5073f52a3381e",
+    "phase8_successor_trigger_fingerprint_before_and_after": "08f9e1e42774a4d96a4d671d22cbd187a82b23d354911a3a1bb5073f52a3381e",
+    "sealed_phase8_pins_and_verifiers_byte_identical": true,
+    "new_verifier_is_versioned_and_exact": true,
+    "accept_either_widening_present": false,
+    "migration_and_fail_closed_proofs_passed": true
+  },
+  "engine_closure_evidence": {
+    "closure_method": "AST-derived transitive tradebot import closure rooted at _ENGINE_SOURCE_MODULES, all strategy modules, plus scripts/run_backtest.py",
+    "artifact_schema_version": 3,
+    "run_id_schema_version": 3,
+    "input_file_count": 87,
+    "changed_input_count": 7,
+    "changed_input_paths": [
+      "src/tradebot/backtest/execution.py",
+      "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "src/tradebot/execution/admission/oto_protection_store.py",
+      "src/tradebot/execution/admission/phase7b_schema.py",
+      "src/tradebot/execution/admission/phase8_execution_schema.py",
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "src/tradebot/execution/admission_gateway.py"
+    ],
+    "previous_engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "new_engine_identity": "25693dd32a5ab89b42ee3746f3228e64fe43cd8cb2ce89edf5b4751603706dad",
+    "new_identity_distinct_from_previous": true,
+    "production_helper_matches_independent_reconstruction": true,
+    "baseline_reconstruction_matches_previous_identity": true,
+    "source_file_set_and_per_file_hashes_match_engine_report": true,
+    "changed_entries_match_engine_report": true,
+    "engine_identity_report_sha256": "8a195e3ff671220b6124695167b8925e1b3de32982f2c7a7404e6b020970cafa"
+  },
+  "capital_safety_seam_evidence": {
+    "quantity_matched_partial_child": "PASS",
+    "same_bar_partial_exit": "PASS",
+    "later_bar_partial_exit": "PASS",
+    "parent_remainder_terminalized": "PASS",
+    "single_live_sell_authority_after_handoff": "PASS",
+    "crash_window_keeps_old_stop_active_until_pending_close_claim": "PASS",
+    "repeat_route_with_competing_authority_fails_closed": "PASS",
+    "full_entry_predicate_preserved_as_separate_authority": "PASS",
+    "phase7b_unequal_quantity_chain_rejections": "PASS",
+    "phase8_forged_missing_invalid_and_unknown_successor_rejections": "PASS"
+  },
+  "forbidden_surface_evidence": {
+    "added_source_or_test_paths_under_data_config_scripts_or_network_clients": false,
+    "added_lines_reference_holdout_path_window_or_option_e_namespace": false,
+    "added_lines_reference_requests_httpx_urllib_socket_alpaca_or_environment_credentials": false,
+    "holdout_or_seal_accessed": false,
+    "network_accessed": false,
+    "credentials_accessed": false,
+    "broker_account_or_order_endpoint_accessed": false,
+    "paper_or_live_system_accessed": false,
+    "validation_or_holdout_command_executed": false,
+    "note": "The audit inspected only repository metadata, approved artifacts, candidate source/test text, schema metadata, and synthetic local pytest fixtures."
+  },
+  "report_consistency": {
+    "implementation_report_sha256": "13be163b120b6cf952d749270f91e5864e737c2e425ccd5a7144232733ae87fc",
+    "declared_scope_matches_actual_source_test_scope": true,
+    "declared_file_hashes_match": true,
+    "approval_chain_hashes_match": true,
+    "declared_schema_identities_match": true,
+    "declared_engine_identity_and_closure_match": true,
+    "declared_focused_22_pass_result_reproduced_normal": true,
+    "declared_focused_22_pass_result_reproduced_optimized": true,
+    "declared_ten_suite_case_total_consistent_with_collection": true,
+    "ten_suite_collected_cases": 2026,
+    "claimed_normal_result": "2025 passed, 1 skipped",
+    "claimed_optimized_result": "2025 passed, 1 skipped, 1 expected PytestConfigWarning",
+    "claimed_full_suite_results_rerun": false,
+    "format_lint_and_diff_claims_reproduced": true
+  },
+  "checks": [
+    {
+      "name": "worktree_and_changed_path_inventory",
+      "command": "git rev-parse HEAD; git status --porcelain=v1 --untracked-files=all; git diff --name-status fcd728c28e4b5cf1f6499be94c681113405de847 --; git ls-files --others --exclude-standard",
+      "exit_code": 0,
+      "result": "HEAD equals baseline; exact seven production and four test candidate paths identified, with declared evidence and separately listed ambient untracked paths."
+    },
+    {
+      "name": "approval_artifact_hashes",
+      "command": "Get-FileHash -Algorithm SHA256 <four governing Cowork adjudication artifacts>; git diff --quiet fcd728c28e4b5cf1f6499be94c681113405de847 -- <four governing Cowork adjudication artifacts>",
+      "exit_code": 0,
+      "result": "All four hashes match their governing values and all four artifacts are byte-unchanged from baseline."
+    },
+    {
+      "name": "additive_test_ast_inventory",
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -c <AST count, skip/skipif/xfail count, baseline-name subset, and SHA-256 comparison against git show fcd728c...>",
+      "exit_code": 0,
+      "result": "A-2, S-4, and P-5 baselines match; all baseline names remain; Phase 7B adds 7 and Phase 8 adds 6; marker ceilings do not rise."
+    },
+    {
+      "name": "phase8_sealed_identity_static_comparison",
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -c <AST source-segment comparison of P-1/P-2 constants and verifier functions against git show fcd728c...>",
+      "exit_code": 0,
+      "result": "MIGRATION_CHECKSUM, successor trigger pin, prior Phase 7B pins, owned fingerprint function, and sealed verifier functions are byte-identical."
+    },
+    {
+      "name": "engine_closure_reconstruction",
+      "command": "$env:PYTHONPATH=(Resolve-Path 'src').Path; C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -c <derive worktree closure, hash current bytes, hash baseline blobs with git show, and canonicalize schema-v3/run-id-v3 payload>",
+      "exit_code": 0,
+      "result": "87 inputs; 7 changed; baseline f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174; candidate 25693dd32a5ab89b42ee3746f3228e64fe43cd8cb2ce89edf5b4751603706dad; helper and report both match."
+    },
+    {
+      "name": "focused_capital_safety_and_migration_normal",
+      "command": "$env:PYTHONPATH=(Resolve-Path 'src').Path; C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py -k 'partial_entry_exit or partial_exit_prepare or v7_partial or phase7b_v7 or phase8_exposes'",
+      "exit_code": 0,
+      "result": "22 passed, 745 deselected in 8.80s"
+    },
+    {
+      "name": "focused_capital_safety_and_migration_optimized",
+      "command": "$env:PYTHONPATH=(Resolve-Path 'src').Path; C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -O -m pytest -q tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py -k 'partial_entry_exit or partial_exit_prepare or v7_partial or phase7b_v7 or phase8_exposes'",
+      "exit_code": 0,
+      "result": "22 passed, 745 deselected, 1 expected PytestConfigWarning in 8.81s"
+    },
+    {
+      "name": "ten_suite_collection_only",
+      "command": "$env:PYTHONPATH=(Resolve-Path 'src').Path; C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest --collect-only -q tests/test_oto_protection_store.py tests/test_execution_lifecycle_store.py tests/backtest/test_execution.py tests/backtest/test_runner.py tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_phase7b_close_reservation_admission.py tests/test_protective_exit_handoff.py tests/test_admission_execution_gateway.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py",
+      "exit_code": 0,
+      "result": "2026 tests collected in 0.72s"
+    },
+    {
+      "name": "ruff_exact_touched_scope",
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m ruff check <exact 11 changed production/test paths>",
+      "exit_code": 0,
+      "result": "All checks passed"
+    },
+    {
+      "name": "black_exact_touched_scope",
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m black --check <exact 11 changed production/test paths>",
+      "exit_code": 0,
+      "result": "11 files would be left unchanged"
+    },
+    {
+      "name": "diff_whitespace_exact_touched_scope",
+      "command": "git diff --check fcd728c28e4b5cf1f6499be94c681113405de847 -- <10 tracked changed production/test paths>; git diff --no-index --check -- NUL tests/backtest/test_partial_fill_protection_lifecycle.py",
+      "exit_code": 0,
+      "result": "No whitespace errors. The no-index command returns Git's expected status 1 because the new file differs from NUL and emits no whitespace diagnostics."
+    },
+    {
+      "name": "forbidden_surface_added_line_scan",
+      "command": "git diff --unified=0 fcd728c28e4b5cf1f6499be94c681113405de847 -- <10 tracked changed production/test paths> plus Select-String over the new test for forbidden holdout, network, credential, endpoint, paper, and live tokens",
+      "exit_code": 0,
+      "result": "No matches."
+    }
+  ],
+  "discarded_environment_attempt": {
+    "blocking": false,
+    "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe [-O] -m pytest -q <focused files and filter> without an explicit worktree PYTHONPATH",
+    "result": "Collection imported C:\\Projects\\TradingBot\\src from the root editable installation and failed on symbols absent from that different checkout.",
+    "disposition": "Discarded as invalid candidate evidence. Both modes were rerun with the worktree src explicitly selected and passed. This is an audit-environment resolution caveat, not a remediation failure."
+  },
+  "findings": [],
+  "nonblocking_observations": [
+    "The implementation report's pytest command strings do not state the worktree PYTHONPATH precondition. In this audit shell the shared editable virtual environment otherwise resolves imports to the main checkout. Reproduction must explicitly select the worktree src or use an environment installed from this worktree.",
+    "The four ambient untracked handoff/configuration paths are not part of the declared remediation candidate. Their presence does not alter the exact source/test ceiling but should remain excluded from any candidate commit unless separately reviewed."
+  ],
+  "authorization_state": {
+    "option_e_authority_exhausted": true,
+    "holdout_execution_authorized": false,
+    "gate_a_authorized": false,
+    "paper_trading_authorized": false,
+    "live_trading_authorized": false,
+    "task8_complete": false,
+    "phase9_ready_for_cowork_audit": false
+  }
+}

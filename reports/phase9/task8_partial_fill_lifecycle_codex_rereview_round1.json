@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_codex_rereview_round1",
+  "review_date": "2026-09-15",
+  "reviewer": {
+    "role": "independent_capital_safety_specification_reviewer",
+    "agent": "Codex"
+  },
+  "scope": {
+    "repository": "C:/Projects/TradingBot/.worktrees/phase-9",
+    "baseline_approval_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "review_type": "scoped_fix_round_1_rereview",
+    "production_or_test_code_edited": false,
+    "commit_or_push_performed": false,
+    "tests_or_formatters_rerun": false
+  },
+  "reviewed_artifacts": {
+    "original_review": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_codex_review.json",
+      "expected_sha256": "d307b91d946a6d7e2e869202bf3daddd8f5bb470be8785ee56f6d261969bf91c",
+      "observed_sha256": "d307b91d946a6d7e2e869202bf3daddd8f5bb470be8785ee56f6d261969bf91c",
+      "verified": true
+    },
+    "implementation_report": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json",
+      "expected_sha256": "93ea0c78964bcd64b3da038eba7d0716bbeae2be3e584e16b9b029c2172e6bbc",
+      "observed_sha256": "93ea0c78964bcd64b3da038eba7d0716bbeae2be3e584e16b9b029c2172e6bbc",
+      "verified": true
+    },
+    "engine_identity_artifact": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "expected_sha256": "61f7f752f7f0cea8610e1ec0da9c675baf7d1bed81c7214d03f02c27247acd6b",
+      "observed_sha256": "61f7f752f7f0cea8610e1ec0da9c675baf7d1bed81c7214d03f02c27247acd6b",
+      "verified": true
+    }
+  },
+  "engine_identity_verification": {
+    "authoritative_identity": "764c6d30a95d319f7828753371918df9b70c3a04e5b0d24524594a1155d50317",
+    "production_helper_import_path": "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/validation_runner.py",
+    "recorded_source_file_count": 87,
+    "recorded_source_digest_mismatches": [],
+    "production_helper_identity": "764c6d30a95d319f7828753371918df9b70c3a04e5b0d24524594a1155d50317",
+    "independently_reconstructed_identity": "764c6d30a95d319f7828753371918df9b70c3a04e5b0d24524594a1155d50317",
+    "all_match": true,
+    "method": "Fresh interpreter with absolute worktree src on PYTHONPATH; every artifact-listed source path was rehashed; the identity was independently reconstructed from the canonical artifact_schema_version/source_digests/run_id_schema_version payload."
+  },
+  "original_finding_dispositions": [
+    {
+      "id": "P9-T8-PFL-C1",
+      "severity": "CRITICAL",
+      "disposition": "ADDRESSED",
+      "rationale": "The exact prohibited durable state from the original finding has been removed. Prepare now persists only a RESERVED pending close, leaves claimed_client_order_id null, and creates no order journal row. Confirmation performs the durable claim and authority transfer only after a confirmed replacement result. Thus the old ACTIVE protection no longer overlaps a CLAIMED/pending-submit close during the prepare-to-handler interval.",
+      "evidence": [
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:4873",
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:5124",
+        "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:146"
+      ],
+      "qualification": "The replacement sequencing used to achieve this disposition introduces the separate new Critical finding P9-T8-PFL-R1-C1 below."
+    },
+    {
+      "id": "P9-T8-PFL-I1",
+      "severity": "IMPORTANT",
+      "disposition": "ADDRESSED",
+      "rationale": "Confirmation requires the exact ReplacementResult type, reconstructs it canonically before DML, requires CONFIRMED, and binds the replacement, reconciliation, target projection, symbol, side, quantity, TIF, broker identifiers, and timestamps to durable expectations before admission or authority transfer. Hostile subclass, model_construct, and durable-economics mismatch cases assert zero DML.",
+      "evidence": [
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:4973",
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:5077",
+        "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:262"
+      ]
+    },
+    {
+      "id": "P9-T8-PFL-I2",
+      "severity": "IMPORTANT",
+      "disposition": "ADDRESSED",
+      "rationale": "The earlier mismatch was an ambient parent-checkout import. With the absolute worktree source root, the production helper imports from the candidate worktree, returns the regenerated identity, all 87 artifact-listed source digests match disk, and an independent canonical reconstruction returns the same identity. No accept-either behavior was observed.",
+      "evidence": [
+        "C:/Projects/TradingBot/.worktrees/phase-9/reports/phase9/task8_partial_fill_lifecycle_engine_identity.json:1",
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/validation_runner.py:1"
+      ]
+    },
+    {
+      "id": "P9-T8-PFL-I3",
+      "severity": "IMPORTANT",
+      "disposition": "ADDRESSED",
+      "rationale": "The new populated-upgrade test seeds real protective-exit handoff evidence, snapshots all non-ledger rows and prior fingerprints, applies the migration to populated and fresh databases, proves row preservation and schema/fingerprint convergence, and proves the second call is NOOP with zero INSERT/UPDATE/DELETE statements.",
+      "evidence": [
+        "C:/Projects/TradingBot/.worktrees/phase-9/tests/test_phase8_execution_schema.py:10062",
+        "C:/Projects/TradingBot/.worktrees/phase-9/tests/test_phase8_execution_schema.py:10145"
+      ]
+    },
+    {
+      "id": "P9-T8-PFL-M1",
+      "severity": "MINOR",
+      "disposition": "ADDRESSED",
+      "rationale": "After partial-protection growth synchronization, ensure_partial_entry_protection reloads and returns the current durable OtoProtectionRecord rather than the pre-growth snapshot.",
+      "evidence": [
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/oto_protection_store.py:1194",
+        "C:/Projects/TradingBot/.worktrees/phase-9/tests/test_oto_protection_store.py:1133"
+      ]
+    }
+  ],
+  "new_findings": [
+    {
+      "id": "P9-T8-PFL-R1-C1",
+      "severity": "CRITICAL",
+      "title": "Replacement SELL reaches the execution handler before durable admission and order journaling",
+      "finding": "prepare_partial_entry_exit directly constructs an AdmittedOrderInstruction without calling _admit_ordinary_reserved. AdmissionExecutionGateway then passes that instruction to replace_protection. Only after the handler reports success does confirm_partial_entry_exit call _admit_ordinary_reserved and create the durable claimed order. The new middle-interruption test positively demonstrates the resulting crash state: the broker-facing replacement is SUBMITTED while the pending close remains RESERVED, claimed_client_order_id is null, and no orders row exists.",
+      "capital_safety_impact": "A process interruption or confirmation failure after handler success leaves a live broker-facing SELL that never passed the durable admission transition and is absent from the order journal. The database still represents the canceled old protection as ACTIVE and cannot prove ownership of the live replacement through the normal claimed-order lifecycle. Failing closed in a later resolver prevents additional action but does not make the already-submitted unjournaled order admitted, idempotently recoverable, or durably authoritative. This is an execution/admission bypass and a crash-recovery gap on a capital-moving path.",
+      "evidence": [
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:4947",
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission_gateway.py:531",
+        "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/execution/admission/protective_exit_handoff_store.py:5124",
+        "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:223",
+        "C:/Projects/TradingBot/.worktrees/phase-9/tests/backtest/test_partial_fill_protection_lifecycle.py:253"
+      ],
+      "required_remediation": "Do not expose an order to the execution handler before it has a durable, authenticated, idempotent admission/journal identity. Redesign the handoff so crash points preserve exactly one broker-facing SELL while every submitted replacement is represented by a sanctioned durable lifecycle state that startup reconciliation can authenticate and converge. The remediation must not reintroduce the original ACTIVE-plus-CLAIMED overlapping-authority defect."
+    }
+  ],
+  "new_important_findings": [],
+  "claimed_gate_results": {
+    "focused": "15 passed",
+    "normal": "2036 passed, 1 skipped",
+    "optimized": "2036 passed, 1 skipped, expected warning",
+    "ruff_black_diff": "clean",
+    "review_status": "reported by implementation artifact; not rerun during this scoped re-review"
+  },
+  "authority_exclusions": {
+    "holdout_data_accessed": false,
+    "network_accessed": false,
+    "credentials_accessed": false,
+    "broker_account_order_endpoints_accessed": false,
+    "paper_or_live_systems_accessed": false,
+    "external_systems_touched": false
+  },
+  "verdict": {
+    "decision": "REJECT",
+    "summary": "All five original findings are addressed, but fix round 1 introduces one new Critical execution/admission and crash-recovery defect. The candidate is not capital-safe for approval until P9-T8-PFL-R1-C1 is remediated and independently re-reviewed."
+  }
+}

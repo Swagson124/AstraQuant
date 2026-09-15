@@ -1,85 +1,545 @@
 {
-  "schema_version": 1,
-  "kind": "phase9_task8_partial_fill_lifecycle_implementation_report",
-  "status": "blocked_by_a4_third_production_owner",
-  "recorded_at_utc": "2026-09-15",
-  "baseline": {
-    "head": "0ee407743f01e0a92ee8bd4cc3a90f6ec0cfefcc",
-    "amendment_path": "reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication.json",
-    "amendment_sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
-    "conditions": ["R-1", "R-2", "R-3", "R-4", "R-5", "R-6", "R-7", "A-1", "A-2", "A-3", "A-4", "A-5"]
-  },
-  "red_evidence": {
-    "command": "$env:PYTHONPATH=(Join-Path (Get-Location) 'src'); C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/backtest/test_execution.py::test_partial_oto_parent_fill_activates_exact_quantity_matched_child tests/backtest/test_partial_fill_protection_lifecycle.py",
-    "result": "3 failed",
-    "failures": [
-      "test_partial_oto_parent_fill_activates_exact_quantity_matched_child",
-      "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[same_bar]",
-      "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[later_bar]"
-    ],
-    "reason": "The protective child remains HELD after a positive partial parent fill."
-  },
-  "implementation_probe": {
-    "production_probe_retained": false,
-    "focused_result_before_restoration": "1 passed, 2 failed",
-    "passed": "The isolated simulator activated and resized the OTO child to the exact cumulative partial fill.",
-    "failed": "Both integrated cases failed during first partial OTO materialization because the installed close-reservation insert trigger rejected the only R-3-compliant partial authority shape.",
-    "exception": "OtoProtectionConflictError: close reservation authority conflicts with OTO lifecycle"
-  },
   "a1_full_entry_predicate": {
-    "before": "parent state FILLED; remaining_quantity 0; released_quantity 0; filled_quantity == original_quantity; original_quantity == protective close granted_quantity",
-    "after": "parent state FILLED; remaining_quantity 0; released_quantity 0; filled_quantity == original_quantity; original_quantity == protective close granted_quantity",
-    "semantically_unchanged": true,
-    "production_file_restored_to_head": true
+    "after_text": "        parent_reservation_row = _require_row(\n            conn,\n            \"SELECT * FROM entry_reservations WHERE entry_reservation_id = ?\",\n            (candidate[\"parent_entry_reservation_id\"],),\n            f\"parent_entry_reservation_id {candidate['parent_entry_reservation_id']!r} in \"\n            \"entry_reservations\",\n        )\n        full_entry_authority = not (\n            parent_reservation_row[\"strategy_id\"] != strategy_id\n            or parent_reservation_row[\"symbol\"] != symbol\n            or parent_reservation_row[\"state\"] != \"FILLED\"\n            or parent_reservation_row[\"position_episode_id\"] != candidate[\"episode_id\"]\n            or parent_reservation_row[\"quantity_scale\"] != quantity_scale\n            or parent_reservation_row[\"price_scale\"] != price_scale\n            or parent_reservation_row[\"claimed_client_order_id\"] is None\n            or parent_reservation_row[\"remaining_quantity\"] != 0\n            or parent_reservation_row[\"released_quantity\"] != 0\n            or parent_reservation_row[\"filled_quantity\"]\n            != parent_reservation_row[\"original_quantity\"]\n            or parent_reservation_row[\"original_quantity\"] != granted_quantity\n        )\n        partial_entry_authority = (\n            parent_reservation_row[\"strategy_id\"] == strategy_id\n            and parent_reservation_row[\"symbol\"] == symbol\n            and parent_reservation_row[\"state\"] == \"PARTIALLY_FILLED\"\n            and parent_reservation_row[\"position_episode_id\"] == candidate[\"episode_id\"]\n            and parent_reservation_row[\"quantity_scale\"] == quantity_scale\n            and parent_reservation_row[\"price_scale\"] == price_scale\n            and parent_reservation_row[\"claimed_client_order_id\"] is not None\n            and parent_reservation_row[\"filled_quantity\"] == granted_quantity\n            and parent_reservation_row[\"released_quantity\"] == 0\n            and parent_reservation_row[\"remaining_quantity\"] > 0\n            and parent_reservation_row[\"original_quantity\"]\n            == granted_quantity + parent_reservation_row[\"remaining_quantity\"]\n        )\n        if not full_entry_authority and not partial_entry_authority:\n            raise ProtectiveExitHandoffRelationshipMismatchError(\n                f\"entry_reservations {candidate['parent_entry_reservation_id']!r} disagrees \"\n                f\"with the live protective graph for trigger_key {trigger_key!r}\"\n            )",
+    "before_text": "        parent_reservation_row = _require_row(\n            conn,\n            \"SELECT * FROM entry_reservations WHERE entry_reservation_id = ?\",\n            (candidate[\"parent_entry_reservation_id\"],),\n            f\"parent_entry_reservation_id {candidate['parent_entry_reservation_id']!r} in \"\n            \"entry_reservations\",\n        )\n        if (\n            parent_reservation_row[\"strategy_id\"] != strategy_id\n            or parent_reservation_row[\"symbol\"] != symbol\n            or parent_reservation_row[\"state\"] != \"FILLED\"\n            or parent_reservation_row[\"position_episode_id\"] != candidate[\"episode_id\"]\n            or parent_reservation_row[\"quantity_scale\"] != quantity_scale\n            or parent_reservation_row[\"price_scale\"] != price_scale\n            or parent_reservation_row[\"claimed_client_order_id\"] is None\n            or parent_reservation_row[\"remaining_quantity\"] != 0\n            or parent_reservation_row[\"released_quantity\"] != 0\n            or parent_reservation_row[\"filled_quantity\"]\n            != parent_reservation_row[\"original_quantity\"]\n            or parent_reservation_row[\"original_quantity\"] != granted_quantity\n        ):\n            raise ProtectiveExitHandoffRelationshipMismatchError(\n                f\"entry_reservations {candidate['parent_entry_reservation_id']!r} disagrees \"\n                f\"with the live protective graph for trigger_key {trigger_key!r}\"\n            )",
+    "semantic_status": "unchanged; partial authority is separate and disjoint"
   },
-  "a2_test_preservation": {
-    "protected_test_files_modified": false,
-    "baseline_counts_and_hashes_preserved_by_head_restoration": {
-      "tests/test_protective_exit_handoff.py": {"test_functions": 352, "sha256": "16aa794e247f368105f644d44e8dba9cacb7df925d1db28916dab32f27cc3a69"},
-      "tests/test_phase7b_close_reservation_admission.py": {"test_functions": 120, "sha256": "7a8da01451ebea9a0c0cd3d1d47b445c2ca75be9bc1a5fdba166892a5b6a39d1"},
-      "tests/test_admission_execution_gateway.py": {"test_functions": 41, "sha256": "caae6130cd99dce318340d8f6f4f15506bf2ad32f1103acfe540cc088d60d63b"}
+  "additive_test_baselines": [
+    {
+      "path": "tests/test_protective_exit_handoff.py",
+      "sha256": "16aa794e247f368105f644d44e8dba9cacb7df925d1db28916dab32f27cc3a69",
+      "skip_xfail_marker_count": 1,
+      "test_function_count": 352
     },
-    "combined_skip_xfail_marker_limit": 1,
-    "new_skip_or_xfail_added": false
-  },
-  "a3_crash_window": {
-    "status": "not_implementable_without_schema_authority_change",
-    "required_atomic_transition": "Keep exact partial OTO protection active until an exact pending_entry_partial_close is durably claimable, then atomically supersede protection and publish the close.",
-    "why_not_faked": "Representing full requested quantity as active or converted merely to pass the trigger would violate R-3 and could authorize an oversized protective SELL."
-  },
-  "a4_exact_blocker": {
-    "third_production_owner_required": "src/tradebot/execution/admission/phase7b_schema.py",
-    "installed_authority": "trg_close_reservation_insert_shape",
-    "mandatory_predicates": [
-      "entry_reservations.original_quantity = contingent_protective_authorizations.authorized_quantity",
-      "contingent_protective_authorizations.authorized_quantity = activated_quantity",
-      "activated_quantity = converted_quantity",
-      "converted_quantity = oto_expected_children.max_quantity",
-      "child orders.quantity = oto_expected_children.max_quantity",
-      "child open quantity = new protective close granted_quantity"
-    ],
-    "contradiction": "For a live partially filled parent, original_quantity is the still-open requested quantity and is strictly greater than filled_quantity. R-3 requires active child/protective authority to equal filled_quantity, never original_quantity. The installed trigger requires the active/converted/child maximum to equal original_quantity before it permits the protective close reservation. Both cannot be true simultaneously.",
-    "minimum_next_action": "Obtain a new Cowork amendment authorizing the owning schema path and additive schema regressions. Do not implement a store-side bypass or weaken the trigger."
-  },
-  "changed_paths_retained": [
-    "tests/backtest/test_execution.py",
-    "tests/backtest/test_partial_fill_protection_lifecycle.py",
-    "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json"
+    {
+      "path": "tests/test_phase7b_close_reservation_admission.py",
+      "sha256": "7a8da01451ebea9a0c0cd3d1d47b445c2ca75be9bc1a5fdba166892a5b6a39d1",
+      "skip_xfail_marker_count": 0,
+      "test_function_count": 120
+    },
+    {
+      "path": "tests/test_admission_execution_gateway.py",
+      "sha256": "caae6130cd99dce318340d8f6f4f15506bf2ad32f1103acfe540cc088d60d63b",
+      "skip_xfail_marker_count": 0,
+      "test_function_count": 41
+    },
+    {
+      "path": "tests/test_admission_phase7b_schema.py",
+      "sha256": "bec9220bb0cf8fbec564d512ece8bd15313f0c3366b92d3ec5142bfff4f702f6",
+      "skip_xfail_marker_count": 0,
+      "test_function_count": 149
+    },
+    {
+      "path": "tests/test_phase8_execution_schema.py",
+      "sha256": "40bc710c374ba4010b102c3022c35790e963d7be61c23395c696e94ac71ea404",
+      "skip_xfail_marker_count": 0,
+      "test_function_count": 332
+    }
   ],
-  "production_paths_retained": [],
-  "green_gates": {
-    "status": "not_run_after_a4_blocker",
-    "reason": "The approved production implementation was restored to HEAD and the retained synthetic regressions are intentionally RED. Broad normal, optimized, neighbor, Ruff, and Black gates cannot establish completion."
-  },
-  "safety_posture": {
+  "approval_chain": [
+    {
+      "path": "reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json",
+      "sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+      "verified": true
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication.json",
+      "sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+      "verified": true
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_schema_scope_amendment_cowork_adjudication.json",
+      "sha256": "3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064",
+      "verified": true
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_phase8_scope_amendment_cowork_adjudication.json",
+      "sha256": "508975ada09412099177e10fb9c58cc8962cf7e6b08e1b7f2cc0e6d81842abe0",
+      "verified": true
+    }
+  ],
+  "authority_exclusions": {
+    "broker_account_or_order_endpoint_accessed": false,
+    "credentials_accessed": false,
+    "gate_a_authorized": false,
+    "holdout_or_seal_read_or_executed": false,
+    "live_trading_accessed_or_authorized": false,
+    "network_accessed": false,
+    "option_e_reused_or_accessed": false,
+    "paper_trading_accessed_or_authorized": false,
     "synthetic_fixtures_only": true,
-    "holdout_data_or_namespace_read": false,
-    "seal_read": false,
-    "validation_or_holdout_command_executed": false,
-    "network_or_credentials_accessed": false,
-    "broker_account_order_paper_or_live_endpoint_accessed": false,
-    "project_or_phase_state_modified": false,
-    "commit_or_push_performed": false
+    "validation_or_holdout_command_executed": false
   },
-  "residual_risk": "No production remediation is retained. The original partial-fill lifecycle defect remains fail-closed and the three synthetic tests remain RED pending explicit schema-owner authorization."
+  "base_approval_head": "fcd728c28e4b5cf1f6499be94c681113405de847",
+  "declarations": {
+    "gate_a": false,
+    "live_trading": false,
+    "paper_trading": false,
+    "ready_for_cowork_audit": false,
+    "task8_complete": false
+  },
+  "engine_identity": {
+    "changed_closure_entry_count": 7,
+    "current": "25693dd32a5ab89b42ee3746f3228e64fe43cd8cb2ce89edf5b4751603706dad",
+    "evidence_path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+    "evidence_sha256": "8a195e3ff671220b6124695167b8925e1b3de32982f2c7a7404e6b020970cafa",
+    "input_file_count": 87,
+    "previous": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "production_helper_matches_independent_reconstruction": true
+  },
+  "file_hashes": [
+    {
+      "path": "src/tradebot/backtest/execution.py",
+      "sha256": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0"
+    },
+    {
+      "path": "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "sha256": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0"
+    },
+    {
+      "path": "src/tradebot/execution/admission/oto_protection_store.py",
+      "sha256": "7d99914df5b1bfb9a5eaa1f247d59e97985fd077f20471558646757b5002bd26"
+    },
+    {
+      "path": "src/tradebot/execution/admission/phase7b_schema.py",
+      "sha256": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244"
+    },
+    {
+      "path": "src/tradebot/execution/admission/phase8_execution_schema.py",
+      "sha256": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313"
+    },
+    {
+      "path": "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "sha256": "ebe14d0a5a6840ffc8cd85de7dbd33017695f4f6c0c7c0d5d72c53ee750d0996"
+    },
+    {
+      "path": "src/tradebot/execution/admission_gateway.py",
+      "sha256": "b6c62375041c6ef0a7df5c84f1bdc028046106e2e836ff04e68b673f2e8c080d"
+    },
+    {
+      "path": "tests/backtest/test_execution.py",
+      "sha256": "945573f0eaa4904ff2449a002ea934bc2b7bf0bc4d62a04a67e4bc2522510539"
+    },
+    {
+      "path": "tests/backtest/test_partial_fill_protection_lifecycle.py",
+      "sha256": "8a7043ff22bf7554cfd12f6bb6271c01287338fe7f1b78f9e3c51b6c4b4d86a0"
+    },
+    {
+      "path": "tests/test_admission_phase7b_schema.py",
+      "sha256": "bec9220bb0cf8fbec564d512ece8bd15313f0c3366b92d3ec5142bfff4f702f6"
+    },
+    {
+      "path": "tests/test_phase8_execution_schema.py",
+      "sha256": "40bc710c374ba4010b102c3022c35790e963d7be61c23395c696e94ac71ea404"
+    }
+  ],
+  "gates": [
+    {
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/test_oto_protection_store.py tests/test_execution_lifecycle_store.py tests/backtest/test_execution.py tests/backtest/test_runner.py tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_phase7b_close_reservation_admission.py tests/test_protective_exit_handoff.py tests/test_admission_execution_gateway.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py",
+      "duration_seconds": 354.52,
+      "exit_code": 0,
+      "name": "final_normal_ten_suite",
+      "result": "2025 passed, 1 skipped"
+    },
+    {
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -O -m pytest -q tests/test_oto_protection_store.py tests/test_execution_lifecycle_store.py tests/backtest/test_execution.py tests/backtest/test_runner.py tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_phase7b_close_reservation_admission.py tests/test_protective_exit_handoff.py tests/test_admission_execution_gateway.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py",
+      "duration_seconds": 388.96,
+      "exit_code": 0,
+      "name": "final_optimized_ten_suite",
+      "result": "2025 passed, 1 skipped, 1 expected PytestConfigWarning"
+    },
+    {
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m ruff check <11 exact changed production/test paths>",
+      "exit_code": 0,
+      "name": "ruff_touched_scope",
+      "result": "All checks passed"
+    },
+    {
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m black --check <11 exact changed production/test paths>",
+      "exit_code": 0,
+      "name": "black_check_touched_scope",
+      "result": "11 files would be left unchanged"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "name": "git_diff_check",
+      "result": "clean"
+    }
+  ],
+  "generated_at_utc": "2026-09-15T04:13:54.628329+00:00",
+  "implementation_summary": {
+    "fail_closed_preservation": "Stale-episode, intervening-trigger, relationship, broker-evidence and schema checks remain enforced.",
+    "overlap_prevention": "The pending partial close is claimed before replacement; competing authority fails closed.",
+    "parent_remainder": "Atomic replacement makes the unfilled parent remainder terminal before durable release.",
+    "partial_entry_episode": "First authenticated positive partial OTO fill creates and reciprocally links an OPEN episode.",
+    "quantity_matched_protection": "Active protection and durable close authority equal authenticated cumulative filled quantity, never requested quantity.",
+    "strategy_exit": "Same-bar and later EXIT_LONG use a separate authenticated partial-entry seam."
+  },
+  "kind": "phase9_task8_partial_fill_lifecycle_implementation_report",
+  "known_nonexistent_approved_test_path": {
+    "path": "tests/test_admission_gateway.py",
+    "status": "absent and excluded from final ten-suite commands"
+  },
+  "p4_schema_proofs": [
+    "fresh migration",
+    "populated upgrade preserves history",
+    "no-op verification",
+    "forged successor rejection",
+    "missing/invalid Phase 8 v9 ledger rejection",
+    "missing Phase 7B v6 ledger rejection",
+    "unknown successor rejection"
+  ],
+  "residual_risks": [
+    "Synthetic execution/admission proof only; no broker or paper environment was exercised.",
+    "A real interruption after a durable pending claim remains fail-closed and requires reconciliation.",
+    "R-7 zero-trade interpretation remains separate; this report does not declare Task 8 complete or audit readiness."
+  ],
+  "schema_authority": {
+    "existing_three_branches_byte_identical": true,
+    "fourth_branch_text": "        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL\n         AND NEW.permanently_quarantined_at IS NULL\n         AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0 AND NEW.safety_authorization_id IS NULL\n         AND NEW.reservation_kind = 'protective_stop'\n         AND NEW.originating_contingent_authorization_id IS NOT NULL\n         AND NEW.parent_entry_reservation_id IS NOT NULL\n         AND NEW.expected_client_order_id IS NOT NULL\n         AND NEW.client_order_id_scheme = 'oto_child_v1' AND NEW.client_order_id_scheme_version = 1\n         AND NEW.identity_source_type = 'oto_expected_child' AND NEW.identity_source_id IS NOT NULL\n         AND NOT EXISTS (\n             SELECT 1 FROM trigger_integrity_holds\n             WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE'\n         )\n         AND EXISTS (\n             SELECT 1 FROM sqlite_master\n             WHERE type = 'trigger' AND name = 'trg_entry_reservation_state_transition'\n         )\n         AND EXISTS (\n             SELECT 1 FROM contingent_protective_authorizations cpa\n             JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id\n             JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id\n             JOIN oto_expected_children oec\n               ON oec.contingent_authorization_id = cpa.contingent_authorization_id\n             JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n             JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n             JOIN orders parent_o ON parent_o.client_order_id = er.claimed_client_order_id\n             JOIN fills opening_f ON opening_f.fill_id = pe.opening_fill_id\n             WHERE cpa.contingent_authorization_id = NEW.originating_contingent_authorization_id\n               AND cpa.entry_reservation_id = NEW.parent_entry_reservation_id\n               AND cpa.position_episode_id = NEW.position_episode_id\n               AND cpa.state = 'CONVERTED' AND pe.state = 'OPEN'\n               AND er.trigger_key = NEW.trigger_key\n               AND er.state = 'PARTIALLY_FILLED'\n               AND er.filled_quantity > 0 AND er.filled_quantity < er.original_quantity\n               AND er.released_quantity = 0\n               AND er.remaining_quantity = er.original_quantity - er.filled_quantity\n               AND er.claimed_client_order_id = cpa.parent_client_order_id\n               AND cpa.symbol = NEW.symbol AND cpa.strategy_id = NEW.strategy_id\n               AND cpa.quantity_scale = NEW.quantity_scale\n               AND cpa.authorized_quantity = er.original_quantity\n               AND cpa.released_quantity = 0\n               AND cpa.activated_quantity = er.filled_quantity\n               AND cpa.converted_quantity = er.filled_quantity\n               AND pe.strategy_id = NEW.strategy_id AND pe.symbol = NEW.symbol\n               AND pe.quantity_scale = NEW.quantity_scale\n               AND pe.opening_entry_reservation_id = NEW.parent_entry_reservation_id\n               AND pe.max_attributed_quantity_reached = er.filled_quantity\n               AND oec.parent_client_order_id = cpa.parent_client_order_id\n               AND oec.symbol = NEW.symbol\n               AND oec.quantity_scale = NEW.quantity_scale AND oec.price_scale = NEW.price_scale\n               AND oec.max_quantity = er.filled_quantity\n               AND oc.child_client_order_id = NEW.expected_client_order_id\n               AND oec.expected_child_spec_id = NEW.identity_source_id\n               AND child_o.client_order_id = NEW.expected_client_order_id\n               AND child_o.strategy_id = NEW.strategy_id AND child_o.symbol = NEW.symbol\n               AND child_o.side = oec.side AND child_o.order_type = oec.order_type\n               AND child_o.time_in_force = oec.time_in_force\n               AND child_o.status = 'submitted' AND child_o.filled_quantity = 0\n               AND length(CAST(parent_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND length(CAST(child_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND parent_o.side = 'buy'\n               AND parent_o.strategy_id = NEW.strategy_id AND parent_o.symbol = NEW.symbol\n               AND parent_o.status = 'partially_filled'\n               AND parent_o.quantity =\n                   CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND parent_o.filled_quantity =\n                   CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND typeof(parent_o.filled_avg_price) IN ('integer','real')\n               AND parent_o.filled_avg_price > 0 AND parent_o.filled_avg_price < 1.0e308\n               AND opening_f.client_order_id = er.claimed_client_order_id\n               AND opening_f.side = 'buy' AND opening_f.symbol = NEW.symbol\n               AND typeof(opening_f.quantity) IN ('integer','real')\n               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n               AND typeof(opening_f.price) IN ('integer','real')\n               AND opening_f.price > 0 AND opening_f.price < 1.0e308\n               AND child_o.quantity = CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND child_o.stop_price = CAST(oec.stop_price AS REAL) / POW(10, oec.price_scale)\n               AND ((child_o.order_type = 'stop' AND child_o.limit_price IS NULL)\n                    OR (child_o.order_type = 'stop_limit' AND child_o.limit_price IS NOT NULL))\n               AND NEW.requested_quantity = er.filled_quantity\n               AND NEW.granted_quantity = er.filled_quantity\n               AND NEW.remaining_quantity = er.filled_quantity\n         ))\n",
+    "phase7b_aggregate_after": "471606d78214e5048baf5f5f391747182c09132cbd443b95bc5f21513b63a19b",
+    "phase7b_aggregate_before": "7a9a40fa3074ab7ca7bc36db6181d1111ceaf27591991a8d22e9cfbc1d6d7fbb",
+    "phase7b_v6_scope_under_v7_fingerprint": "58a6cb0646b4cc30a65afab709b47b1f462ee9f299e01836d93d3d734386d02c",
+    "phase7b_v7_migration_checksum": "d017464605644d3db443abd889b54372d4331689ebde04cc7d952556ed834625",
+    "phase7b_v7_narrow_fingerprint": "fe09a4d237f5362b38a754e074aaf29d3d2cc5f0cf7f9ceeccbf404ff528079c",
+    "phase8_migration_checksum_unchanged": "0625bd315e8fed480d647488913701d034bf04809f9c3e4f56eaec762322301a",
+    "phase8_owned_fingerprint_before_and_after": "08f9e1e42774a4d96a4d671d22cbd187a82b23d354911a3a1bb5073f52a3381e",
+    "phase8_successor_trigger_fingerprint_unchanged": "08f9e1e42774a4d96a4d671d22cbd187a82b23d354911a3a1bb5073f52a3381e",
+    "phase8_three_way_equality_preserved": true,
+    "single_expected_aggregate_per_authority_level": true,
+    "v6_trigger_text_before": "\n    CREATE TRIGGER trg_close_reservation_insert_shape\n    BEFORE INSERT ON close_reservations\n    WHEN NOT (\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.safety_authorization_id IS NULL AND NEW.consumption_evidence_id IS NULL\n         AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.reservation_kind IN ('strategy_exit','pending_entry_partial_close')\n         AND NOT EXISTS (SELECT 1 FROM trigger_integrity_holds WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE'))\n        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.safety_authorization_id IS NOT NULL\n         AND EXISTS (\n             SELECT 1 FROM hold_safety_authorizations hsa\n             JOIN trigger_integrity_holds h ON h.hold_id = hsa.hold_id\n             WHERE hsa.safety_authorization_id = NEW.safety_authorization_id\n               AND hsa.state = 'AUTHORIZED' AND hsa.linked_close_reservation_id IS NULL\n               AND (hsa.expires_at IS NULL OR hsa.expires_at > (CAST(strftime('%s','now') AS INTEGER) * 1000000))\n               AND h.state = 'ACTIVE'\n               AND hsa.trigger_key = NEW.trigger_key AND hsa.position_episode_id = NEW.position_episode_id\n               AND hsa.strategy_id = NEW.strategy_id AND hsa.symbol = NEW.symbol\n               AND NEW.granted_quantity <= hsa.max_authorized_quantity\n               AND ((hsa.purpose = 'protective_stop_restoration' AND NEW.reservation_kind = 'protective_stop' AND hsa.order_type IN ('stop','stop_limit'))\n                    OR (hsa.purpose = 'emergency_exit' AND NEW.reservation_kind IN ('daily_loss_liquidation','drawdown_liquidation') AND hsa.order_type IN ('stop','stop_limit')))\n         ))\n        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.safety_authorization_id IS NULL\n         AND NEW.reservation_kind = 'protective_stop'\n         AND NEW.originating_contingent_authorization_id IS NOT NULL AND NEW.parent_entry_reservation_id IS NOT NULL\n         AND NOT EXISTS (SELECT 1 FROM trigger_integrity_holds WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE')\n         AND EXISTS (\n             SELECT 1 FROM contingent_protective_authorizations cpa\n             JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id\n             JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id\n             JOIN oto_expected_children oec ON oec.contingent_authorization_id = cpa.contingent_authorization_id\n             JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n             JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n             JOIN orders parent_o ON parent_o.client_order_id = er.claimed_client_order_id\n             JOIN fills opening_f ON opening_f.fill_id = pe.opening_fill_id\n             WHERE cpa.contingent_authorization_id = NEW.originating_contingent_authorization_id\n               AND cpa.entry_reservation_id = NEW.parent_entry_reservation_id\n               AND cpa.position_episode_id = NEW.position_episode_id\n               AND cpa.state = 'CONVERTED'\n               AND pe.state = 'OPEN'\n               AND er.trigger_key = NEW.trigger_key\n               AND cpa.symbol = NEW.symbol AND cpa.strategy_id = NEW.strategy_id\n               AND oec.symbol = NEW.symbol AND oec.quantity_scale = NEW.quantity_scale\n               AND oec.price_scale = NEW.price_scale\n               AND child_o.strategy_id = NEW.strategy_id AND child_o.symbol = NEW.symbol\n               AND child_o.side = oec.side AND child_o.order_type = oec.order_type\n               AND child_o.time_in_force = oec.time_in_force\n               AND oec.parent_client_order_id = cpa.parent_client_order_id\n               AND er.quantity_scale = NEW.quantity_scale\n               AND cpa.quantity_scale = NEW.quantity_scale\n               AND pe.quantity_scale = NEW.quantity_scale\n               AND er.state IN ('PARTIALLY_FILLED','FILLED')\n               AND er.released_quantity = 0\n               AND er.filled_quantity > 0\n               AND ((er.state = 'FILLED' AND er.remaining_quantity = 0)\n                    OR (er.state = 'PARTIALLY_FILLED' AND er.remaining_quantity > 0))\n               AND er.claimed_client_order_id = cpa.parent_client_order_id\n               AND er.original_quantity = cpa.authorized_quantity\n               AND cpa.activated_quantity + cpa.released_quantity = cpa.authorized_quantity\n               AND cpa.converted_quantity = cpa.activated_quantity\n               AND cpa.converted_quantity = er.filled_quantity\n               AND cpa.converted_quantity = oec.max_quantity\n               AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n               AND pe.strategy_id = NEW.strategy_id AND pe.symbol = NEW.symbol\n               AND pe.opening_entry_reservation_id = NEW.parent_entry_reservation_id\n               AND opening_f.client_order_id = er.claimed_client_order_id\n               AND opening_f.side = 'buy' AND opening_f.symbol = NEW.symbol\n               AND parent_o.side = 'buy'\n               AND parent_o.strategy_id = NEW.strategy_id AND parent_o.symbol = NEW.symbol\n               AND length(CAST(parent_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND NOT EXISTS (\n                   WITH RECURSIVE byte_pos(p) AS (\n                       SELECT 1\n                       UNION ALL\n                       SELECT p + 2 FROM byte_pos WHERE p + 2 < length(hex(CAST(parent_o.broker_order_id AS BLOB)))\n                   )\n                   SELECT 1 FROM byte_pos\n                   WHERE substr(hex(CAST(parent_o.broker_order_id AS BLOB)), p, 2) GLOB '[018-9A-F]?'\n                      OR substr(hex(CAST(parent_o.broker_order_id AS BLOB)), p, 2) IN ('20','7F')\n               )\n               AND parent_o.quantity = CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND parent_o.filled_quantity = CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND typeof(parent_o.quantity) IN ('integer','real')\n               AND parent_o.quantity > 0 AND parent_o.quantity < 1.0e308\n               AND typeof(parent_o.filled_quantity) IN ('integer','real')\n               AND parent_o.filled_quantity > 0\n               AND parent_o.filled_quantity <= parent_o.quantity\n               AND parent_o.filled_quantity < 1.0e308\n               AND ((er.state = 'FILLED' AND parent_o.status = 'filled')\n                    OR (er.state = 'PARTIALLY_FILLED' AND parent_o.status = 'partially_filled'))\n               AND typeof(parent_o.filled_avg_price) IN ('integer','real')\n               AND parent_o.filled_avg_price > 0 AND parent_o.filled_avg_price < 1.0e308\n               AND typeof(opening_f.quantity) IN ('integer','real')\n               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n               AND typeof(opening_f.price) IN ('integer','real')\n               AND opening_f.price > 0 AND opening_f.price < 1.0e308\n               AND NEW.requested_quantity = NEW.granted_quantity\n               AND NEW.granted_quantity = NEW.remaining_quantity\n               AND ((child_o.status = 'submitted' AND child_o.filled_quantity = 0)\n                    OR (child_o.status = 'partially_filled' AND child_o.filled_quantity > 0\n                        AND child_o.filled_quantity < child_o.quantity))\n               AND length(CAST(child_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND NOT EXISTS (\n                   WITH RECURSIVE byte_pos(p) AS (\n                       SELECT 1\n                       UNION ALL\n                       SELECT p + 2 FROM byte_pos WHERE p + 2 < length(hex(CAST(child_o.broker_order_id AS BLOB)))\n                   )\n                   SELECT 1 FROM byte_pos\n                   WHERE substr(hex(CAST(child_o.broker_order_id AS BLOB)), p, 2) GLOB '[018-9A-F]?'\n                      OR substr(hex(CAST(child_o.broker_order_id AS BLOB)), p, 2) IN ('20','7F')\n               )\n               AND child_o.quantity = CAST(oec.max_quantity AS REAL) / POW(10, oec.quantity_scale)\n               AND child_o.stop_price = CAST(oec.stop_price AS REAL) / POW(10, oec.price_scale)\n               AND ((child_o.order_type = 'stop' AND child_o.limit_price IS NULL)\n                    OR (child_o.order_type = 'stop_limit' AND child_o.limit_price IS NOT NULL))\n               AND (child_o.quantity - child_o.filled_quantity)\n                   = CAST(NEW.granted_quantity AS REAL) / POW(10, NEW.quantity_scale)\n               AND NEW.granted_quantity <= oec.max_quantity\n         ))\n    )\n    BEGIN SELECT RAISE(ABORT, 'close reservation insertion requires either no active hold, a fully matching unlinked unexpired safety authorization, or a fully matching resolved OTO child chain -- with no claim, quarantine, or identity fields set'); END\n    ",
+    "v7_trigger_text_after": "\n    CREATE TRIGGER trg_close_reservation_insert_shape\n    BEFORE INSERT ON close_reservations\n    WHEN NOT (\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.safety_authorization_id IS NULL AND NEW.consumption_evidence_id IS NULL\n         AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.reservation_kind IN ('strategy_exit','pending_entry_partial_close')\n         AND NOT EXISTS (SELECT 1 FROM trigger_integrity_holds WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE'))\n        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.safety_authorization_id IS NOT NULL\n         AND EXISTS (\n             SELECT 1 FROM hold_safety_authorizations hsa\n             JOIN trigger_integrity_holds h ON h.hold_id = hsa.hold_id\n             WHERE hsa.safety_authorization_id = NEW.safety_authorization_id\n               AND hsa.state = 'AUTHORIZED' AND hsa.linked_close_reservation_id IS NULL\n               AND (hsa.expires_at IS NULL OR hsa.expires_at > (CAST(strftime('%s','now') AS INTEGER) * 1000000))\n               AND h.state = 'ACTIVE'\n               AND hsa.trigger_key = NEW.trigger_key AND hsa.position_episode_id = NEW.position_episode_id\n               AND hsa.strategy_id = NEW.strategy_id AND hsa.symbol = NEW.symbol\n               AND NEW.granted_quantity <= hsa.max_authorized_quantity\n               AND ((hsa.purpose = 'protective_stop_restoration' AND NEW.reservation_kind = 'protective_stop' AND hsa.order_type IN ('stop','stop_limit'))\n                    OR (hsa.purpose = 'emergency_exit' AND NEW.reservation_kind IN ('daily_loss_liquidation','drawdown_liquidation') AND hsa.order_type IN ('stop','stop_limit')))\n         ))\n        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL AND NEW.permanently_quarantined_at IS NULL AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0\n         AND NEW.expected_client_order_id IS NULL AND NEW.client_order_id_scheme IS NULL\n         AND NEW.client_order_id_scheme_version IS NULL AND NEW.identity_source_type IS NULL AND NEW.identity_source_id IS NULL\n         AND NEW.safety_authorization_id IS NULL\n         AND NEW.reservation_kind = 'protective_stop'\n         AND NEW.originating_contingent_authorization_id IS NOT NULL AND NEW.parent_entry_reservation_id IS NOT NULL\n         AND NOT EXISTS (SELECT 1 FROM trigger_integrity_holds WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE')\n         AND EXISTS (\n             SELECT 1 FROM contingent_protective_authorizations cpa\n             JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id\n             JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id\n             JOIN oto_expected_children oec ON oec.contingent_authorization_id = cpa.contingent_authorization_id\n             JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n             JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n             JOIN orders parent_o ON parent_o.client_order_id = er.claimed_client_order_id\n             JOIN fills opening_f ON opening_f.fill_id = pe.opening_fill_id\n             WHERE cpa.contingent_authorization_id = NEW.originating_contingent_authorization_id\n               AND cpa.entry_reservation_id = NEW.parent_entry_reservation_id\n               AND cpa.position_episode_id = NEW.position_episode_id\n               AND cpa.state = 'CONVERTED'\n               AND pe.state = 'OPEN'\n               AND er.trigger_key = NEW.trigger_key\n               AND cpa.symbol = NEW.symbol AND cpa.strategy_id = NEW.strategy_id\n               AND oec.symbol = NEW.symbol AND oec.quantity_scale = NEW.quantity_scale\n               AND oec.price_scale = NEW.price_scale\n               AND child_o.strategy_id = NEW.strategy_id AND child_o.symbol = NEW.symbol\n               AND child_o.side = oec.side AND child_o.order_type = oec.order_type\n               AND child_o.time_in_force = oec.time_in_force\n               AND oec.parent_client_order_id = cpa.parent_client_order_id\n               AND er.quantity_scale = NEW.quantity_scale\n               AND cpa.quantity_scale = NEW.quantity_scale\n               AND pe.quantity_scale = NEW.quantity_scale\n               AND er.state IN ('PARTIALLY_FILLED','FILLED')\n               AND er.released_quantity = 0\n               AND er.filled_quantity > 0\n               AND ((er.state = 'FILLED' AND er.remaining_quantity = 0)\n                    OR (er.state = 'PARTIALLY_FILLED' AND er.remaining_quantity > 0))\n               AND er.claimed_client_order_id = cpa.parent_client_order_id\n               AND er.original_quantity = cpa.authorized_quantity\n               AND cpa.activated_quantity + cpa.released_quantity = cpa.authorized_quantity\n               AND cpa.converted_quantity = cpa.activated_quantity\n               AND cpa.converted_quantity = er.filled_quantity\n               AND cpa.converted_quantity = oec.max_quantity\n               AND pe.max_attributed_quantity_reached = cpa.converted_quantity\n               AND pe.strategy_id = NEW.strategy_id AND pe.symbol = NEW.symbol\n               AND pe.opening_entry_reservation_id = NEW.parent_entry_reservation_id\n               AND opening_f.client_order_id = er.claimed_client_order_id\n               AND opening_f.side = 'buy' AND opening_f.symbol = NEW.symbol\n               AND parent_o.side = 'buy'\n               AND parent_o.strategy_id = NEW.strategy_id AND parent_o.symbol = NEW.symbol\n               AND length(CAST(parent_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND NOT EXISTS (\n                   WITH RECURSIVE byte_pos(p) AS (\n                       SELECT 1\n                       UNION ALL\n                       SELECT p + 2 FROM byte_pos WHERE p + 2 < length(hex(CAST(parent_o.broker_order_id AS BLOB)))\n                   )\n                   SELECT 1 FROM byte_pos\n                   WHERE substr(hex(CAST(parent_o.broker_order_id AS BLOB)), p, 2) GLOB '[018-9A-F]?'\n                      OR substr(hex(CAST(parent_o.broker_order_id AS BLOB)), p, 2) IN ('20','7F')\n               )\n               AND parent_o.quantity = CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND parent_o.filled_quantity = CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND typeof(parent_o.quantity) IN ('integer','real')\n               AND parent_o.quantity > 0 AND parent_o.quantity < 1.0e308\n               AND typeof(parent_o.filled_quantity) IN ('integer','real')\n               AND parent_o.filled_quantity > 0\n               AND parent_o.filled_quantity <= parent_o.quantity\n               AND parent_o.filled_quantity < 1.0e308\n               AND ((er.state = 'FILLED' AND parent_o.status = 'filled')\n                    OR (er.state = 'PARTIALLY_FILLED' AND parent_o.status = 'partially_filled'))\n               AND typeof(parent_o.filled_avg_price) IN ('integer','real')\n               AND parent_o.filled_avg_price > 0 AND parent_o.filled_avg_price < 1.0e308\n               AND typeof(opening_f.quantity) IN ('integer','real')\n               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n               AND typeof(opening_f.price) IN ('integer','real')\n               AND opening_f.price > 0 AND opening_f.price < 1.0e308\n               AND NEW.requested_quantity = NEW.granted_quantity\n               AND NEW.granted_quantity = NEW.remaining_quantity\n               AND ((child_o.status = 'submitted' AND child_o.filled_quantity = 0)\n                    OR (child_o.status = 'partially_filled' AND child_o.filled_quantity > 0\n                        AND child_o.filled_quantity < child_o.quantity))\n               AND length(CAST(child_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND NOT EXISTS (\n                   WITH RECURSIVE byte_pos(p) AS (\n                       SELECT 1\n                       UNION ALL\n                       SELECT p + 2 FROM byte_pos WHERE p + 2 < length(hex(CAST(child_o.broker_order_id AS BLOB)))\n                   )\n                   SELECT 1 FROM byte_pos\n                   WHERE substr(hex(CAST(child_o.broker_order_id AS BLOB)), p, 2) GLOB '[018-9A-F]?'\n                      OR substr(hex(CAST(child_o.broker_order_id AS BLOB)), p, 2) IN ('20','7F')\n               )\n               AND child_o.quantity = CAST(oec.max_quantity AS REAL) / POW(10, oec.quantity_scale)\n               AND child_o.stop_price = CAST(oec.stop_price AS REAL) / POW(10, oec.price_scale)\n               AND ((child_o.order_type = 'stop' AND child_o.limit_price IS NULL)\n                    OR (child_o.order_type = 'stop_limit' AND child_o.limit_price IS NOT NULL))\n               AND (child_o.quantity - child_o.filled_quantity)\n                   = CAST(NEW.granted_quantity AS REAL) / POW(10, NEW.quantity_scale)\n               AND NEW.granted_quantity <= oec.max_quantity\n         ))\n        OR\n        (NEW.state = 'RESERVED' AND NEW.claimed_client_order_id IS NULL AND NEW.claimed_at IS NULL\n         AND NEW.consumption_evidence_id IS NULL\n         AND NEW.permanently_quarantined_at IS NULL\n         AND NEW.permanent_quarantine_target_id IS NULL\n         AND NEW.validation_revision = 0 AND NEW.safety_authorization_id IS NULL\n         AND NEW.reservation_kind = 'protective_stop'\n         AND NEW.originating_contingent_authorization_id IS NOT NULL\n         AND NEW.parent_entry_reservation_id IS NOT NULL\n         AND NEW.expected_client_order_id IS NOT NULL\n         AND NEW.client_order_id_scheme = 'oto_child_v1' AND NEW.client_order_id_scheme_version = 1\n         AND NEW.identity_source_type = 'oto_expected_child' AND NEW.identity_source_id IS NOT NULL\n         AND NOT EXISTS (\n             SELECT 1 FROM trigger_integrity_holds\n             WHERE trigger_key = NEW.trigger_key AND state = 'ACTIVE'\n         )\n         AND EXISTS (\n             SELECT 1 FROM sqlite_master\n             WHERE type = 'trigger' AND name = 'trg_entry_reservation_state_transition'\n         )\n         AND EXISTS (\n             SELECT 1 FROM contingent_protective_authorizations cpa\n             JOIN entry_reservations er ON er.entry_reservation_id = cpa.entry_reservation_id\n             JOIN position_episodes pe ON pe.position_episode_id = cpa.position_episode_id\n             JOIN oto_expected_children oec\n               ON oec.contingent_authorization_id = cpa.contingent_authorization_id\n             JOIN oto_children oc ON oc.expected_child_spec_id = oec.expected_child_spec_id\n             JOIN orders child_o ON child_o.client_order_id = oc.child_client_order_id\n             JOIN orders parent_o ON parent_o.client_order_id = er.claimed_client_order_id\n             JOIN fills opening_f ON opening_f.fill_id = pe.opening_fill_id\n             WHERE cpa.contingent_authorization_id = NEW.originating_contingent_authorization_id\n               AND cpa.entry_reservation_id = NEW.parent_entry_reservation_id\n               AND cpa.position_episode_id = NEW.position_episode_id\n               AND cpa.state = 'CONVERTED' AND pe.state = 'OPEN'\n               AND er.trigger_key = NEW.trigger_key\n               AND er.state = 'PARTIALLY_FILLED'\n               AND er.filled_quantity > 0 AND er.filled_quantity < er.original_quantity\n               AND er.released_quantity = 0\n               AND er.remaining_quantity = er.original_quantity - er.filled_quantity\n               AND er.claimed_client_order_id = cpa.parent_client_order_id\n               AND cpa.symbol = NEW.symbol AND cpa.strategy_id = NEW.strategy_id\n               AND cpa.quantity_scale = NEW.quantity_scale\n               AND cpa.authorized_quantity = er.original_quantity\n               AND cpa.released_quantity = 0\n               AND cpa.activated_quantity = er.filled_quantity\n               AND cpa.converted_quantity = er.filled_quantity\n               AND pe.strategy_id = NEW.strategy_id AND pe.symbol = NEW.symbol\n               AND pe.quantity_scale = NEW.quantity_scale\n               AND pe.opening_entry_reservation_id = NEW.parent_entry_reservation_id\n               AND pe.max_attributed_quantity_reached = er.filled_quantity\n               AND oec.parent_client_order_id = cpa.parent_client_order_id\n               AND oec.symbol = NEW.symbol\n               AND oec.quantity_scale = NEW.quantity_scale AND oec.price_scale = NEW.price_scale\n               AND oec.max_quantity = er.filled_quantity\n               AND oc.child_client_order_id = NEW.expected_client_order_id\n               AND oec.expected_child_spec_id = NEW.identity_source_id\n               AND child_o.client_order_id = NEW.expected_client_order_id\n               AND child_o.strategy_id = NEW.strategy_id AND child_o.symbol = NEW.symbol\n               AND child_o.side = oec.side AND child_o.order_type = oec.order_type\n               AND child_o.time_in_force = oec.time_in_force\n               AND child_o.status = 'submitted' AND child_o.filled_quantity = 0\n               AND length(CAST(parent_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND length(CAST(child_o.broker_order_id AS BLOB)) BETWEEN 1 AND 128\n               AND parent_o.side = 'buy'\n               AND parent_o.strategy_id = NEW.strategy_id AND parent_o.symbol = NEW.symbol\n               AND parent_o.status = 'partially_filled'\n               AND parent_o.quantity =\n                   CAST(er.original_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND parent_o.filled_quantity =\n                   CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND typeof(parent_o.filled_avg_price) IN ('integer','real')\n               AND parent_o.filled_avg_price > 0 AND parent_o.filled_avg_price < 1.0e308\n               AND opening_f.client_order_id = er.claimed_client_order_id\n               AND opening_f.side = 'buy' AND opening_f.symbol = NEW.symbol\n               AND typeof(opening_f.quantity) IN ('integer','real')\n               AND opening_f.quantity > 0 AND opening_f.quantity < 1.0e308\n               AND typeof(opening_f.price) IN ('integer','real')\n               AND opening_f.price > 0 AND opening_f.price < 1.0e308\n               AND child_o.quantity = CAST(er.filled_quantity AS REAL) / POW(10, er.quantity_scale)\n               AND child_o.stop_price = CAST(oec.stop_price AS REAL) / POW(10, oec.price_scale)\n               AND ((child_o.order_type = 'stop' AND child_o.limit_price IS NULL)\n                    OR (child_o.order_type = 'stop_limit' AND child_o.limit_price IS NOT NULL))\n               AND NEW.requested_quantity = er.filled_quantity\n               AND NEW.granted_quantity = er.filled_quantity\n               AND NEW.remaining_quantity = er.filled_quantity\n         ))\n    )\n    BEGIN SELECT RAISE(ABORT, 'close reservation insertion requires either no active hold, a fully matching unlinked unexpired safety authorization, or a fully matching resolved OTO child chain -- with no claim, quarantine, or identity fields set'); END\n    "
+  },
+  "schema_version": 1,
+  "scope": {
+    "changed_production_paths": [
+      "src/tradebot/backtest/execution.py",
+      "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "src/tradebot/execution/admission/oto_protection_store.py",
+      "src/tradebot/execution/admission/phase7b_schema.py",
+      "src/tradebot/execution/admission/phase8_execution_schema.py",
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "src/tradebot/execution/admission_gateway.py"
+    ],
+    "changed_test_paths": [
+      "tests/backtest/test_execution.py",
+      "tests/backtest/test_partial_fill_protection_lifecycle.py",
+      "tests/test_admission_phase7b_schema.py",
+      "tests/test_phase8_execution_schema.py"
+    ],
+    "committed_or_pushed": false,
+    "evidence_paths_written": [
+      "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json"
+    ],
+    "must_change_false_paths_untouched": [
+      "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+      "src/tradebot/execution/admission/phase7b_close_reservation_store.py"
+    ],
+    "p6_new_owner_boundary_emerged": false,
+    "p6_statement": "No ninth production owner or other P-6 scope boundary emerged during implementation or final proof gates.",
+    "project_md_or_phase9_state_edited": false
+  },
+  "status": "implementation_and_proof_complete_not_task8_complete",
+  "tdd_evidence": {
+    "a3_crash_window_proof": {
+      "proof": "Old stop remains ACTIVE with positive coverage and the exact pending close is CLAIMED before any release; repeat routing detects overlap and fails closed.",
+      "test": "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_prepare_crash_cannot_release_protection_before_close_claim"
+    },
+    "focused_final": {
+      "command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py -k 'partial_entry_exit or partial_exit_prepare or v7_partial or phase7b_v7 or phase8_exposes'",
+      "duration_seconds": 5.55,
+      "result": "22 passed, 745 deselected"
+    },
+    "red": {
+      "failure_categories": [
+        "three synthetic lifecycle cases",
+        "Phase 7B fourth-branch insertion",
+        "missing Phase 8 successor verifier"
+      ],
+      "result": "5 failed as expected before production edits",
+      "synthetic_only": true
+    }
+  },
+  "fix_round_1": {
+    "authority_exclusions": {
+      "broker_account_order_endpoints_accessed": false,
+      "credentials_accessed": false,
+      "holdout_data_accessed": false,
+      "network_accessed": false,
+      "option_e_execution_or_namespace_accessed": false,
+      "paper_or_live_trading_accessed": false
+    },
+    "declarations": {
+      "gate_a": false,
+      "live_trading": false,
+      "paper_trading": false,
+      "ready_for_cowork_audit": false,
+      "task8_complete": false
+    },
+    "engine_identity": {
+      "corrected_identity": "764c6d30a95d319f7828753371918df9b70c3a04e5b0d24524594a1155d50317",
+      "evidence_path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "evidence_sha256": "61f7f752f7f0cea8610e1ec0da9c675baf7d1bed81c7214d03f02c27247acd6b",
+      "input_file_count": 87,
+      "previous_engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+      "production_helper_matches_independent_reconstruction": true,
+      "reviewer_observed_parent_checkout": {
+        "closure_count": 84,
+        "helper_path": "C:/Projects/TradingBot/src/tradebot/backtest/validation_runner.py",
+        "identity": "1841ae5de73c2730d0261a578e4bfac4a4b9b5a5ccb96c9aaae4d7a9a88c593a"
+      },
+      "root_cause": "The shared virtual environment resolves the editable parent checkout when PYTHONPATH is not explicitly bound. The rejected 84-entry helper call therefore loaded C:/Projects/TradingBot/src while the 87-entry artifact used C:/Projects/TradingBot/.worktrees/phase-9/src. Fresh identity generation now prepends the absolute worktree source root and records the helper source path; a separate process that never imports validation_runner rehashes every listed path and reconstructs the canonical payload.",
+      "worktree_helper": {
+        "closure_count": 87,
+        "helper_path": "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/validation_runner.py",
+        "source_root": "C:/Projects/TradingBot/.worktrees/phase-9/src"
+      }
+    },
+    "file_hashes": [
+      {
+        "path": "src/tradebot/backtest/execution.py",
+        "sha256": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0"
+      },
+      {
+        "path": "src/tradebot/execution/admission/execution_lifecycle_store.py",
+        "sha256": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0"
+      },
+      {
+        "path": "src/tradebot/execution/admission/oto_protection_store.py",
+        "sha256": "9838a715e61a05a97708688d0d824a3585cf59e0fb1ef8290d3910a0a20bf798"
+      },
+      {
+        "path": "src/tradebot/execution/admission/phase7b_schema.py",
+        "sha256": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244"
+      },
+      {
+        "path": "src/tradebot/execution/admission/phase8_execution_schema.py",
+        "sha256": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313"
+      },
+      {
+        "path": "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+        "sha256": "f62284e7f16cc44b6c30dc1cdecc7dda0d4f2124f67ac57462557fb56509bd0e"
+      },
+      {
+        "path": "src/tradebot/execution/admission_gateway.py",
+        "sha256": "b6c62375041c6ef0a7df5c84f1bdc028046106e2e836ff04e68b673f2e8c080d"
+      },
+      {
+        "path": "tests/backtest/test_execution.py",
+        "sha256": "945573f0eaa4904ff2449a002ea934bc2b7bf0bc4d62a04a67e4bc2522510539"
+      },
+      {
+        "path": "tests/backtest/test_partial_fill_protection_lifecycle.py",
+        "sha256": "901284fddd605a39096d9c978ec85172c44c3dbcb52d7c0e79175659fec42767"
+      },
+      {
+        "path": "tests/test_admission_phase7b_schema.py",
+        "sha256": "bec9220bb0cf8fbec564d512ece8bd15313f0c3366b92d3ec5142bfff4f702f6"
+      },
+      {
+        "path": "tests/test_oto_protection_store.py",
+        "sha256": "d925a46a6a3008bac270935560eea9878d890ff0594d39604a3a798db0d5a747"
+      },
+      {
+        "path": "tests/test_phase8_execution_schema.py",
+        "sha256": "7ec40ceccc5d9adaa87c8dba2d25f611cd43375b72ee7a4da6a1ee3caf7303f8"
+      }
+    ],
+    "findings": {
+      "P9-T8-PFL-C1": {
+        "disposition": "remediated",
+        "proof": "Preparation persists only a RESERVED obligation with no claimed client order and no pending_submit order. The existing accounting continues to count RESERVED conservatively against closable quantity, while the existing state semantics continue to grant executable SELL authority only when admission transitions the row to CLAIMED and creates its order. After broker replacement and before confirmation, the broker has one quantity-matched replacement, the durable close remains RESERVED, the old durable stop remains ACTIVE but broker evidence no longer authenticates it, and resolution fails closed with zero DML. Confirmation claims the close and transfers all durable authority in one transaction. CLAIMED semantics were not redefined.",
+        "tests": [
+          "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_prepare_is_reserved_intent_without_sell_authority",
+          "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_handler_confirm_interruption_has_one_broker_sell_and_no_new_durable_authority",
+          "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder"
+        ]
+      },
+      "P9-T8-PFL-I1": {
+        "disposition": "remediated",
+        "proof": "Before any DML, confirmation requires exact ReplacementResult type, performs canonical model_validate(model_dump(mode='python')) reconstruction, and binds target/replacement identity, quantity, symbol, side, order type, TIF, broker identity, timestamps, reconciliation evidence, close, stop, parent, scales, and expected quantity to current durable rows.",
+        "tests": [
+          "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_confirmation_rejects_non_exact_result_type_before_dml",
+          "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_confirmation_reconstructs_hostile_model_construct_before_dml",
+          "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_confirmation_rejects_valid_durable_economics_mismatch_before_dml"
+        ]
+      },
+      "P9-T8-PFL-I2": {
+        "disposition": "remediated",
+        "proof": "The source-root mismatch was reproduced exactly and eliminated from artifact generation by absolute worktree binding. Production helper and independent no-import reconstruction match over the same 87 exact files."
+      },
+      "P9-T8-PFL-I3": {
+        "disposition": "remediated",
+        "proof": "A representative valid pre-v7 full entry, episode, parent order, protective close, protective stop, strategy-exit close, and replacement order are seeded. Every non-ledger row and every prior migration checksum/fingerprint is snapshotted; v7 preserves all history, populated and fresh schemas/ledgers converge, both successor verifiers pass, and the second v7 call emits zero INSERT/UPDATE/DELETE statements.",
+        "test": "tests/test_phase8_execution_schema.py::test_phase7b_v7_fresh_populated_upgrade_and_noop_preserve_history"
+      },
+      "P9-T8-PFL-M1": {
+        "disposition": "remediated",
+        "proof": "Protection growth reloads the post-synchronization OtoProtectionRecord. Repeated partial fills from four to seven units produce equal returned coverage, durable stop coverage, and persisted simulator child quantity.",
+        "test": "tests/test_oto_protection_store.py::test_repeated_partial_entry_growth_returns_current_durable_and_child_quantity"
+      }
+    },
+    "gates": [
+      {
+        "command": "$env:PYTHONPATH='C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src'; C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_oto_protection_store.py::test_repeated_partial_entry_growth_returns_current_durable_and_child_quantity tests/test_phase8_execution_schema.py::test_phase7b_v7_fresh_populated_upgrade_and_noop_preserve_history",
+        "duration_seconds": 9.08,
+        "name": "fix_round_1_focused",
+        "result": "15 passed"
+      },
+      {
+        "command": "$env:PYTHONPATH='C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src'; C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/test_oto_protection_store.py tests/test_execution_lifecycle_store.py tests/backtest/test_execution.py tests/backtest/test_runner.py tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_phase7b_close_reservation_admission.py tests/test_protective_exit_handoff.py tests/test_admission_execution_gateway.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py",
+        "duration_seconds": 361.09,
+        "name": "fix_round_1_normal_ten_suite",
+        "result": "2036 passed, 1 skipped"
+      },
+      {
+        "command": "$env:PYTHONPATH='C:\\Projects\\TradingBot\\.worktrees\\phase-9\\src'; C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -O -m pytest -q tests/test_oto_protection_store.py tests/test_execution_lifecycle_store.py tests/backtest/test_execution.py tests/backtest/test_runner.py tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_phase7b_close_reservation_admission.py tests/test_protective_exit_handoff.py tests/test_admission_execution_gateway.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py",
+        "duration_seconds": 364.32,
+        "name": "fix_round_1_optimized_ten_suite",
+        "result": "2036 passed, 1 skipped, 1 expected PytestConfigWarning"
+      }
+    ],
+    "generated_at_utc": "2026-09-15T22:56:21.0926367Z",
+    "pre_fix_round_report_sha256": "13be163b120b6cf952d749270f91e5864e737c2e425ccd5a7144232733ae87fc",
+    "preserved_review_artifacts": [
+      {
+        "path": "reports/phase9/task8_partial_fill_lifecycle_codex_review.json",
+        "sha256": "d307b91d946a6d7e2e869202bf3daddd8f5bb470be8785ee56f6d261969bf91c"
+      },
+      {
+        "path": "reports/phase9/task8_partial_fill_lifecycle_codex_gate_audit.json",
+        "sha256": "f957321a16e31ecbc1cf1eb1029ef628091a8ebfe3a84279f5512fa8b426ad16"
+      }
+    ],
+    "scope": {
+      "changed_production_path_count": 7,
+      "changed_test_path_count": 5,
+      "must_change_false_paths_untouched": [
+        "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+        "src/tradebot/execution/admission/phase7b_close_reservation_store.py"
+      ],
+      "ninth_production_owner_emerged": false,
+      "unrelated_untracked_claude_and_handoff_paths_untouched": true
+    },
+    "status": "fix_round_1_evidence_complete_not_task8_complete",
+    "tdd_evidence": [
+      {
+        "finding": "P9-T8-PFL-C1",
+        "green": "4 passed",
+        "red": "2 failed, 2 passed; both failures were CLAIMED versus required RESERVED"
+      },
+      {
+        "finding": "P9-T8-PFL-I1",
+        "green": "6 passed",
+        "red": "6 failed because confirmation accepted non-exact, hostile, and durable-mismatched evidence"
+      },
+      {
+        "finding": "P9-T8-PFL-I3",
+        "green": "1 passed",
+        "note": "Characterization/proof addition; no production migration change was required"
+      },
+      {
+        "finding": "P9-T8-PFL-M1",
+        "green": "1 passed",
+        "red": "returned covered_quantity 4 while durable and child quantities had grown to 7"
+      }
+    ]
+  },
+  "fix_round_2": {
+    "recorded_at_utc": "2026-09-15T23:30:37.381295+00:00",
+    "scope": {
+      "round": 2,
+      "maximum_rounds": 5,
+      "finding": "P9-T8-PFL-R1-C1",
+      "immutable_rereview_path": "reports/phase9/task8_partial_fill_lifecycle_codex_rereview_round1.json",
+      "immutable_rereview_sha256": "68381a9e5096988fe45cfdd5a86ecd514bd22215ba19006449a04d5190709d4c",
+      "base_head": "fcd728c28e4b5cf1f6499be94c681113405de847",
+      "commit_or_push_performed": false
+    },
+    "systematic_debugging": {
+      "state_trace_before_fix": [
+        "prepare committed a RESERVED pending_entry_partial_close with claimed_client_order_id NULL, expected_client_order_id NULL, and no orders row; the old protective stop remained the sole durable and broker-facing SELL authority",
+        "replace_protection atomically canceled the old broker stop and submitted the deterministic replacement, but no durable row authenticated that replacement identity before the call",
+        "a crash before confirm left the broker replacement SUBMITTED while durable state still showed the old stop ACTIVE, the pending close RESERVED/unidentified, and no replacement orders row",
+        "restart resolve_live_target_for_exit failed closed on the broker/durable mismatch but could not authenticate or adopt the already-submitted replacement"
+      ],
+      "established_pattern": "The repository's OtoSubmitter and ordinary execution flow commit deterministic pre-submit identity before broker RPC, hold no SQLite transaction during the broker call, and recover by exact client_order_id before ingesting the broker result.",
+      "root_cause_hypothesis": "prepare_partial_entry_exit derived the deterministic replacement identity only in memory and admission_gateway had no pre-resolve resume seam for a RESERVED partial intent. The existing close_reservations expected identity columns and trigger already sanctioned a non-authoritative pending_entry_partial_close identity bound to the parent trigger, but the path did not use them.",
+      "hypothesis_confirmed": true
+    },
+    "implementation": {
+      "durable_presubmit_identity": "prepare_partial_entry_exit now assigns expected_client_order_id plus strategy_signal_v1 scheme/version and parent trigger_signal_envelope source in the same transaction while state remains RESERVED, claimed_client_order_id remains NULL, and no orders row exists.",
+      "restart_reconstruction": "reconstruct_prepared_partial_entry_exit authenticates the RESERVED close, parent, superseded close, active stop, durable target order, deterministic identity, exact quantity/scales, symbol, strategy, side/order type/TIF, source timestamps, and relationships before reconstructing the instruction.",
+      "gateway_recovery": "AdmissionExecutionGateway checks for an authenticated RESERVED partial intent before ordinary live-target resolution, closes the reconstruction transaction, then invokes replace_protection with the same deterministic identity. Handler idempotent replay discovers the existing replacement and confirmation atomically claims/journals it.",
+      "authority_semantics": "RESERVED remains non-sell-authority; CLAIMED semantics are unchanged. Before the handler call the old stop is the only SELL authority. After a submit-then-crash the durable expected identity authenticates the one broker replacement without authorizing a second SELL. Confirmation performs the existing atomic claim and supersession transfer.",
+      "unsafe_transaction_broker_call": false,
+      "ninth_production_owner_added": false,
+      "s6_must_change_false_files_edited": false,
+      "fail_closed_checks_weakened": false
+    },
+    "tdd": {
+      "red_command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_handler_confirm_interruption_recovers_expected_identity_without_second_sell",
+      "red_result": "1 failed in 1.08s; expected_client_order_id was NULL after prepare",
+      "green_command": "C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_handler_confirm_interruption_recovers_expected_identity_without_second_sell",
+      "green_result": "1 passed in 2.89s"
+    },
+    "gates": {
+      "covering": {
+        "command": "python -m pytest -q tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_admission_execution_gateway.py tests/test_protective_exit_handoff.py",
+        "result": "635 passed, 1 skipped in 175.63s"
+      },
+      "normal_ten_suite": {
+        "command": "python -m pytest -q tests/test_oto_protection_store.py tests/test_execution_lifecycle_store.py tests/backtest/test_execution.py tests/backtest/test_runner.py tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_phase7b_close_reservation_admission.py tests/test_protective_exit_handoff.py tests/test_admission_execution_gateway.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py",
+        "result": "2036 passed, 1 skipped in 347.14s"
+      },
+      "optimized_ten_suite": {
+        "command": "python -O -m pytest -q tests/test_oto_protection_store.py tests/test_execution_lifecycle_store.py tests/backtest/test_execution.py tests/backtest/test_runner.py tests/backtest/test_partial_fill_protection_lifecycle.py tests/test_phase7b_close_reservation_admission.py tests/test_protective_exit_handoff.py tests/test_admission_execution_gateway.py tests/test_admission_phase7b_schema.py tests/test_phase8_execution_schema.py",
+        "result": "2036 passed, 1 skipped, 1 expected PytestConfigWarning in 350.19s"
+      },
+      "ruff": "passed",
+      "black_check": "12 files unchanged",
+      "git_diff_check": "passed"
+    },
+    "engine_identity": {
+      "authoritative_helper": "tradebot.backtest.validation_runner._engine_version",
+      "helper_import_path": "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/validation_runner.py",
+      "source_file_count": 87,
+      "previous_identity": "764c6d30a95d319f7828753371918df9b70c3a04e5b0d24524594a1155d50317",
+      "corrected_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "independent_digest_mismatches": [],
+      "independent_reconstruction_matches": true,
+      "changed_closure_entries": [
+        "tradebot.execution.admission.protective_exit_handoff_store",
+        "tradebot.execution.admission_gateway"
+      ],
+      "artifact_sha256": "d483ed030daf5cb42c29b0c26fa249d8e3415c6f9af35423ac555cb89d0e0fe0"
+    },
+    "round_changed_file_sha256": {
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931",
+      "src/tradebot/execution/admission_gateway.py": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170",
+      "tests/backtest/test_partial_fill_protection_lifecycle.py": "29b165e62dc8bbfe541e3c7594ce726b48673cc0d82dcfcaf2f38c496c45dca0"
+    },
+    "preserved_review_artifacts": {
+      "reports/phase9/task8_partial_fill_lifecycle_codex_review.json": "d307b91d946a6d7e2e869202bf3daddd8f5bb470be8785ee56f6d261969bf91c",
+      "reports/phase9/task8_partial_fill_lifecycle_codex_gate_audit.json": "f957321a16e31ecbc1cf1eb1029ef628091a8ebfe3a84279f5512fa8b426ad16",
+      "reports/phase9/task8_partial_fill_lifecycle_codex_rereview_round1.json": "68381a9e5096988fe45cfdd5a86ecd514bd22215ba19006449a04d5190709d4c"
+    },
+    "authority_exclusions": {
+      "holdout_data_accessed": false,
+      "network_accessed": false,
+      "credentials_accessed": false,
+      "broker_account_order_endpoints_accessed": false,
+      "paper_or_live_systems_accessed": false,
+      "option_e_execution_performed": false
+    },
+    "claims_not_made": [
+      "Task 8 complete",
+      "ready_for_cowork_audit",
+      "Gate A",
+      "paper authority",
+      "live authority"
+    ]
+  }
 }

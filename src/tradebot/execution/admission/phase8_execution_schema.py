@@ -5132,7 +5132,14 @@ def migrate_phase8_execution_schema_v9(
             (MIGRATION_VERSION_V9,),
         ).fetchone()
         if existing is not None:
-            verify_v9_schema_authority(conn)
+            phase7b_v7 = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                (phase7b_schema.MIGRATION_VERSION_V7,),
+            ).fetchone()
+            if phase7b_v7 is None:
+                verify_v9_schema_authority(conn)
+            else:
+                verify_v9_schema_authority_under_phase7b_v7(conn)
             conn.execute("COMMIT")
             return "NOOP_ALREADY_APPLIED"
 
@@ -5197,3 +5204,221 @@ def migrate_phase8_execution_schema_v9(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+# Post-v9 Phase 7B v7 successor. All historical pins and verifiers above are
+# sealed and remain unchanged; this authority level accepts exactly one new
+# Phase 7B aggregate while independently re-verifying every Phase 8 ledger.
+_SUCCESSOR_PHASE7B_FINGERPRINT_UNDER_PHASE7B_V7 = (
+    "471606d78214e5048baf5f5f391747182c09132cbd443b95bc5f21513b63a19b"
+)
+
+
+def verify_v9_schema_authority_under_phase7b_v7(conn: sqlite3.Connection) -> None:
+    """Verify the complete Phase 8 v1-v9 chain under the exact Phase 7B v7 aggregate."""
+    known_phase7b_versions = {
+        phase7b_schema.MIGRATION_VERSION,
+        phase7b_schema.MIGRATION_VERSION_V2,
+        phase7b_schema.MIGRATION_VERSION_V3,
+        phase7b_schema.MIGRATION_VERSION_V4,
+        phase7b_schema.MIGRATION_VERSION_V5,
+        phase7b_schema.MIGRATION_VERSION_V6,
+        phase7b_schema.MIGRATION_VERSION_V7,
+    }
+    observed_phase7b_versions = {
+        row["migration_version"]
+        for row in conn.execute(
+            "SELECT migration_version FROM schema_migrations "
+            "WHERE migration_version LIKE 'phase_7b_%'"
+        ).fetchall()
+    }
+    unknown_phase7b_versions = observed_phase7b_versions - known_phase7b_versions
+    if unknown_phase7b_versions:
+        raise Phase8ExecutionSchemaDriftError(
+            f"unknown Phase 7B successor ledger(s): {sorted(unknown_phase7b_versions)!r}"
+        )
+    v1_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION,),
+    ).fetchone()
+    live_v1 = compute_owned_schema_fingerprint(conn)
+    if (
+        v1_row is None
+        or v1_row["migration_checksum"] != MIGRATION_CHECKSUM
+        or not (v1_row["schema_fingerprint"] == live_v1 == _SUCCESSOR_TRIGGER_FINGERPRINT)
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v1 authority has drifted under Phase 7B v7")
+
+    current_phase7b = phase7b_schema.compute_owned_schema_fingerprint(conn)
+    if current_phase7b != _SUCCESSOR_PHASE7B_FINGERPRINT_UNDER_PHASE7B_V7:
+        raise Phase8ExecutionSchemaDriftError(
+            "Phase 8 sanctioned Phase 7B v7 aggregate fingerprint has drifted"
+        )
+    v5_phase7b = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (phase7b_schema.MIGRATION_VERSION_V5,),
+    ).fetchone()
+    if v5_phase7b is None:
+        raise Phase8ExecutionSchemaDriftError("missing Phase 7B v5 ledger under v7")
+    phase7b_schema._verify_v5_ledger_fingerprint_is_sanctioned_pre_v6_predecessor(v5_phase7b)
+    phase7b_schema._verify_v6_ledger_and_fingerprint(conn)
+    phase7b_schema._verify_v7_ledger_and_fingerprint(conn)
+
+    for version, checksum, fingerprint_fn, source_fingerprint in zip(
+        (
+            phase7d_schema.MIGRATION_VERSION,
+            phase7d_schema.MIGRATION_VERSION_V2,
+            phase7d_schema.MIGRATION_VERSION_V3,
+            phase7d_schema.MIGRATION_VERSION_V4,
+            phase7d_schema.MIGRATION_VERSION_V5,
+            phase7d_schema.MIGRATION_VERSION_V6,
+            phase7d_schema.MIGRATION_VERSION_V7,
+        ),
+        (
+            phase7d_schema.MIGRATION_CHECKSUM,
+            phase7d_schema.MIGRATION_CHECKSUM_V2,
+            phase7d_schema.MIGRATION_CHECKSUM_V3,
+            phase7d_schema.MIGRATION_CHECKSUM_V4,
+            phase7d_schema.MIGRATION_CHECKSUM_V5,
+            phase7d_schema.MIGRATION_CHECKSUM_V6,
+            phase7d_schema.MIGRATION_CHECKSUM_V7,
+        ),
+        (
+            phase7d_schema.compute_owned_schema_fingerprint,
+            phase7d_schema.compute_owned_schema_fingerprint_v2,
+            phase7d_schema.compute_owned_schema_fingerprint_v3,
+            phase7d_schema.compute_owned_schema_fingerprint_v4,
+            phase7d_schema.compute_owned_schema_fingerprint_v5,
+            phase7d_schema.compute_owned_schema_fingerprint_v6,
+            phase7d_schema.compute_owned_schema_fingerprint_v7,
+        ),
+        _PHASE7D_SOURCE_FINGERPRINTS,
+        strict=True,
+    ):
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            row is None
+            or row["migration_checksum"] != checksum
+            or not (row["schema_fingerprint"] == fingerprint_fn(conn) == source_fingerprint)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 7D predecessor {version!r} drifted under Phase 7B v7"
+            )
+    for version, checksum, fingerprint_fn, source_fingerprint in (
+        (
+            phase7e_schema.MIGRATION_VERSION,
+            phase7e_schema.MIGRATION_CHECKSUM,
+            phase7e_schema.compute_owned_schema_fingerprint,
+            _PHASE7E_V1_FINGERPRINT,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V2,
+            phase7e_schema.MIGRATION_CHECKSUM_V2,
+            phase7e_schema.compute_owned_schema_fingerprint_v2,
+            _PHASE7E_V2_FINGERPRINT,
+        ),
+        (
+            phase7e_schema.MIGRATION_VERSION_V3,
+            phase7e_schema.MIGRATION_CHECKSUM_V3,
+            phase7e_schema.compute_owned_schema_fingerprint_v3,
+            _PHASE7E_V3_FINGERPRINT,
+        ),
+    ):
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            row is None
+            or row["migration_checksum"] != checksum
+            or not (row["schema_fingerprint"] == fingerprint_fn(conn) == source_fingerprint)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 7E predecessor {version!r} drifted under Phase 7B v7"
+            )
+
+    phase8_authorities = (
+        (
+            MIGRATION_VERSION_V2,
+            MIGRATION_CHECKSUM_V2,
+            compute_owned_schema_fingerprint_v2,
+            OWNED_SCHEMA_FINGERPRINT_V2,
+        ),
+        (
+            MIGRATION_VERSION_V5,
+            MIGRATION_CHECKSUM_V5,
+            compute_owned_schema_fingerprint_v5,
+            OWNED_SCHEMA_FINGERPRINT_V5,
+        ),
+        (
+            MIGRATION_VERSION_V6,
+            MIGRATION_CHECKSUM_V6,
+            compute_owned_schema_fingerprint_v6,
+            OWNED_SCHEMA_FINGERPRINT_V6,
+        ),
+        (
+            MIGRATION_VERSION_V7,
+            MIGRATION_CHECKSUM_V7,
+            compute_owned_schema_fingerprint_v7,
+            OWNED_SCHEMA_FINGERPRINT_V7,
+        ),
+        (
+            MIGRATION_VERSION_V8,
+            MIGRATION_CHECKSUM_V8,
+            compute_owned_schema_fingerprint_v8,
+            OWNED_SCHEMA_FINGERPRINT_V8,
+        ),
+        (
+            MIGRATION_VERSION_V9,
+            MIGRATION_CHECKSUM_V9,
+            compute_owned_schema_fingerprint_v9,
+            OWNED_SCHEMA_FINGERPRINT_V9,
+        ),
+    )
+    for version, checksum, fingerprint_fn, source_fingerprint in phase8_authorities:
+        row = conn.execute(
+            "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+            "WHERE migration_version=?",
+            (version,),
+        ).fetchone()
+        if (
+            row is None
+            or row["migration_checksum"] != checksum
+            or not (row["schema_fingerprint"] == fingerprint_fn(conn) == source_fingerprint)
+        ):
+            raise Phase8ExecutionSchemaDriftError(
+                f"Phase 8 authority {version!r} drifted under Phase 7B v7"
+            )
+
+    v3_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V3,),
+    ).fetchone()
+    if (
+        v3_row is None
+        or v3_row["migration_checksum"] != MIGRATION_CHECKSUM_V3
+        or v3_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V3
+        or _compute_v3_fingerprint_excluding_close_state_trigger(conn)
+        != _SUCCESSOR_V3_FINGERPRINT_UNDER_V4
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v3 authority drifted under Phase 7B v7")
+    v4_row = conn.execute(
+        "SELECT migration_checksum, schema_fingerprint FROM schema_migrations "
+        "WHERE migration_version=?",
+        (MIGRATION_VERSION_V4,),
+    ).fetchone()
+    if (
+        v4_row is None
+        or v4_row["migration_checksum"] != MIGRATION_CHECKSUM_V4
+        or v4_row["schema_fingerprint"] != OWNED_SCHEMA_FINGERPRINT_V4
+        or compute_owned_schema_fingerprint_v4(conn) != _SUCCESSOR_V4_FINGERPRINT_UNDER_V9
+    ):
+        raise Phase8ExecutionSchemaDriftError("Phase 8 v4 authority drifted under Phase 7B v7")

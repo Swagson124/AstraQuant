@@ -45,13 +45,14 @@ from tradebot.execution.admission.phase8_execution_schema import (
     migrate_phase8_execution_schema_v9,
     verify_v3_schema_authority,
     verify_v9_schema_authority,
+    verify_v9_schema_authority_under_phase7b_v7,
 )
 
 _ORDER_TRANSITIONS = {
     "pending_submit": frozenset({"submitted"}),
     "held": frozenset({"submitted", "partially_filled", "filled"}),
     "submitted": frozenset({"partially_filled", "filled"}),
-    "partially_filled": frozenset({"partially_filled", "filled"}),
+    "partially_filled": frozenset({"partially_filled", "filled", "canceled"}),
 }
 
 
@@ -133,6 +134,7 @@ class ExecutionLifecycleStore:
     def __init__(self, conn: sqlite3.Connection) -> None:
         if type(conn) is not sqlite3.Connection:
             raise TypeError("conn must be an exact sqlite3.Connection")
+        self._conn = conn
         self._uow = Phase7BUnitOfWork(conn)
         migration_ledger_exists = (
             conn.execute(
@@ -148,6 +150,24 @@ class ExecutionLifecycleStore:
             is not None
         )
         if self._uses_v6_authority:
+            from tradebot.execution.admission.phase7b_schema import (
+                MIGRATION_VERSION_V7 as PHASE7B_PARTIAL_ENTRY_MIGRATION_VERSION,
+            )
+
+            uses_partial_entry_authority = (
+                conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                    (PHASE7B_PARTIAL_ENTRY_MIGRATION_VERSION,),
+                ).fetchone()
+                is not None
+            )
+            if uses_partial_entry_authority:
+                from tradebot.execution.admission.phase8_execution_schema import (
+                    verify_v9_schema_authority_under_phase7b_v7,
+                )
+
+                verify_v9_schema_authority_under_phase7b_v7(conn)
+                return
             # v9's own sanctioned ambiguous-reconciliation trigger ownership
             # transfer changes v4's live owned-object aggregate a third time
             # (v7 and v8 each already changed it once), which v6/v7/v8's own
@@ -217,11 +237,33 @@ class ExecutionLifecycleStore:
         if type(fills) is not tuple:
             raise ExecutionLifecycleEvidenceError("fills must be an exact tuple")
         self._validate_models(orders, fills, event_at)
+        if self._uses_v6_authority and self._batch_requires_partial_oto_authority(
+            self._conn, orders
+        ):
+            from tradebot.execution.admission.phase7b_schema import (
+                migrate_phase7b_partial_entry_protection_v7,
+            )
+
+            migrate_phase7b_partial_entry_protection_v7(self._conn)
         _, input_fingerprint = _canonical_input(orders, fills, event_at, protection_expires_at)
 
         with self._uow.transaction() as conn:
             if self._uses_v6_authority:
-                verify_v9_schema_authority(conn)
+                from tradebot.execution.admission.phase7b_schema import (
+                    MIGRATION_VERSION_V7 as PHASE7B_PARTIAL_ENTRY_MIGRATION_VERSION,
+                )
+
+                uses_partial_entry_authority = (
+                    conn.execute(
+                        "SELECT 1 FROM schema_migrations WHERE migration_version=?",
+                        (PHASE7B_PARTIAL_ENTRY_MIGRATION_VERSION,),
+                    ).fetchone()
+                    is not None
+                )
+                if uses_partial_entry_authority:
+                    verify_v9_schema_authority_under_phase7b_v7(conn)
+                else:
+                    verify_v9_schema_authority(conn)
             else:
                 verify_v3_schema_authority(conn)
             replay = conn.execute(
@@ -292,7 +334,13 @@ class ExecutionLifecycleStore:
                     event_at,
                 )
                 newly_applied.extend(new_ids)
-                if link_kind == "entry" and order.status is OrderStatus.FILLED:
+                if link_kind == "entry" and (
+                    order.status is OrderStatus.FILLED
+                    or (
+                        order.status is OrderStatus.PARTIALLY_FILLED
+                        and self._batch_has_oto_child_snapshot(conn, reservation, orders)
+                    )
+                ):
                     opening = conn.execute(
                         "SELECT fill_id FROM fills WHERE client_order_id=? "
                         "ORDER BY filled_at, fill_id LIMIT 1",
@@ -584,7 +632,13 @@ class ExecutionLifecycleStore:
                 or current_reservation["remaining_quantity"] != remaining
             ):
                 raise ExecutionLifecycleConflictError("replay reservation accounting has drifted")
-            if kind == "entry" and supplied_status == "filled":
+            if kind == "entry" and (
+                supplied_status == "filled"
+                or (
+                    supplied_status == "partially_filled"
+                    and self._batch_has_oto_child_snapshot(conn, reservation, orders)
+                )
+            ):
                 opening = conn.execute(
                     "SELECT fill_id FROM fills WHERE client_order_id=? "
                     "ORDER BY filled_at,fill_id LIMIT 1",
@@ -647,6 +701,42 @@ class ExecutionLifecycleStore:
         )
 
     @staticmethod
+    def _batch_requires_partial_oto_authority(
+        conn: sqlite3.Connection, orders: tuple[Order, ...]
+    ) -> bool:
+        for order in orders:
+            if order.status is not OrderStatus.PARTIALLY_FILLED:
+                continue
+            reservation = conn.execute(
+                "SELECT * FROM entry_reservations WHERE claimed_client_order_id=?",
+                (order.client_order_id,),
+            ).fetchone()
+            if reservation is not None and ExecutionLifecycleStore._batch_has_oto_child_snapshot(
+                conn, reservation, orders
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _batch_has_oto_child_snapshot(
+        conn: sqlite3.Connection,
+        reservation: sqlite3.Row,
+        orders: tuple[Order, ...],
+    ) -> bool:
+        for order in orders:
+            present = conn.execute(
+                "SELECT 1 FROM contingent_protective_authorizations cpa "
+                "JOIN oto_expected_children oec ON oec.contingent_authorization_id="
+                "cpa.contingent_authorization_id "
+                "JOIN oto_children oc ON oc.expected_child_spec_id=oec.expected_child_spec_id "
+                "WHERE cpa.entry_reservation_id=? AND oc.child_client_order_id=? LIMIT 1",
+                (reservation["entry_reservation_id"], order.client_order_id),
+            ).fetchone()
+            if present is not None:
+                return True
+        return False
+
+    @staticmethod
     def _stage_oto_child(conn: sqlite3.Connection, order: Order, event_at: datetime) -> None:
         row = conn.execute(
             "SELECT * FROM orders WHERE client_order_id=?", (order.client_order_id,)
@@ -655,12 +745,16 @@ class ExecutionLifecycleStore:
             raise ExecutionLifecycleStateError("pending OTO child is not held/submitted")
         if row["broker_order_id"] != order.broker_order_id:
             raise ExecutionLifecycleConflictError("OTO child broker identity changed")
-        if row["status"] == "held":
-            conn.execute(
-                "UPDATE orders SET status='submitted', submitted_at=COALESCE(submitted_at, ?), "
-                "updated_at=? WHERE client_order_id=?",
-                (event_at.isoformat(), event_at.isoformat(), order.client_order_id),
-            )
+        conn.execute(
+            "UPDATE orders SET quantity=?, status='submitted', "
+            "submitted_at=COALESCE(submitted_at, ?), updated_at=? WHERE client_order_id=?",
+            (
+                order.quantity,
+                event_at.isoformat(),
+                event_at.isoformat(),
+                order.client_order_id,
+            ),
+        )
 
     @staticmethod
     def _validate_immutable_order(row: sqlite3.Row, order: Order) -> None:

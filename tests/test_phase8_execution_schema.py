@@ -10042,3 +10042,193 @@ class TestProtectiveExitHandoffsV9AmbiguityReconciliationAuthority:
             assert row["state"] == "CONFIRMED"
         finally:
             conn.close()
+
+
+def test_phase8_exposes_exact_phase7b_v7_successor_verifier():
+    from tradebot.execution.admission import phase8_execution_schema as phase8_schema
+
+    assert callable(phase8_schema.verify_v9_schema_authority_under_phase7b_v7)
+
+
+def _apply_phase7b_v7_after_phase8_v9(tmp_path, name):
+    from tradebot.execution.admission import phase7b_schema as phase7b
+
+    conn = _v9_prerequisite_connection(tmp_path, name)
+    assert migrate_phase8_execution_schema_v9(conn) == "APPLIED"
+    assert phase7b.migrate_phase7b_partial_entry_protection_v7(conn) == "APPLIED"
+    return conn
+
+
+def _snapshot_nonledger_rows(conn):
+    tables = [
+        row["name"]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' AND name != 'schema_migrations' ORDER BY name"
+        ).fetchall()
+    ]
+    return {
+        table: [tuple(row) for row in conn.execute(f'SELECT * FROM "{table}" ORDER BY 1')]
+        for table in tables
+    }
+
+
+def _snapshot_schema_objects(conn):
+    return [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        ).fetchall()
+    ]
+
+
+def _snapshot_migration_fingerprints(conn):
+    return [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT migration_version, migration_checksum, schema_fingerprint "
+            "FROM schema_migrations ORDER BY migration_version"
+        ).fetchall()
+    ]
+
+
+def test_phase7b_v7_fresh_populated_upgrade_and_noop_preserve_history(tmp_path):
+    from tradebot.execution.admission import phase7b_schema as phase7b
+    from tradebot.execution.admission import phase8_execution_schema as phase8
+
+    populated_root = tmp_path / "populated"
+    fresh_root = tmp_path / "fresh"
+    populated_root.mkdir()
+    fresh_root.mkdir()
+    populated = _v9_prerequisite_connection(populated_root, "phase7b-v7-populated.sqlite3")
+    fresh = _v9_prerequisite_connection(fresh_root, "phase7b-v7-fresh.sqlite3")
+    try:
+        assert migrate_phase8_execution_schema_v9(populated) == "APPLIED"
+        assert migrate_phase8_execution_schema_v9(fresh) == "APPLIED"
+        trigger_sql = {
+            row["name"]: row["sql"]
+            for row in populated.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL"
+            ).fetchall()
+        }
+        evidence = _seed_protective_exit_handoff_evidence(populated, suffix="v7-history")
+        installed = {
+            row["name"]
+            for row in populated.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        for name, sql in trigger_sql.items():
+            if name not in installed:
+                populated.execute(sql)
+        populated.commit()
+        phase8.verify_v9_schema_authority(populated)
+        assert evidence["position_episode_id"]
+        before_rows = _snapshot_nonledger_rows(populated)
+        before_fingerprints = _snapshot_migration_fingerprints(populated)
+
+        assert phase7b.migrate_phase7b_partial_entry_protection_v7(populated) == "APPLIED"
+        assert phase7b.migrate_phase7b_partial_entry_protection_v7(fresh) == "APPLIED"
+        assert _snapshot_nonledger_rows(populated) == before_rows
+        after_fingerprints = _snapshot_migration_fingerprints(populated)
+        before_by_version = {row[0]: row[1:] for row in before_fingerprints}
+        after_by_version = {row[0]: row[1:] for row in after_fingerprints}
+        assert {version: after_by_version[version] for version in before_by_version} == (
+            before_by_version
+        )
+        assert set(after_by_version) - set(before_by_version) == {phase7b.MIGRATION_VERSION_V7}
+        assert _snapshot_schema_objects(populated) == _snapshot_schema_objects(fresh)
+        assert after_fingerprints == _snapshot_migration_fingerprints(fresh)
+        phase8.verify_v9_schema_authority_under_phase7b_v7(populated)
+        phase8.verify_v9_schema_authority_under_phase7b_v7(fresh)
+
+        writes = []
+        populated.set_trace_callback(
+            lambda sql: (
+                writes.append(sql)
+                if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+                else None
+            )
+        )
+        assert (
+            phase7b.migrate_phase7b_partial_entry_protection_v7(populated) == "NOOP_ALREADY_APPLIED"
+        )
+        populated.set_trace_callback(None)
+        assert writes == []
+        assert _snapshot_nonledger_rows(populated) == before_rows
+        assert _snapshot_migration_fingerprints(populated) == after_fingerprints
+    finally:
+        populated.close()
+        fresh.close()
+
+
+@pytest.mark.parametrize("mode", ["missing", "invalid"])
+def test_phase7b_v7_verifier_rejects_missing_or_invalid_phase8_v9_ledger(tmp_path, mode):
+    from tradebot.execution.admission import phase8_execution_schema as phase8
+
+    conn = _apply_phase7b_v7_after_phase8_v9(tmp_path, f"phase8-ledger-{mode}.sqlite3")
+    try:
+        if mode == "missing":
+            conn.execute(
+                "DELETE FROM schema_migrations WHERE migration_version=?",
+                (phase8.MIGRATION_VERSION_V9,),
+            )
+        else:
+            conn.execute(
+                "UPDATE schema_migrations SET migration_checksum='forged' "
+                "WHERE migration_version=?",
+                (phase8.MIGRATION_VERSION_V9,),
+            )
+        with pytest.raises(phase8.Phase8ExecutionSchemaDriftError):
+            phase8.verify_v9_schema_authority_under_phase7b_v7(conn)
+    finally:
+        conn.close()
+
+
+def test_phase7b_v7_verifier_rejects_missing_v6_ledger(tmp_path):
+    from tradebot.execution.admission import phase7b_schema as phase7b
+    from tradebot.execution.admission import phase8_execution_schema as phase8
+
+    conn = _apply_phase7b_v7_after_phase8_v9(tmp_path, "missing-phase7b-v6.sqlite3")
+    try:
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE migration_version=?",
+            (phase7b.MIGRATION_VERSION_V6,),
+        )
+        with pytest.raises((phase8.Phase8ExecutionSchemaDriftError, phase7b.MigrationDriftError)):
+            phase8.verify_v9_schema_authority_under_phase7b_v7(conn)
+    finally:
+        conn.close()
+
+
+def test_phase7b_v7_verifier_rejects_forged_trigger_successor(tmp_path):
+    from tradebot.execution.admission import phase8_execution_schema as phase8
+
+    conn = _apply_phase7b_v7_after_phase8_v9(tmp_path, "forged-v7-trigger.sqlite3")
+    try:
+        conn.execute("DROP TRIGGER trg_close_reservation_insert_shape")
+        conn.execute(
+            "CREATE TRIGGER trg_close_reservation_insert_shape BEFORE INSERT ON "
+            "close_reservations BEGIN SELECT 1; END"
+        )
+        with pytest.raises(phase8.Phase8ExecutionSchemaDriftError):
+            phase8.verify_v9_schema_authority_under_phase7b_v7(conn)
+    finally:
+        conn.close()
+
+
+def test_phase7b_v7_verifier_rejects_unknown_successor_ledger(tmp_path):
+    from tradebot.execution.admission import phase8_execution_schema as phase8
+
+    conn = _apply_phase7b_v7_after_phase8_v9(tmp_path, "unknown-v7-successor.sqlite3")
+    try:
+        conn.execute(
+            "INSERT INTO schema_migrations (migration_version, application_version, "
+            "migration_checksum, schema_fingerprint, applied_at) VALUES "
+            "('phase_7b_v8_unknown', 'test', 'forged', 'forged', 1760000000000000)"
+        )
+        with pytest.raises(phase8.Phase8ExecutionSchemaDriftError):
+            phase8.verify_v9_schema_authority_under_phase7b_v7(conn)
+    finally:
+        conn.close()
