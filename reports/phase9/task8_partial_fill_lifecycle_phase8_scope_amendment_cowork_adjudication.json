@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "kind": "task8_partial_fill_lifecycle_phase8_scope_amendment_cowork_adjudication",
+  "decision": "APPROVE_FINAL_MINIMUM_PHASE8_SUCCESSOR_VERIFIER_AMENDMENT_WITH_CONDITIONS",
+  "status": "amendment_granted_r1_r7_a1_a5_s1_s6_remain_binding_plus_p1_p6",
+  "adjudicated_by": "Cowork Claude (independent Phase 9 auditor)",
+  "adjudicated_at_utc": "2026-09-15",
+  "append_only_note": "Additive evidence only. Nothing is edited, retracted or deleted. The base remediation approval (ac2c0ce2...), the store scope amendment (5329c362...) and the schema scope amendment (3381268a...) all remain byte-unchanged and were re-hashed as part of this adjudication.",
+  "actions_taken": "Read-only. No test, validation, holdout, paper or live operation executed; no holdout data read; no credential, network, broker, account or order endpoint contacted; no repository file other than this verdict written.",
+  "bindings": {
+    "adjudicated_commit": "fa4a1ac4ee63762d6a4882b7876870c0580161fa",
+    "blocker_baseline_head": "caef9ee6886b309866505992ebad19cba427a526",
+    "request_artifact": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_phase8_scope_amendment_cowork_request.json",
+      "sha256": "dcf558a445965f6acaa846867cf393e75bc469e55e0e96123d9d294d6eeaf259",
+      "matched_claim": true
+    },
+    "blocker_artifact": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_phase8_scope_blocker.json",
+      "sha256": "128b3462a9a1d1b9ea9a72d022fa3518e24a65119b70cec223da6f17864e212f",
+      "matched_claim": true
+    },
+    "governing_schema_approval": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_schema_scope_amendment_cowork_adjudication.json",
+      "sha256": "3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064",
+      "unchanged": true
+    },
+    "phase8_test_baseline": {
+      "path": "tests/test_phase8_execution_schema.py",
+      "sha256": "908b9bc3f6a971b495a79f7cec033c47d6cbc060b61bc9cbc70df87a20843bdf",
+      "test_functions": 326,
+      "skip_markers": 0,
+      "xfail_markers": 0,
+      "independently_reproduced": true
+    },
+    "engine_identity_of_record": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174"
+  },
+  "independently_verified_conditions": [
+    {
+      "id": "V-1",
+      "claim": "Request and blocker digests are as stated",
+      "result": "CONFIRMED",
+      "how": "Both recomputed from on-disk bytes at fa4a1ac; exact match. The governing schema approval is also byte-unchanged at 3381268a..."
+    },
+    {
+      "id": "V-2",
+      "claim": "Phase 8 test baseline is 326 functions, zero skip/xfail, sha256 908b9bc3...",
+      "result": "CONFIRMED",
+      "how": "Independently reproduced at fa4a1ac: 326 test functions, 0 pytest.mark.skip, 0 pytest.mark.xfail, digest matches in every component."
+    },
+    {
+      "id": "V-3",
+      "claim": "No production or test edits remain in the workspace from the implementation probe",
+      "result": "CONFIRMED",
+      "how": "phase8_execution_schema.py, phase7b_schema.py and test_phase8_execution_schema.py are each byte-identical to their git index entries."
+    },
+    {
+      "id": "V-4",
+      "claim": "The S-6 end-to-end authority map exists and predicted this boundary",
+      "result": "CONFIRMED",
+      "how": "complete_end_to_end_authority_map in the blocker enumerates ten authorities with an explicit must_change verdict and reason for each: eight must change, two must not. Seven of the eight were already approved; the Phase 8 successor verifier is the eighth and is the only unapproved must-change authority remaining. This boundary was mapped in advance rather than discovered, which is exactly what condition S-6 required."
+    },
+    {
+      "id": "V-5",
+      "claim": "The Phase 8 verifier authenticates the exact Phase 7B successor aggregate and would fail closed after the approved trigger change",
+      "result": "CONFIRMED",
+      "how": "Cowork read the chain directly. phase7b_schema._verify_v5_noop (line 2302) detects a phase_8_execution_v1 ledger row and delegates to phase8_execution_schema.verify_phase7b_successor (line 155). That function requires row['schema_fingerprint'] == live == _SUCCESSOR_TRIGGER_FINGERPRINT AND current_phase7b_fingerprint == _SUCCESSOR_PHASE7B_FINGERPRINT, then delegates to Phase 7B's sanctioned-predecessor and v6 ledger verifiers. The approved fourth trigger branch changes the Phase 7B aggregate, so on any database carrying Phase 8 v1-v9 the Phase 7B migration and every execution batch would raise Phase8ExecutionSchemaDriftError. The necessity is real and is the control behaving correctly, not a defect."
+    },
+    {
+      "id": "V-6",
+      "claim": "Re-pinning the Phase 7B successor expectation is an established, precedented operation",
+      "result": "CONFIRMED",
+      "how": "The module documents a prior re-pin: when v4 transferred the close-state trigger a second time, Phase 7B's live aggregate changed again and _SUCCESSOR_PHASE7B_FINGERPRINT_V3 no longer agreed. The module's own comment describes the sanctioned response as 'a deliberate, minimal duplication of _verify_v2_authority_under_v3's body (never a modification of that sealed v3 function or its own pinned constants) with only that one comparison's expected value changed'. That practice is now binding under P-1."
+    },
+    {
+      "id": "V-7",
+      "claim": "phase8_execution_schema.py is inside the engine closure",
+      "result": "CONFIRMED",
+      "how": "It is one of the 87 closure files, so condition R-5's engine-identity recomputation covers it and the resulting identity will again differ from f9f52f49..."
+    }
+  ],
+  "ruling": {
+    "question": "Approve or reject adding src/tradebot/execution/admission/phase8_execution_schema.py and tests/test_phase8_execution_schema.py to the remediation scope.",
+    "decision": "APPROVE",
+    "rationale": "This is a declared downstream consequence of an already-approved change, not newly discovered scope. Phase 8 pins the Phase 7B aggregate precisely so that an unauthorized Phase 7B change fails closed; updating that pin to the authenticated, already-approved successor is the sanctioned way to operate the control, and the module has done exactly this once before. Refusing would leave the approved fourth trigger branch unusable and would fail closed on every execution batch for any database carrying Phase 8 v1-v9. The change is narrow and surgically identifiable: the Phase 7B aggregate expectation, and nothing Phase 8 owns.",
+    "character_differs_from_prior_amendments": "Amendments two and three were boundaries discovered mid-implementation. This one was predicted by the S-6 map before work resumed, and the map closes the set: eight must-change authorities, seven already approved, this the eighth. Cowork treats that as compliance with S-6 rather than as further scope creep.",
+    "scope_granted": {
+      "additional_production_paths": [
+        "src/tradebot/execution/admission/phase8_execution_schema.py"
+      ],
+      "additional_test_paths": [
+        "tests/test_phase8_execution_schema.py"
+      ],
+      "total_production_paths_now": 10,
+      "total_test_paths_now": 11,
+      "note": "Approved scope is now a ceiling, not a work list. The S-6 map assesses phase7b_close_reservation_models.py and store.py as must_change false; both are inside approved scope but should be left untouched unless a documented necessity arises.",
+      "all_prior_paths_and_conditions_unchanged": true
+    }
+  },
+  "binding_implementation_requirements": [
+    {
+      "id": "P-1",
+      "requirement": "Follow the module's own documented re-pin pattern; do not edit sealed pins in place. _SUCCESSOR_PHASE7B_FINGERPRINT (line 111), _SUCCESSOR_PHASE7B_FINGERPRINT_V3 (line 1342), _SUCCESSOR_PHASE7B_FINGERPRINT_V4 (line 2785) and the sealed verifier functions that consume them must remain byte-identical. Introduce a new versioned pin and a new minimally duplicated verifier for the new authority level, in the manner of _verify_v3_authority_under_v4. Record the old and the new Phase 7B aggregate fingerprint values explicitly. This preserves the whole historical audit chain: every prior pin stays verifiable and databases at older levels keep their original verification."
+    },
+    {
+      "id": "P-2",
+      "requirement": "Phase 8-owned identity stays frozen and the freeze must be proven. MIGRATION_CHECKSUM, _SUCCESSOR_TRIGGER_FINGERPRINT and the value returned by compute_owned_schema_fingerprint must be byte-identical before and after. The three-way equality row['schema_fingerprint'] == live == _SUCCESSOR_TRIGGER_FINGERPRINT must remain an exact conjunction - never relaxed to a subset, a membership test, or a comparison against a computed value. No Phase 8-owned DDL, migration checksum, owned-object fingerprint, or Phase 7A/7B/7D/7E pin outside the Phase 7B close-reservation aggregate may change."
+    },
+    {
+      "id": "P-3",
+      "requirement": "No permissive widening of the successor check. In particular, do not make the verifier accept a set of acceptable Phase 7B fingerprints - for example current_phase7b in (old, new) - in order to let both migrated and un-migrated databases pass. Each authority level must verify exactly one expected aggregate. If a transitional accept-either genuinely appears necessary, stop and return for adjudication: that is a widening of a fail-closed control and is not covered by this approval."
+    },
+    {
+      "id": "P-4",
+      "requirement": "Prove fail-closed behaviour with explicit negative regressions, not only positive ones. At minimum: a forged Phase 7B successor fingerprint, a missing or invalid Phase 8 execution ledger row, a missing Phase 7B v6 ledger row, and an unexpected or unknown successor must each still raise Phase8ExecutionSchemaDriftError. Add these alongside the positive proofs the request already lists: Phase 8 v1-v9 plus the new successor replaying as a verified no-op, fresh and populated-upgraded databases converging without row mutation, and all Phase 8-owned fingerprints and checksums byte-identical."
+    },
+    {
+      "id": "P-5",
+      "requirement": "Phase 8 test baseline, independently verified by Cowork at fa4a1ac: tests/test_phase8_execution_schema.py, 326 test functions, zero skip markers, zero xfail markers, sha256 908b9bc3f6a971b495a79f7cec033c47d6cbc060b61bc9cbc70df87a20843bdf. Additive-only. The count may rise, no existing test may be deleted, renamed away, skipped, xfailed or weakened, and the skip/xfail count may not rise above zero. Condition S-4's carve-out applies unchanged: updating a test that pins a Phase 7B aggregate fingerprint to its new value is an update rather than a weakening, provided the old and new values are recorded explicitly and no other assertion changes."
+    },
+    {
+      "id": "P-6",
+      "requirement": "The S-6 map is now the scope ceiling. Eight must-change authorities are identified and, with this amendment, all eight are approved. If a ninth must-change authority emerges, the map was incomplete, and the request must explain why it was missed before any further amendment is considered - not simply name the next owner. Stopping and asking remains correct behaviour and will still not be treated as a failure."
+    }
+  ],
+  "observations": [
+    {
+      "id": "O-1",
+      "observation": "The S-6 map does more than name the next boundary: it records phase7b_close_reservation_models.py and store.py as must_change false, with reasons, even though both sit inside already-approved scope. That is scope narrowing volunteered against the implementer's own latitude, and it is the right instinct.",
+      "blocking": false
+    },
+    {
+      "id": "O-2",
+      "observation": "The blocker records that Claude Code 2.1.233 was invoked as primary programmer but its OAuth session expired before any workspace action. That explains why this round carries no fresh implementation probe of its own and relies on the prior round's RED evidence. It is an honest operational note requiring no action, and Cowork independently confirmed the workspace is clean.",
+      "blocking": false
+    },
+    {
+      "id": "O-3",
+      "observation": "Counting this amendment, the remediation for a single partial-fill lifecycle defect now spans ten production files across four Cowork adjudications. Every individual step has been justified and the process discipline has been consistently good. The aggregate is nonetheless a fair measure of how much implicit coupling sits between the simulator, the admission stores, and two generations of schema authority. That is worth recording for whoever plans the next phase, independently of this remediation.",
+      "blocking": false
+    }
+  ],
+  "authorizations_granted": {
+    "phase8_scope_amendment": true,
+    "scope": "Exactly one additional production path and one additional test path as enumerated, subject to R-1 through R-7, A-1 through A-5, S-1 through S-6, and P-1 through P-6.",
+    "implementation_may_resume": true
+  },
+  "authorizations_withheld": {
+    "any_path_beyond_all_prior_approvals_plus_this_amendment": false,
+    "holdout_dataset_read_or_execution": false,
+    "retry_resume_or_reuse_of_option_e_authority": false,
+    "retroactive_completion_markers_or_evidence_mutation": false,
+    "weakening_of_any_fail_closed_check_including_the_successor_verifier": false,
+    "change_to_phase8_owned_ddl_migration_checksum_or_object_fingerprint": false,
+    "candidate_parameter_fold_window_cost_data_or_policy_semantic_change": false,
+    "gate_a": false,
+    "paper_trading": false,
+    "live_trading": false,
+    "broker_account_or_order_endpoints": false,
+    "network_or_credential_access": false,
+    "task8_completion_declaration": false,
+    "phase9_ready_for_cowork_audit_declaration": false
+  },
+  "cowork_statement": "Approved. Cowork verified the necessity against the source rather than the report: phase7b_schema._verify_v5_noop delegates to phase8_execution_schema.verify_phase7b_successor whenever a phase_8_execution_v1 ledger row is present, and that verifier pins the Phase 7B aggregate exactly. The approved fourth trigger branch changes that aggregate, so without this amendment the approved change would fail closed on every execution batch for any database at Phase 8 v1-v9. That is the control working, and re-pinning to an authenticated successor is how it is meant to be operated - the module has done it once before, and documents the correct method itself. That documented method is the most important condition here: the prior re-pin was a minimal duplication into a new versioned verifier that never modified the sealed function or its constants, and P-1 requires the same, so every historical pin remains verifiable. P-2 and P-3 keep Phase 8's own identity frozen and forbid the obvious shortcut of accepting either the old or the new Phase 7B aggregate to make un-migrated databases pass, which would permanently weaken a fail-closed control. Separately, condition S-6 is satisfied. The authority map arrived, it is complete, it names eight must-change authorities and two that must not change, and this request is the last unapproved one. This boundary was predicted rather than discovered, which is the difference between the second and third amendments and this one.",
+  "next_required_step": "Implementation may resume within the amended scope under R-1 through R-7, A-1 through A-5, S-1 through S-6 and P-1 through P-6, using synthetic fixtures only. On completion, recompute and record the new engine closure identity covering all ten production paths, run the focused and neighbour gates under normal and optimized Python, obtain independent Codex capital-safety review, and return to Cowork for a fresh determination. No holdout execution is authorized by this verdict; any future execution still requires fresh explicit authorization from Mark followed by a separate Cowork execution adjudication."
+}
