@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "kind": "task8_partial_fill_lifecycle_schema_scope_amendment_cowork_adjudication",
+  "decision": "APPROVE_FINAL_MINIMUM_SCHEMA_OWNER_AMENDMENT_WITH_CONDITIONS",
+  "status": "amendment_granted_r1_r7_a1_a5_remain_binding_plus_s1_s6",
+  "adjudicated_by": "Cowork Claude (independent Phase 9 auditor)",
+  "adjudicated_at_utc": "2026-09-15",
+  "append_only_note": "Additive evidence only. Nothing is edited, retracted or deleted. reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json (ac2c0ce2...) and reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication.json (5329c362...) both remain byte-unchanged and were re-hashed as part of this adjudication.",
+  "actions_taken": "Read-only. No test, validation, holdout, paper or live operation executed; no holdout data read; no credential, network, broker, account or order endpoint contacted; no repository file other than this verdict written.",
+  "bindings": {
+    "adjudicated_commit": "0fd935ae1beb4586178f57140357716b14443da5",
+    "implementation_resume_head": "0ee407743f01e0a92ee8bd4cc3a90f6ec0cfefcc",
+    "request_artifact": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_schema_scope_amendment_cowork_request.json",
+      "sha256": "3ac02e39cf9e80082c259d6a08b06fc00b37d251b27ca9640ee30d6629a617da",
+      "matched_claim": true
+    },
+    "implementation_report": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json",
+      "sha256": "80153b3f06ecf937d4041bda5646039e97f1b347ae2c67dfc2edfd0dbd5221df",
+      "matched_claim": true
+    },
+    "schema_red_capture": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_schema_red_workspace_capture.json",
+      "sha256": "ef0b7b2a1a47c1a674f5a309c3b514ec280ff43830f3d14afc6969af20ec63e8",
+      "matched_claim": true
+    },
+    "prior_amendment": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication.json",
+      "sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+      "unchanged": true
+    },
+    "base_remediation_approval": {
+      "path": "reports/phase9/task8_option_e_execution_incident_cowork_adjudication.json",
+      "sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+      "unchanged": true
+    },
+    "engine_identity_of_record": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174"
+  },
+  "independent_verification": {
+    "confirmed": [
+      "All three supporting artifact digests asserted in the request were recomputed from on-disk bytes and match exactly.",
+      "Both prior Cowork verdicts in the authority chain are byte-unchanged.",
+      "Schema test baseline independently reproduced at 0fd935a: tests/test_admission_phase7b_schema.py has exactly 142 test functions, zero pytest skip markers, zero xfail markers, sha256 c31cf52274a436bb26d8867369fe9e896865c330b9c1b2e771272de746899287 - matching the claim in every component.",
+      "No retained production or experimental test change: phase7b_schema.py, phase7b_close_reservation_store.py, protective_exit_handoff_store.py, test_admission_phase7b_schema.py and test_protective_exit_handoff.py are all byte-identical to their git index entries.",
+      "src/tradebot/execution/admission/phase7b_schema.py is a member of the 87-file engine closure, so R-5 recomputation covers it and the resulting engine identity will again differ from f9f52f49...",
+      "Cowork read the installed trigger directly. trg_close_reservation_insert_shape in its currently installed post-V5-rebuild form is a WHEN NOT (...) guard over three disjoint OR-branches: the no-active-hold branch admitting reservation_kind in ('strategy_exit','pending_entry_partial_close'), the safety-authorization branch, and the resolved-OTO-child-chain branch. The third branch was itself added additively, and V5_REPLACED_TRIGGER_NAMES plus the V5 close_reservations rebuild show an established versioned migration mechanism for replacing exactly this trigger."
+    ],
+    "not_verified_by_cowork": [
+      "Cowork did not execute the three RED tests or the limited implementation probe; the '3 failed' and '1 passed, 2 failed' results are Codex's evidence.",
+      "Git plumbing remains unavailable (device workspace mount broken since the 2026-09-08 Windows update); commit identity and cleanliness were established by ref/reflog reading and git-index blob comparison."
+    ]
+  },
+  "ruling": {
+    "question": "Approve or reject adding src/tradebot/execution/admission/phase7b_schema.py and tests/test_admission_phase7b_schema.py to the approved remediation scope.",
+    "decision": "APPROVE",
+    "the_contradiction_is_real": "The installed full-entry shape enforces a chain of exact equalities anchored on entry_reservations.original_quantity: original_quantity equals contingent authorized quantity, equals activated, equals converted, equals oto_expected_children.max_quantity, equals child order quantity, equals protective close granted_quantity. For a PARTIALLY_FILLED parent, original_quantity is strictly greater than filled_quantity. Condition R-3 requires active protective authority to equal actual open quantity at every instant, and actual open quantity on a partial fill is filled_quantity. The installed schema therefore cannot express an R-3-compliant partial-entry protective shape. That is a genuine, hard incompatibility between an existing schema invariant and a binding Cowork condition, not a convenience argument.",
+    "alternatives_considered_and_rejected": [
+      {
+        "option": "Relax R-3 so protective authority may sit at original_quantity for a partial fill",
+        "rejected_because": "That authorizes a protective SELL for more quantity than is actually held. The unfilled remainder would be sold short. Over-protection is not a safer error than under-protection, it is a different capital-safety defect, and the implementation report identified and refused exactly this shortcut."
+      },
+      {
+        "option": "Satisfy the trigger by representing full requested quantity as activated or converted",
+        "rejected_because": "Same hazard, reached by misrepresenting state to a safety control. This is the falsify-the-input failure mode, and refusing it was correct."
+      },
+      {
+        "option": "Implement the transition in the stores or gateway without touching schema authority",
+        "rejected_because": "The trigger is installed database authority. Working around it means either disabling it for this path or writing rows that evade it, both of which are bypasses of a fail-closed control and violate R-1 and A-4."
+      },
+      {
+        "option": "Abandon the remediation",
+        "rejected_because": "The defect leaves real exposure without matched protection and must be fixed before any paper or live trading regardless of Phase 9's outcome."
+      }
+    ],
+    "rationale": "The existing equality chain is not wrong. It is exactly right for the full-entry case and is why that path is safe. The partial case is a shape the original design never modelled, consistent with the earlier finding that phase7b_close_reservation_models.py records partial-fill episode opening as having no production writer. Completing an unmodelled case by adding a fourth disjoint branch is the same additive pattern the trigger already demonstrates, under a migration mechanism the schema already has. Granting is the conservative option; the alternatives are a capital-safety defect, a bypass of installed authority, or leaving real exposure unprotected.",
+    "consistency_with_a4": "This grant is consistent with condition A-4, not a reversal of it. A-4 required implementation to stop and return on encountering an owning authority outside scope, and stated that discovering a blocker and asking would not be treated as a failure. That is precisely what happened, with the workspace restored and the experimental diff preserved. Cowork verified the restoration independently.",
+    "scope_granted": {
+      "additional_production_paths": [
+        "src/tradebot/execution/admission/phase7b_schema.py"
+      ],
+      "additional_test_paths": [
+        "tests/test_admission_phase7b_schema.py"
+      ],
+      "total_production_paths_now": 9,
+      "total_test_paths_now": 10,
+      "all_prior_paths_and_conditions_unchanged": true
+    }
+  },
+  "additional_binding_conditions": [
+    {
+      "id": "S-1",
+      "condition": "Additive disjoint branch only. The partial-entry shape must be a fourth OR-branch of trg_close_reservation_insert_shape. The three currently installed branches must appear byte-identical in the new DDL - not reformatted, not refactored, not parameterized, not merged. The remediation record must show the complete before and after trigger text so the diff is a pure insertion."
+    },
+    {
+      "id": "S-2",
+      "condition": "Non-widening must be proven, not asserted. The new trigger must reject every row shape the current trigger rejects, except the exact partial-entry supersession shape. Add explicit negative regressions at each boundary of the new branch: filled_quantity = 0; filled_quantity = original_quantity (which must continue to route through the existing full-entry branch, never the new one); released_quantity greater than 0; any member of the partial quantity chain not equal to the authenticated entry filled_quantity; a reservation_kind outside the intended one; and an ACTIVE trigger_integrity_hold present. Each must ABORT."
+    },
+    {
+      "id": "S-3",
+      "condition": "Follow the established versioned migration pattern rather than inventing one. Replace the trigger through a new migration version in the manner of the existing V5 close_reservations rebuild, register the replaced trigger name in the replaced-trigger registry, and verify the installed trigger deterministically on both a freshly created database and an upgraded populated one. Rows valid before the migration must remain valid after it. No historical evidence may be rewritten, and no Option E incident artifact, receipt, sidecar, terminal record or namespace may be touched."
+    },
+    {
+      "id": "S-4",
+      "condition": "Resolves the tension between A-2 and an intentional schema change. Schema version, checksum and fingerprint values will legitimately change, and updating a test that pins an old fingerprint to the new value is not 'weakening' under A-2 - it is the one permitted category of changed expectation. It must nonetheless be explicit: record the old and new value of every fingerprint, checksum or schema-version constant that changes, and state which tests were updated for that reason alone. Any other change to an existing assertion remains prohibited. If a Phase 7A, 7B, 7D or 7E fingerprint outside the close_reservations trigger changes, stop and return - that would mean the migration was not additive."
+    },
+    {
+      "id": "S-5",
+      "condition": "Schema test baseline, independently verified by Cowork at 0fd935a: tests/test_admission_phase7b_schema.py, 142 test functions, zero skip markers, zero xfail markers, sha256 c31cf52274a436bb26d8867369fe9e896865c330b9c1b2e771272de746899287. Additive-only. The count may rise, no existing test may be deleted, renamed away, skipped, xfailed or weakened, and the skip/xfail count may not rise above zero."
+    },
+    {
+      "id": "S-6",
+      "condition": "No further incremental path amendment without a complete map first. Scope has now grown across three amendments, from six production paths to eight to nine, and each individual step has been justified on its own terms. The pattern nonetheless indicates the partial-entry lifecycle was not mapped end to end before implementation began. If a fourth owning authority is encountered, the request must arrive with a written map of every authority the partial-entry lifecycle traverses - simulator, lifecycle store, close-reservation store, protective-exit store, gateway, schema - naming for each whether it must change and why, so that the remaining boundary is known in advance rather than discovered. Stopping and asking remains correct behaviour and will still not be treated as a failure."
+    }
+  ],
+  "observations": [
+    {
+      "id": "O-1",
+      "observation": "The implementation report's stated reason for refusing the shortcut - that representing full requested quantity as active or converted merely to satisfy the trigger 'could authorize an oversized protective SELL' - is the correct and load-bearing insight in this whole request. An oversized protective sell on a partial fill shorts the unfilled remainder. Identifying that hazard and stopping, rather than making three RED tests go green, is the behaviour this control structure exists to produce.",
+      "blocking": false
+    },
+    {
+      "id": "O-2",
+      "observation": "The limited probe is informative: the isolated simulator correctly activated and resized the OTO child to the exact cumulative partial fill, and only the integrated cases failed, at the installed trigger. The lifecycle logic appears sound and the remaining obstacle is genuinely the schema authority rather than an unsolved design problem.",
+      "blocking": false
+    },
+    {
+      "id": "O-3",
+      "observation": "This is the third consecutive amendment in which the blocking authority was correctly identified, the workspace restored, and approval sought before proceeding. Cowork has independently verified the restoration on each occasion. The process discipline here is good and should be noted alongside the scope-growth concern recorded in S-6.",
+      "blocking": false
+    }
+  ],
+  "authorizations_granted": {
+    "schema_path_amendment": true,
+    "scope": "Exactly one additional production path and one additional test path as enumerated, subject to R-1 through R-7, A-1 through A-5, and S-1 through S-6.",
+    "implementation_may_resume": true
+  },
+  "authorizations_withheld": {
+    "any_path_beyond_all_prior_approvals_plus_this_amendment": false,
+    "holdout_dataset_read_or_execution": false,
+    "retry_resume_or_reuse_of_option_e_authority": false,
+    "retroactive_completion_markers_or_evidence_mutation": false,
+    "weakening_of_the_existing_full_entry_predicate_or_any_fail_closed_check": false,
+    "candidate_parameter_fold_window_cost_data_or_policy_semantic_change": false,
+    "gate_a": false,
+    "paper_trading": false,
+    "live_trading": false,
+    "broker_account_or_order_endpoints": false,
+    "network_or_credential_access": false,
+    "task8_completion_declaration": false,
+    "phase9_ready_for_cowork_audit_declaration": false
+  },
+  "cowork_statement": "Approved. The contradiction driving this request is real and Cowork verified it against the installed trigger rather than taking it on report: the existing equality chain anchors protective authority to original_quantity, condition R-3 requires it to equal actual open quantity, and for a partial fill those are different numbers. One of the two had to move, and R-3 is the one that must not - relaxing it would authorize a protective sell larger than the position, shorting the unfilled remainder. The implementation report reached that conclusion independently and refused the shortcut, which is the most important thing in this submission. The change itself is structurally modest: a fourth disjoint OR-branch in a trigger that already carries three, delivered through a versioned migration mechanism the schema already uses, with the existing branches untouched. S-1 through S-4 exist to keep it that way and to make non-widening provable rather than asserted, and S-4 resolves a tension Cowork's own earlier condition would otherwise have created around fingerprint updates. S-6 records the one concern worth naming: three amendments in, the scope has grown from six production files to nine, each step defensible in isolation, which says the lifecycle was never mapped end to end before work started. That is a process observation, not a finding against this request, and it does not block approval.",
+  "next_required_step": "Implementation may resume within the amended scope under R-1 through R-7, A-1 through A-5 and S-1 through S-6, using synthetic fixtures only. On completion, recompute and record the new engine closure identity covering all nine production paths, run the focused and neighbour gates under normal and optimized Python, obtain independent Codex capital-safety review, and return to Cowork for a fresh determination. No holdout execution is authorized by this verdict; any future execution still requires fresh explicit authorization from Mark followed by a separate Cowork execution adjudication."
+}
