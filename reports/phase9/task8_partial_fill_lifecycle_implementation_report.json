@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_implementation_report",
+  "status": "blocked_by_a4_third_production_owner",
+  "recorded_at_utc": "2026-09-15",
+  "baseline": {
+    "head": "0ee407743f01e0a92ee8bd4cc3a90f6ec0cfefcc",
+    "amendment_path": "reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication.json",
+    "amendment_sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+    "conditions": ["R-1", "R-2", "R-3", "R-4", "R-5", "R-6", "R-7", "A-1", "A-2", "A-3", "A-4", "A-5"]
+  },
+  "red_evidence": {
+    "command": "$env:PYTHONPATH=(Join-Path (Get-Location) 'src'); C:\\Projects\\TradingBot\\.venv\\Scripts\\python.exe -m pytest -q tests/backtest/test_execution.py::test_partial_oto_parent_fill_activates_exact_quantity_matched_child tests/backtest/test_partial_fill_protection_lifecycle.py",
+    "result": "3 failed",
+    "failures": [
+      "test_partial_oto_parent_fill_activates_exact_quantity_matched_child",
+      "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[same_bar]",
+      "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[later_bar]"
+    ],
+    "reason": "The protective child remains HELD after a positive partial parent fill."
+  },
+  "implementation_probe": {
+    "production_probe_retained": false,
+    "focused_result_before_restoration": "1 passed, 2 failed",
+    "passed": "The isolated simulator activated and resized the OTO child to the exact cumulative partial fill.",
+    "failed": "Both integrated cases failed during first partial OTO materialization because the installed close-reservation insert trigger rejected the only R-3-compliant partial authority shape.",
+    "exception": "OtoProtectionConflictError: close reservation authority conflicts with OTO lifecycle"
+  },
+  "a1_full_entry_predicate": {
+    "before": "parent state FILLED; remaining_quantity 0; released_quantity 0; filled_quantity == original_quantity; original_quantity == protective close granted_quantity",
+    "after": "parent state FILLED; remaining_quantity 0; released_quantity 0; filled_quantity == original_quantity; original_quantity == protective close granted_quantity",
+    "semantically_unchanged": true,
+    "production_file_restored_to_head": true
+  },
+  "a2_test_preservation": {
+    "protected_test_files_modified": false,
+    "baseline_counts_and_hashes_preserved_by_head_restoration": {
+      "tests/test_protective_exit_handoff.py": {"test_functions": 352, "sha256": "16aa794e247f368105f644d44e8dba9cacb7df925d1db28916dab32f27cc3a69"},
+      "tests/test_phase7b_close_reservation_admission.py": {"test_functions": 120, "sha256": "7a8da01451ebea9a0c0cd3d1d47b445c2ca75be9bc1a5fdba166892a5b6a39d1"},
+      "tests/test_admission_execution_gateway.py": {"test_functions": 41, "sha256": "caae6130cd99dce318340d8f6f4f15506bf2ad32f1103acfe540cc088d60d63b"}
+    },
+    "combined_skip_xfail_marker_limit": 1,
+    "new_skip_or_xfail_added": false
+  },
+  "a3_crash_window": {
+    "status": "not_implementable_without_schema_authority_change",
+    "required_atomic_transition": "Keep exact partial OTO protection active until an exact pending_entry_partial_close is durably claimable, then atomically supersede protection and publish the close.",
+    "why_not_faked": "Representing full requested quantity as active or converted merely to pass the trigger would violate R-3 and could authorize an oversized protective SELL."
+  },
+  "a4_exact_blocker": {
+    "third_production_owner_required": "src/tradebot/execution/admission/phase7b_schema.py",
+    "installed_authority": "trg_close_reservation_insert_shape",
+    "mandatory_predicates": [
+      "entry_reservations.original_quantity = contingent_protective_authorizations.authorized_quantity",
+      "contingent_protective_authorizations.authorized_quantity = activated_quantity",
+      "activated_quantity = converted_quantity",
+      "converted_quantity = oto_expected_children.max_quantity",
+      "child orders.quantity = oto_expected_children.max_quantity",
+      "child open quantity = new protective close granted_quantity"
+    ],
+    "contradiction": "For a live partially filled parent, original_quantity is the still-open requested quantity and is strictly greater than filled_quantity. R-3 requires active child/protective authority to equal filled_quantity, never original_quantity. The installed trigger requires the active/converted/child maximum to equal original_quantity before it permits the protective close reservation. Both cannot be true simultaneously.",
+    "minimum_next_action": "Obtain a new Cowork amendment authorizing the owning schema path and additive schema regressions. Do not implement a store-side bypass or weaken the trigger."
+  },
+  "changed_paths_retained": [
+    "tests/backtest/test_execution.py",
+    "tests/backtest/test_partial_fill_protection_lifecycle.py",
+    "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json"
+  ],
+  "production_paths_retained": [],
+  "green_gates": {
+    "status": "not_run_after_a4_blocker",
+    "reason": "The approved production implementation was restored to HEAD and the retained synthetic regressions are intentionally RED. Broad normal, optimized, neighbor, Ruff, and Black gates cannot establish completion."
+  },
+  "safety_posture": {
+    "synthetic_fixtures_only": true,
+    "holdout_data_or_namespace_read": false,
+    "seal_read": false,
+    "validation_or_holdout_command_executed": false,
+    "network_or_credentials_accessed": false,
+    "broker_account_order_paper_or_live_endpoint_accessed": false,
+    "project_or_phase_state_modified": false,
+    "commit_or_push_performed": false
+  },
+  "residual_risk": "No production remediation is retained. The original partial-fill lifecycle defect remains fail-closed and the three synthetic tests remain RED pending explicit schema-owner authorization."
+}

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_schema_scope_amendment_cowork_request",
+  "status": "PENDING_COWORK_ADJUDICATION",
+  "requested_at": "2026-09-15T00:53:25.6030749Z",
+  "requestor": "Codex orchestration and independent capital-safety review on behalf of Mark",
+  "authority_chain": {
+    "base_remediation_approval_sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+    "store_scope_amendment_approval_sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+    "adjudicated_commit": "e04ff49ea08cfe9884217742c48ed66d32368e99",
+    "implementation_resume_head": "0ee407743f01e0a92ee8bd4cc3a90f6ec0cfefcc",
+    "current_head": "0ee407743f01e0a92ee8bd4cc3a90f6ec0cfefcc",
+    "conditions": [
+      "R-1",
+      "R-2",
+      "R-3",
+      "R-4",
+      "R-5",
+      "R-6",
+      "R-7",
+      "A-1",
+      "A-2",
+      "A-3",
+      "A-4",
+      "A-5"
+    ]
+  },
+  "blocker_evidence": {
+    "implementation_report_path": "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json",
+    "implementation_report_sha256": "80153b3f06ecf937d4041bda5646039e97f1b347ae2c67dfc2edfd0dbd5221df",
+    "red_capture_path": "reports/phase9/task8_partial_fill_lifecycle_schema_red_workspace_capture.json",
+    "red_capture_sha256": "ef0b7b2a1a47c1a674f5a309c3b514ec280ff43830f3d14afc6969af20ec63e8",
+    "red_result": "3 failed",
+    "limited_probe_result": "1 passed, 2 failed",
+    "failing_authority": "trg_close_reservation_insert_shape",
+    "production_changes_retained": false,
+    "experimental_test_changes_retained": false
+  },
+  "contradiction": {
+    "existing_full_entry_shape": [
+      "entry_reservations.original_quantity = contingent_protective_authorizations.authorized_quantity",
+      "authorized_quantity = activated_quantity",
+      "activated_quantity = converted_quantity",
+      "converted_quantity = oto_expected_children.max_quantity",
+      "child order quantity = expected child max_quantity",
+      "child open quantity = protective close granted_quantity"
+    ],
+    "partial_fill_fact": "For PARTIALLY_FILLED parent entry, original_quantity is greater than filled_quantity.",
+    "binding_requirement": "R-3 requires active child and protective authority to equal actual filled_quantity, never original requested quantity.",
+    "conclusion": "The current trigger cannot admit the R-3-compliant partial authority shape. Store or gateway workarounds would bypass schema authority and violate R-1/A-4."
+  },
+  "scope_amendment_requested": {
+    "decision": "APPROVE_FINAL_MINIMUM_SCHEMA_OWNER_AMENDMENT",
+    "additional_production_paths": [
+      "src/tradebot/execution/admission/phase7b_schema.py"
+    ],
+    "additional_test_paths": [
+      "tests/test_admission_phase7b_schema.py"
+    ],
+    "purpose": "Add an independently authenticated partial-entry protective shape and additive migration/schema verification while keeping the existing full-entry predicate branch semantically identical.",
+    "all_prior_paths_and_conditions_unchanged": true,
+    "this_amendment_exhaustive": true
+  },
+  "required_schema_semantics": [
+    "Do not widen, parameterize, weaken, or remove the existing full-entry trigger predicate.",
+    "Add a separate partial-entry branch requiring parent and entry reservation state PARTIALLY_FILLED, filled_quantity > 0, filled_quantity < original_quantity, remaining_quantity = original_quantity - filled_quantity, and released_quantity = 0 before strategy-exit supersession.",
+    "Require partial contingent authorized, activated, converted, expected-child maximum, child order quantity/open quantity, position-episode attributed quantity, and protective granted/remaining quantity to equal the authenticated entry filled_quantity at the relevant lifecycle point.",
+    "Keep quantity-scale, price-scale, strategy, symbol, parent, episode, trigger, broker-order, fill-aggregation, and child identity relationships fail closed.",
+    "Implement as an additive schema migration with deterministic installed-trigger verification for both fresh databases and upgrades; do not silently rewrite historical evidence.",
+    "Add tests proving full-entry shapes still pass/fail exactly as before and partial shapes pass only under all exact relationships.",
+    "Retain A-3 interruption-point atomicity tests across store transaction boundaries."
+  ],
+  "schema_test_baseline": {
+    "path": "tests/test_admission_phase7b_schema.py",
+    "sha256": "c31cf52274a436bb26d8867369fe9e896865c330b9c1b2e771272de746899287",
+    "test_function_count": 142,
+    "skip_xfail_marker_count": 0,
+    "condition": "Additive-only: count may increase, no existing test may be deleted, renamed away, skipped, xfailed, or weakened, and skip/xfail count may not increase."
+  },
+  "explicitly_withheld": [
+    "Any other production or test path beyond all previously approved paths plus this exact schema amendment",
+    "Any holdout dataset read or execution",
+    "Any retry, resume, or reuse of exhausted Option E authority",
+    "Any retroactive completion marker or evidence mutation",
+    "Any weakening of the existing full-entry predicate or fail-closed check",
+    "Any candidate, parameter, fold, window, cost, data, or policy-semantic change",
+    "Gate A",
+    "Paper trading",
+    "Live trading",
+    "Broker, account, or order endpoints",
+    "Network or credential access"
+  ],
+  "post_implementation_boundary": "After implementation, focused and neighbor normal/-O gates, additive-test verification, new engine identity, and independent Codex capital-safety review, stop for fresh Cowork determination. No holdout execution is authorized.",
+  "authorization_booleans": {
+    "schema_path_amendment": false,
+    "implementation": false,
+    "holdout_execution": false,
+    "gate_a": false,
+    "paper": false,
+    "live": false
+  }
+}
