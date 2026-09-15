@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_phase8_scope_blocker",
+  "status": "human_required_cowork_scope_amendment",
+  "recorded_at_utc": "2026-09-15",
+  "baseline_head": "caef9ee6886b309866505992ebad19cba427a526",
+  "binding_approval": {
+    "path": "reports/phase9/task8_partial_fill_lifecycle_schema_scope_amendment_cowork_adjudication.json",
+    "sha256": "3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064"
+  },
+  "red_evidence": {
+    "lifecycle_result": "3 failed",
+    "lifecycle_failures": [
+      "test_partial_oto_parent_fill_activates_exact_quantity_matched_child",
+      "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[same_bar]",
+      "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder[later_bar]"
+    ],
+    "lifecycle_reason": "A positive partial parent fill leaves the protective child HELD.",
+    "schema_result": "1 failed",
+    "schema_failure": "test_v7_oto_child_insert_accepts_exact_live_partial_entry_shape",
+    "schema_reason": "The existing three-branch trg_close_reservation_insert_shape rejects the exact live partial-entry protective authority shape.",
+    "production_code_edited_before_red": false,
+    "red_tests_restored_to_head_after_blocker": true
+  },
+  "s6_blocker": {
+    "new_production_owner": "src/tradebot/execution/admission/phase8_execution_schema.py",
+    "minimum_test_owner": "tests/test_phase8_execution_schema.py",
+    "why_required": "Current execution databases carry Phase 8 v1-v9. phase7b_schema._verify_v5_noop detects phase_8_execution_v1 and delegates the live Phase 7B aggregate fingerprint to phase8_execution_schema.verify_phase7b_successor. That verifier requires immutable Phase 8 successor pins and invokes the Phase 7B v6 verifier. The approved fourth close-reservation trigger branch necessarily changes the aggregate, so the Phase 7B migration and every execution batch fail closed unless Phase 8 explicitly recognizes the authenticated successor.",
+    "exact_authority_chain": [
+      "phase7b_schema._verify_v5_noop",
+      "phase8_execution_schema.verify_phase7b_successor",
+      "phase8_execution_schema._SUCCESSOR_PHASE7B_FINGERPRINT",
+      "phase8_execution_schema._SUCCESSOR_PHASE7B_FINGERPRINT_V3",
+      "phase8_execution_schema._SUCCESSOR_PHASE7B_FINGERPRINT_V4",
+      "phase8_execution_schema._verify_v2_authority_under_v3",
+      "phase8_execution_schema._verify_v3_authority_under_v4",
+      "phase8_execution_schema._verify_v8_authority_under_v9",
+      "phase8_execution_schema.verify_v9_schema_authority",
+      "execution_lifecycle_store.ingest_execution_batch"
+    ],
+    "minimum_amendment": {
+      "add_production_path": "src/tradebot/execution/admission/phase8_execution_schema.py",
+      "add_test_path": "tests/test_phase8_execution_schema.py",
+      "permitted_change": "Recognize the exact new Phase 7B close-reservation-trigger successor and update only Phase 7B aggregate fingerprint expectations that necessarily change. No Phase 8-owned DDL, migration checksum, owned-object fingerprint, or unrelated Phase 7A/7B/7D/7E pin may change.",
+      "required_proofs": [
+        "Phase 8 v1-v9 plus the new Phase 7B successor replays as a verified no-op",
+        "fresh and populated upgraded databases converge without row mutation",
+        "missing or forged new Phase 7B ledger/checksum/fingerprint fails closed",
+        "all Phase 8-owned object fingerprints and checksums remain byte-identical",
+        "only aggregate values changed by trg_close_reservation_insert_shape are updated"
+      ]
+    }
+  },
+  "complete_end_to_end_authority_map": [
+    {"authority": "simulator", "path": "src/tradebot/backtest/execution.py", "must_change": true, "reason": "Activate and resize the OTO child to cumulative fills and cancel unfilled parent remainder atomically when required."},
+    {"authority": "execution lifecycle", "path": "src/tradebot/execution/admission/execution_lifecycle_store.py", "must_change": true, "reason": "Persist partial snapshots and materialize or resynchronize protection on every positive entry fill."},
+    {"authority": "OTO materializer", "path": "src/tradebot/execution/admission/oto_protection_store.py", "must_change": true, "reason": "Open/link the episode and keep CPA, child, close reservation, and stop quantities exact."},
+    {"authority": "close reservation", "path": "src/tradebot/execution/admission/phase7b_close_reservation_store.py", "must_change": true, "reason": "Prepare and confirm one pending partial close with exact target exclusion and atomic state transfer."},
+    {"authority": "protective exit", "path": "src/tradebot/execution/admission/protective_exit_handoff_store.py", "must_change": true, "reason": "Provide a separate authenticated partial-entry resolver while preserving the full-entry predicate."},
+    {"authority": "gateway", "path": "src/tradebot/execution/admission_gateway.py", "must_change": true, "reason": "Route same-bar and later partial-entry exits through the atomic handoff."},
+    {"authority": "Phase 7B schema", "path": "src/tradebot/execution/admission/phase7b_schema.py", "must_change": true, "reason": "Install the approved fourth disjoint insert-shape branch through a new migration."},
+    {"authority": "Phase 8 successor verifier", "path": "src/tradebot/execution/admission/phase8_execution_schema.py", "must_change": true, "reason": "Authenticate the new Phase 7B aggregate on databases carrying Phase 8 v1-v9."},
+    {"authority": "models", "path": "src/tradebot/execution/admission/phase7b_close_reservation_models.py", "must_change": false, "reason": "Existing partial-close models appear sufficient."},
+    {"authority": "admission store", "path": "src/tradebot/execution/admission/store.py", "must_change": false, "reason": "No new entry-admission ownership appears necessary."}
+  ],
+  "a1_full_entry_predicate": {
+    "before": "parent state FILLED; remaining_quantity 0; released_quantity 0; filled_quantity == original_quantity; original_quantity == protective close granted_quantity",
+    "after": "not edited; source remains at HEAD",
+    "semantically_unchanged": true
+  },
+  "workspace_outcome": {
+    "production_paths_changed": [],
+    "test_paths_retained": [],
+    "report_paths_changed": ["reports/phase9/task8_partial_fill_lifecycle_phase8_scope_blocker.json"],
+    "claude_code_note": "Claude Code 2.1.233 was invoked as primary programmer, but its OAuth session expired before any workspace action."
+  },
+  "safety_posture": {
+    "synthetic_fixtures_only": true,
+    "holdout_data_or_namespace_read": false,
+    "seal_read": false,
+    "validation_or_holdout_command_executed": false,
+    "network_or_credentials_accessed_by_project_code": false,
+    "broker_account_order_paper_or_live_endpoint_accessed": false,
+    "project_or_phase_state_modified": false,
+    "commit_or_push_performed": false
+  },
+  "next_required_step": "Cowork approval of the minimum Phase 8 successor-verifier amendment is required before implementation resumes."
+}

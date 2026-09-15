@@ -2660,6 +2660,15 @@ the record's own `rebind_requirement`. Status remains `human_required`, not
 - Implementation is active using synthetic fixtures only. On completion, the new engine identity must be computed and kept distinct from `f9f52f49...`, followed by deterministic gates, independent Codex capital-safety review, and a fresh Cowork determination.
 - No holdout access or execution, Option E reuse, retroactive completion markers, Gate A, paper, live, broker/account/order, network, credential, candidate, parameter, fold, window, cost, data, or policy-semantic authority is granted.
 
+### §92 Phase 9 Task 8 Phase 8 successor-verifier blocker (2026-09-14)
+
+- Cowork approved the Phase 7B schema-owner amendment under S-1 through S-6 in `reports/phase9/task8_partial_fill_lifecycle_schema_scope_amendment_cowork_adjudication.json` (`3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064`).
+- The required S-6 end-to-end authority map identified one final shared owner: `src/tradebot/execution/admission/phase8_execution_schema.py` verifies the exact Phase 7B successor aggregate, so it must recognize the newly approved successor while all Phase 8-owned DDL and migration semantics remain frozen.
+- The implementation probe stopped before production changes and recorded `reports/phase9/task8_partial_fill_lifecycle_phase8_scope_blocker.json` (`128b3462a9a1d1b9ea9a72d022fa3518e24a65119b70cec223da6f17864e212f`). All source and test files were restored; no experimental implementation remains.
+- The final minimum request is `reports/phase9/task8_partial_fill_lifecycle_phase8_scope_amendment_cowork_request.json` (`dcf558a445965f6acaa846867cf393e75bc469e55e0e96123d9d294d6eeaf259`) and adds only the Phase 8 successor verifier plus its owning test.
+- The Phase 8 verifier test baseline is 326 test functions, zero skip/xfail markers, sha256 `908b9bc3f6a971b495a79f7cec033c47d6cbc060b61bc9cbc70df87a20843bdf`.
+- Option E authority remains exhausted. No holdout rerun, Gate A, paper, live, account/order endpoint, credential, network, or broker authority exists.
+
 ### §91 Phase 9 Task 8 schema-authority blocker (2026-09-14)
 
 - Resumed synthetic TDD reproduced the three expected RED failures. A limited implementation probe reached one pass and two failures, then stopped under Cowork A-4.

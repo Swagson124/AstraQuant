@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_phase8_successor_verifier_scope_amendment_request",
+  "status": "PENDING_COWORK_ADJUDICATION",
+  "requested_at": "2026-09-15T01:51:01.1641687Z",
+  "requestor": "Codex orchestration and independent capital-safety review on behalf of Mark",
+  "authority_chain": {
+    "base_remediation_approval_sha256": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+    "store_amendment_approval_sha256": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+    "schema_amendment_approval_sha256": "3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064",
+    "current_head": "caef9ee6886b309866505992ebad19cba427a526",
+    "binding_conditions": [
+      "R-1 through R-7",
+      "A-1 through A-5",
+      "S-1 through S-6"
+    ]
+  },
+  "blocker_evidence": {
+    "path": "reports/phase9/task8_partial_fill_lifecycle_phase8_scope_blocker.json",
+    "sha256": "128b3462a9a1d1b9ea9a72d022fa3518e24a65119b70cec223da6f17864e212f",
+    "red_lifecycle": "3 failed",
+    "red_schema": "1 failed",
+    "production_changes_retained": false,
+    "test_changes_retained": false,
+    "protected_schema_test_restored_sha256": "c31cf52274a436bb26d8867369fe9e896865c330b9c1b2e771272de746899287"
+  },
+  "s6_complete_map": {
+    "provided": true,
+    "source": "complete_end_to_end_authority_map in blocker evidence",
+    "behavior_owners_that_must_change": [
+      "src/tradebot/backtest/execution.py",
+      "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "src/tradebot/execution/admission/oto_protection_store.py",
+      "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+      "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "src/tradebot/execution/admission_gateway.py",
+      "src/tradebot/execution/admission/phase7b_schema.py"
+    ],
+    "verifier_owner_that_must_change": [
+      "src/tradebot/execution/admission/phase8_execution_schema.py"
+    ],
+    "mapped_no_change_owners": [
+      "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+      "src/tradebot/execution/admission/store.py"
+    ],
+    "statement": "The remaining boundary is mapped. Phase 8 is verifier-only: it owns no transition behavior but authenticates the live Phase 7B aggregate on v1-v9 execution databases."
+  },
+  "technical_necessity": {
+    "chain": [
+      "phase7b_schema._verify_v5_noop",
+      "phase8_execution_schema.verify_phase7b_successor",
+      "Phase 8 v2/v3/v4/v7/v8/v9 successor verifiers",
+      "execution_lifecycle_store.ingest_execution_batch"
+    ],
+    "reason": "The approved fourth trg_close_reservation_insert_shape branch necessarily changes the live Phase 7B aggregate. Existing Phase 8 v1-v9 databases pin the prior aggregate and must reject unknown successors. Without a narrow authenticated successor pin, the correct Phase 7B migration cannot pass execution schema verification."
+  },
+  "scope_amendment_requested": {
+    "decision": "APPROVE_MINIMUM_PHASE8_SUCCESSOR_VERIFIER_AMENDMENT",
+    "additional_production_paths": [
+      "src/tradebot/execution/admission/phase8_execution_schema.py"
+    ],
+    "additional_test_paths": [
+      "tests/test_phase8_execution_schema.py"
+    ],
+    "total_production_paths_after_approval": 10,
+    "total_test_paths_after_approval": 11,
+    "purpose": "Recognize only the exact new Phase 7B close-reservation-trigger successor across Phase 8 v1-v9 verification. No Phase 8-owned schema object changes.",
+    "all_prior_paths_and_conditions_unchanged": true,
+    "this_amendment_exhaustive": true
+  },
+  "permitted_changes": [
+    "Add/update only source-pinned expectations for the exact sanctioned Phase 7B aggregate produced by the new close-reservation trigger successor.",
+    "Thread the exact recognized successor through Phase 8 v1-v9 predecessor/successor verification without weakening missing, forged, or unknown-successor rejection.",
+    "Add synthetic tests for fresh and populated upgrades, verified no-op replay, missing/forged successor failure, and byte-identity of every Phase 8-owned checksum/fingerprint."
+  ],
+  "forbidden_changes": [
+    "Any Phase 8-owned DDL or migration behavior",
+    "Any Phase 8 migration checksum",
+    "Any Phase 8 owned-object fingerprint",
+    "Any unrelated Phase 7A, 7B, 7D, or 7E pin",
+    "Any broad allowlist of fingerprints or acceptance based only on live equals ledger",
+    "Any row mutation or historical evidence rewrite during verification",
+    "Any fail-open fallback"
+  ],
+  "phase8_test_baseline": {
+    "path": "tests/test_phase8_execution_schema.py",
+    "sha256": "908b9bc3f6a971b495a79f7cec033c47d6cbc060b61bc9cbc70df87a20843bdf",
+    "test_function_count": 326,
+    "skip_xfail_marker_count": 0,
+    "condition": "Additive-only: no existing test deletion, rename, skip, xfail, or assertion weakening; function count may rise and skip/xfail count may not rise."
+  },
+  "required_proofs": [
+    "Phase 8 v1-v9 plus the exact new Phase 7B successor verifies and replays as a no-op.",
+    "Fresh and populated upgraded databases converge without row mutation.",
+    "Missing, forged, or unknown Phase 7B successor evidence fails closed.",
+    "Every Phase 8-owned DDL byte, migration checksum, and owned-object fingerprint remains unchanged.",
+    "Only aggregate expectation values necessarily changed by trg_close_reservation_insert_shape are updated and old/new values are recorded."
+  ],
+  "explicitly_withheld": [
+    "Any other path beyond all prior approved paths plus this exact amendment",
+    "Any holdout dataset or Option E namespace read or execution",
+    "Any retry/resume/reuse of exhausted Option E authority",
+    "Any retroactive completion marker or evidence mutation",
+    "Any candidate, parameter, fold, window, cost, data, or policy-semantic change",
+    "Gate A",
+    "Paper trading",
+    "Live trading",
+    "Broker, account, or order endpoints",
+    "Network or credential access"
+  ],
+  "post_implementation_boundary": "After complete synthetic implementation, normal/-O focused and neighbor gates, new engine identity, and independent Codex capital-safety review, return to Cowork. No holdout execution is authorized.",
+  "authorization_booleans": {
+    "phase8_verifier_path_amendment": false,
+    "implementation": false,
+    "holdout_execution": false,
+    "gate_a": false,
+    "paper": false,
+    "live": false
+  }
+}
