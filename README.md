@@ -14,12 +14,32 @@ candidate subject to closure conditions C-A through C-G, and an independent exac
 reproduced 2,036 passed and 1 skipped in both normal and optimized modes, with only the expected
 optimized warning. Task 8's exact disposition is **EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A**. The 12 receipts and 3 terminal records remain bound to predecessor engine identity
 `f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174`; no rerun is authorized.
-The documentation/evidence payload is at the `ready_for_cowork_audit` boundary pending independent
-Codex review and creation of one exact final candidate commit.
+Phase 9 governance/evidence deliverables are complete. The consolidated Cowork audit is
+**APPROVED**, bound to candidate `9979d0fc5422d3622e4a45140cbfa15ff542efde`.
+Approval artifact: `reports/phase9/phase9_cowork_audit.json`, at commit
+`f737bd4222d2d0b803d7d5f47c282bfb05bba04b`, SHA-256
+`8904cc434a4a286a127f96895c9cd5d4cd094b2e0f7bdc22455056fbdce21fa6`.
+The result remains **30 scored round trips vs 100 required**; Gate A is not reached.
 
-Gate A, paper trading, and live trading remain **unauthorized**. A-5 remains open and blocks any
-future holdout execution adjudication until the required observability counters and threshold
-coverage exist.
+Mark's standing instruction to continue doing what is necessary to reach paper trading selects the bounded A-5 observability remediation path. The roadmap selection is resolved; it does not authorize Gate A, paper, live, broker/account/order endpoints, credentials/network, data access, holdout reuse/rerun, or future holdout execution.
+
+A-5 is **OPEN and non-downgradeable**. Workflow status `in_progress` applies only to
+`phase-9-a5-observability-remediation`, the sole remaining roadmap item through independent
+Codex review and Cowork closure. Phase 9 itself is complete; Phase 10 is not started.
+The synthetic-only remediation must separately count emitted signals, admitted entries, fills,
+open-at-end positions and scored completed round trips, with exact SPY 1.5 sigma and QQQ 1.8 sigma
+coverage, pre-score warm-up and a score boundary. A-5 blocks any future holdout execution
+adjudication request. Closing it does not make the existing validation result sufficient.
+
+Option E authority is exhausted; no reuse, extension, reinterpretation, retry, resume or retroactive
+completion marker is authorized. Future holdout execution requires A-5 closure, fresh explicit Mark
+authorization and separate Cowork adjudication. Gate A, paper and live remain **unauthorized**;
+live additionally requires Mark's explicit in-session confirmation. No candidate, parameter, fold,
+window, cost, data or policy-semantic change is authorized.
+
+Cowork test-execution limitation: Cowork did not execute pytest, Ruff, Black or production code. Its acceptance of the 2,036 passed and 1 skipped normal and optimized results rests on the independent final gate audit at remediation commit 7fbcb39ef3d248b7d75281d4c52c948ed54136b8, with its append-only correction; this transition reruns none of those checks.
+The approval and historical evidence remain immutable. Current governance is recorded in
+`reports/phase9/phase9_governance_transition.json` and PROJECT.md section 96.
 All committed strategies remain disabled. This repository is development software, not financial
 advice, and no command documented here places paper or live orders.
 
@@ -40,9 +60,8 @@ live trading.
 - The system reconciles broker positions at startup, uses deterministic backtests and artifacts,
   and keeps configuration in YAML with secrets isolated in `.env`.
 
-The initial strategy parameters are hypotheses to validate, not claims of profitability. Phase 9
-will add historical optimization and validation tooling; it does not authorize Gate A or enable a
-strategy.
+The initial strategy parameters are hypotheses to validate, not claims of profitability. Phase 9 added historical optimization and validation tooling; its completed governance/evidence
+deliverables do not authorize Gate A or enable a strategy.
 
 ## Local setup (Windows PowerShell)
 
@@ -97,9 +116,10 @@ URL-shaped value is refused before anything is opened.
 python scripts/run_validation.py --validation-config <validation.yaml> --dataset-manifest <dataset_manifest.json> --runtime-config-dir <config-directory> --backtest-config <backtest.yaml> --output <evidence-directory>
 ```
 
-This tooling is implemented and verified. Task 8 evidence is preserved but insufficient for Gate A;
-the Phase 9 documentation/evidence payload is prepared for exact-candidate independent review and
-consolidated Cowork audit. This status creates no holdout, Gate A, paper, or live authority.
+This tooling is implemented, with historical verification recorded in the approved evidence.
+Phase 9 governance/evidence deliverables are complete; Task 8 remains insufficient for Gate A.
+The sole post-audit roadmap item is bounded A-5 observability remediation through independent
+Codex review and Cowork closure. No holdout, Gate A, paper or live authority is created.
 
 ## Repository map and docs index
 
