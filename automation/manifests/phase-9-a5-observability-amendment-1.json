@@ -1,0 +1,178 @@
+{
+  "schema_version": 1,
+  "packet_id": "phase-9-a5-observability-amendment-1",
+  "kind": "append_only_hash_bound_scope_amendment",
+  "amendment_number": 1,
+  "phase": 9,
+  "workspace": "C:/Projects/TradingBot/.worktrees/phase-9",
+  "status": "PREPARED_FOR_INDEPENDENT_REVIEW_IMPLEMENTER_BLOCKED",
+  "source_baseline_commit": "034d204ea4563e85dbd409981575936da541168f",
+  "original_packet": {
+    "path": "automation/manifests/phase-9-a5-observability.json",
+    "commit": "72371b8e184412c4ec0f393aa5665333c8c83f92",
+    "sha256": "e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960",
+    "bytes": 37808,
+    "hash_form": "Exact raw committed Git blob bytes and exact raw checkout bytes; both must match this binding.",
+    "immutable": true
+  },
+  "governance": {
+    "condition_id": "A-5",
+    "condition_status": "OPEN",
+    "non_downgradeable": true,
+    "phase9_consolidated_cowork_audit": "APPROVED",
+    "approved_audit_candidate": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+    "predecessor_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "gate_a": "BLOCKED_AND_UNAUTHORIZED",
+    "task8_disposition": "EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A",
+    "scored_round_trips": 30,
+    "required_round_trips": 100,
+    "option_e_authority": "EXHAUSTED",
+    "implementation_approval_claimed": false,
+    "a5_closure_claimed": false
+  },
+  "blocker": {
+    "implementer_status_before_edits": "BLOCKED",
+    "source_changes_occurred": false,
+    "test_changes_occurred": false,
+    "basis": "User-reported implementation preflight stop, corroborated by local source/test divergence checks and the committed test expectation. No tests were executed to manufacture RED evidence.",
+    "path": "tests/backtest/test_determinism_e2e.py",
+    "expectation_symbol": "EXPECTED_ARTIFACT_NAMES",
+    "expectation_line": 68,
+    "assertion_line": 279,
+    "affected_test": "test_two_fresh_output_dirs_produce_the_identical_run_id_and_byte_identical_artifacts",
+    "conflict": "The frozen exact expected filename set omits activity.json. The original packet mandates canonical manifest-bound activity.json and requires stopping on an unlisted compatibility-test owner instead of weakening the contract or editing outside scope.",
+    "classification": "REAL_TEST_SCOPE_CONFLICT_NOT_PRODUCTION_AUTHORITY_EXPANSION",
+    "resume_condition": "Resume only after independent review, separately authorized amendment-only commit and successful composite preflight. Preparation alone does not unblock implementation."
+  },
+  "authority": {
+    "only_preparation_write": "automation/manifests/phase-9-a5-observability-amendment-1.json",
+    "append_only": true,
+    "original_packet_write_authorized": false,
+    "implementation_authority": "Inherit the exact original allowed_paths and add only allowed_paths below. Both packet files are immutable during implementation.",
+    "every_other_path": "FORBIDDEN_TO_CREATE_MODIFY_DELETE_RENAME",
+    "temporary_io": "Inherit the original isolated synthetic temporary-fixture/journal/artifact policy; grant no additional repository output, cache, report, state or documentation path.",
+    "scope_escalation": "Any further file owner, production edit outside the original four paths, or broader test refactor requires a new separately reviewed append-only scope amendment before edits."
+  },
+  "allowed_paths_semantics": "ADDITIONS_ONLY_TO_ORIGINAL_PACKET_ALLOWED_PATHS",
+  "allowed_paths": [
+    "tests/backtest/test_determinism_e2e.py"
+  ],
+  "effective_scope": {
+    "operation": "Exact union of immutable original_packet.allowed_paths and this amendment.allowed_paths; no glob or directory-prefix expansion.",
+    "production_paths_added": 0,
+    "test_paths_added": 1,
+    "production_path_count": 4,
+    "test_path_count": 7,
+    "total_implementation_path_count": 11
+  },
+  "baseline_files": [
+    {
+      "path": "tests/backtest/test_determinism_e2e.py",
+      "role": "test",
+      "baseline_state": "existing",
+      "binding_commit": "72371b8e184412c4ec0f393aa5665333c8c83f92",
+      "git_blob_sha256": "f57b29f66b970ffd6e99d4a1a9d1d9c002723de7a06b1f29f270ed808c66edc3",
+      "git_blob_bytes": 18762,
+      "checkout_sha256": "f57b29f66b970ffd6e99d4a1a9d1d9c002723de7a06b1f29f270ed808c66edc3",
+      "checkout_bytes": 18762,
+      "checkout_relation": "byte_identical"
+    }
+  ],
+  "permitted_test_changes": [
+    "Add exactly activity.json to the independent literal EXPECTED_ARTIFACT_NAMES set; keep every existing artifact name and the exact set-equality assertion.",
+    "Keep the existing same-run-ID assertion and byte-for-byte comparison of every expected artifact across two fresh output directories; activity.json must participate in that comparison.",
+    "Add only minimal explicit assertions that activity.json is canonical, included exactly once in each manifest, and that the manifest activity digest equals SHA-256 of its actual raw bytes in each run and agrees across both runs.",
+    "Add only narrowly necessary imports or local assertions for these filename, canonical-byte and manifest-hash checks. Preserve all unrelated fixtures, accounting checks and identity-sensitivity tests."
+  ],
+  "required_exact_artifact_names": [
+    "activity.json",
+    "config.json",
+    "control_activations.jsonl",
+    "equity_curve.jsonl",
+    "execution_results.jsonl",
+    "manifest.json",
+    "metrics.json",
+    "provenance.json",
+    "round_trip_trades.jsonl",
+    "strategy_comparison.json"
+  ],
+  "forbidden_changes": [
+    "Weakening, deleting, skipping, xfail-marking or deselecting any existing determinism, accounting, identity or canonical-byte assertion.",
+    "Removing existing artifact names, replacing equality with subset/superset checks, widening glob expectations or deriving the independent expected set from production constants or observed output.",
+    "Omitting activity.json from byte comparisons, comparing only parsed values instead of raw bytes, or trusting recorded hashes without hashing the actual artifact bytes.",
+    "Broad test refactoring, fixture rewrites or strategy/risk/settings identity-sensitivity changes unrelated to activity.json expectation and deterministic-byte/hash coverage.",
+    "Adding any production path or changing strategy, risk, execution, portfolio, metrics, configuration, candidate, parameter, cost, fold, scoring-window, data or historical evidence semantics.",
+    "Editing either original packet, source baseline identities, original bound source/test hashes, reports, automation state, docs, .env, production strategy YAML or historical seals/receipts/sidecars/terminal records.",
+    "Holdout access/replay/retry/resume, Option E reuse, forced liquidation, credentials/authentication probes, network, external broker/account/order access, paper/live, Gate A or Gate B progression.",
+    "Running tests, committing, pushing or accessing external systems during this amendment-preparation task."
+  ],
+  "inheritance_and_precedence": {
+    "inherited_unchanged": "All original model routing, fallback/independent-review requirements, counter definitions, artifact/schema contract, threshold/boundary/failure cases, test-first RED requirements, gates, prohibitions, acceptance criteria and identity/reseal/Cowork closure obligations remain binding.",
+    "only_scope_exception": "The default freeze on tests/backtest/test_determinism_e2e.py is lifted only for the permitted_test_changes above. No other frozen path or semantic restriction is relaxed.",
+    "only_start_binding_replacement": "The original packet-only successor rule remains a required provenance check on original_packet.commit. For actual implementation dispatch and subsequent implementation-only scope comparison, the amendment-only successor defined here replaces the original packet-containing starting HEAD. Do not apply both different parent requirements to the same starting commit.",
+    "original_gates_preserved": "Execute all original gates unchanged. The normal and optimized determinism suite gates below are additional mandatory coverage. Existing original cross-mode regression gates also continue to include this test. Supplemental lint gates cover the one newly allowed path.",
+    "closure": "This amendment closes only a path-scope blocker after its own review/start binding. It does not close A-5, weaken independent review, create execution authority or change 30/100."
+  },
+  "implementation_start_preflight": {
+    "rule": "AMENDMENT_ONLY_SUCCESSOR_OF_ORIGINAL_PACKET_COMMIT",
+    "source_baseline_commit": "034d204ea4563e85dbd409981575936da541168f",
+    "required_parent_commit": "72371b8e184412c4ec0f393aa5665333c8c83f92",
+    "parent_requirement": "Implementation starting HEAD must have exactly one parent equal to required_parent_commit; reject merge commits and intervening commits.",
+    "exact_parent_to_start_changed_paths": [
+      "automation/manifests/phase-9-a5-observability-amendment-1.json"
+    ],
+    "diff_requirement": "With rename detection disabled, the entire parent-to-start tree diff must add exactly this amendment path, with no other added/modified/deleted/renamed/mode-changed path.",
+    "original_chain_requirement": "Verify original_packet.commit has exactly one parent equal to source_baseline_commit and its sole parent-to-commit changed path is the original packet. Verify the original packet committed blob and checkout against its immutable digest/length.",
+    "amendment_bytes_requirement": "After independent review, the coordinator records these reviewed amendment checkout bytes, SHA-256 and byte length out of band. After separately authorized commit, the coordinator supplies the full amendment-containing implementation starting HEAD out of band. Its committed amendment blob and dispatch checkout must match those exact reviewed bytes/digest/length, without normalization.",
+    "unclaimed_commit": "No future amendment commit or future implementation candidate hash is invented or claimed here.",
+    "source_identity_requirement": "Every tree entry except the amendment must equal required_parent_commit. All source/test/config/data/evidence entries therefore retain their original bindings. Verify tree identities using Git metadata without reading holdout content. Reverify the original nine source-baseline blob/checkout bindings, the original new-test absence and the added test binding before edits.",
+    "checkout_requirement": "At dispatch HEAD must equal the coordinator-supplied amendment-containing starting HEAD, not source_baseline_commit or original_packet.commit. Reject relevant checkout/index drift; preserve unrelated work without incorporating it.",
+    "review_comparison_base": "After edits, compare implementation candidate changes against the validated amendment-containing starting HEAD using the effective eleven-path implementation allowlist. Validate both packet-only provenance transitions separately; neither packet addition is an implementation-scope violation. Both packets must stay byte-identical to their reviewed bindings."
+  },
+  "gate_runtime": {
+    "inherit_from_original": "gate_runtime in the immutable original packet, including worktree import binding, scrubbed environment, bytecode/cache restrictions, synthetic-only temporary I/O and warning policy.",
+    "phase": "DECLARED_FOR_FUTURE_IMPLEMENTATION_NOT_EXECUTED_DURING_PREPARATION"
+  },
+  "gates": [
+    {
+      "name": "amendment-1-determinism-normal",
+      "argv": ["C:/Projects/TradingBot/.venv/Scripts/python.exe", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/backtest/test_determinism_e2e.py"],
+      "expected_exit_code": 0,
+      "timeout_seconds": 3600
+    },
+    {
+      "name": "amendment-1-determinism-optimized",
+      "argv": ["C:/Projects/TradingBot/.venv/Scripts/python.exe", "-B", "-O", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/backtest/test_determinism_e2e.py"],
+      "expected_exit_code": 0,
+      "timeout_seconds": 3600
+    },
+    {
+      "name": "amendment-1-ruff-added-path",
+      "argv": ["C:/Projects/TradingBot/.venv/Scripts/python.exe", "-B", "-m", "ruff", "check", "--no-cache", "tests/backtest/test_determinism_e2e.py"],
+      "expected_exit_code": 0,
+      "timeout_seconds": 600
+    },
+    {
+      "name": "amendment-1-black-added-path",
+      "argv": ["C:/Projects/TradingBot/.venv/Scripts/python.exe", "-B", "-m", "black", "--check", "tests/backtest/test_determinism_e2e.py"],
+      "expected_exit_code": 0,
+      "timeout_seconds": 600
+    }
+  ],
+  "evidence_and_review": {
+    "test_first": "Preserve the original genuine RED-before-production requirement. Add minimal activity determinism/hash coverage before implementing the corresponding behavior. Record actual results, node IDs and hashes; this static scope-conflict observation is not a claimed test execution or RED result.",
+    "required_bindings": ["original packet commit/digest/length", "immutable source baseline", "reviewed amendment digest/length", "coordinator-supplied amendment-containing starting HEAD", "added test baseline and candidate hashes", "original source/test baseline and candidate hashes", "exact gate argv/results/warnings"],
+    "independence": "Require independent Codex review of this amendment before commit/dispatch and independent exact-candidate Codex capital-safety review after implementation. The implementing session cannot approve itself. Cowork A-5 closure remains mandatory.",
+    "reseal": "Inherit the original independent engine-closure reconstruction and append-only reseal requirements. This test-only scope addition itself grants no new production identity or authority. Bind the added test in candidate review evidence. No future engine identity is claimed.",
+    "output_channel": "Return structured evidence to the coordinator; no report/state/documentation write is authorized. Later evidence integration remains separately scoped."
+  },
+  "acceptance_criteria": [
+    "Original packet remains exactly 37808 bytes with SHA-256 e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960.",
+    "Exactly one additional test path and zero additional production paths are allowed.",
+    "The independent expected artifact set is exactly the original nine names plus activity.json; no broadened expectation or removed artifact.",
+    "Existing same-run-ID and all-artifact byte-identity checks remain, activity.json participates and its raw-byte manifest hash is checked across fresh runs.",
+    "Normal and optimized full test-file coverage, all original gates and supplemental lint checks pass without weakened assertions or added skip/xfail/deselection.",
+    "The original packet-only transition and new amendment-only successor are separately bound, and all original source/test/config/data/evidence identities remain frozen before implementation.",
+    "Independent review and Cowork A-5 closure are preserved; A-5 remains OPEN/non-downgradeable and Gate A remains blocked."
+  ]
+}
