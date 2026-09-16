@@ -2,232 +2,390 @@
   "schema_version": 1,
   "artifact": "phase9_cowork_audit",
   "phase": 9,
-  "audit_date_utc": "2026-08-22",
-  "supersedes": "phase9_cowork_audit.json bound to candidate 1125708a (PENDING_REVIEW, 2026-08-16)",
+  "kind": "phase9_consolidated_cowork_audit",
+  "audit_date_utc": "2026-09-16",
   "auditor": {
     "role": "cowork_compliance_review_agent",
     "model": "claude-opus",
-    "effort": "max",
     "implementer": false,
-    "authority": "CLAUDE.md role boundary; AGENTS.md phase discipline; PROJECT.md sections 79-83"
+    "independent_of_implementation": true,
+    "authority": "CLAUDE.md role boundary; AGENTS.md phase discipline; PROJECT.md sections 79-95"
   },
-
-  "decision": "REJECTED",
-  "decision_class": "CANDIDATE_BINDING_AND_EVIDENCE_DURABILITY_FAILURE",
-  "audit_completed": false,
-  "governance_handoff_ready": false,
-  "bound_to_candidate": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
-  "baseline": "3913deb879af997221cdfef10eafec792a022565",
-
-  "summary": "The audit cannot be discharged against candidate c0247f31 and, on the static evidence available, must not be approved. Four blocking defects: (B-1) the audit execution environment was unavailable, so no git object, diff, or gate could be independently verified; (B-2) the phase-9 worktree is checked out four commits PAST the claimed candidate, so every file inspected reflects a54d82cb rather than c0247f31; (B-3) the state file certifying 'ready_for_cowork_audit' is itself the a54d82cb version, written after the candidate was allegedly sealed, so the precondition is not bound to the audited commit; (B-4) both required evidence artifacts are gitignored and therefore exist in no commit at all. Boundary and safety checks that could be performed on the working tree all PASSED, including a well-designed credential-free subprocess environment allowlist.",
-
-  "verification_capability": {
-    "status": "SEVERELY_LIMITED",
-    "cause": "The isolated Linux execution environment failed to start (VM_DISK_SPACE_INSUFFICIENT) throughout this audit and did not recover across repeated attempts.",
-    "could_not_perform": [
-      "Confirm commit c0247f31 object content, author, date, tree, or parent",
-      "Compute or review the 3913deb..c0247f31 diff",
-      "Verify allowed_path / forbidden_path compliance of the candidate diff",
-      "Execute any of the eleven Packet B manifest gates",
-      "Run ruff, black --check, py_compile, or git diff --check",
-      "Determine whether the phase-9 working tree is clean or carries uncommitted drift"
-    ],
-    "could_perform": [
-      "Read git plumbing files directly (.git/refs, .git/worktrees/*/HEAD, .git/logs/refs)",
-      "Read and cross-check working-tree file content",
-      "Static boundary scanning of Phase 9 production modules",
-      "Internal-consistency analysis of the submitted evidence artifacts"
-    ],
-    "consequence": "Even absent every other finding, an exact-candidate audit whose defining requirement is binding a verdict to specific commit bytes cannot be satisfied by reading a working tree. No approval could have been issued in this session."
+  "decision": "APPROVED",
+  "decision_class": "PHASE_9_GOVERNANCE_AND_EVIDENCE_COMPLETE_VALIDATION_RESULT_INSUFFICIENT_FOR_GATE_A",
+  "audit_completed": true,
+  "governance_handoff_ready": true,
+  "bound_to_candidate": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+  "branch": "codex/phase-9",
+  "remediation_code_baseline": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+  "remediation_base_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+  "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
+  "task8_disposition": "EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A",
+  "supersedes": {
+    "artifact": "reports/phase9/phase9_cowork_audit.json",
+    "prior_decision": "REJECTED",
+    "prior_audit_date_utc": "2026-08-22",
+    "prior_bound_to_candidate": "c0247f31b35d2fb3512f6282ade63afafbe5c5e6",
+    "prior_sha256": "c1e571cdb5e682fd559c17765ce567ae187af59943608b23c993446b3af65592",
+    "prior_bytes": 20199,
+    "prior_containing_commit": "cc7c2569",
+    "preservation_statement": "The 2026-08-22 rejection is rejection evidence under R-4 and is NOT withdrawn, softened, or erased. Its exact bytes remain retrievable at git object HEAD~:reports/phase9/phase9_cowork_audit.json and at commit cc7c2569, and its SHA-256 is recorded above so any reader can verify them. This artifact supersedes it as the current consolidated verdict only; the disposition of every one of its ten findings is recorded below.",
+    "lineage_note": "That artifact itself superseded an earlier consolidated audit bound to candidate 1125708a. Supersession-with-reference is this file's established convention."
   },
-
-  "findings": [
+  "summary": "Phase 9 is approved. The consolidated audit is discharged against the exact candidate 9979d0fc, which Cowork verified is simultaneously local HEAD, origin/codex/phase-9 and the local branch tip, with zero commits after it and no tracked divergence. Every blocking defect from the 2026-08-22 rejection is resolved and was re-verified from primary evidence rather than accepted on assertion. The candidate changes documentation and evidence only: zero source, test, configuration, data, script or strategy files differ from the approved remediation baseline 7fbcb39. Cowork independently re-derived the 87-file engine identity acddf79d from committed blob bytes and reproduced it exactly, including the canonical payload length of 11,383 bytes; independently confirmed that the single per-entry transcription error in the final gate audit is exactly the one its append-only correction names and that it never entered the aggregate; and independently verified all seven base-relative closure digests, every dual-form evidence hash, the incident-evidence freeze, the Gate A thresholds and the round-trip arithmetic. Conditions C-A through C-G are discharged. A-5 is open and non-downgradeable. Task 8 and Task 9 are each closed exactly once, with no duplicate or contradictory gate entry, and only this consolidated audit remained. This approval certifies that Phase 9's process, remediation and evidence are sound. It does not certify that validation succeeded, and it is not Gate A.",
+  "candidate_binding_verification": {
+    "requested_candidate": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+    "observed_head": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+    "observed_origin_codex_phase_9": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+    "observed_local_branch_codex_phase_9": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+    "all_four_equal": true,
+    "commits_after_candidate": 0,
+    "tracked_working_tree_divergence": "none",
+    "untracked_paths_excluded_from_candidate": [
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase9-runner/",
+      "reports/phase9/COWORK_SESSION_HANDOFF.md",
+      "reports/phase9/PHASE9_RESEAL_HANDOFF.md"
+    ],
+    "author_equals_committer_date_on_sealing_commits": true,
+    "amend_or_rebase_inside_sealing_sequence": false,
+    "review_basis": "Every determination in this artifact was read from the committed object database at 9979d0fc. No later working-tree content was substituted for the commit."
+  },
+  "prior_rejection_finding_disposition": [
     {
       "id": "P9-B-1",
       "severity": "BLOCKING",
-      "category": "audit_infrastructure",
       "title": "Audit execution environment unavailable; no gate or diff independently verified",
-      "evidence": [
-        "mcp workspace bash returned 'Workspace unavailable ... VM_DISK_SPACE_INSUFFICIENT' on every invocation across the audit"
-      ],
-      "why_it_matters": "All eleven Packet B gate results in phase9_codex_review.json are unreplicated single-source claims. In prior phases of this project, independent re-execution of gates is what surfaced real defects (Phase 7A HIGH-1 unit-domain bug, Phase 7B Slice 1 stripped asserts, Phase 7 consolidated OTO T2a failure). Accepting gate claims without re-execution removes the control that has historically caught the serious problems.",
-      "corrective_action": "Re-request the audit when the execution environment is available so every gate can be independently re-run against the sealed candidate."
+      "status": "RESOLVED",
+      "evidence": "The execution environment was available throughout this audit. Cowork independently read git objects, computed diffs, hashed 87 committed blobs twice, reconstructed the canonical engine payload, and cross-checked every stated hash. One residual limitation is disclosed under O-5: Cowork still cannot execute the pytest suite from this environment."
     },
     {
       "id": "P9-B-2",
       "severity": "BLOCKING",
-      "category": "candidate_binding",
-      "title": "Worktree is four commits past the claimed candidate; nothing inspected reflects c0247f31",
-      "evidence": [
-        ".git/refs/heads/codex/phase-9 = a54d82cbb260d6458b6638c9d968631517b9b728",
-        ".git/worktrees/phase-9/HEAD = 'ref: refs/heads/codex/phase-9' (symbolic, therefore resolves to a54d82cb)",
-        ".git/logs/refs/heads/codex/phase-9 lines 26-31: c463432a 'feat: complete phase-9-packet-b-tasks-5-7' -> c0247f31 'chore(phase-9): bind pre-audit state and candidate for packet B' -> 11bce9e7 'chore(phase-9): finalize pre-audit state and binding metadata' -> 6d4ca043 'commit (amend): chore(phase-9): finalize pre-audit state and binding metadata' -> d808b1fc 'chore(phase-9): seal exact-candidate Cowork handoff' -> a54d82cb 'chore(phase-9): remove stale handoff head metadata'"
-      ],
-      "why_it_matters": "The audit request instructs 'Audit only the exact candidate ... c0247f31'. The checkout does not contain that candidate's tree. Every file read in this audit — phase9-state.json, PROJECT.md, README.md, the evidence artifacts, all source — is the a54d82cb working tree plus any uncommitted changes. A verdict written from those bytes and labelled as bound to c0247f31 would be a false attestation.",
-      "corrective_action": "Either check the worktree out at the exact candidate (detached) for the audit, or re-designate the true final candidate and seal it so that HEAD and the candidate agree."
+      "title": "Worktree is four commits past the claimed candidate",
+      "status": "RESOLVED",
+      "evidence": "HEAD, origin/codex/phase-9 and the local branch all equal 9979d0fc with zero commits after it and no tracked divergence. Everything inspected reflects the audited commit."
     },
     {
       "id": "P9-B-3",
       "severity": "BLOCKING",
-      "category": "precondition_binding",
-      "title": "The 'ready_for_cowork_audit' state is not bound to the audited commit",
-      "evidence": [
-        "automation/claude/phase9-state.json (as read, = a54d82cb version): \"status\": \"ready_for_cowork_audit\", \"last_completed_head\": \"c0247f3\"",
-        "Two of the four commits after the candidate are titled 'finalize pre-audit state and binding metadata' and 'remove stale handoff head metadata' — i.e. the binding metadata was still being edited after the candidate was allegedly sealed",
-        "The state content at c0247f31 itself could not be read (see P9-B-1)"
-      ],
-      "why_it_matters": "This is the same defect class that produced the first rejection, in a new form. Previously the state said 'in_progress'; now it says the right thing but in the wrong commit. A precondition that is written after, and outside, the artifact it certifies provides no assurance. The project has already adjudicated this principle: per the recorded Codex finding in the prior state notes, 'no allowed candidate file may ever assert its own current-content digest as a purported final binding'.",
-      "corrective_action": "Seal one commit in which phase9-state.json already reads status=ready_for_cowork_audit and last_completed_head equals that same commit's own parent-chain-final candidate, then make no further metadata commits before the audit."
+      "title": "The ready_for_cowork_audit state is not bound to the audited commit",
+      "status": "RESOLVED",
+      "evidence": "automation/claude/phase9-state.json reads status ready_for_cowork_audit inside commit 9979d0fc itself, with a full 40-character last_completed_head 7fbcb39ef3d248b7d75281d4c52c948ed54136b8. The precondition is bound to the audited commit. Cowork did not set this state and has never written to that file."
     },
     {
       "id": "P9-B-4",
       "severity": "BLOCKING",
-      "category": "evidence_durability",
       "title": "Both required Phase 9 evidence artifacts are gitignored and exist in no commit",
-      "evidence": [
-        ".gitignore line 19: '/reports/*'",
-        ".gitignore lines 20-26 list exceptions ONLY for /reports/.gitkeep, /reports/agent-loop/, /reports/agent-loop/**/*.json, /reports/agent-loop/.gitkeep, /reports/phase8_verification_summary.json, /reports/phase8_codex_review.json, /reports/phase8_cowork_audit.json",
-        "No exception exists for reports/phase9/ or any file beneath it",
-        "Affected: reports/phase9/phase9_codex_review.json, reports/phase9/documentation_audit.json, reports/phase9/phase9_cowork_audit_request.json, and this verdict file"
-      ],
-      "why_it_matters": "PROJECT.md line 6 states Phase 9 uses 'hash-bound Cowork evidence'. It does not. These files are untracked local artifacts: absent from candidate c0247f31, absent from every commit, absent from a fresh clone, and editable without leaving a trace in history. This is the identical failure this auditor rejected at the Phase 7B architecture review (scratchpad-only evidence), and the .gitignore's own explicit phase8_* exceptions are the record of the fix that was applied then and not repeated now.",
-      "corrective_action": "Add '!/reports/phase9/' and '!/reports/phase9/**/*.json' exceptions to .gitignore, commit the evidence artifacts into the sealed candidate, and re-request."
+      "status": "RESOLVED",
+      "evidence": ".gitignore now carries !/reports/phase9/, !/reports/phase9/*.json and !/reports/phase9/*.jsonl. Both reports/phase9/phase9_codex_review.json and reports/phase9/documentation_audit.json are tracked at the candidate and report not-ignored."
     },
     {
       "id": "P9-I-1",
       "severity": "IMPORTANT",
-      "category": "evidence_integrity",
       "title": "The independent review contains a demonstrably false factual claim about its own evidence directory",
-      "evidence": [
-        "reports/phase9/phase9_codex_review.json: \"gates\": { \"cowork_verdict\": { \"present\": false, \"path\": null } }, \"reviewed_at_utc\": \"2026-08-22\"",
-        "reports/phase9/documentation_audit.json notes[0]: \"No Cowork verdict file exists yet because external Cowork audit is required next.\", \"generated_at\": \"2026-08-22T00:00:00Z\"",
-        "reports/phase9/phase9_cowork_audit.json (the prior PENDING_REVIEW verdict, 16,929 bytes) was written 2026-08-16 and was present in that directory on both dates; directory enumeration during this audit confirms all four files present",
-        "phase9_codex_review.json names 'reports/phase9' as its own evidence.phase9_report_directory"
-      ],
-      "why_it_matters": "A review that misreports the contents of the single directory it cites as its evidence base did not inspect that directory. This materially undermines confidence in the review's other unreplicated claims — specifically the eleven gate results, which are the substance of the Phase 9 case and which this auditor could not re-run.",
-      "corrective_action": "Regenerate the independent review against the actual sealed candidate and its actual evidence directory."
+      "status": "RESOLVED",
+      "evidence": "phase9_codex_review.json was regenerated against this payload (sha256 e5f8e3c93b86df845d03d2cc35d879731ee063623c8870d4917eae492b027a52). Cowork found no false factual claim in it; where it did not perform work it says so explicitly, including that it did not rerun the test suites and claims no containing commit."
     },
     {
       "id": "P9-I-2",
       "severity": "IMPORTANT",
-      "category": "evidence_integrity",
       "title": "Independent review reports zero findings in every severity class",
-      "evidence": [
-        "phase9_codex_review.json: critical_findings: [], important_findings: [], minor_findings: [], findings: []"
-      ],
-      "why_it_matters": "Not disqualifying by itself, but read together with P9-I-1 the review does not establish its own reliability. Packet B is roughly 456 KB of new production and test code (optimizer, validation runner, artifact reader, validation report, CLI, e2e suite) implementing capital-sensitive selection and scoring logic. Every previous independent review in this project against comparable surface produced substantive detail.",
-      "corrective_action": "Treat the independent-review requirement as not yet discharged."
+      "status": "RESOLVED_WITH_CONTEXT",
+      "evidence": "The regenerated review again reports 0 Critical, 0 Important, 0 Minor. Unlike 2026-08-22, that is now credible on its face: the same reviewer lineage raised and pursued six real defects across three prior rounds on this candidate, including two Criticals that forced two fix rounds, and this review's scope is the narrow closure-documentation payload rather than the implementation. See observation O-4."
     },
     {
       "id": "P9-I-3",
       "severity": "IMPORTANT",
-      "category": "roadmap_accounting",
       "title": "Task 8 has no completion gate, yet remaining_roadmap is empty",
-      "evidence": [
-        "Prior state remaining_roadmap included 'phase-9-task-8-historical-evidence'",
-        "Current completed_gates contains no Task 8 entry; remaining_roadmap is []",
-        "Current human_boundaries still asserts: 'Read-only historical-data credential access, if required, needs Mark's explicit authorization.'",
-        "Prior gate name 'phase-9-packet-b-tasks-5-through-7-codex-review' now appears as 'phase9-packet-b-tasks-5-through-7-complete', dropping the codex-review qualifier"
-      ],
-      "why_it_matters": "Task 8 is the one Phase 9 task gated on Mark's explicit credential authorization. It has either been completed without a recorded gate, satisfied by the earlier 'feat(data): add phase 9 dataset acquisition' commit without the roadmap being reconciled, or silently dropped. The roadmap cannot be shown closed while one of its items has no disposition. Mark has not, in this session, granted historical-data credential authorization.",
-      "corrective_action": "State explicitly how Task 8 was satisfied, record its gate, and confirm whether any credentialed historical-data access occurred and under what authorization."
+      "status": "RESOLVED",
+      "evidence": "completed_gates now contains phase9-task8-executed-evidence-preserved-result-insufficient-for-gate-a, and remaining_roadmap contains exactly one item, phase-9-consolidated-cowork-audit, which is this audit."
     },
     {
       "id": "P9-M-1",
       "severity": "MINOR",
-      "category": "convention",
       "title": "last_completed_head uses a 7-character abbreviation",
-      "evidence": [
-        "phase9-state.json: \"last_completed_head\": \"c0247f3\"",
-        "Every prior value used a full 40-character hash (8fce811f68d71891ec3483dafc3b5c387a57794f, 1125708a6fabeb711f1b2f7a806f1a6edfb739ad)"
-      ],
-      "why_it_matters": "Abbreviated hashes are ambiguity-prone and weaken a hash-bound governance flow.",
-      "corrective_action": "Restore the full 40-character hash."
+      "status": "RESOLVED",
+      "evidence": "last_completed_head is the full 40-character hash."
     },
     {
       "id": "P9-M-2",
       "severity": "MINOR",
-      "category": "documentation",
-      "title": "Tasks 5-9 completion recorded inside the Packet A section rather than a new dated entry",
-      "evidence": [
-        "PROJECT.md section 83 is titled 'Phase 9 Packet A v3 (unbounded) complete — Tasks 2-4 (2026-08-15)'",
-        "PROJECT.md lines 2501-2509 append Packet B, Task 8, and Task 9 completion dated 2026-08-22 into that same section",
-        "No section 84 or later exists"
-      ],
-      "why_it_matters": "Breaks the one-milestone-per-dated-section convention followed by sections 74-83 and makes the permanent log harder to audit chronologically. documentation_audit.json characterises this as PROJECT.md 'updated', which is accurate but understates that no new log entry was created.",
-      "corrective_action": "Move the Tasks 5-9 narrative into a new dated section."
+      "title": "Completion recorded inside the Packet A section rather than a new dated entry",
+      "status": "RESOLVED",
+      "evidence": "PROJECT.md section 94 is a new dated entry (2026-09-15), appended without rewriting section 93."
     },
     {
       "id": "P9-M-3",
       "severity": "MINOR",
-      "category": "history_integrity",
       "title": "History was amended inside the pre-audit sealing sequence",
-      "evidence": [
-        ".git/logs/refs/heads/codex/phase-9 line 29: 'commit (amend): chore(phase-9): finalize pre-audit state and binding metadata' rewriting 11bce9e7 to 6d4ca043"
-      ],
-      "why_it_matters": "Amendment during candidate sealing means a hash that may have been referenced elsewhere no longer resolves to the same content. Low impact here because the amended commit is not the claimed candidate, but it is worth avoiding once sealing has begun.",
-      "corrective_action": "Avoid amend once pre-audit sealing has started; use additive commits."
+      "status": "RESOLVED",
+      "evidence": "Author date equals committer date on fcd728c2, 7fbcb39 and 9979d0fc, so no amend or rebase occurred inside the sealing sequence."
     }
   ],
-
-  "checks_that_passed": {
-    "scope_caveat": "Performed against the working tree at a54d82cb, NOT against candidate c0247f31. These results are indicative and must be re-verified against the sealed candidate.",
-    "results": [
-      { "check": "all committed strategies disabled", "result": "PASS", "evidence": "config/strategies/{spy_mean_reversion,qqq_mean_reversion,btc_momentum_breakout,gld_trend_following,uso_trend_following}.yaml all set enabled: false" },
-      { "check": "paper-safe default environment", "result": "PASS", "evidence": "config/settings.yaml line 4: 'environment: paper # paper | live — live requires explicit change + Mark's confirmation'" },
-      { "check": "no broker SDK in Phase 9 production scope", "result": "PASS", "evidence": "no alpaca import in src/tradebot/backtest/*.py; occurrences are inert venue-identifier constants and commission-tier docstrings" },
-      { "check": "no network client", "result": "PASS", "evidence": "no requests/httpx/urllib/aiohttp/websocket/socket import in Phase 9 production modules; 'requests' matches in scripts/run_validation.py are local variable names (per_candidate_requests, fold_baseline_requests, outer_requests)" },
-      { "check": "no credential access", "result": "PASS", "evidence": "no load_dotenv, no api_key/secret_key reference; the only os.environ use is validation_runner.py:644 inside _scrubbed_environment" },
-      { "check": "subprocess environment is credential-free by construction", "result": "PASS", "evidence": "validation_runner.py:141-149 _ALLOWED_ENV_KEYS = (SystemRoot, windir, TEMP, TMP, PATHEXT, COMSPEC, PATH); _scrubbed_environment builds the child env from that allowlist only and never os.environ.copy(). This is a sound design and the strongest safety property observed in Packet B." },
-      { "check": "validation CLI cannot trade", "result": "PASS", "evidence": "scripts/run_validation.py line 15: 'never accepts a paper/live flag. Every input is an explicit local flag'" },
-      { "check": "Packet B modules present on disk", "result": "PASS", "evidence": "optimizer.py, validation_runner.py, artifact_reader.py, validation_report.py, scripts/run_validation.py, tests/backtest/test_phase9_e2e.py all present (previously uncommitted; reflog c463432a indicates they were committed 2026-08-17)" },
-      { "check": "no Gate A authorization emitted", "result": "PASS", "evidence": "ELIGIBLE_FOR_GATE_A_REVIEW remains a technical classification only; PROJECT.md line 204 and section 83 both state Gate A remains pending and unauthorized" }
-    ]
+  "independent_verification_performed_by_cowork": {
+    "scope_containment": {
+      "method": "git diff --name-status 7fbcb39..9979d0fc",
+      "paths_changed": 12,
+      "source_test_config_data_script_strategy_changes": 0,
+      "statement": "The audit candidate changes documentation and evidence only. The approved remediation code baseline is byte-untouched, so Cowork's prior code approval at 616bf0de transfers to this candidate without re-review.",
+      "changed_paths": [
+        "PROJECT.md",
+        "README.md",
+        "automation/claude/phase9-state.json",
+        "reports/phase9/documentation_audit.json",
+        "reports/phase9/phase9_codex_review.json",
+        "reports/phase9/phase9_cowork_audit_request.json",
+        "reports/phase9/phase9_engine_identity.json",
+        "reports/phase9/task8_partial_fill_lifecycle_cowork_review.json (added)",
+        "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json (added)",
+        "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json (added)",
+        "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit_correction.json (added)",
+        "reports/phase9/task9_closure_reseal.json (added)"
+      ]
+    },
+    "engine_identity": {
+      "method": "Cowork read the 87-entry closure manifest, independently hashed every path with git cat-file blob at the candidate, and rebuilt sha256(json.dumps({artifact_schema_version:3, source_digests sorted by identity, run_id_schema_version:3}, sort_keys=True, separators=(',',':'))). Cowork did not import or execute the production helper.",
+      "entries": 87,
+      "per_entry_mismatches_vs_committed_blobs": 0,
+      "canonical_payload_bytes": 11383,
+      "canonical_payload_bytes_claimed_by_correction": 11383,
+      "cowork_recomputed_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "expected_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "match": true,
+      "recomputed_from_reseal_manifest_also_matches": true,
+      "receipts_identity_preserved": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+      "receipts_identity_is_true_predecessor_at_base": true
+    },
+    "gate_audit_transcription_error": {
+      "why_checked": "The append-only correction efbed4bf claims exactly one incorrect character in one of 87 descriptive per-entry digests. A claim of that shape must be reproduced, not accepted.",
+      "cowork_finding": "Exactly one of the 87 manifest entries disagrees with committed bytes. It is tradebot.risk.account_exclusivity, the identity the correction names, and the difference is exactly the character the correction describes.",
+      "reported_digest": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3bb13c41bf1a24ccf",
+      "actual_committed_blob_digest": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf",
+      "aggregate_from_actual_bytes": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "aggregate_that_the_erroneous_manifest_would_produce": "c0ca83460601d890aff28e226587daf8f231afa16641f7b948ea44af9d13e531",
+      "conclusion": "The error was confined to the report's descriptive manifest and demonstrably never entered the aggregate computation, exactly as the correction states. The original audit was preserved byte-for-byte and its PASS verdict stands. Cowork regards this as a credit to the evidence discipline rather than a defect: a one-character error in a hand-transcribed list was found, bounded, proven harmless and corrected append-only rather than silently overwritten."
+    },
+    "evidence_hash_verification": {
+      "method": "Every stated hash recomputed from the committed blob and from the checkout, both as raw bytes.",
+      "task8_partial_fill_lifecycle_cowork_review.json": "616bf0dedaa673b0b9a503ba4bde1221d2d3eef5671ab3c2aa1fe09037c092bb — MATCH (stored blob). Cowork's own remediation verdict is committed byte-unaltered at 48,652 bytes.",
+      "task8_partial_fill_lifecycle_final_gate_audit.json": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0 — MATCH (stored blob)",
+      "task8_partial_fill_lifecycle_final_gate_audit_correction.json": "efbed4bfb104c4e261e68ae1f927d48d11d7e5d785af037990785a72145972bb — MATCH (stored blob)",
+      "phase9_codex_review.json": "e5f8e3c93b86df845d03d2cc35d879731ee063623c8870d4917eae492b027a52 — MATCH (stored blob)",
+      "dual_form_records_verified": 8,
+      "dual_form_mismatches": 0,
+      "line_endings_only_rule_verified": "For every artifact classified line_endings_only, Cowork confirmed that LF-normalized checkout bytes equal committed blob bytes exactly. No content difference was concealed behind that classification."
+    },
+    "base_relative_closure_changes": {
+      "claimed": 7,
+      "verified": 7,
+      "method": "Each entry's base_sha256 hashed from git cat-file blob fcd728c2:<path> and final_sha256 from 7fbcb39:<path>.",
+      "mismatches": 0
+    },
+    "incident_evidence_immutability": {
+      "method": "Last-modifying commit resolved for each incident, seal, receipt, sidecar, terminal, manifest and historical-audit artifact.",
+      "findings": "Every one is frozen at its original commit and untouched by either 7fbcb39 or 9979d0fc. task8_option_e_execution_incident.json and the 224-file manifest remain at 64e2413 (2026-09-13); the supersession record at 4523cc7; the zero-scored-round-trip explanation at 54722cb; the Mark authorization, holdout incident proposal and Option E adjudication at 39fdb15 (2026-09-09); the 2026-08-22 Cowork rejection at cc7c2569. The original engine identity artifact and the historical codex gate audit were not edited; both were extended by append-only siblings instead.",
+      "incident_manifest_file_count": 224,
+      "incident_manifest_entries": 224,
+      "incident_manifest_sha256": "fb651732cfc310332a835459cc59ac088ebcaf2453c353144102f748f8e6cd42",
+      "retroactive_completion_markers_published": 0
+    },
+    "gate_a_threshold_and_result_arithmetic": {
+      "method": "Thresholds read from config/validation.yaml at the candidate; per-run trade_count read from the Option E execution incident record.",
+      "minimum_oos_round_trips": 100,
+      "minimum_oos_profit_factor": "1.2",
+      "maximum_drawdown_pct": "10.0",
+      "final_holdout_months": 12,
+      "worker_count": 14,
+      "thresholds_unchanged_from_prior_audits": true,
+      "completed_runs": 12,
+      "per_run_scored_round_trips": [4, 6, 0, 4, 6, 0, 0, 0, 0, 4, 0, 6],
+      "total_scored_completed_round_trips": 30,
+      "required": 100,
+      "shortfall": 70,
+      "runs_with_zero_scored_round_trips": 6,
+      "conclusion": "30 against a required 100. The evidence is insufficient for Gate A by a factor of more than three, and six of twelve runs produced no scored completed round trip at all. This is arithmetic, not judgement."
+    },
+    "safety_configuration": {
+      "strategies_enabled": 0,
+      "strategy_files_checked": [
+        "btc_momentum_breakout.yaml: enabled: false",
+        "gld_trend_following.yaml: enabled: false",
+        "qqq_mean_reversion.yaml: enabled: false",
+        "spy_mean_reversion.yaml: enabled: false",
+        "uso_trend_following.yaml: enabled: false"
+      ],
+      "environment": "paper",
+      "credential_files_in_candidate": "none (.env.example is a template only)",
+      "forbidden_surface": "No source changed since 7fbcb39, where the independent audit's forbidden-surface sweep found zero broker SDK imports, network libraries, credential accesses, URL literals, account endpoint calls or order endpoint calls."
+    },
+    "documentation_append_only_discipline": {
+      "project_md_section_93_content_unchanged": true,
+      "project_md_section_93_diff_hunks": 0,
+      "note": "The one-byte file-level difference is the trailing newline boundary created by appending section 94. Section 93's content is byte-identical."
+    }
   },
-
-  "unverified_claims": {
-    "note": "Reported by the submitted evidence but not independently reproduced in this audit.",
-    "items": [
-      "packet_b_focused_normal: 754 passed, 2 skipped, 2 deselected in 1895.09s",
-      "packet_b_focused_optimized: 754 passed, 2 skipped, 2 deselected, 1 expected -O warning in 1678.68s",
-      "packet_b_exact_all_five_normal: 1 passed in 1298.70s",
-      "packet_b_exact_all_five_optimized: 1 passed, 1 expected -O warning in 1297.68s",
-      "backtest_neighbor: 1511 passed, 5 skipped, 2 deselected, 1 warning in 2044.85s",
-      "capital_neighbor_normal: 718 passed, 1 skipped in 248.73s",
-      "capital_neighbor_optimized: 718 passed, 1 skipped, 1 expected -O warning in 248.08s",
-      "ruff PASS, black 25 files unchanged, py_compile PASS, diff_check PASS",
-      "Candidate diff path-scope compliance against the Packet B manifest allowed_paths and forbidden_paths"
-    ]
+  "condition_determinations": {
+    "C-A": {
+      "status": "DISCHARGED",
+      "verification": "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json is an append-only sibling that leaves the original artifact byte-unchanged. It states base_relative_previous_engine_identity f9f52f49, records receipts_and_terminal_records_engine_identity f9f52f49 with the explicit scope '12 durable receipts and 3 terminal records' as R-5 required, corrects changed_closure_entry_count to 7, lists all seven base-relative entries with base and final digests, and classifies both intermediates (764c6d30 uncommitted round-1; 1841ae5d rejected 84-entry parent-checkout result) as predecessor_of_final_candidate false. Cowork verified all seven digest pairs against commits fcd728c2 and 7fbcb39 with zero mismatches."
+    },
+    "C-B": {
+      "status": "DISCHARGED_IN_THE_PREFERRED_FORM",
+      "verification": "Cowork required either a fresh independent gate audit at the exact candidate or a plain disclosure, and strongly preferred the former. Codex produced the former. reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json binds candidate_commit 7fbcb39, records preflight AND post-check confirmation that HEAD and origin both equal 7fbcb39 with zero tracked source/test divergence at both ends of the run, and reports normal 2,036 passed / 1 skipped and optimized 2,036 passed / 1 skipped with only the expected -O PytestConfigWarning, both exit code 0. It ran under CPython 3.14.6 with PYTHONPATH bound to the worktree src and parent_checkout_imported false, which directly closes the earlier 84-versus-87 closure defect. It hashed all 87 committed blobs itself, stating that the production helper did not supply those digests, and obtained acddf79d. Cowork reproduced that identity independently and by the same method. The superseded pre-fix audit f957321a is explicitly listed in the audit request's do_not_reuse. Cowork's finding CW-PFL-F2 is closed."
+    },
+    "C-C": {
+      "status": "DISCHARGED",
+      "verification": "reports/phase9/phase9_engine_identity.json binds remediation_commit 7fbcb39 and engine identity acddf79d over the full ordered 87-entry closure, with working_tree_identity false and source declared as committed blobs at 7fbcb39. Cowork hashed all 87 entries from that manifest and reproduced acddf79d with zero mismatches. No intermediate identity is bound anywhere in the reseal; 764c6d30 and 1841ae5d appear only as classified historical or rejected values."
+    },
+    "C-D": {
+      "status": "DISCHARGED",
+      "verification": "A hash_convention block in both the amendment and the closure reseal declares committed_git_blob_bytes canonical and checkout_filesystem_bytes secondary, requires binary-safe reading, and defines difference_rule so that line_endings_only may be recorded only when LF-normalized checkout bytes equal committed blob bytes exactly. Per-artifact dual-form records carry both hashes and both byte counts. Cowork verified all eight records and the line-ending rule with zero mismatches, and confirmed that all four newly stated hashes in this audit request now verify against the stored blob. Cowork's finding CW-PFL-F4 is closed."
+    },
+    "C-E": {
+      "status": "DISCHARGED_AS_A_STANDING_OPEN_GATE",
+      "verification": "A-5 is recorded OPEN in four independent places at the candidate: phase9-state.json open_findings[0] with the full substantive requirement, documentation_audit.json open_findings, task9_closure_reseal.json a5 with reseal_satisfies_a5 false, and phase9_codex_review.json carried_forward_gates with non_downgradeable true and satisfied_by_this_review false. PROJECT.md section 94 and the README both restate it. No wording anywhere downgrades it to a stub or an advisory. Cowork confirms A-5 is OPEN and NON-DOWNGRADEABLE, and that neither Task 8 closure, the reseal, nor this consolidated approval satisfies, waives or weakens it."
+    },
+    "C-F": {
+      "status": "DISCHARGED",
+      "verification": "Zero source, test, config, data, script or strategy changes since 7fbcb39. Zero changes to any seal, incident, rejection, receipt, sidecar, terminal or manifest artifact. Zero retroactive completion markers. All five strategies disabled, environment paper. The reseal, the documentation audit, the closure record and the Codex review each carry an all-false authorization block covering Gate A, paper, live, broker, account, order, network, credentials, holdout reruns and Option E reuse."
+    },
+    "C-G": {
+      "status": "DISCHARGED_DOCUMENTATION_ONLY",
+      "verification": "task9_closure_reseal.json close_reservation_write_authority names protective_exit_handoff_store.py as the partial-entry owner, enumerates its four write operations, names the private cross-store seam Phase7BCloseReservationStore._admit_ordinary_reserved, records that phase7b_close_reservation_store.py remains the ordinary-admission owner and was byte-unchanged at 7fbcb39, and states plainly that this differs from the S-6 must_change map. PROJECT.md section 94 repeats it. No code change was requested and none was made. Cowork's finding CW-PFL-F3 is closed as documented."
+    }
   },
-
-  "terminal_state_statement": {
-    "certified_ready_for_cowork_audit": false,
-    "statement": "This audit does NOT certify Phase 9 as audited or approved, and does not certify the terminal state. The state file asserting 'ready_for_cowork_audit' belongs to commit a54d82cb, not to the audited candidate c0247f31, and the required evidence artifacts are absent from every commit. Governance handoff is not authorized on the basis of this artifact.",
-    "unresolved_human_boundaries": [
-      "Gate A remains Mark's explicit decision. Not reached, not requested, not authorized here.",
-      "Paper and live trading remain unauthorized; live additionally requires Mark's explicit in-session confirmation.",
-      "Task 8 historical-data credential authorization has not been granted in this session and Task 8's disposition is unclear (P9-I-3).",
-      "Independent review of Packet B is not established as discharged (P9-I-1, P9-I-2)."
-    ]
+  "task_closure_verification": {
+    "completed_gates_total": 28,
+    "duplicate_gate_entries": 0,
+    "task8_closure_gate": "phase9-task8-executed-evidence-preserved-result-insufficient-for-gate-a",
+    "task8_closure_gate_occurrences": 1,
+    "task8_disposition_recorded_verbatim_in": [
+      "automation/claude/phase9-state.json notes",
+      "reports/phase9/task9_closure_reseal.json task8_disposition",
+      "reports/phase9/documentation_audit.json task8_disposition",
+      "reports/phase9/phase9_cowork_audit_request.json task8_disposition",
+      "PROJECT.md section 94",
+      "PROJECT.md section 95",
+      "README.md"
+    ],
+    "task9_closure_gate": "phase-9-task-9-documentation-and-audit-ready-closure",
+    "task9_closure_gate_occurrences": 1,
+    "prior_premature_task9_entry_reconciled": "At 7fbcb39 this gate label was already present while Task 9 was still outstanding, which Cowork recorded as observation CW-PFL-F5. At the candidate the label is present exactly once and Task 9 is genuinely complete, so the ledger is no longer self-contradictory.",
+    "remaining_roadmap": ["phase-9-consolidated-cowork-audit"],
+    "remaining_roadmap_count": 1,
+    "statement": "Task 8 and Task 9 are each closed exactly once. Only the consolidated Cowork audit remained outstanding, and this artifact discharges it."
   },
-
-  "required_before_resubmission": [
-    "Add reports/phase9 exceptions to .gitignore and commit reports/phase9/phase9_codex_review.json and reports/phase9/documentation_audit.json so the evidence is durably bound to the candidate.",
-    "Produce a single sealed candidate commit whose own phase9-state.json already reads status=ready_for_cowork_audit with a full 40-character last_completed_head, and make no further metadata commits after it.",
-    "Leave the branch head equal to that sealed candidate, or check the audit worktree out at it detached.",
-    "Regenerate the independent review against that candidate, correcting the false cowork_verdict-absent claim and recording real findings.",
-    "State how Task 8 was satisfied and record its gate, including whether any credentialed historical-data access occurred and under what authorization.",
-    "Re-request the audit when the execution environment is available so all eleven gates can be independently re-run."
+  "findings": [
+    {
+      "id": "P9-A-O1",
+      "severity": "OBSERVATION",
+      "title": "Forward-looking sentences inside the commit that already satisfied them",
+      "detail": "PROJECT.md section 94 ends with 'The independent Codex reviewer must generate reports/phase9/phase9_codex_review.json after this payload is stable', section 95 says the final candidate 'must still be supplied out of band after independent Codex review', and README.md says the payload is 'pending independent Codex review and creation of one exact final candidate commit'. All three were written before the review existed and before the sealing commit was made, and all three are contained in the very commit that satisfied them.",
+      "impact": "None on correctness or safety. The documents under-claim rather than over-claim, which is the safe direction. A reader of the candidate alone may briefly think more steps remain than actually do.",
+      "recommendation": "If any future section amends these, phrase completion statements in the past tense relative to the containing commit, or keep the forward-looking wording in the request artifact only."
+    },
+    {
+      "id": "P9-A-O2",
+      "severity": "OBSERVATION",
+      "title": "Preserved section 93 still points at the superseded gate audit",
+      "detail": "PROJECT.md section 93, correctly preserved byte-for-byte, still reads 'The independent gate audit remains f957321a16e31ecbc1cf1eb1029ef628091a8ebfe3a84279f5512fa8b426ad16'. That audit was bound to the pre-fix state and is now explicitly listed in the audit request's do_not_reuse. Sections 94 and 95 supersede it with f07454ad.",
+      "impact": "Inherent to append-only documentation and preferable to editing history. A reader who consults section 93 in isolation gets a stale pointer.",
+      "recommendation": "Do not edit section 93. If a navigational aid is wanted, add the forward pointer in a new section rather than amending the old one."
+    },
+    {
+      "id": "P9-A-O3",
+      "severity": "OBSERVATION",
+      "title": "Heading convention drift between sections 94 and 95",
+      "detail": "Section 94 uses '### §94 ...' while section 95 uses '## 95. ...'. Cosmetic only.",
+      "impact": "None.",
+      "recommendation": "Match the established '### §NN' form in future sections."
+    },
+    {
+      "id": "P9-A-O4",
+      "severity": "OBSERVATION",
+      "title": "The final independent review again reports zero findings in every severity class",
+      "detail": "phase9_codex_review.json reports 0 Critical, 0 Important, 0 Minor. A zero-finding independent review was itself an Important finding (P9-I-2) in the 2026-08-22 rejection.",
+      "why_cowork_accepts_it_here": "The circumstances are materially different. The same reviewer lineage raised six real defects on this candidate across three earlier rounds, including two Criticals that forced two separate fix rounds, so it has demonstrated willingness to reject. This review's declared scope is the narrow closure-documentation payload, not the implementation. It explicitly declines to claim work it did not do: containing_commit null, containing_commit_claimed false, tests not rerun, and a limitation that it did not rerun the production AST closure helper. Its approval_scope expressly disclaims consolidated approval, Gate A, approval to trade and evidence of profitability. Cowork additionally performed its own verification rather than relying on that review.",
+      "impact": "None on this verdict.",
+      "recommendation": "Continue to treat a zero-finding review as corroboration, never as a substitute for independent verification."
+    },
+    {
+      "id": "P9-A-O5",
+      "severity": "OBSERVATION",
+      "class": "disclosed_auditor_limitation",
+      "title": "Cowork could not execute the test suite and did not",
+      "detail": "The shell available to this session is a Linux VM running Python 3.10.12; the project requires 3.11+ and its virtual environment is a Windows .venv that cannot be executed from that VM. Cowork therefore ran no pytest, no ruff, no black and no production code.",
+      "what_cowork_did_instead": "Cowork verified the things it could verify from the object database, and verified them independently rather than accepting assertions: candidate binding, scope containment, all 87 committed blob digests, the canonical payload length and aggregate identity by two separate routes, the single transcription error and its exact character, all seven base-relative closure digest pairs, every dual-form evidence hash and the line-ending rule, incident-evidence freeze by last-modifying commit, section 93 preservation, Gate A thresholds, per-run round-trip arithmetic and strategy enablement.",
+      "impact": "Cowork's acceptance of the 2,036 passed / 1 skipped result rests on the independent audit f07454ad. Cowork verified that audit's commit binding, its preflight and post-check anti-drift controls, its runtime isolation, and reproduced its engine-identity result by the same method, but did not re-execute its test runs.",
+      "recommendation": "State this limitation in any future handoff that relies on this verdict. It is disclosed here so that no reader mistakes the scope of what Cowork personally reproduced."
+    }
   ],
-
-  "actions_not_taken": [
-    "No code, test, configuration, or documentation file was modified.",
-    "No strategy YAML was enabled.",
-    "No commit, push, tag, amend, reset, checkout, or history operation was performed.",
-    "No .env, credential, or secret was read.",
-    "No broker, Alpaca, paper, or live endpoint was contacted.",
-    "No order was submitted, replaced, or cancelled.",
-    "Gate A was not authorized.",
-    "Phase 10 was not started."
-  ]
+  "finding_counts": {
+    "Blocking": 0,
+    "Critical": 0,
+    "Important": 0,
+    "Minor": 0,
+    "Observation": 5
+  },
+  "terminal_state_statement": {
+    "phase_9_audited": true,
+    "phase_9_approved": true,
+    "certified_ready_for_cowork_audit": true,
+    "audit_discharged": true,
+    "governance_handoff_authorized": true,
+    "what_this_approval_means": "Phase 9's governance, remediation and evidence are complete and sound. The capital-safety defect that stopped the Option E run was real, was correctly refused by the system rather than silently traded through, was remediated under binding conditions, was independently reviewed three times and gate-audited once at the exact candidate, and every artifact in the chain is hash-bound and reproducible. The process worked.",
+    "what_this_approval_does_not_mean": "It does not mean validation succeeded. Task 8's disposition is EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A, and the arithmetic is not close: 30 scored completed round trips against a required minimum of 100, with six of twelve runs producing none at all, SPY and QQQ inconclusive, GLD negative at every cost multiplier, USO positive at six, and BTC capital-safety ineligible. Nothing in this audit is evidence of profitability, and nothing in it authorizes trading.",
+    "gate_a_position": "Gate A is NOT authorized and is NOT reached. Cowork does not authorize Gate A, has not been asked to, and could not on this evidence even if asked: the preserved result does not meet the configured minimum_oos_round_trips of 100. Gate A remains Mark's explicit decision, and on the current evidence the honest recommendation is that it should not be taken.",
+    "next_step_is_not_paper_trading": "The natural next step is A-5 observability work, not paper trading. Until the pipeline can distinguish 'no signal' from 'no scored round trip', a future holdout window would be spent on numbers nobody can interpret, which is exactly what happened here. Holdout windows are scarce; the next genuinely fresh one is roughly a year away."
+  },
+  "standing_boundaries_unchanged": [
+    "A-5 is OPEN and NON-DOWNGRADEABLE. It blocks any future holdout execution adjudication until the pipeline separately counts emitted signals, admitted entries, fills, open-at-end positions and scored completed round trips, with synthetic coverage at exactly SPY 1.5 sigma and QQQ 1.8 sigma including pre-score warm-up and a score boundary.",
+    "Option E authority is exhausted and may not be reused, extended or reinterpreted. Any future holdout execution requires fresh explicit authorization from Mark followed by a separate Cowork execution adjudication, after A-5 is closed.",
+    "The 2025-08-01..2026-08-01 window is consumed. The identity-laundering prohibition continues to bar minting any new dataset or policy identity over it.",
+    "The original seal and every incident, rejection, receipt, sidecar, terminal and historical audit artifact remain immutable. No retroactive completion marker may ever be published for any of the 15 run key digests.",
+    "Gate A, paper trading and live trading remain unauthorized. Live additionally requires Mark's explicit in-session confirmation.",
+    "Broker, account and order endpoints, credentials and network access remain unauthorized.",
+    "No candidate, parameter, fold, window, cost, data or policy-semantic change is authorized.",
+    "No strategy YAML may be enabled."
+  ],
+  "authorizations_granted": [
+    "Discharge of the Phase 9 consolidated Cowork audit against exact candidate 9979d0fc5422d3622e4a45140cbfa15ff542efde.",
+    "Recording Phase 9 as audited and approved, with Task 8 closed as EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A and Task 9 closed as documentation and evidence reseal.",
+    "Governance handoff to Mark for a decision on what Phase 9's insufficient validation result means for the roadmap."
+  ],
+  "authorizations_withheld": [
+    "Gate A",
+    "paper trading",
+    "live trading",
+    "any additional or repeated holdout execution",
+    "reuse, extension or reinterpretation of the exhausted Option E authority",
+    "any retroactive completion marker",
+    "broker, account or order endpoint access",
+    "credential access",
+    "network access",
+    "enabling any strategy YAML",
+    "any candidate, parameter, fold, window, cost, data or policy-semantic change",
+    "any modification to the original seal or to incident, rejection, receipt, sidecar or terminal evidence"
+  ],
+  "actions_not_taken": {
+    "production_or_test_code_edited": false,
+    "candidate_modified": false,
+    "git_state_modified": false,
+    "commit_created": false,
+    "push_performed": false,
+    "phase9_state_modified": false,
+    "phase9_codex_review_authored_by_cowork": false,
+    "documentation_audit_authored_by_cowork": false,
+    "ready_for_cowork_audit_set_by_cowork": false,
+    "tests_executed": false,
+    "validation_or_holdout_executed": false,
+    "holdout_or_seal_read": false,
+    "credentials_or_network_accessed": false,
+    "broker_account_or_order_endpoint_accessed": false,
+    "strategy_yaml_enabled": false,
+    "prior_rejection_evidence_altered": false
+  },
+  "cowork_statement": "Cowork audited the exact committed candidate 9979d0fc and did not substitute working-tree content for it. The entry condition was set by Codex inside the audited commit, not by Cowork; Cowork has never written to automation/claude/phase9-state.json, reports/phase9/phase9_codex_review.json or reports/phase9/documentation_audit.json, and declined to author the latter two when previously asked, because an auditor who writes the evidence or sets their own entry condition is not an auditor. Where a claim could be reproduced rather than accepted, Cowork reproduced it: the 87-blob engine identity twice by independent routes, the exact character of the single transcription error, all seven base-relative closure digest pairs, every dual-form evidence hash, the incident-evidence freeze, the preservation of section 93, and the round-trip arithmetic from the primary incident record. Cowork could not run the test suite and says so plainly rather than implying otherwise. This approval is of process, remediation and evidence. It is emphatically not a statement that the strategies work. The single most important sentence in this artifact is that 30 scored completed round trips against a required 100 is not a near miss, and that the correct response to it is observability work and patience, not a Gate A decision. This will eventually trade real money, and the discipline that produced a refusal instead of an unprotected position is the reason it is safe to approve anything here at all.",
+  "next_required_step": "Hand off to Mark. Phase 9 is audited and approved; Gate A is not authorized and is not recommended on this evidence. The substantive decision now is his: close A-5's observability gap first, then decide whether and when to spend a fresh holdout window under new authorization."
 }
