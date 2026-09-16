@@ -2,19 +2,62 @@
   "schema_version": 1,
   "artifact": "phase9_cowork_audit_request",
   "phase": 9,
-  "status": "BLOCKED_PENDING_TASK8",
+  "status": "READY_FOR_EXACT_CANDIDATE_SUBMISSION",
   "candidate_commit": null,
+  "candidate_commit_binding": {
+    "method": "out_of_band_after_containing_commit_exists",
+    "rule": "The submitted candidate must equal final local and remote codex/phase-9 HEAD. No tracked artifact attempts to self-bind its containing commit, and no later commit or amend is permitted."
+  },
   "branch": "codex/phase-9",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
-  "required_action": "Do not audit yet. Complete Task 8 historical execution/evidence after explicit human authorization, regenerate independent review/documentation evidence, then create one final audit candidate at branch HEAD and stop committing.",
-  "do_not_reuse": [
-    "reports/phase9/phase9_cowork_audit.json for candidate 1125708a",
-    "Any audit result for c463432, the parent of c0247f3, or branch master"
-  ],
+  "internal_bindings": {
+    "remediation_commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+    "remediation_base_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "final_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "receipts_engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "closure_record": {
+      "path": "reports/phase9/task9_closure_reseal.json",
+      "binding": "same containing candidate commit"
+    },
+    "cowork_review": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_cowork_review.json",
+      "sha256": "616bf0dedaa673b0b9a503ba4bde1221d2d3eef5671ab3c2aa1fe09037c092bb"
+    },
+    "final_gate_audit": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json",
+      "sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "verdict": "PASS"
+    },
+    "final_gate_audit_correction": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit_correction.json",
+      "sha256": "efbed4bfb104c4e261e68ae1f927d48d11d7e5d785af037990785a72145972bb",
+      "correction_mode": "append_only",
+      "verdict": "PASS",
+      "original_audit_sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "corrected_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d"
+    }
+  },
+  "task8_disposition": "EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A",
+  "required_action": "After independent Codex review generates reports/phase9/phase9_codex_review.json, create one final audit-candidate commit, push it, provide its exact full hash out of band, and make no later commit or amend before Cowork audits that exact HEAD.",
+  "open_gate": {
+    "id": "A-5",
+    "status": "open",
+    "effect": "Blocks any future holdout execution adjudication; it does not block Task 8 remediation closure or this documentation reseal."
+  },
   "boundaries": [
+    "Do not run or access any additional holdout.",
+    "Do not reuse, extend, or reinterpret exhausted Option E authority.",
+    "Do not publish retroactive completion markers.",
     "Do not enable strategy YAML.",
     "Do not authorize Gate A inside this audit.",
-    "Do not access credentials or broker endpoints.",
-    "Do not start paper or live trading inside this audit."
+    "Do not access credentials, network, broker, account, or order endpoints.",
+    "Do not start paper or live trading.",
+    "Do not modify candidate, parameter, fold, window, cost, data, or policy semantics.",
+    "Do not modify original seal, incident, rejection, receipt, sidecar, or terminal evidence."
+  ],
+  "do_not_reuse": [
+    "reports/phase9/phase9_cowork_audit.json or its rejected historical candidate",
+    "reports/phase9/task8_partial_fill_lifecycle_codex_gate_audit.json as evidence for the final remediation candidate",
+    "Any candidate hash other than the final containing commit supplied out of band"
   ]
 }

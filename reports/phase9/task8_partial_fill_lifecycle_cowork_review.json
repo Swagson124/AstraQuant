@@ -1,0 +1,451 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_cowork_review",
+  "decision": "APPROVE_WITH_CONDITIONS",
+  "status": "task8_remediation_approved_task8_closable_task9_authorized_subject_to_conditions",
+  "adjudicated_by": "Cowork (independent auditor; not the implementer)",
+  "adjudicated_at_utc": "2026-09-16T00:27:10Z",
+  "append_only_note": "This artifact is append-only. Nothing in it edits, supersedes, or retracts any prior Cowork adjudication, Codex review, incident record, receipt, terminal record, sidecar, marker, manifest, or the original holdout seal. Corrections to prior Cowork rulings, where required, are recorded as new numbered self-corrections rather than in-place edits.",
+  "reviewed_candidate": {
+    "commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+    "subject": "fix: harden partial-fill lifecycle remediation",
+    "parent": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "branch": "codex/phase-9",
+    "head_equals_candidate": true,
+    "origin_codex_phase9_equals_candidate": true,
+    "review_basis": "the exact committed tree at 7fbcb39, read via git object database; working-tree content was not substituted for the commit",
+    "working_tree_divergence_from_candidate": "none in content; two evidence artifacts differ from their blobs only by CRLF line endings (see finding F-4)",
+    "untracked_paths_excluded_from_candidate": [
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase9-runner/",
+      "reports/phase9/COWORK_SESSION_HANDOFF.md",
+      "reports/phase9/PHASE9_RESEAL_HANDOFF.md"
+    ]
+  },
+  "actions_taken": {
+    "read_only_review": true,
+    "production_or_test_code_edited": false,
+    "tests_executed": false,
+    "validation_or_holdout_executed": false,
+    "holdout_or_seal_read": false,
+    "credentials_or_network_accessed": false,
+    "broker_account_or_order_endpoint_accessed": false,
+    "gate_a_authorized": false,
+    "paper_or_live_authorized": false,
+    "option_e_authority_reused": false,
+    "completion_markers_published": false,
+    "git_state_modified": false,
+    "commit_or_push_performed": false,
+    "phase9_state_modified": false
+  },
+  "governing_authority_verified": {
+    "task8_option_e_execution_incident_cowork_adjudication.json": "ac2c0ce295399267e9fd988099e85f31fd202fac854e2c06db0c51845d418f25",
+    "task8_partial_fill_lifecycle_scope_amendment_cowork_adjudication.json": "5329c3625a81f4e44956891bf91ed454e32c712b6f7490e1724a0d5a202dc13b",
+    "task8_partial_fill_lifecycle_schema_scope_amendment_cowork_adjudication.json": "3381268ac88b86772ded249a60f86fe65f47c5ebac0a187327c9e7f9cf7a3064",
+    "task8_partial_fill_lifecycle_phase8_scope_amendment_cowork_adjudication.json": "508975ada09412099177e10fb9c58cc8962cf7e6b08e1b7f2cc0e6d81842abe0",
+    "all_four_byte_unchanged_at_candidate": true
+  },
+  "codex_evidence_hashes_verified": {
+    "task8_partial_fill_lifecycle_codex_review.json": {
+      "claimed": "d307b91d946a6d7e2e869202bf3daddd8f5bb470be8785ee56f6d261969bf91c",
+      "verified_against": "stored blob (LF)",
+      "match": true
+    },
+    "task8_partial_fill_lifecycle_codex_rereview_round1.json": {
+      "claimed": "68381a9e5096988fe45cfdd5a86ecd514bd22215ba19006449a04d5190709d4c",
+      "verified_against": "stored blob (LF)",
+      "match": true
+    },
+    "task8_partial_fill_lifecycle_codex_rereview_round2.json": {
+      "claimed": "2fdc46f812e288a7fee914632acaebf3e014cfed9490ac9d6246c3000848167d",
+      "verified_against": "stored blob (LF)",
+      "match": true
+    },
+    "task8_partial_fill_lifecycle_codex_gate_audit.json": {
+      "claimed": "f957321a16e31ecbc1cf1eb1029ef628091a8ebfe3a84279f5512fa8b426ad16",
+      "verified_against": "stored blob (LF)",
+      "match": true
+    },
+    "task8_partial_fill_lifecycle_engine_identity.json": {
+      "claimed": "d483ed030daf5cb42c29b0c26fa249d8e3415c6f9af35423ac555cb89d0e0fe0",
+      "verified_against": "checked-out working-tree form (CRLF); stored blob hashes to 2caa0b6ce8198e4c1bcc2eceb14408eb523a8dac27e04c63b47d02fa309030c3",
+      "match": true,
+      "note": "content identical; convention differs — see finding F-4"
+    },
+    "task8_partial_fill_lifecycle_implementation_report.json": {
+      "claimed": "4db8a24bda83ed56568b903d24573e1d5f16a51a09d6aff5c93b7e6abcc4ca61",
+      "verified_against": "checked-out working-tree form (CRLF)",
+      "match": true,
+      "note": "content identical; convention differs — see finding F-4"
+    }
+  },
+  "independent_verification": {
+    "scope_ceiling": {
+      "method": "Union of the four approval requests' enumerated paths, compared against git diff --name-only fcd728c2..7fbcb39.",
+      "approved_production_paths": 10,
+      "approved_test_paths": 11,
+      "changed_production_paths": 7,
+      "changed_test_paths": 5,
+      "paths_outside_ceiling": 0,
+      "ninth_production_owner_added": false,
+      "s6_must_change_false_paths_touched": 0,
+      "config_changes": 0,
+      "data_changes": 0,
+      "scripts_changes": 0,
+      "unused_approved_headroom": {
+        "production": [
+          "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+          "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+          "src/tradebot/execution/admission/store.py"
+        ],
+        "tests": [
+          "tests/backtest/test_runner.py",
+          "tests/test_admission_gateway.py",
+          "tests/test_execution_lifecycle_store.py",
+          "tests/test_phase7b_close_reservation_admission.py",
+          "tests/test_protective_exit_handoff.py",
+          "tests/test_admission_execution_gateway.py"
+        ]
+      }
+    },
+    "a1_predicate_equivalence": {
+      "method": "Extracted the three pre-remediation `if (...)` disjunctions at fcd728c2 and the three `X_authority = not (...)` bodies at 7fbcb39, normalized leading or/and tokens and whitespace, rejoined wrapped continuations, and compared conjunct lists and their SHA-256.",
+      "full_entry_authority": {
+        "conjuncts": 11,
+        "old_sha256_prefix": "3acb20a66bdc7c70",
+        "new_sha256_prefix": "3acb20a66bdc7c70",
+        "identical": true
+      },
+      "full_cpa_authority": {
+        "conjuncts": 11,
+        "old_sha256_prefix": "230f9fcf11575ccd",
+        "new_sha256_prefix": "230f9fcf11575ccd",
+        "identical": true
+      },
+      "full_parent_order_authority": {
+        "conjuncts": 15,
+        "old_sha256_prefix": "1b663da9a62649c6",
+        "new_sha256_prefix": "1b663da9a62649c6",
+        "identical": true
+      },
+      "disjointness_proof": "full_entry_authority requires parent state == 'FILLED'; partial_entry_authority requires parent state == 'PARTIALLY_FILLED'. The two are mutually exclusive, so for any row the old code accepted or rejected, the new raise condition `not full and not partial` reduces exactly to the old disjunction. partial_cpa_authority and partial_parent_order_authority each carry partial_entry_authority as their first conjunct, so the entire partial path inherits that disjointness.",
+      "conclusion": "A-1 satisfied. The existing predicate is not widened, parameterized, branched or softened; the partial path is a separate, independently authenticated seam with its own entry condition."
+    },
+    "s1_pure_insertion": {
+      "method": "Located the V7 construction in phase7b_schema.py and verified the module's own import-time guards rather than relying on a one-time comparison.",
+      "insertion_point_uniqueness_guard": "if V6_INSERT_SHAPE_TRIGGER_DDL.count(_V7_INSERTION_POINT) != 1: raise AssertionError(\"phase_7b_v7 insertion point is not unique\")",
+      "pure_insertion_guard": "if V7_INSERT_SHAPE_TRIGGER_DDL.replace(V7_PARTIAL_ENTRY_BRANCH_DDL, \"\", 1) != V6_INSERT_SHAPE_TRIGGER_DDL: raise AssertionError(\"phase_7b_v7 must add exactly one fourth OR branch\")",
+      "v5_and_v6_construction_region_byte_identical_old_vs_new": true,
+      "v5_region_sha256": "17feff178edcc85e90046f6db6636bf2d5aedc599a7118557f51e5e338c46d26",
+      "conclusion": "S-1 satisfied, and satisfied more strongly than required: pure insertion of exactly one fourth OR branch is enforced at import time by the module itself, so it cannot silently regress. The three existing branches are byte-identical by construction, not by inspection."
+    },
+    "schema_fingerprint_disclosure": {
+      "phase7b_aggregate_before": "7a9a40fa3074ab7ca7bc36db6181d1111ceaf27591991a8d22e9cfbc1d6d7fbb",
+      "phase7b_aggregate_after": "471606d78214e5048baf5f5f391747182c09132cbd443b95bc5f21513b63a19b",
+      "phase7b_v7_narrow_fingerprint": "fe09a4d237f5362b38a754e074aaf29d3d2cc5f0cf7f9ceeccbf404ff528079c",
+      "phase7b_v6_scope_under_v7_fingerprint": "58a6cb0646b4cc30a65afab709b47b1f462ee9f299e01836d93d3d734386d02c",
+      "phase8_migration_checksum_unchanged": "0625bd315e8fed480d647488913701d034bf04809f9c3e4f56eaec762322301a",
+      "phase8_successor_trigger_fingerprint_unchanged": "08f9e1e42774a4d96a4d671d22cbd187a82b23d354911a3a1bb5073f52a3381e",
+      "every_recorded_constant_found_exactly_once_in_source": true
+    },
+    "p1_p2_seal_integrity": {
+      "phase8_execution_schema_lines_1_to_5131_byte_identical": true,
+      "region_sha256": "863fdeea39ade90391846ee9ec921fb65d8d1d33b06f32b27656722621c372fa",
+      "_SUCCESSOR_PHASE7B_FINGERPRINT": "line 111, unchanged",
+      "_SUCCESSOR_PHASE7B_FINGERPRINT_V3": "line 1342, unchanged",
+      "_SUCCESSOR_PHASE7B_FINGERPRINT_V4": "line 2785, unchanged",
+      "_SUCCESSOR_TRIGGER_FINGERPRINT": "line 110, unchanged",
+      "MIGRATION_CHECKSUM": "line 103, unchanged",
+      "compute_owned_schema_fingerprint": "line 146, unchanged",
+      "verify_phase7b_successor": "line 155, unchanged",
+      "verify_v9_schema_authority": "line 5065, unchanged and still dispatched",
+      "verify_v9_schema_authority_under_phase7b_v7": "line 5217, new minimally duplicated verifier",
+      "three_way_conjunction_line_171": "row[\"schema_fingerprint\"] == live == _SUCCESSOR_TRIGGER_FINGERPRINT — byte-identical, sole occurrence, and reproduced verbatim inside the new verifier",
+      "conclusion": "P-1 and P-2 satisfied."
+    },
+    "p3_no_permissive_widening": {
+      "method": "Inspected both changed verifier seams and searched every added line for membership-style fingerprint acceptance.",
+      "phase7b_verify_v5_noop": "Dispatches on presence of the durable phase_7b_v7 ledger row. Absent → the original verify_phase7b_successor call, byte-identical. Present → verify_v9_schema_authority_under_phase7b_v7. No accept-either set.",
+      "phase8_migrate_v9_noop": "Same exact-dispatch shape on phase7b_schema.MIGRATION_VERSION_V7.",
+      "phase7b_verify_v6_ledger_and_fingerprint": "The original three-way conjunction is preserved verbatim as the primary accept-and-return path. The added path requires all of: durable v7 ledger row present, ledger fingerprint still exactly _PHASE7B_V6_NARROW_OWNED_SCHEMA_FINGERPRINT, live fingerprint exactly _PHASE7B_V7_SUCCESSOR_V6_SCOPE_FINGERPRINT, and then delegates to _verify_v7_ledger_and_fingerprint. Each accepted state is an exact equality against exactly one pinned constant; neither is a subset or membership test.",
+      "new_verifier_adds_a_control": "verify_v9_schema_authority_under_phase7b_v7 raises Phase8ExecutionSchemaDriftError on any unknown phase_7b_* ledger version — a tightening the pre-existing path did not have.",
+      "membership_widening_found": false,
+      "conclusion": "P-3 satisfied. Each authority level verifies exactly one expected aggregate."
+    },
+    "test_baselines": {
+      "method": "Counted `def test_` definitions and pytest skip/xfail markers in both revisions, and counted deleted lines per test file.",
+      "tests/test_protective_exit_handoff.py": "352 -> 352, skip/xfail 1 -> 1 (A-2 baseline held)",
+      "tests/test_phase7b_close_reservation_admission.py": "120 -> 120, skip/xfail 0 -> 0 (A-2 baseline held)",
+      "tests/test_admission_execution_gateway.py": "41 -> 41, skip/xfail 0 -> 0 (A-2 baseline held)",
+      "tests/test_admission_phase7b_schema.py": "142 -> 149, skip/xfail 0 -> 0 (S-5 baseline held, additive)",
+      "tests/test_phase8_execution_schema.py": "326 -> 332, skip/xfail 0 -> 0 (P-5 baseline held, additive)",
+      "tests/test_oto_protection_store.py": "47 -> 48",
+      "tests/backtest/test_execution.py": "178 -> 179",
+      "tests/backtest/test_partial_fill_protection_lifecycle.py": "new file, 6 test functions",
+      "repo_wide_tests_dir": "5834 -> 5855 test functions (+21); skip/xfail markers 26 -> 26 (unchanged)",
+      "total_deleted_lines_across_all_test_files": 1,
+      "the_single_deletion": "tests/test_oto_protection_store.py — one `from ... import migrate_phase7b_schema` line expanded into a multi-name import. No test function, name, or assertion was deleted, renamed, skipped, xfailed, or weakened.",
+      "s4_carveout_used": false,
+      "s4_note": "Because P-1's re-pin pattern was followed rather than editing sealed pins in place, no pre-existing test pinned a fingerprint that changed. The S-4 carve-out was therefore not needed, which is a stronger outcome than S-4 required.",
+      "conclusion": "A-2, S-5 and P-5 satisfied."
+    },
+    "a3_crash_window_coverage": {
+      "regression": "tests/backtest/test_partial_fill_protection_lifecycle.py::test_partial_exit_handler_confirm_interruption_recovers_expected_identity_without_second_sell",
+      "what_it_actually_proves": [
+        "It prepares the partial close, calls the real handler's replace_protection, asserts ReplacementOutcome.CONFIRMED, and then simulates the crash by never calling confirm and closing the connection — the interruption point is between supersession and claim, exactly as A-3 requires.",
+        "At that instant it asserts the durable state fails closed: pending close state == 'RESERVED', claimed_client_order_id IS NULL, no orders row for the replacement, and the superseded protective stop still ACTIVE with covered_quantity == granted_quantity.",
+        "It asserts resolve_live_target_for_exit raises ProtectiveExitHandoffRelationshipMismatchError and that conn.total_changes is unchanged — the refusal performs zero DML.",
+        "On restart it patches ProtectiveExitHandoffStore.prepare_partial_entry_exit to raise, proving recovery must route through reconstruct_prepared_partial_entry_exit rather than re-preparing.",
+        "It asserts the broker's own open-order list contains exactly one SELL for the symbol, and that it is the deterministic replacement id — the no-second-SELL and no-overlapping-sell-authority proofs are taken from broker state, not from a durable flag.",
+        "It asserts adoption: close state SUBMITTED, claimed_client_order_id == expected_client_order_id, durable order row submitted with a broker_order_id."
+      ],
+      "supporting_regressions": [
+        "test_partial_exit_prepare_is_reserved_intent_without_sell_authority",
+        "test_partial_entry_exit_replaces_exact_protection_and_cancels_parent_remainder",
+        "test_partial_exit_confirmation_rejects_non_exact_result_type_before_dml",
+        "test_partial_exit_confirmation_reconstructs_hostile_model_construct_before_dml",
+        "test_partial_exit_confirmation_rejects_valid_durable_economics_mismatch_before_dml",
+        "test_partial_oto_parent_fill_activates_exact_quantity_matched_child",
+        "test_repeated_partial_entry_growth_returns_current_durable_and_child_quantity"
+      ],
+      "conclusion": "A-3 satisfied. Atomicity is demonstrated rather than asserted, and the demonstration is of the right shape: a real interruption, a fail-closed durable state, zero DML on refusal, and a single broker-side SELL after replay."
+    },
+    "s2_negative_boundary_coverage": {
+      "filled_quantity_zero": "test_v7_partial_insert_rejects_zero_fill",
+      "filled_quantity_equals_original_must_route_through_existing_branch": "test_v7_partial_insert_rejects_full_fill_instead_of_using_new_branch",
+      "released_quantity_greater_than_zero": "test_v7_partial_insert_rejects_released_quantity",
+      "quantity_chain_member_not_equal_to_authenticated_entry_filled_quantity": "test_v7_partial_insert_rejects_every_unequal_quantity_chain_member",
+      "reservation_kind_outside_intended": "test_v7_partial_insert_rejects_wrong_reservation_kind",
+      "active_trigger_integrity_hold": "test_v7_partial_insert_rejects_active_integrity_hold",
+      "positive_acceptance": "test_v7_oto_child_insert_accepts_exact_identity_bound_live_partial_entry_shape",
+      "all_six_named_boundaries_covered": true,
+      "conclusion": "S-2 satisfied."
+    },
+    "p4_negative_regression_coverage": {
+      "forged_phase7b_successor_fingerprint": "test_phase7b_v7_verifier_rejects_forged_trigger_successor",
+      "missing_or_invalid_phase8_execution_ledger_row": "test_phase7b_v7_verifier_rejects_missing_or_invalid_phase8_v9_ledger",
+      "missing_phase7b_v6_ledger_row": "test_phase7b_v7_verifier_rejects_missing_v6_ledger",
+      "unexpected_or_unknown_successor": "test_phase7b_v7_verifier_rejects_unknown_successor_ledger",
+      "positive_fresh_and_populated_upgrade_and_noop": "test_phase7b_v7_fresh_populated_upgrade_and_noop_preserve_history",
+      "phase8_exposes_new_verifier": "test_phase8_exposes_exact_phase7b_v7_successor_verifier",
+      "all_four_required_negatives_present": true,
+      "conclusion": "P-4 satisfied."
+    },
+    "capital_safety_properties": {
+      "no_database_transaction_spans_the_broker_facing_handler_call": {
+        "verified": true,
+        "method": "Traced both gateway call sites. prepare_partial_entry_exit and reconstruct_prepared_partial_entry_exit each return from inside `with self._uow.transaction()`, committing on exit. AdmissionExecutionGateway then calls self._handler.replace_protection(...) outside any transaction, and confirm_partial_entry_exit opens a fresh transaction afterwards. The gateway performs no DML of its own between the two halves. The unit-of-work raises UnitOfWorkAlreadyActiveError on nesting, so an accidental enclosing transaction would fail loudly rather than silently span the call."
+      },
+      "crash_replay_adopts_without_issuing_a_second_sell": {
+        "verified": true,
+        "method": "Deterministic expected_client_order_id, its strategy_signal_v1 scheme/version, and its parent trigger_signal_envelope provenance are written into the close_reservations row in the same transaction as the RESERVED insert, before any broker call. Reconstruction recomputes that identity from the parent's decision time and refuses unless it matches the durable value exactly, along with the parent, superseded close, ACTIVE stop, submitted target, quantities, scales, strategy, symbol, side, order type and time-in-force. Replay re-submits the same id, which the handler resolves idempotently. Proven by the interruption regression's assertion that exactly one SELL is open at the broker."
+      },
+      "active_protective_authority_equals_open_quantity_at_every_instant": {
+        "verified": true,
+        "method": "partial_entry_authority requires filled_quantity == granted_quantity and original_quantity == granted_quantity + remaining_quantity; the CPA path requires authorized_quantity == original_quantity while activated_quantity == converted_quantity == granted_quantity; the parent order path requires quantity == original units and filled_quantity == granted units. The V7 trigger branch independently re-imposes the same chain at the database, including oec.max_quantity = er.filled_quantity and pe.max_attributed_quantity_reached = er.filled_quantity. A full-size child against a partial fill is therefore rejected at both the Python seam and the installed trigger."
+      },
+      "no_instant_of_overlapping_sell_authority": {
+        "verified": true,
+        "method": "RESERVED is not sell authority; prepare creates only a RESERVED obligation and leaves existing protection live. Before proceeding, prepare requires min(parent_available, broker_quantity - other_committed) == granted_quantity, where other_committed is symbol-wide committed sell quantity. The transition itself is a single atomic broker replacement; confirmation refuses unless result.outcome is CONFIRMED and the old target's status is terminal (not HELD, SUBMITTED or PARTIALLY_FILLED)."
+      },
+      "no_instant_of_open_quantity_with_zero_protection": {
+        "verified": true,
+        "method": "The old stop is superseded only inside the confirmation transaction, which runs after the broker has already confirmed that the replacement is live. Protection is therefore never released in anticipation of a replacement."
+      },
+      "fail_closed_before_dml": {
+        "verified": true,
+        "method": "confirm_partial_entry_exit validates the exact ReplacementResult type, re-validates a canonical round-trip of the model, and checks the full durable economics conjunction before issuing any write. Three dedicated regressions assert refusal before DML, including a hostile model_construct case."
+      }
+    },
+    "engine_identity": {
+      "method": "Recomputed twice and independently: first from the artifact's own recorded per-file digests, then by re-hashing all 87 files from their committed blobs at 7fbcb39 and rebuilding the canonical payload sha256(json.dumps({artifact_schema_version:3, source_digests:[{identity,digest}] sorted by identity, run_id_schema_version:3}, sort_keys=True, separators=(',',':'))). Cowork did not import the production helper.",
+      "recorded_new_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "cowork_recomputed_from_artifact_digests": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "cowork_recomputed_from_committed_blobs": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "match": true,
+      "per_file_digest_mismatches_vs_commit": 0,
+      "files_listed_but_absent_at_commit": 0,
+      "input_file_count": 87,
+      "cowork_recomputed_predecessor_at_base_head_fcd728c2": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+      "changed_closure_files_relative_to_base_head": 7,
+      "conclusion": "The authoritative new engine identity is correct and is bound to this exact commit, not to a working tree. Its immediate predecessor is exactly f9f52f49..., the identity under which the 12 receipts and 3 terminal records were produced, so the supersession relationship is direct and unambiguous. See finding F-1 for a defect in how the standalone engine-identity artifact states that predecessor."
+    },
+    "evidence_immutability": {
+      "method": "Full tree object comparison between fcd728c2 and 7fbcb39 (512 paths at the candidate).",
+      "paths_changed": 20,
+      "seal_receipt_terminal_sidecar_marker_manifest_holdout_completion_incident_artifacts_touched": 0,
+      "data_paths_touched": 0,
+      "config_paths_touched": 0,
+      "scripts_paths_touched": 0,
+      "automation_paths_touched": [
+        "automation/claude/phase9-state.json"
+      ],
+      "phase9_state_change_reviewed": "Advances last_completed_head, adds one codex-review gate label, rewrites next_task and remaining_roadmap, and appends to notes. It does NOT set ready_for_cowork_audit, does NOT declare Task 8 complete, does NOT claim Gate A, and does NOT add any completion marker for any of the 15 run key digests. Status remains human_required.",
+      "conclusion": "R-2, R-4 and R-6 satisfied at the candidate. Cowork did not re-open the out-of-repo Option E output/work namespaces during this review; the committed evidence corpus is byte-unchanged."
+    }
+  },
+  "binding_condition_determinations": {
+    "R-1": "SATISFIED. No fail-closed control weakened, special-cased, bypassed or narrowed. The three full-authority predicates are conjunct-identical. The three changed verifier seams dispatch exactly on durable ledger rows and each level verifies exactly one pinned aggregate; the new Phase 8 verifier adds an unknown-successor rejection the old path lacked. The V7 trigger is a pure insertion enforced by an import-time guard. The remediation closes the lifecycle gap; it does not make the observed refusal stop firing.",
+    "R-2": "SATISFIED. Zero data/ changes; synthetic fixtures only; no holdout series, window, or run key digest touched.",
+    "R-3": "SATISFIED. Protective authority is bound to actual filled quantity at the Python seam and independently at the installed trigger; overlapping sell authority is blocked by the symbol-wide committed-sell accounting and by the atomic-replacement requirement.",
+    "R-4": "SATISFIED. No incident evidence altered; no retroactive completion marker; no run key digest reassigned or reused.",
+    "R-5": "SATISFIED IN SUBSTANCE, DEFECTIVE IN ONE RECORD. The new closure identity is computed and recorded with its full 87-file list and per-file digests, and Cowork reproduced it independently. f9f52f49... is preserved in the implementation report's engine_identity.previous and in fix_round_1.engine_identity.previous_engine_identity. It is absent from reports/phase9/task8_partial_fill_lifecycle_engine_identity.json, which PROJECT.md §93 nominates as the final engine identity evidence and which R-5 names. See finding F-1 and condition C-A.",
+    "R-6": "SATISFIED. Option E authority remains exhausted; no reuse, extension or reinterpretation; no new dataset or policy identity minted over the 2025-08-01..2026-08-01 window.",
+    "R-7": "SATISFIED AND UNCHANGED. Previously discharged by task8_option_e_zero_trade_explanation.json and by Cowork self-correction SC-1. Nothing in this candidate disturbs it.",
+    "A-1": "SATISFIED. Proven by normalized conjunct comparison with matching SHA-256 for all three predicates, plus a disjointness proof. The before and after form is shown explicitly in the implementation report's a1_full_entry_predicate block, and Cowork independently confirmed that block's before_text against the pre-remediation source.",
+    "A-2": "SATISFIED. All three baselines held exactly; skip/xfail did not rise; the only deleted line in any test file is an import-statement expansion.",
+    "A-3": "SATISFIED. The interruption regression exercises a genuine crash point between supersession and claim and proves fail-closed behaviour with zero DML, single broker-side SELL authority, and adoption rather than re-preparation.",
+    "A-4": "SATISFIED. Exactly the approved paths were touched; no third owning authority was reached for without amendment; no path outside the ceiling. See finding F-3 for an ownership-placement observation that does not breach this condition.",
+    "A-5": "OPEN BY ITS OWN TERMS, AND REMAINS OPEN. A-5 expressly does not need to be closed before this remediation is declared complete, but it must be closed before any future holdout execution adjudication is requested. Nothing in this candidate closes it. It is carried forward as condition C-E.",
+    "S-1": "SATISFIED, AND MORE STRONGLY THAN REQUIRED. Pure insertion of exactly one fourth OR branch is enforced by a module-level guard at import time, so the three existing branches are byte-identical by construction. Complete before and after trigger text is recorded.",
+    "S-2": "SATISFIED. All six named boundary rejections have dedicated regressions, including the requirement that a full fill continue to route through the existing full-entry branch rather than the new one.",
+    "S-3": "SATISFIED. V7 follows the established V5/V6 versioned pattern, registers the replaced trigger name, and is verified deterministically on both a freshly created and an upgraded populated database with history preserved. No historical evidence rewritten.",
+    "S-4": "SATISFIED, CARVE-OUT UNUSED. Old and new values of every changed fingerprint, checksum and schema-version constant are recorded and each was found exactly once in source. Because sealed pins were not edited in place, no pre-existing assertion required updating; zero existing assertions changed. No Phase 7A, 7B, 7D or 7E fingerprint outside the close_reservations trigger changed.",
+    "S-5": "SATISFIED. 142 -> 149 test functions, skip/xfail still zero, additive only.",
+    "S-6": "SATISFIED. No fourth owning authority emerged; the map held. See finding F-3 for an observation about where the map predicted the change versus where it landed.",
+    "P-1": "SATISFIED. All three sealed pins and the sealed verifier functions are byte-identical at identical line numbers; the entire module below the change point is byte-identical. A new versioned pin and a new minimally duplicated verifier were introduced. Old and new Phase 7B aggregate values are recorded explicitly.",
+    "P-2": "SATISFIED. MIGRATION_CHECKSUM, _SUCCESSOR_TRIGGER_FINGERPRINT and compute_owned_schema_fingerprint are unchanged. The three-way equality is byte-identical, is the sole occurrence, and is reproduced verbatim inside the new verifier rather than relaxed. No Phase 8-owned DDL, migration checksum, owned-object fingerprint, or out-of-scope pin changed.",
+    "P-3": "SATISFIED. No accept-either set was introduced. Dispatch is on presence of a durable ledger row, and each authority level then verifies exactly one expected aggregate by exact equality.",
+    "P-4": "SATISFIED. All four required negative regressions are present alongside the positive proofs.",
+    "P-5": "SATISFIED. 326 -> 332 test functions, skip/xfail still zero, additive only.",
+    "P-6": "SATISFIED. No ninth must-change authority emerged."
+  },
+  "findings": [
+    {
+      "id": "CW-PFL-F1",
+      "severity": "IMPORTANT",
+      "class": "evidence_accuracy",
+      "condition_touched": "R-5",
+      "title": "The engine identity artifact states a predecessor that is inconsistent with its own declared base_head, and never states the receipts identity",
+      "detail": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json declares base_head fcd728c28e4b5cf1f6499be94c681113405de847 and previous_engine_identity 764c6d30a95d319f7828753371918df9b70c3a04e5b0d24524594a1155d50317, and lists two changed_closure_entries. Cowork recomputed the identity over the same 87-file closure at fcd728c2 and obtained f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174, with seven closure files changed relative to that base. 764c6d30 is the post-fix-round-1 intermediate working state, which was never committed; it appears in codex_rereview_round1.json and in fix_round_1 of the implementation report. The artifact's previous_engine_identity and changed_closure_entries are therefore round-2-relative while its base_head is base-relative, and the two cannot both be read as stated. Separately, the artifact never mentions f9f52f49..., although R-5 requires the record to preserve it so that the two identities are never conflated, and although PROJECT.md §93 nominates this artifact as the final engine identity evidence.",
+      "impact": "No impact on new_engine_identity, which Cowork verified twice independently from committed blobs and found exactly correct, and no capital-safety impact. The defect is that the single artifact a future reader would consult to understand what superseded what is internally inconsistent and omits the identity R-5 names.",
+      "mitigating_context": "The implementation report's own engine_identity block records previous f9f52f49 with changed_closure_entry_count 7, and fix_round_1 records the same predecessor together with a correct root-cause analysis of an earlier 84-versus-87 closure discrepancy caused by PYTHONPATH resolving the parent editable checkout. The corpus as a whole contains the right facts; the nominated artifact does not.",
+      "required_correction": "C-A"
+    },
+    {
+      "id": "CW-PFL-F2",
+      "severity": "IMPORTANT",
+      "class": "independent_verification_gap",
+      "condition_touched": "none — no binding condition required an independent gate rerun",
+      "title": "No independent party has reproduced the final gate result on the committed candidate",
+      "detail": "The only independent gate audit in the corpus, reports/phase9/task8_partial_fill_lifecycle_codex_gate_audit.json (f957321a..., verdict PASS), records observed_head fcd728c2, new_engine_identity 25693dd32a5ab89b42ee3746f3228e64fe43cd8cb2ce89edf5b4751603706dad, engine_identity_report_sha256 8a195e3f..., implementation_report_sha256 13be163b..., and claimed results of 2025 passed / 1 skipped. None of those four values corresponds to the committed candidate. Its audited_at_utc is 2026-09-15T04:23:44Z, ten minutes after the implementation report's original generation at 04:13:54Z, and therefore before Codex review round 0 (REJECT, one Critical and three Important), fix round 1, re-review round 1 (REJECT, one new Critical), and fix round 2 (recorded 23:30:37Z). Re-review round 2 approves the candidate but states scope.tests_or_formatters_rerun false and claimed_gate_results.review_status 'Reported by the append-only implementation artifact; not rerun during this scoped re-review.' The final 2,036 passed / 1 skipped result for both normal and optimized ten-suite runs therefore rests solely on the implementer's own report.",
+      "impact": "PROJECT.md §93 presents 'Final gates: ... normal ten-suite 2,036 passed, 1 skipped' and 'The independent gate audit remains f957321a...' in adjacent bullets. A reader can reasonably take the audit to cover the final gates. It does not. This matters most for resealing, which binds the engine identity and should not be built on an unreproduced gate.",
+      "cowork_limitation_disclosed": "Cowork could not close this gap itself. The device shell available to this session is a Linux VM running Python 3.10.12; the project requires 3.11+ and its virtual environment is a Windows .venv that cannot be executed from that VM. Cowork therefore did not and could not run the suite, and makes no claim about the test results beyond what the artifacts state.",
+      "required_correction": "C-B"
+    },
+    {
+      "id": "CW-PFL-F3",
+      "severity": "MINOR",
+      "class": "ownership_boundary",
+      "condition_touched": "A-4 and S-6, neither breached",
+      "title": "Close-reservation write authority extended into a non-owning store, and reached through a private method, while the owning store approved as must_change was not modified",
+      "detail": "At fcd728c2, protective_exit_handoff_store.py contained zero direct writes to close_reservations. At 7fbcb39 it contains one INSERT INTO close_reservations and three UPDATE close_reservations statements, and calls self._close_reservation_store._admit_ordinary_reserved(...) — a private method of Phase7BCloseReservationStore — from outside that class. Meanwhile src/tradebot/execution/admission/phase7b_close_reservation_store.py, approved in the second amendment and mapped must_change true in the S-6 end-to-end authority map, is byte-unchanged.",
+      "why_this_is_not_a_violation": "A-4 governs which paths may be touched, and every touched path is inside the approved ten-production / eleven-test ceiling; using less than the approved headroom is not a breach. R-1 is not bypassed either: the INSERT remains subject to trg_close_reservation_insert_shape, which is the installed database authority for close-reservation insert shape and which V7 extends by pure insertion, and the admission call executes the owning store's own logic rather than reimplementing it.",
+      "why_it_is_still_worth_recording": "Scope was approved on the basis of the S-6 map, and the map predicted this change would land in the close-reservation store. It landed elsewhere, and the seam between the two modules is now a private-method call. That is a weaker ownership boundary than the map described, and a future reader auditing 'who may write close_reservations' will not find the answer where the map says to look.",
+      "required_correction": "C-G (documentation only; no code change requested)"
+    },
+    {
+      "id": "CW-PFL-F4",
+      "severity": "MINOR",
+      "class": "evidence_convention",
+      "title": "Two hashing conventions across six evidence artifacts",
+      "detail": "codex_review.json, codex_rereview_round1.json, codex_rereview_round2.json and codex_gate_audit.json hash as stored (LF) and match their claimed values directly. engine_identity.json and implementation_report.json match their claimed values only in checked-out working-tree (CRLF) form; their stored blobs hash to 2caa0b6ce8198e4c1bcc2eceb14408eb523a8dac27e04c63b47d02fa309030c3 and to a different value respectively. Content is byte-identical modulo line endings in both cases.",
+      "impact": "A reader verifying with `git show <path> | sha256sum` gets a mismatch on two of six artifacts and may reasonably conclude the evidence has been tampered with. This is the same class as the earlier BF-2 finding in this phase.",
+      "required_correction": "C-D"
+    },
+    {
+      "id": "CW-PFL-F5",
+      "severity": "OBSERVATION",
+      "class": "state_ledger_consistency",
+      "title": "phase9-state.json lists Task 9 both as a completed gate and as outstanding roadmap work",
+      "detail": "completed_gates contains 'phase-9-task-9-documentation-and-audit-ready-closure' while remaining_roadmap still lists Task 9 documentation and closure as pending. This entry is unchanged by the candidate and is therefore pre-existing, not introduced here.",
+      "impact": "None on this adjudication. It should be reconciled during Task 9 so the ledger is not self-contradictory at the point where Task 9 actually completes.",
+      "required_correction": "none; reconcile during Task 9"
+    }
+  ],
+  "determination_a_candidate_approved": {
+    "determination": "APPROVED, subject to conditions C-A through C-G.",
+    "basis": "Every binding condition in R-1 through R-7, A-1 through A-5, S-1 through S-6 and P-1 through P-6 is satisfied, with A-5 open by its own express terms and R-5 satisfied in substance but defectively recorded in one artifact. Cowork verified the load-bearing properties directly against the committed source rather than accepting the implementation report's assertions: the full-entry predicate equivalence by normalized conjunct comparison, the pure trigger insertion by the module's own import-time guard, the seal integrity by byte comparison of the entire unchanged region, the transaction/broker-call boundary by tracing both gateway call sites, and the engine identity by recomputing it twice from committed blobs. No finding is a capital-safety defect and no finding blocks approval of the code.",
+    "quality_note": "This candidate is materially better than the design it replaces. The partial path is a genuinely separate authenticated seam rather than a relaxation of the existing one; the database trigger enforces the same quantity chain independently of the Python seam; the pure-insertion property is guarded at import time rather than checked once; and the crash-window regression proves the property from broker state rather than from a durable flag. The two rejected review rounds did real work — the round-1 Critical, that a replacement SELL reached the handler before durable admission, was the right finding and the fix for it is the strongest part of the change."
+  },
+  "determination_b_task8_closure_without_further_holdout": {
+    "determination": "YES. Phase 9 Task 8 may be closed without any additional holdout execution.",
+    "basis": [
+      "The Option E execution authority is exhausted under R-6 and cannot be reused, extended or reinterpreted. Closing Task 8 requires no further execution authority and creates none.",
+      "The 2025-08-01..2026-08-01 window is consumed. Re-running it would be a second consumption of a one-time immutable seal and is barred independently of anything in this candidate.",
+      "The 12 durable receipts and 3 BTC terminal records were produced under engine identity f9f52f49..., which this remediation supersedes with acddf79d.... A rerun under the new identity could not be compared with the preserved evidence, so no rerun would rescue the existing result.",
+      "The existing evidence cannot support Gate A on its own terms: 30 scored completed round trips against a required minimum of 100; SPY and QQQ inconclusive with zero scored completed round trips and zero variance; GLD negative at every cost multiplier; USO positive at six; BTC capital-safety ineligible."
+    ],
+    "mandatory_characterisation": "Any document that closes Task 8 must characterise it as EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A. Closing Task 8 closes the remediation of a capital-safety defect. It does not produce Gate A evidence, does not satisfy any Gate A threshold, and must not be summarised in a way that a later reader could mistake for either.",
+    "not_authorized_by_this_determination": [
+      "any holdout rerun or additional execution",
+      "reuse of the exhausted Option E authority",
+      "any retroactive completion marker for any of the 15 run key digests",
+      "Gate A",
+      "paper trading",
+      "live trading"
+    ]
+  },
+  "determination_c_proceed_to_task9_reseal_and_consolidated_audit": {
+    "determination": "YES, conditionally. Codex may proceed to Task 9 documentation, exact-candidate resealing, and preparation of the consolidated Phase 9 Cowork audit, subject to conditions C-A through C-G.",
+    "conditions": [
+      {
+        "id": "C-A",
+        "condition": "Correct reports/phase9/task8_partial_fill_lifecycle_engine_identity.json by append-only amendment, not in-place edit. State previous_engine_identity and changed_closure_entries relative to the declared base_head fcd728c2 — that is, f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174 and seven changed closure files — or relabel the existing round-relative fields so they cannot be read as base-relative. In the same amendment, preserve f9f52f49... explicitly as the identity under which the 12 receipts and 3 terminal records were produced, as R-5 requires of this record."
+      },
+      {
+        "id": "C-B",
+        "condition": "Before resealing, either (i) obtain a fresh independent gate audit executed at the exact committed candidate 7fbcb39, reproducing the 2,036 passed / 1 skipped result in both normal and optimized modes and confirming the final artifact hashes and engine identity; or (ii) state plainly, in the Task 9 documentation, in the reseal record, and in PROJECT.md §93, that the final gate results are self-reported by the implementer and that the last independent gate audit f957321a covers only the pre-fix state at fcd728c2 with identity 25693dd3 and 2,025 tests. Option (i) is strongly preferred. A seal binds the engine identity, and it is precisely the wrong artifact to build on an unreproduced gate."
+      },
+      {
+        "id": "C-C",
+        "condition": "The reseal must bind engine identity acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d and commit 7fbcb39ef3d248b7d75281d4c52c948ed54136b8. It must not bind any intermediate identity — not 25693dd3..., not 764c6d30..., and not the rejected 84-entry 1841ae5d... computed against the parent checkout."
+      },
+      {
+        "id": "C-D",
+        "condition": "Adopt and state a single hashing convention for evidence artifacts, or record both the stored-blob and checked-out forms for any artifact where they differ, so that hash verification is reproducible without knowing which checkout produced the value."
+      },
+      {
+        "id": "C-E",
+        "condition": "A-5 remains open and continues to gate any future holdout execution adjudication. Resealing does not satisfy it. The pipeline must separately count emitted signals, admitted entries, fills, open-at-end positions, and scored completed round trips, with synthetic coverage at the exact SPY 1.5 sigma and QQQ 1.8 sigma thresholds including pre-score warm-up and a score boundary, before any further holdout execution is requested."
+      },
+      {
+        "id": "C-F",
+        "condition": "All standing prohibitions continue unchanged. This determination authorizes no holdout rerun, no Option E reuse, no retroactive completion marker, no Gate A, no paper trading, no live trading, no broker, account or order endpoint access, no credential access, no network access, and no candidate, parameter, fold, window, cost, data or policy-semantic change. The original seal and all incident and rejection evidence remain immutable."
+      },
+      {
+        "id": "C-G",
+        "condition": "Record in the Task 9 documentation where close-reservation write authority now lives, given that the partial-entry insert and its updates were placed in protective_exit_handoff_store.py and reach Phase7BCloseReservationStore._admit_ordinary_reserved through a private method, while the close-reservation store itself was approved as must_change and left unmodified. Documentation only; no code change is requested, and none should be made under this approval."
+      }
+    ],
+    "boundaries_restated": [
+      "Resealing is not Gate A and must not be described as progress toward it.",
+      "The consolidated Phase 9 Cowork audit is a separate adjudication with its own request. Its entry condition — setting automation/claude/phase9-state.json to ready_for_cowork_audit — belongs to Codex. Cowork will not set it, and has not set it; an auditor who sets their own entry condition is not an auditor.",
+      "Cowork will not author reports/phase9/phase9_codex_review.json or reports/phase9/documentation_audit.json. Those are Codex's independent artifacts and producing them here would fabricate evidence of a review that did not happen.",
+      "Phase 9 remains human_required. Gate A, paper trading and live trading continue to require Mark's explicit authorization, and live trading additionally requires his in-session confirmation."
+    ]
+  },
+  "authorizations_granted": [
+    "Approval of the exact committed remediation candidate 7fbcb39ef3d248b7d75281d4c52c948ed54136b8 under all binding conditions, subject to C-A through C-G.",
+    "Closure of Phase 9 Task 8 with no additional holdout execution, characterised as executed, evidence preserved, result insufficient for Gate A.",
+    "Task 9 documentation.",
+    "Exact-candidate resealing bound to acddf79d... and 7fbcb39, subject to C-B and C-C.",
+    "Preparation and submission of the consolidated Phase 9 Cowork audit request."
+  ],
+  "authorizations_withheld": [
+    "any holdout rerun, retry, or additional execution",
+    "reuse, extension or reinterpretation of the exhausted Option E authority",
+    "any retroactive completion marker for any of the 15 authorized run key digests",
+    "Gate A",
+    "paper trading",
+    "live trading",
+    "broker, account or order endpoint access",
+    "credential access",
+    "network access",
+    "candidate, parameter, fold, window, cost, data or policy-semantic changes",
+    "any modification to the original seal or to incident and rejection evidence",
+    "setting automation/claude/phase9-state.json to ready_for_cowork_audit"
+  ],
+  "cowork_statement": "Cowork reviewed the exact committed tree at 7fbcb39 and did not substitute later working-tree content for it. Where a condition could be proven rather than accepted, Cowork proved it: predicate equivalence by normalized conjunct comparison with matching digests, trigger purity by the module's own import-time guard, seal integrity by byte comparison of the entire unchanged region, the transaction and broker-call boundary by tracing both gateway call sites, evidence immutability by full tree object comparison, and the engine identity by recomputing it twice from committed blobs without importing the production helper. Cowork did not execute the test suite and could not: the shell available to this session runs Python 3.10.12 on Linux while the project requires 3.11+ through a Windows virtual environment. Every statement here about test results is a statement about what the artifacts record, not about what Cowork observed running. The candidate is approved on the strength of the code Cowork read, not on the strength of gate numbers Cowork could not reproduce. This will eventually trade real money, and the two Important findings are recorded because a future reader deserves to know exactly which claims in this corpus were independently reproduced and which were not.",
+  "next_required_step": "Codex applies C-A, C-B and C-D as append-only corrections, then performs Task 9 documentation and the exact-candidate reseal under C-C, then submits the consolidated Phase 9 Cowork audit request. Phase 9 remains human_required until Mark acts."
+}

@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task8_partial_fill_lifecycle_final_gate_audit_correction",
+  "correction_mode": "append_only",
+  "verdict": "PASS",
+  "pass_remains_valid": true,
+  "candidate_commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+  "original_audit": {
+    "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json",
+    "sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+    "hash_recomputed_and_matched": true,
+    "modified": false,
+    "immutability_statement": "The original audit is preserved byte-for-byte. This file corrects one embedded manifest transcription without replacing or editing the original evidence."
+  },
+  "investigation": {
+    "start_utc": "2026-09-16T01:46:51.321640Z",
+    "end_utc": "2026-09-16T01:46:56.487406Z",
+    "duration_seconds": 5.166,
+    "worktree": "C:/Projects/TradingBot/.worktrees/phase-9",
+    "head": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+    "head_matches_candidate": true,
+    "validation_runner_path": "C:/Projects/TradingBot/.worktrees/phase-9/src/tradebot/backtest/validation_runner.py",
+    "binary_safe_method": "For each resolved closure path, git cat-file blob <commit>:<path> was captured as raw subprocess bytes and hashed directly with hashlib.sha256. No text decoding, newline conversion, shell interpolation, or temporary file participated in blob hashing. The aggregate was rebuilt from compact sorted-key UTF-8 JSON.",
+    "full_test_suites_rerun": false,
+    "external_system_accessed": false
+  },
+  "corrected_entry": {
+    "identity": "tradebot.risk.account_exclusivity",
+    "path": "src/tradebot/risk/account_exclusivity.py",
+    "incorrect_reported_sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3bb13c41bf1a24ccf",
+    "corrected_git_blob_sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf",
+    "checkout_sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf",
+    "checkout_matches_git_blob_bytes": true,
+    "difference": "One hexadecimal character in the immutable report was transcribed as 'b' instead of 'd' in the segment 80f3bb13 versus 80f3db13."
+  },
+  "complete_engine_identity_reconstruction": {
+    "closure_entry_count": 87,
+    "report_manifest_entry_count": 87,
+    "computed_manifest_entry_count": 87,
+    "manifest_mismatch_count": 1,
+    "only_manifest_mismatch_identity": "tradebot.risk.account_exclusivity",
+    "artifact_schema_version": 3,
+    "run_id_schema_version": 3,
+    "canonical_payload": "json.dumps({artifact_schema_version, identity-sorted source_digests[{identity,digest}], run_id_schema_version}, sort_keys=True, separators=(',', ':')).encode('utf-8')",
+    "canonical_payload_byte_count": 11383,
+    "corrected_aggregate_sha256": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "expected_aggregate_sha256": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "aggregate_matches_expected": true,
+    "checkout_vs_committed_account_blob_mismatch": false
+  },
+  "root_cause": {
+    "classification": "report_transcription_error_only",
+    "finding": "The immutable audit's manually authored per-entry source_blob_digests list contains one incorrect character. Independent binary-safe hashing of the exact candidate's complete 87-entry committed closure reproduces the aggregate identity recorded by the audit.",
+    "executed_audit_undermined": false,
+    "reason": "The erroneous character is confined to the report's descriptive per-entry manifest. The underlying committed blob bytes produce the corrected digest, and the complete independently reconstructed canonical aggregate remains exactly acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d."
+  },
+  "affected_claims": [
+    "Only the tradebot.risk.account_exclusivity per-entry digest embedded in original_audit.engine_identity_proof.source_blob_digests is incorrect."
+  ],
+  "unaffected_claims": [
+    "Exact candidate commit binding to 7fbcb39ef3d248b7d75281d4c52c948ed54136b8.",
+    "HEAD and origin/codex/phase-9 equality recorded by the original audit.",
+    "Absence of tracked source/test divergence from HEAD.",
+    "Bound Python executable, version, PYTHONPATH, and imported validation_runner path.",
+    "Normal exact ten-suite result of 2036 passed and 1 skipped.",
+    "Optimized exact ten-suite result of 2036 passed and 1 skipped with only the expected optimization warning.",
+    "Ruff and Black results on the exact 12 touched source/test paths and git diff --check result.",
+    "The other 86 per-entry committed closure digests.",
+    "Complete 87-entry engine aggregate identity acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d.",
+    "Implementation report, engine identity report, and Codex re-review round 2 artifact hash checks.",
+    "Forbidden broker SDK, network, credential, account endpoint, and order endpoint surface result.",
+    "All five strategies disabled and environment paper configuration result.",
+    "Statement that no holdout, seal, broker, network, credential, account endpoint, order endpoint, paper, or live action occurred."
+  ],
+  "prohibited_actions": {
+    "original_audit_modified": false,
+    "other_file_modified": false,
+    "full_test_suite_rerun": false,
+    "commit_created": false,
+    "push_performed": false,
+    "external_system_accessed": false,
+    "holdout_action_occurred": false,
+    "seal_action_occurred": false,
+    "broker_action_occurred": false,
+    "network_action_occurred": false,
+    "credential_action_occurred": false,
+    "paper_action_occurred": false,
+    "live_action_occurred": false
+  },
+  "conclusion": "PASS remains valid. This append-only correction supersedes only the incorrect tradebot.risk.account_exclusivity per-entry digest transcription in the immutable original audit; it does not change the original audit's executed gates or conclusion."
+}

@@ -7,26 +7,19 @@ through a broker abstraction. It covers SPY, QQQ, BTC/USD, GLD, and USO.
 
 Phase 8, the deterministic backtesting framework, is complete. The audited tag
 `phase-8-complete` points to `5d036f951f939801b6fdcce34221e776ccb16a92`; the post-audit head is
-`469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9 Packet A/B implementation is green on
-`codex/phase-9`, but the 2026-08-22 consolidated Cowork audit rejected the handoff, and Task 8's
-real historical execution and frozen evidence remain incomplete. Since then, Option D capital-safety
-remediation is complete and pushed at exact commit `bd30fde2e48b624535de39515eb6605ddbad6ac6` (see
-`PROJECT.md` §84 for gates and reviews). Mark selected Option E after completed Option D and
-authorized requesting Cowork adjudication of one append-only dual-authority supersession record
-covering all 15 enumerated holdout run keys, bound to engine identity
-`f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174` and `worker_count: 14` policy,
-with no candidate, parameter, fold, window, policy-semantic, or cost changes — see
-`reports/phase9/task8_option_e_mark_authorization.json`. Cowork has since independently adjudicated
-that request (`reports/phase9/task8_option_e_cowork_adjudication.json`), verifying 10 of 11 required
-checks and **rejecting** it on one remediable finding only: no governing artifact yet discloses the
-engine-level contamination pathway from in-holdout-window debugging crashes (v6, v7, Option D
-fixes). No code change, re-run, or new gate is required — only an evidence subsection and
-resubmission; that evidence-only remediation is underway/pending. Supersession implementation and
-execution remain unauthorized until Cowork approves the remediated record. Phase 9 is not
-`ready_for_cowork_audit` — Cowork approval of the remediated Option E record remains outstanding
-before Phase 9 can be resealed.
+`469031ae2328eaf77cc0351dbf91196b6ccc4228`. Phase 9 Task 8 is closed at remediation commit
+`7fbcb39ef3d248b7d75281d4c52c948ed54136b8` with engine identity
+`acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d`. Cowork approved that
+candidate subject to closure conditions C-A through C-G, and an independent exact-candidate audit
+reproduced 2,036 passed and 1 skipped in both normal and optimized modes, with only the expected
+optimized warning. Task 8's exact disposition is **EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A**. The 12 receipts and 3 terminal records remain bound to predecessor engine identity
+`f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174`; no rerun is authorized.
+The documentation/evidence payload is at the `ready_for_cowork_audit` boundary pending independent
+Codex review and creation of one exact final candidate commit.
 
-Gate A, paper trading, and live trading are **not authorized until Task 8 is complete and the Cowork audit is approved**.
+Gate A, paper trading, and live trading remain **unauthorized**. A-5 remains open and blocks any
+future holdout execution adjudication until the required observability counters and threshold
+coverage exist.
 All committed strategies remain disabled. This repository is development software, not financial
 advice, and no command documented here places paper or live orders.
 
@@ -104,9 +97,9 @@ URL-shaped value is refused before anything is opened.
 python scripts/run_validation.py --validation-config <validation.yaml> --dataset-manifest <dataset_manifest.json> --runtime-config-dir <config-directory> --backtest-config <backtest.yaml> --output <evidence-directory>
 ```
 
-This tooling is implemented and unit/integration tested, but Task 8's real historical execution
-and evidence sealing are not complete (see "Status and safety boundary" above) — no committed
-`reports/phase9/` verdict represents a passed validation, and Phase 9 is not audit-ready.
+This tooling is implemented and verified. Task 8 evidence is preserved but insufficient for Gate A;
+the Phase 9 documentation/evidence payload is prepared for exact-candidate independent review and
+consolidated Cowork audit. This status creates no holdout, Gate A, paper, or live authority.
 
 ## Repository map and docs index
 

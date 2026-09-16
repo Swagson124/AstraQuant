@@ -1,107 +1,166 @@
 {
   "schema_version": 1,
   "phase": 9,
-  "candidate_commit": "a54d82cbb260d6458b6638c9d968631517b9b728",
-  "status": "remediation_required",
-  "generated_at": "2026-08-22T00:00:00Z",
-  "scope": {
-    "target_documents": [
-      "README.md",
-      "AGENTS.md",
-      "CLAUDE.md",
-      "PROJECT.md",
-      "SPEC.md",
-      "config/settings.yaml",
-      "config/risk.yaml",
-      "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
-      "docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md",
-      "automation/AUTONOMOUS_PROJECT_LOOP.md",
-      "automation/claude/phase8-handoff.md",
-      ".claude/agents/phase8-implementer.md",
-      ".claude/agents/phase9-implementer.md",
-      ".claude/skills/phase8-runner/SKILL.md",
-      ".claude/skills/phase9-runner/SKILL.md"
-    ],
-    "evidence_bundle": "reports/phase9"
+  "status": "task9_closure_payload_ready_for_independent_review",
+  "generated_at_utc": "2026-09-16T01:22:57Z",
+  "candidate_commit": null,
+  "candidate_commit_binding": "The containing audit-candidate commit is created after independent review and supplied to Cowork out of band. This tracked artifact does not self-bind its containing commit.",
+  "implementation_baseline": {
+    "base_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "remediation_commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+    "receipts_engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "final_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d"
   },
-  "inspected_files": [
+  "authorities": [
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_cowork_review.json",
+      "sha256": "616bf0dedaa673b0b9a503ba4bde1221d2d3eef5671ab3c2aa1fe09037c092bb",
+      "decision": "APPROVED_SUBJECT_TO_C_A_THROUGH_C_G"
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json",
+      "sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "decision": "PASS"
+    }
+  ],
+  "inspected_documents": [
     {
       "path": "README.md",
       "status": "updated",
-      "change": "Refreshed status and validation-CLI wording to match current Phase 9 implementation and governance."
+      "change": "Replaced stale Phase 9 and Task 8 current-status statements with the approved Task 8 closure and pre-audit boundary."
     },
     {
       "path": "PROJECT.md",
-      "status": "updated",
-      "change": "Added Phase 9 repository-level checkpoint context and explicit pre-audit boundary note."
-    },
-    {
-      "path": "automation/manifests/phase-9-packet-a.json",
-      "status": "updated",
-      "change": "Confirmed phase-path and Packet A governance context remain the active authoritative scope for this pre-audit branch."
-    },
-    {
-      "path": "AGENTS.md",
-      "status": "aligned",
-      "change": "Confirmed this file remains the active governance boundary for the repository."
-    },
-    {
-      "path": "CLAUDE.md",
-      "status": "aligned",
-      "change": "Confirmed this file remains the active governance boundary for implementation and sequencing."
+      "status": "updated_append_only",
+      "change": "Updated the current-status header and appended section 94 without rewriting section 93 or historical incident evidence."
     },
     {
       "path": "automation/claude/phase9-state.json",
       "status": "updated",
-      "change": "Marked state terminal as ready_for_cowork_audit with documentation/audit closure complete."
+      "change": "Reconciled Task 9 gate accounting, recorded Task 8 closure, preserved A-5 as open, and left only the consolidated Cowork audit outstanding."
+    },
+    {
+      "path": "reports/phase9/phase9_engine_identity.json",
+      "status": "refreshed",
+      "change": "Bound the 87-entry closure to exact remediation commit 7fbcb39 and final identity acddf79d while preserving receipts identity f9f52f49."
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json",
+      "status": "created_append_only",
+      "change": "Corrected the base/predecessor relation without editing the original identity artifact."
+    },
+    {
+      "path": "reports/phase9/task9_closure_reseal.json",
+      "status": "created",
+      "change": "Recorded C-A through C-G, the exact Task 8 disposition, A-5, immutable-history boundaries, and the reproducible hash convention."
+    },
+    {
+      "path": "reports/phase9/phase9_cowork_audit_request.json",
+      "status": "refreshed",
+      "change": "Prepared an out-of-band exact-candidate request bound internally to 7fbcb39, acddf79d, Cowork approval, final gate audit, and the closure record."
+    },
+    {
+      "path": "reports/phase9/phase9_codex_review.json",
+      "status": "intentionally_untouched",
+      "change": "An independent reviewer will regenerate this artifact after the Task 9 payload is stable."
     }
   ],
-  "findings": [
+  "condition_matrix": [
     {
-      "id": "DOC-001",
-      "severity": "info",
-      "status": "resolved",
-      "summary": "Removed stale claim that run_validation.py was missing and updated Phase 9 current-state wording."
+      "id": "C-A",
+      "status": "satisfied",
+      "evidence": "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json"
     },
     {
-      "id": "DOC-002",
-      "severity": "info",
-      "status": "resolved",
-      "summary": "Added missing Phase 9 closure guidance documents and phase9 runner/implementer instructions."
+      "id": "C-B",
+      "status": "satisfied",
+      "evidence": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json"
     },
     {
-      "id": "DOC-003",
-      "severity": "important",
+      "id": "C-C",
+      "status": "satisfied",
+      "evidence": "reports/phase9/phase9_engine_identity.json"
+    },
+    {
+      "id": "C-D",
+      "status": "satisfied",
+      "evidence": "Both committed Git-blob and checkout SHA-256 forms and byte lengths are recorded; differences are classified as line_endings_only."
+    },
+    {
+      "id": "C-E",
+      "status": "satisfied_as_open_gate",
+      "evidence": "A-5 remains open and continues to block future holdout adjudication."
+    },
+    {
+      "id": "C-F",
+      "status": "satisfied",
+      "evidence": "All original seal, incident, rejection, receipt, sidecar, terminal, and historical audit evidence remains immutable."
+    },
+    {
+      "id": "C-G",
+      "status": "satisfied_documentation_only",
+      "evidence": "The partial-entry close_reservations insert and identity/submission/release updates live in protective_exit_handoff_store.py. Confirmation calls Phase7BCloseReservationStore._admit_ordinary_reserved through a private cross-store seam. phase7b_close_reservation_store.py remains the ordinary-admission owner and was byte-unchanged. This differs from the S-6 map; no code change is requested or made."
+    }
+  ],
+  "task8_disposition": "EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A",
+  "open_findings": [
+    {
+      "id": "A-5",
       "status": "open",
-      "summary": "Task 8 historical execution/evidence and the final exact-candidate reseal remain incomplete."
-    },
-    {
-      "id": "DOC-004",
-      "severity": "important",
-      "status": "resolved_in_remediation_checkpoint",
-      "summary": "Corrected the false claim that no Cowork verdict file exists; the current verdict is REJECTED."
+      "gate": "future_holdout_execution_adjudication",
+      "requirement": "Separately count emitted signals, admitted entries, fills, open-at-end positions, and scored completed round trips, with synthetic SPY 1.5 sigma and QQQ 1.8 sigma threshold coverage including pre-score warm-up and a score boundary."
     }
   ],
-  "intentional_historical_retention": [
-    {
-      "path": "docs/architecture/phase7b/PHASE_7B_ARCHITECTURE.md",
-      "reason": "Preserve historical architecture snapshot; not rewritten."
-    },
-    {
-      "path": "docs/architecture/phase7b/EXECUTABLE_PREFLIGHT.md",
-      "reason": "Preserve historical Phase 7B preflight evidence; not rewritten."
-    },
-    {
-      "path": "automation/claude/phase8-handoff.md",
-      "reason": "Historical phase handoff is retained and intentionally archived."
-    }
+  "hash_convention": {
+    "canonical": "sha256 of committed Git blob bytes read through a binary-safe stream",
+    "secondary": "sha256 of checkout filesystem bytes read through a binary-safe stream",
+    "required_fields": [
+      "stored_blob_sha256",
+      "stored_blob_bytes",
+      "checkout_sha256",
+      "checkout_bytes",
+      "forms_identical",
+      "difference_class"
+    ],
+    "difference_class": "line_endings_only only after normalized checkout bytes exactly match stored blob bytes"
+  },
+  "immutable_history": [
+    "Original final-holdout seal and sealed plan",
+    "Twelve receipts, three sidecars, and three terminal records",
+    "Option E execution incident and 224-file incident manifest",
+    "All rejected and approved Cowork adjudications",
+    "Historical Codex reviews and gate audit",
+    "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json"
   ],
   "no_change_decisions": [
-    "No command docs for paper/live trading added because not authorized.",
-    "No changes to execution strategies, broker integrations, or credentialed workflows."
+    "No source, tests, config, data, strategy, parameter, fold, window, cost, or policy semantics changed.",
+    "No .claude asset or stale Markdown handoff was touched or added.",
+    "No phase9_codex_review.json content was written.",
+    "No holdout, network, credential, broker, account, order, paper, or live action occurred."
   ],
-  "notes": [
-    "A Cowork verdict exists at reports/phase9/phase9_cowork_audit.json and is REJECTED.",
-    "Gate A and live authorizations remain explicitly denied in-phase."
-  ]
+  "append_only_final_gate_audit_pair": {
+    "original": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json",
+      "sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "modified": false
+    },
+    "correction": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit_correction.json",
+      "sha256": "efbed4bfb104c4e261e68ae1f927d48d11d7e5d785af037990785a72145972bb",
+      "correction_mode": "append_only",
+      "verdict": "PASS",
+      "original_audit_sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "corrected_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d"
+    },
+    "corrected_entry": {
+      "identity": "tradebot.risk.account_exclusivity",
+      "sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf"
+    },
+    "aggregate_reconstruction": {
+      "entry_count": 87,
+      "sha256": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "matches_expected": true
+    },
+    "effect": "Corrects one descriptive per-entry digest transcription only; the original PASS verdict and executed gates remain valid."
+  }
 }

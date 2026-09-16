@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_task9_documentation_and_exact_candidate_reseal",
+  "status": "ready_for_independent_codex_review",
+  "generated_at_utc": "2026-09-16T01:22:57Z",
+  "task8_disposition": "EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A",
+  "bindings": {
+    "base_commit": "fcd728c28e4b5cf1f6499be94c681113405de847",
+    "remediation_commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+    "receipts_engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "final_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "cowork_review": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_cowork_review.json",
+      "sha256": "616bf0dedaa673b0b9a503ba4bde1221d2d3eef5671ab3c2aa1fe09037c092bb"
+    },
+    "final_gate_audit": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json",
+      "sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "normal": "2036 passed, 1 skipped",
+      "optimized": "2036 passed, 1 skipped, expected PytestConfigWarning",
+      "closure_blob_count": 87,
+      "closure_blob_mismatch_count": 0
+    },
+    "engine_identity_amendment": "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json",
+    "phase9_engine_reseal": "reports/phase9/phase9_engine_identity.json",
+    "final_gate_audit_correction": {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit_correction.json",
+      "sha256": "efbed4bfb104c4e261e68ae1f927d48d11d7e5d785af037990785a72145972bb",
+      "correction_mode": "append_only",
+      "verdict": "PASS",
+      "original_audit_sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "corrected_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d"
+    }
+  },
+  "condition_matrix": [
+    {
+      "id": "C-A",
+      "status": "SATISFIED",
+      "evidence": "Append-only sibling amendment states the true fcd728c-relative predecessor f9f52f49, preserves the receipts identity, and lists seven base-relative changes without editing the original artifact."
+    },
+    {
+      "id": "C-B",
+      "status": "SATISFIED",
+      "evidence": "Independent audit f07454ad reproduced both exact 2,036/1 gate runs at 7fbcb39 and matched acddf79d plus all 87 committed blobs. Append-only correction efbed4bf fixes the sole account_exclusivity manifest transcription; the original audit remains immutable and PASS remains valid."
+    },
+    {
+      "id": "C-C",
+      "status": "SATISFIED",
+      "evidence": "Reseal binds commit 7fbcb39 and identity acddf79d; it binds no intermediate identity."
+    },
+    {
+      "id": "C-D",
+      "status": "SATISFIED",
+      "evidence": "The convention and per-artifact records below include committed-blob and checkout hashes, byte lengths, equality, and line-ending-only classifications. The correction artifact is included as a stored-blob/checkout pair."
+    },
+    {
+      "id": "C-E",
+      "status": "SATISFIED_AS_OPEN_FUTURE_GATE",
+      "evidence": "A-5 remains open and gates every future holdout execution adjudication. Resealing does not satisfy it."
+    },
+    {
+      "id": "C-F",
+      "status": "SATISFIED",
+      "evidence": "All standing prohibitions remain in force and historical evidence remains immutable."
+    },
+    {
+      "id": "C-G",
+      "status": "SATISFIED_DOCUMENTATION_ONLY",
+      "evidence": "The close-reservation authority location and private cross-store seam are documented below; no code change is requested or made."
+    }
+  ],
+  "close_reservation_write_authority": {
+    "partial_entry_owner": "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+    "writes": [
+      "Insert pending_entry_partial_close close_reservations row.",
+      "Persist deterministic expected identity on the reserved close.",
+      "Transition the confirmed close to SUBMITTED.",
+      "Release the superseded close reservation after authority transfer."
+    ],
+    "confirmation_seam": "ProtectiveExitHandoffStore calls Phase7BCloseReservationStore._admit_ordinary_reserved through a private cross-store method.",
+    "ordinary_admission_owner": "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+    "ordinary_admission_owner_changed_at_7fbcb39": false,
+    "scope_map_difference": "The S-6 map approved phase7b_close_reservation_store.py as must_change, but the final candidate left it byte-unchanged and placed the partial-entry writes in protective_exit_handoff_store.py.",
+    "disposition": "Documentation only. No code change is requested or authorized."
+  },
+  "a5": {
+    "status": "OPEN",
+    "gates": "Any future holdout execution adjudication",
+    "required_counters": [
+      "emitted signals",
+      "admitted entries",
+      "fills",
+      "open-at-end positions",
+      "scored completed round trips"
+    ],
+    "required_synthetic_coverage": [
+      "SPY at exactly 1.5 sigma",
+      "QQQ at exactly 1.8 sigma",
+      "pre-score warm-up",
+      "score boundary"
+    ],
+    "reseal_satisfies_a5": false
+  },
+  "hash_convention": {
+    "canonical_form": "committed_git_blob_bytes",
+    "canonical_hash": "sha256",
+    "secondary_form": "checkout_filesystem_bytes",
+    "secondary_hash": "sha256",
+    "binary_safe_method": "Read raw bytes from git cat-file blob for committed form and FileStream for checkout form; hash with SHA-256 without text decoding.",
+    "difference_rule": "line_endings_only is recorded only after LF-normalized checkout bytes equal committed blob bytes exactly."
+  },
+  "evidence_hashes": [
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_codex_review.json",
+      "stored_blob_sha256": "d307b91d946a6d7e2e869202bf3daddd8f5bb470be8785ee56f6d261969bf91c",
+      "stored_blob_bytes": 19345,
+      "checkout_sha256": "d307b91d946a6d7e2e869202bf3daddd8f5bb470be8785ee56f6d261969bf91c",
+      "checkout_bytes": 19345,
+      "forms_identical": true,
+      "difference_class": null
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_codex_rereview_round1.json",
+      "stored_blob_sha256": "68381a9e5096988fe45cfdd5a86ecd514bd22215ba19006449a04d5190709d4c",
+      "stored_blob_bytes": 9859,
+      "checkout_sha256": "68381a9e5096988fe45cfdd5a86ecd514bd22215ba19006449a04d5190709d4c",
+      "checkout_bytes": 9859,
+      "forms_identical": true,
+      "difference_class": null
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_codex_rereview_round2.json",
+      "stored_blob_sha256": "2fdc46f812e288a7fee914632acaebf3e014cfed9490ac9d6246c3000848167d",
+      "stored_blob_bytes": 8009,
+      "checkout_sha256": "2fdc46f812e288a7fee914632acaebf3e014cfed9490ac9d6246c3000848167d",
+      "checkout_bytes": 8009,
+      "forms_identical": true,
+      "difference_class": null
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_codex_gate_audit.json",
+      "stored_blob_sha256": "f957321a16e31ecbc1cf1eb1029ef628091a8ebfe3a84279f5512fa8b426ad16",
+      "stored_blob_bytes": 18837,
+      "checkout_sha256": "f957321a16e31ecbc1cf1eb1029ef628091a8ebfe3a84279f5512fa8b426ad16",
+      "checkout_bytes": 18837,
+      "forms_identical": true,
+      "difference_class": null
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "stored_blob_sha256": "2caa0b6ce8198e4c1bcc2eceb14408eb523a8dac27e04c63b47d02fa309030c3",
+      "stored_blob_bytes": 21457,
+      "checkout_sha256": "d483ed030daf5cb42c29b0c26fa249d8e3415c6f9af35423ac555cb89d0e0fe0",
+      "checkout_bytes": 21940,
+      "forms_identical": false,
+      "difference_class": "line_endings_only"
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json",
+      "stored_blob_sha256": "70962becd65406736733dd3933e24507976368ceeb90dae21c4b14f5a6b78afa",
+      "stored_blob_bytes": 68393,
+      "checkout_sha256": "4db8a24bda83ed56568b903d24573e1d5f16a51a09d6aff5c93b7e6abcc4ca61",
+      "checkout_bytes": 68938,
+      "forms_identical": false,
+      "difference_class": "line_endings_only"
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_cowork_review.json",
+      "stored_blob_sha256": "616bf0dedaa673b0b9a503ba4bde1221d2d3eef5671ab3c2aa1fe09037c092bb",
+      "stored_blob_bytes": 48652,
+      "checkout_sha256": "616bf0dedaa673b0b9a503ba4bde1221d2d3eef5671ab3c2aa1fe09037c092bb",
+      "checkout_bytes": 48652,
+      "forms_identical": true,
+      "difference_class": null
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit.json",
+      "stored_blob_sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "stored_blob_bytes": 26539,
+      "checkout_sha256": "f07454ad17933ae78381497918c2983678f1a2ba260133be3ed7f5fbf7e901a0",
+      "checkout_bytes": 26539,
+      "forms_identical": true,
+      "difference_class": null
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_final_gate_audit_correction.json",
+      "stored_blob_sha256": "efbed4bfb104c4e261e68ae1f927d48d11d7e5d785af037990785a72145972bb",
+      "stored_blob_bytes": 5901,
+      "checkout_sha256": "efbed4bfb104c4e261e68ae1f927d48d11d7e5d785af037990785a72145972bb",
+      "checkout_bytes": 5901,
+      "forms_identical": true,
+      "difference_class": null
+    }
+  ],
+  "immutable_history": {
+    "original_seal_modified": false,
+    "incident_evidence_modified": false,
+    "rejection_evidence_modified": false,
+    "receipts_sidecars_or_terminal_records_modified": false,
+    "historical_gate_audit_modified": false,
+    "original_engine_identity_artifact_modified": false
+  },
+  "authorizations": {
+    "additional_holdout_execution": false,
+    "option_e_reuse": false,
+    "retroactive_completion_markers": false,
+    "gate_a": false,
+    "paper_trading": false,
+    "live_trading": false,
+    "network": false,
+    "credentials": false,
+    "broker_account_or_order_endpoints": false,
+    "candidate_parameter_fold_window_cost_data_or_policy_semantic_changes": false
+  }
+}
