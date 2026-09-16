@@ -1,0 +1,3922 @@
+{
+  "kind": "phase9_a5_observability_codex_review",
+  "schema_version": 1,
+  "verdict": "APPROVE",
+  "finding_counts": {
+    "Critical": 0,
+    "Important": 0,
+    "Minor": 0
+  },
+  "findings": [],
+  "reviewer": {
+    "agent": "Codex",
+    "role": "independent committed-candidate capital-safety reviewer",
+    "independent_of_implementing_session": true,
+    "implemented_or_remediated_candidate": false
+  },
+  "review_date_utc": "2026-09-16",
+  "evidence_verified_at_utc": "2026-09-16T12:59:03.886096+00:00",
+  "review_scope": "Final independent semantic and evidence review of the exact committed Phase 9 A-5 observability candidate. Approval is limited to this candidate and the bound evidence; Cowork closure remains required.",
+  "candidate": {
+    "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "implementation_base_commit": "221ddac51f620c47a6104bafff844745e22d1351",
+    "parent_commit": "221ddac51f620c47a6104bafff844745e22d1351",
+    "tree_oid": "e6e765f9112202a29f0e4daa572ecd3f0adc21b8",
+    "verified_head": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "verified_origin_reference": "refs/remotes/origin/codex/phase-9",
+    "verified_local_origin_commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "origin_verification_scope": "Local remote-tracking reference only; no fetch, remote query, or network access."
+  },
+  "containing_evidence_commit": {
+    "claimed": false,
+    "commit": null,
+    "statement": "The code candidate is an existing committed object. The four A-5 input reports and this review are untracked evidence at review time. This review makes no claim about a containing evidence commit, a future integration commit, or a future Cowork verdict."
+  },
+  "scope_verification": {
+    "verdict": "PASS",
+    "production_path_count": 4,
+    "test_path_count": 7,
+    "total_path_count": 11,
+    "all_changes_within_exact_union": true,
+    "packet_provenance_chain": [
+      {
+        "commit": "72371b8e184412c4ec0f393aa5665333c8c83f92",
+        "parent": "034d204ea4563e85dbd409981575936da541168f",
+        "diff": "A\tautomation/manifests/phase-9-a5-observability.json",
+        "packet_sha256": "e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960",
+        "packet_bytes": 37808,
+        "candidate_and_checkout_identical": true,
+        "pass": true
+      },
+      {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "parent": "72371b8e184412c4ec0f393aa5665333c8c83f92",
+        "diff": "A\tautomation/manifests/phase-9-a5-observability-amendment-1.json",
+        "packet_sha256": "b0fde65d6f5d7e8bd7ffc925905234ef6f446bbf5916212309e899b7bee64cd7",
+        "packet_bytes": 14977,
+        "candidate_and_checkout_identical": true,
+        "pass": true
+      }
+    ],
+    "amendment_necessity": "The original frozen determinism test asserted exact artifact filenames without activity.json. Amendment 1 adds only that test owner. Its candidate diff adds activity.json to the independent literal set and preserves exact set equality, identical run IDs, and byte comparisons; additional assertions independently check canonical activity bytes and both manifest hashes.",
+    "amendment_production_paths_added": 0,
+    "amendment_test_paths_added": 1,
+    "candidate_paths": [
+      {
+        "path": "src/tradebot/backtest/artifact_reader.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "bfcdab66009e9dd3731828f9a5e9f03f3df2e9fe",
+        "git_mode": "100644",
+        "sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229",
+        "bytes": 13351,
+        "checkout_sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229",
+        "checkout_bytes": 13351,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "src/tradebot/backtest/artifacts.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "597d3a0cc3243de0818b1f87bb5fbef9d6e92d5a",
+        "git_mode": "100644",
+        "sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+        "bytes": 27433,
+        "checkout_sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+        "checkout_bytes": 27433,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "src/tradebot/backtest/models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8bed7057486f6ccdd5cb8c684fbdc2ad813cf421",
+        "git_mode": "100644",
+        "sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+        "bytes": 29839,
+        "checkout_sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+        "checkout_bytes": 29839,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "src/tradebot/backtest/runner.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8fbab4d52ad7025aea194813770b85ad28cc4c16",
+        "git_mode": "100644",
+        "sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+        "bytes": 168503,
+        "checkout_sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+        "checkout_bytes": 168503,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "tests/backtest/test_a5_observability.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "c43f7a37318f83df20514d4c839330809a208270",
+        "git_mode": "100644",
+        "sha256": "31294b5e7dfc3542814968ec05cb76fdd31a0edb73938cee4e93c9bfd039de34",
+        "bytes": 34302,
+        "checkout_sha256": "31294b5e7dfc3542814968ec05cb76fdd31a0edb73938cee4e93c9bfd039de34",
+        "checkout_bytes": 34302,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "tests/backtest/test_artifact_reader.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "fbac572882e2af016246e7fc13fa25dd46d392be",
+        "git_mode": "100644",
+        "sha256": "2ec699f0b5a724e592716e36f06afb5d7bafe98f8c2beb841f008e8845307a51",
+        "bytes": 17463,
+        "checkout_sha256": "2ec699f0b5a724e592716e36f06afb5d7bafe98f8c2beb841f008e8845307a51",
+        "checkout_bytes": 17463,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "tests/backtest/test_artifacts.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "cca6e836c83e3fef025c1d75035840096b17fa28",
+        "git_mode": "100644",
+        "sha256": "3136e8c46de38e749f69272f416b735e095e3bd068064dd647e76f22c985bf82",
+        "bytes": 63111,
+        "checkout_sha256": "3136e8c46de38e749f69272f416b735e095e3bd068064dd647e76f22c985bf82",
+        "checkout_bytes": 63111,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "tests/backtest/test_determinism_e2e.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "a39375f1bc8b0da79d2fd07dd29644f37aa51830",
+        "git_mode": "100644",
+        "sha256": "6fb10235e4d3f75db6dfd957b1c6104f4eb2cffe90384fac3c8cb1f93edc30ae",
+        "bytes": 19541,
+        "checkout_sha256": "6fb10235e4d3f75db6dfd957b1c6104f4eb2cffe90384fac3c8cb1f93edc30ae",
+        "checkout_bytes": 19541,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "tests/backtest/test_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "df775539fdacba46f03717daf37d5e78643991de",
+        "git_mode": "100644",
+        "sha256": "9c4538d7d8d633b4d7825a3e81158069011565164fef6204293925708237c31a",
+        "bytes": 22703,
+        "checkout_sha256": "9c4538d7d8d633b4d7825a3e81158069011565164fef6204293925708237c31a",
+        "checkout_bytes": 22703,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "tests/backtest/test_runner.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "30b3677b789db46e7c8a7b2e774f7ebe9beb0f03",
+        "git_mode": "100644",
+        "sha256": "33ea9899cf30e3fa435a591fec67fa8f8d43a50327186349bf3a761b27360ecc",
+        "bytes": 153992,
+        "checkout_sha256": "33ea9899cf30e3fa435a591fec67fa8f8d43a50327186349bf3a761b27360ecc",
+        "checkout_bytes": 153992,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "path": "tests/strategies/test_mean_reversion.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "5aab3bac7a803aeb206fd4d3e05ed086d92ca408",
+        "git_mode": "100644",
+        "sha256": "7ffe9224df98826262d7ecb6edda527eb2c2b97e53c228dd652e127731ef6b8f",
+        "bytes": 18010,
+        "checkout_sha256": "7ffe9224df98826262d7ecb6edda527eb2c2b97e53c228dd652e127731ef6b8f",
+        "checkout_bytes": 18010,
+        "checkout_relation": "byte_identical"
+      }
+    ],
+    "diff_binding": {
+      "argv": [
+        "git",
+        "diff",
+        "--no-ext-diff",
+        "--no-renames",
+        "221ddac51f620c47a6104bafff844745e22d1351",
+        "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+      ],
+      "sha256": "8872431eeaccf83898d11f9c1da5a3731815a0290b75b35a5caa51a835414d7e",
+      "bytes": 79376
+    },
+    "test_function_preservation": [
+      {
+        "path": "tests/backtest/test_a5_observability.py",
+        "existing_test_functions": 0,
+        "new_test_functions": 40,
+        "removed_test_functions": []
+      },
+      {
+        "path": "tests/backtest/test_artifact_reader.py",
+        "existing_test_functions": 22,
+        "new_test_functions": 1,
+        "removed_test_functions": []
+      },
+      {
+        "path": "tests/backtest/test_artifacts.py",
+        "existing_test_functions": 73,
+        "new_test_functions": 1,
+        "removed_test_functions": []
+      },
+      {
+        "path": "tests/backtest/test_determinism_e2e.py",
+        "existing_test_functions": 4,
+        "new_test_functions": 0,
+        "removed_test_functions": []
+      },
+      {
+        "path": "tests/backtest/test_models.py",
+        "existing_test_functions": 71,
+        "new_test_functions": 1,
+        "removed_test_functions": []
+      },
+      {
+        "path": "tests/backtest/test_runner.py",
+        "existing_test_functions": 125,
+        "new_test_functions": 1,
+        "removed_test_functions": []
+      },
+      {
+        "path": "tests/strategies/test_mean_reversion.py",
+        "existing_test_functions": 33,
+        "new_test_functions": 1,
+        "removed_test_functions": []
+      }
+    ],
+    "existing_assertions_reviewed": true,
+    "new_skip_xfail_or_gate_deselection_added": false,
+    "protected_authority_paths_changed": [],
+    "historical_evidence_paths_changed": []
+  },
+  "evidence_bindings": [
+    {
+      "path": ".superpowers/sdd/phase-9-a5-observability/task-1-report.md",
+      "sha256": "9beee1be72b82231a6cd1f234b40d109f1134540be8c98a1a7d03ee740db972b",
+      "bytes": 959893,
+      "commit": null,
+      "source": "raw_local_evidence",
+      "checkout_sha256": "9beee1be72b82231a6cd1f234b40d109f1134540be8c98a1a7d03ee740db972b",
+      "checkout_bytes": 959893,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": null
+    },
+    {
+      "path": "automation/claude/phase9-state.json",
+      "sha256": "b9e191f0e8866076a84eb0207c95b67181a33e541572d1bcb5a60411cc42b300",
+      "bytes": 9085,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "b9e191f0e8866076a84eb0207c95b67181a33e541572d1bcb5a60411cc42b300",
+      "checkout_bytes": 9085,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "8959283fad77ce490b184642c6c2b3392130ebb5"
+    },
+    {
+      "path": "automation/manifests/phase-9-a5-observability-amendment-1.json",
+      "sha256": "b0fde65d6f5d7e8bd7ffc925905234ef6f446bbf5916212309e899b7bee64cd7",
+      "bytes": 14977,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "b0fde65d6f5d7e8bd7ffc925905234ef6f446bbf5916212309e899b7bee64cd7",
+      "checkout_bytes": 14977,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "dc54ad9a48b019d2209eaf8dee94f061a55f2d19"
+    },
+    {
+      "path": "automation/manifests/phase-9-a5-observability.json",
+      "sha256": "e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960",
+      "bytes": 37808,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960",
+      "checkout_bytes": 37808,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "da2be523a5d667339dec1a0c96949bd17d999eaf"
+    },
+    {
+      "path": "config/strategies/btc_momentum_breakout.yaml",
+      "sha256": "9902217e4a5c9961912a3f21a0c2835b9fab3a6e46e700dd89e3a18232d7be91",
+      "bytes": 365,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "9902217e4a5c9961912a3f21a0c2835b9fab3a6e46e700dd89e3a18232d7be91",
+      "checkout_bytes": 365,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "9551c95a7b95a0dba95bfa16d8729441183a3a8a"
+    },
+    {
+      "path": "config/strategies/gld_trend_following.yaml",
+      "sha256": "cf5e9bd8f1a356cc07e6ab724c7924b2b41467ee8847f7537a1c803545ae5756",
+      "bytes": 392,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "cf5e9bd8f1a356cc07e6ab724c7924b2b41467ee8847f7537a1c803545ae5756",
+      "checkout_bytes": 392,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "b133db265192d9dd8321828f6f3f2b94750237f7"
+    },
+    {
+      "path": "config/strategies/qqq_mean_reversion.yaml",
+      "sha256": "58351a4ff0c7e7839f7e39d00aa22576fab28b873ea2028c79fe665a323f35fe",
+      "bytes": 479,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "58351a4ff0c7e7839f7e39d00aa22576fab28b873ea2028c79fe665a323f35fe",
+      "checkout_bytes": 479,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "a3d418f0cc0bedf1c44b126a76c147f03d00c2d3"
+    },
+    {
+      "path": "config/strategies/spy_mean_reversion.yaml",
+      "sha256": "a3bdd5f5441dcd1efab5f3fd1d6ee25a10e12043db9d4ba641441485df980f63",
+      "bytes": 479,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "a3bdd5f5441dcd1efab5f3fd1d6ee25a10e12043db9d4ba641441485df980f63",
+      "checkout_bytes": 479,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "789a37a1341858cbe153081fa761a454d5526160"
+    },
+    {
+      "path": "config/strategies/uso_trend_following.yaml",
+      "sha256": "2e785d093fd377e9c5d95db9e156e48659d9639bdef76eb774ee629f150dbe69",
+      "bytes": 374,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "2e785d093fd377e9c5d95db9e156e48659d9639bdef76eb774ee629f150dbe69",
+      "checkout_bytes": 374,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "af8fd9e2afb19b227c69f141cca343da715dd040"
+    },
+    {
+      "path": "PROJECT.md",
+      "sha256": "173bfee38f3efaaf2867aeee1394e03f044c3d99ed1fbdf9e055adc873d64a17",
+      "bytes": 742961,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "ba8e7866a1f14b4bd836d6dce63f6e86ed07284690d423bc3d67d8b285f262d1",
+      "checkout_bytes": 742979,
+      "checkout_relation": "line_endings_only",
+      "git_blob_oid": "e330c43bf2ef481ef794fc1c5a605913874f318b"
+    },
+    {
+      "path": "reports/phase9/a5_observability_engine_identity.json",
+      "sha256": "9f8c329c084bb1cbae24e9cd34275c4566a8687b01c37dbfaf9fe957982b11a6",
+      "bytes": 109326,
+      "commit": null,
+      "source": "raw_local_evidence",
+      "checkout_sha256": "9f8c329c084bb1cbae24e9cd34275c4566a8687b01c37dbfaf9fe957982b11a6",
+      "checkout_bytes": 109326,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": null
+    },
+    {
+      "path": "reports/phase9/a5_observability_gate_audit_correction.json",
+      "sha256": "5c96ed7e12007fe7ffea808a61710a50f5cdd52b130d0feec87894f87f40d713",
+      "bytes": 265114,
+      "commit": null,
+      "source": "raw_local_evidence",
+      "checkout_sha256": "5c96ed7e12007fe7ffea808a61710a50f5cdd52b130d0feec87894f87f40d713",
+      "checkout_bytes": 265114,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": null
+    },
+    {
+      "path": "reports/phase9/a5_observability_gate_audit.json",
+      "sha256": "5f8305d923e046ab32301d3fddac3f99d234c3a2515356f08ae0121d15c25025",
+      "bytes": 1674034,
+      "commit": null,
+      "source": "raw_local_evidence",
+      "checkout_sha256": "5f8305d923e046ab32301d3fddac3f99d234c3a2515356f08ae0121d15c25025",
+      "checkout_bytes": 1674034,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": null
+    },
+    {
+      "path": "reports/phase9/a5_observability_implementation_report.json",
+      "sha256": "13a26f7cc70e70fdaee87f5dae1fe299665be1b147215bdda54c8e697b5b7832",
+      "bytes": 308243,
+      "commit": null,
+      "source": "raw_local_evidence",
+      "checkout_sha256": "13a26f7cc70e70fdaee87f5dae1fe299665be1b147215bdda54c8e697b5b7832",
+      "checkout_bytes": 308243,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": null
+    },
+    {
+      "path": "reports/phase9/phase9_cowork_audit.json",
+      "sha256": "8904cc434a4a286a127f96895c9cd5d4cd094b2e0f7bdc22455056fbdce21fa6",
+      "bytes": 35597,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "8904cc434a4a286a127f96895c9cd5d4cd094b2e0f7bdc22455056fbdce21fa6",
+      "checkout_bytes": 35597,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "074052a98c8e4852646dc561735c3b7748dbe2ef"
+    },
+    {
+      "path": "reports/phase9/phase9_engine_identity.json",
+      "sha256": "896b8df1314bf7756cebec4ea0713fc43e458c3287f513c83b0a4fe4eca93eee",
+      "bytes": 22233,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "896b8df1314bf7756cebec4ea0713fc43e458c3287f513c83b0a4fe4eca93eee",
+      "checkout_bytes": 22233,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "e704a76f76d05ea3d9cfadaa1b38151e16ab9a90"
+    },
+    {
+      "path": "reports/phase9/phase9_governance_transition.json",
+      "sha256": "d54828a33958b9a1e664cc67eab3ad0cf573226cbe21dfe982966d5e1d087b2e",
+      "bytes": 7571,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "d54828a33958b9a1e664cc67eab3ad0cf573226cbe21dfe982966d5e1d087b2e",
+      "checkout_bytes": 7571,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "b82c887c5ca2f97e2ff162a895e94523edfa3c2b"
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json",
+      "sha256": "ecd60ac817c08b3100b0f7362c0cd6ad384ee2306b7ac44e9a9260a50741f2be",
+      "bytes": 8521,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "ecd60ac817c08b3100b0f7362c0cd6ad384ee2306b7ac44e9a9260a50741f2be",
+      "checkout_bytes": 8521,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "730d3ee81fc5f200748b2c2d9cd9ffd4c729c0cb"
+    },
+    {
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "sha256": "2caa0b6ce8198e4c1bcc2eceb14408eb523a8dac27e04c63b47d02fa309030c3",
+      "bytes": 21457,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "d483ed030daf5cb42c29b0c26fa249d8e3415c6f9af35423ac555cb89d0e0fe0",
+      "checkout_bytes": 21940,
+      "checkout_relation": "line_endings_only",
+      "git_blob_oid": "dd4bebbec1ac2c2b6dfac37ff5c1069e5353c72d"
+    },
+    {
+      "path": "src/tradebot/backtest/validation_runner.py",
+      "sha256": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+      "bytes": 89060,
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "source": "committed_git_blob",
+      "checkout_sha256": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+      "checkout_bytes": 89060,
+      "checkout_relation": "byte_identical",
+      "git_blob_oid": "e83ce3733c790730a8be80612b7a228aedf166d7"
+    }
+  ],
+  "canonical_manifest": {
+    "algorithm": "SHA-256",
+    "serialization": "UTF-8 json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False); no BOM and no trailing newline. Both path arrays are sorted by their path strings.",
+    "sha256": "80e05dea6f6af080aaa84d4d42e1419bc0d80f9bed353ce6e57986a1f451a3e7",
+    "bytes": 7688,
+    "payload": {
+      "schema_version": 1,
+      "candidate_commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "implementation_base_commit": "221ddac51f620c47a6104bafff844745e22d1351",
+      "evidence_inputs": [
+        {
+          "path": ".superpowers/sdd/phase-9-a5-observability/task-1-report.md",
+          "sha256": "9beee1be72b82231a6cd1f234b40d109f1134540be8c98a1a7d03ee740db972b",
+          "bytes": 959893,
+          "commit": null,
+          "source": "raw_local_evidence"
+        },
+        {
+          "path": "PROJECT.md",
+          "sha256": "173bfee38f3efaaf2867aeee1394e03f044c3d99ed1fbdf9e055adc873d64a17",
+          "bytes": 742961,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "automation/claude/phase9-state.json",
+          "sha256": "b9e191f0e8866076a84eb0207c95b67181a33e541572d1bcb5a60411cc42b300",
+          "bytes": 9085,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "automation/manifests/phase-9-a5-observability-amendment-1.json",
+          "sha256": "b0fde65d6f5d7e8bd7ffc925905234ef6f446bbf5916212309e899b7bee64cd7",
+          "bytes": 14977,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "automation/manifests/phase-9-a5-observability.json",
+          "sha256": "e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960",
+          "bytes": 37808,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "config/strategies/btc_momentum_breakout.yaml",
+          "sha256": "9902217e4a5c9961912a3f21a0c2835b9fab3a6e46e700dd89e3a18232d7be91",
+          "bytes": 365,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "config/strategies/gld_trend_following.yaml",
+          "sha256": "cf5e9bd8f1a356cc07e6ab724c7924b2b41467ee8847f7537a1c803545ae5756",
+          "bytes": 392,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "config/strategies/qqq_mean_reversion.yaml",
+          "sha256": "58351a4ff0c7e7839f7e39d00aa22576fab28b873ea2028c79fe665a323f35fe",
+          "bytes": 479,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "config/strategies/spy_mean_reversion.yaml",
+          "sha256": "a3bdd5f5441dcd1efab5f3fd1d6ee25a10e12043db9d4ba641441485df980f63",
+          "bytes": 479,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "config/strategies/uso_trend_following.yaml",
+          "sha256": "2e785d093fd377e9c5d95db9e156e48659d9639bdef76eb774ee629f150dbe69",
+          "bytes": 374,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "reports/phase9/a5_observability_engine_identity.json",
+          "sha256": "9f8c329c084bb1cbae24e9cd34275c4566a8687b01c37dbfaf9fe957982b11a6",
+          "bytes": 109326,
+          "commit": null,
+          "source": "raw_local_evidence"
+        },
+        {
+          "path": "reports/phase9/a5_observability_gate_audit.json",
+          "sha256": "5f8305d923e046ab32301d3fddac3f99d234c3a2515356f08ae0121d15c25025",
+          "bytes": 1674034,
+          "commit": null,
+          "source": "raw_local_evidence"
+        },
+        {
+          "path": "reports/phase9/a5_observability_gate_audit_correction.json",
+          "sha256": "5c96ed7e12007fe7ffea808a61710a50f5cdd52b130d0feec87894f87f40d713",
+          "bytes": 265114,
+          "commit": null,
+          "source": "raw_local_evidence"
+        },
+        {
+          "path": "reports/phase9/a5_observability_implementation_report.json",
+          "sha256": "13a26f7cc70e70fdaee87f5dae1fe299665be1b147215bdda54c8e697b5b7832",
+          "bytes": 308243,
+          "commit": null,
+          "source": "raw_local_evidence"
+        },
+        {
+          "path": "reports/phase9/phase9_cowork_audit.json",
+          "sha256": "8904cc434a4a286a127f96895c9cd5d4cd094b2e0f7bdc22455056fbdce21fa6",
+          "bytes": 35597,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "reports/phase9/phase9_engine_identity.json",
+          "sha256": "896b8df1314bf7756cebec4ea0713fc43e458c3287f513c83b0a4fe4eca93eee",
+          "bytes": 22233,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "reports/phase9/phase9_governance_transition.json",
+          "sha256": "d54828a33958b9a1e664cc67eab3ad0cf573226cbe21dfe982966d5e1d087b2e",
+          "bytes": 7571,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+          "sha256": "2caa0b6ce8198e4c1bcc2eceb14408eb523a8dac27e04c63b47d02fa309030c3",
+          "bytes": 21457,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json",
+          "sha256": "ecd60ac817c08b3100b0f7362c0cd6ad384ee2306b7ac44e9a9260a50741f2be",
+          "bytes": 8521,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        },
+        {
+          "path": "src/tradebot/backtest/validation_runner.py",
+          "sha256": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+          "bytes": 89060,
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+          "source": "committed_git_blob"
+        }
+      ],
+      "exact_committed_candidate_paths": [
+        {
+          "path": "src/tradebot/backtest/artifact_reader.py",
+          "sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229",
+          "bytes": 13351,
+          "git_blob_oid": "bfcdab66009e9dd3731828f9a5e9f03f3df2e9fe",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "src/tradebot/backtest/artifacts.py",
+          "sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+          "bytes": 27433,
+          "git_blob_oid": "597d3a0cc3243de0818b1f87bb5fbef9d6e92d5a",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "src/tradebot/backtest/models.py",
+          "sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+          "bytes": 29839,
+          "git_blob_oid": "8bed7057486f6ccdd5cb8c684fbdc2ad813cf421",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "src/tradebot/backtest/runner.py",
+          "sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+          "bytes": 168503,
+          "git_blob_oid": "8fbab4d52ad7025aea194813770b85ad28cc4c16",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "tests/backtest/test_a5_observability.py",
+          "sha256": "31294b5e7dfc3542814968ec05cb76fdd31a0edb73938cee4e93c9bfd039de34",
+          "bytes": 34302,
+          "git_blob_oid": "c43f7a37318f83df20514d4c839330809a208270",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "tests/backtest/test_artifact_reader.py",
+          "sha256": "2ec699f0b5a724e592716e36f06afb5d7bafe98f8c2beb841f008e8845307a51",
+          "bytes": 17463,
+          "git_blob_oid": "fbac572882e2af016246e7fc13fa25dd46d392be",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "tests/backtest/test_artifacts.py",
+          "sha256": "3136e8c46de38e749f69272f416b735e095e3bd068064dd647e76f22c985bf82",
+          "bytes": 63111,
+          "git_blob_oid": "cca6e836c83e3fef025c1d75035840096b17fa28",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "tests/backtest/test_determinism_e2e.py",
+          "sha256": "6fb10235e4d3f75db6dfd957b1c6104f4eb2cffe90384fac3c8cb1f93edc30ae",
+          "bytes": 19541,
+          "git_blob_oid": "a39375f1bc8b0da79d2fd07dd29644f37aa51830",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "tests/backtest/test_models.py",
+          "sha256": "9c4538d7d8d633b4d7825a3e81158069011565164fef6204293925708237c31a",
+          "bytes": 22703,
+          "git_blob_oid": "df775539fdacba46f03717daf37d5e78643991de",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "tests/backtest/test_runner.py",
+          "sha256": "33ea9899cf30e3fa435a591fec67fa8f8d43a50327186349bf3a761b27360ecc",
+          "bytes": 153992,
+          "git_blob_oid": "30b3677b789db46e7c8a7b2e774f7ebe9beb0f03",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        },
+        {
+          "path": "tests/strategies/test_mean_reversion.py",
+          "sha256": "7ffe9224df98826262d7ecb6edda527eb2c2b97e53c228dd652e127731ef6b8f",
+          "bytes": 18010,
+          "git_blob_oid": "5aab3bac7a803aeb206fd4d3e05ed086d92ca408",
+          "git_mode": "100644",
+          "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb"
+        }
+      ],
+      "engine_identity": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+      "engine_closure_count": 87
+    },
+    "excludes_review_self_binding": true
+  },
+  "engine_identity": {
+    "verdict": "PASS",
+    "identity": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+    "entry_count": 87,
+    "artifact_schema_version": 4,
+    "run_id_schema_version": 4,
+    "canonical_payload_bytes": 11383,
+    "canonical_payload": {
+      "artifact_schema_version": 4,
+      "run_id_schema_version": 4,
+      "source_digests": [
+        {
+          "identity": "scripts/run_backtest.py",
+          "digest": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74"
+        },
+        {
+          "identity": "tradebot.backtest.artifacts",
+          "digest": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d"
+        },
+        {
+          "identity": "tradebot.backtest.capital_safety_protocol",
+          "digest": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d"
+        },
+        {
+          "identity": "tradebot.backtest.config",
+          "digest": "f89432987bf25daf97d54d38c9aa193b3b9d88040ae66202b592ea0025321190"
+        },
+        {
+          "identity": "tradebot.backtest.costs",
+          "digest": "5563e7a9f5201af3c3b988e3dd896c6d9cd565d486e6c7d19a3da7703d28c7b0"
+        },
+        {
+          "identity": "tradebot.backtest.execution",
+          "digest": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0"
+        },
+        {
+          "identity": "tradebot.backtest.metrics",
+          "digest": "76cf8fad93bdee30abca89bea30741e8f1dd6db877061b42e11c6466850be59e"
+        },
+        {
+          "identity": "tradebot.backtest.models",
+          "digest": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28"
+        },
+        {
+          "identity": "tradebot.backtest.portfolio",
+          "digest": "df62c2a18a37b5d4c1ff6eba27ebc41b4bfcc167df87b7414c0d7e41bdf7ae0c"
+        },
+        {
+          "identity": "tradebot.backtest.runner",
+          "digest": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f"
+        },
+        {
+          "identity": "tradebot.core.atr_evidence",
+          "digest": "c9ae9d17e0483b09f09c6877cfc99980a990351dc4c6e743afb866579abd6ff7"
+        },
+        {
+          "identity": "tradebot.core.config",
+          "digest": "d841fef01bab2ac96f4cbd119d0c83a857796464461d88994e28a698c745f3ab"
+        },
+        {
+          "identity": "tradebot.core.engine",
+          "digest": "1ed0aa74d0c8214baaaec300754f8e2ac01d16fbe2252b1684238f3bb4cbfe3a"
+        },
+        {
+          "identity": "tradebot.core.exposure_ledger",
+          "digest": "6a5e25824bb5388612287ce7c97d4474ce76a2588aadb116e1e626223b4a347d"
+        },
+        {
+          "identity": "tradebot.core.identity",
+          "digest": "81f660f7331bc7e20a71fd2eba8767beb400eb2c9029389afcbc4e1db6859e51"
+        },
+        {
+          "identity": "tradebot.core.market_context",
+          "digest": "711a9afd9f6529a706edaf50e29b16237b2409c8e931108689a1d0cb35f32dc6"
+        },
+        {
+          "identity": "tradebot.core.models",
+          "digest": "d1ddd155a22d13d1f88de9ff051f61025268cbebf8fe3407bee1d6c543417d40"
+        },
+        {
+          "identity": "tradebot.core.portfolio_snapshot",
+          "digest": "29852a7f4818cbca95161439049e70bdfdbf609375f1438e40e0ecd6b9f22d4d"
+        },
+        {
+          "identity": "tradebot.core.position_reconstruction",
+          "digest": "d924254ad00d6a165a7cfbc066f86a18b374d15991478c928ad005c773cb4405"
+        },
+        {
+          "identity": "tradebot.core.scaled_decimal",
+          "digest": "4353405cf21b1ecac56308f04e6da6c9f7009cf12c03923ca1a76f5f5a792524"
+        },
+        {
+          "identity": "tradebot.core.spy_qqq_open_risk_evidence",
+          "digest": "f7b6aeb08afaf93acf8544a264211d195a6e584919cc2e9a34025ba0e012d26d"
+        },
+        {
+          "identity": "tradebot.core.sqlite_util",
+          "digest": "a76ebe69b208134a0fcdb11642aee91beee2a55a42fc07506402a8b4718e1c00"
+        },
+        {
+          "identity": "tradebot.core.timeframe",
+          "digest": "2b86e170b1b2e914cd210b2916c947252c22a483959c0e8dcf91667f1ae17ccb"
+        },
+        {
+          "identity": "tradebot.execution.admission",
+          "digest": "bcb050beb5e662250813b0fe8fc4a1a43b3b3dd2c119438fa2f728757fee838b"
+        },
+        {
+          "identity": "tradebot.execution.admission.execution_batch_receipt",
+          "digest": "89d20065b11eca1d486b5d3245d74bb76397ee911fe81628b3767bc2927d0c83"
+        },
+        {
+          "identity": "tradebot.execution.admission.execution_lifecycle_models",
+          "digest": "c00dc6be66d336d90145e0eb013afc485057ca1e84cabeaa7d10190566a0e011"
+        },
+        {
+          "identity": "tradebot.execution.admission.execution_lifecycle_store",
+          "digest": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0"
+        },
+        {
+          "identity": "tradebot.execution.admission.models",
+          "digest": "4eba12e1e6ed592e1e69ffe6be3f35e898e646b96fe9cf505e121f7704b34996"
+        },
+        {
+          "identity": "tradebot.execution.admission.oto_protection_models",
+          "digest": "1c83b30d5886a9c5d111025f6b6a9f92e23cbf1fec32c95c3be2db74fdd6931b"
+        },
+        {
+          "identity": "tradebot.execution.admission.oto_protection_store",
+          "digest": "9838a715e61a05a97708688d0d824a3585cf59e0fb1ef8290d3910a0a20bf798"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_attempt_store",
+          "digest": "3c3f95f366d6bcd041ffcbe9193d4adae7c761050273ad8da33e072754e424ea"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_close_reservation_models",
+          "digest": "c454b6f26101af2bead39207e6d1f778f3a3156608b9d888cb57612ac856136c"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_close_reservation_store",
+          "digest": "424d643391bc2d6bb2a8304744fe7b1992bd42beeab30832627655f0d8eabb36"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_entry_reservation_models",
+          "digest": "4a81d8a43e26d6f423034df962600c73cea80f98f82544ccb628fb1f4ec5ef3a"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_entry_reservation_store",
+          "digest": "143c369de9116ebe8c0168500f9299584cf42337449d02ec1826c1c6d5ca39b8"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_models",
+          "digest": "19a058b6e6b3b63bd8edf9897a4b743d2acb0860e797cbbeecd7247319e3cf8e"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_schema",
+          "digest": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_signal_intake_models",
+          "digest": "5d773aceee9b0c75fbc2ea2838436a01c768a8a4e746cb642726150c42d06a0e"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_signal_intake_store",
+          "digest": "dd4fa8255045426cad35433aae366b88a2929e579429ced7d2ffe235392401ac"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7b_unit_of_work",
+          "digest": "077a29b09731574ce09abc07e08bd872232aacefc766d5f2cbf7f3cf0fffb4d6"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7d_capital_control_models",
+          "digest": "571b20a48a0e4160f9347a55e99bd61fef1f7d016fa8af0561220e20d7b16537"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7d_capital_control_store",
+          "digest": "c6ba8f906a26301e1048a9c3aba50cc87a7b2d120c977ab37bb6749c22050a9d"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7d_schema",
+          "digest": "bec9af8a1a9212d710f23d8b1a80329c0cb6a27fade7771a6d15d5ecc7fa6f38"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase7e_admission_verdict_schema",
+          "digest": "815cf18bfcef6c758e480b9dcc3a6074e5dc86eed6999c95fd4cfa912df93fb9"
+        },
+        {
+          "identity": "tradebot.execution.admission.phase8_execution_schema",
+          "digest": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313"
+        },
+        {
+          "identity": "tradebot.execution.admission.protective_exit_handoff_models",
+          "digest": "9be66d5d2057149918c65244d6fe3495f4d2363e821c68cc7eff78dadd78ed57"
+        },
+        {
+          "identity": "tradebot.execution.admission.protective_exit_handoff_store",
+          "digest": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931"
+        },
+        {
+          "identity": "tradebot.execution.admission.risk_context_service",
+          "digest": "6ffc2f3d53bfcab2876a505ebb59fe9e5eaaa44f11100a9ecdd624093a9e66d1"
+        },
+        {
+          "identity": "tradebot.execution.admission.schema",
+          "digest": "b08ee5efc47da1c15ae618fcc354af65573774cc2928e5bee4cdd8b20f650aea"
+        },
+        {
+          "identity": "tradebot.execution.admission.signal_authority_index",
+          "digest": "7ba568f5c3b17b4535b2f16106221a1287ecf3a89244af60f0cb4ae3e5a2cba9"
+        },
+        {
+          "identity": "tradebot.execution.admission.store",
+          "digest": "45560fc78c9c882847f7eef3a224ebc428616d2be2ee5f17fd093b8d94cfb652"
+        },
+        {
+          "identity": "tradebot.execution.admission_gateway",
+          "digest": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170"
+        },
+        {
+          "identity": "tradebot.execution.atr_evidence_adapter",
+          "digest": "294c0808632a31808c62fc4fb37219b483483762eb436457e3d996ca55250f8f"
+        },
+        {
+          "identity": "tradebot.execution.broker_evidence_adapter",
+          "digest": "849e122f59612520b18e90ba0ead4ec55f39a96079f64a655ecab31ed99c9f16"
+        },
+        {
+          "identity": "tradebot.execution.broker_position_stop_provenance_adapter",
+          "digest": "18031ef83bd0633022f0618af287ce4a24cd51d47484dea234d5db23da93b6af"
+        },
+        {
+          "identity": "tradebot.execution.coherent_risk_evidence_bundle",
+          "digest": "98f46880ccf16bcf09c0766d5f850f6dbc7e4cc52ac9efa255d7f85b86ae3f52"
+        },
+        {
+          "identity": "tradebot.execution.control_state_adapter",
+          "digest": "4aeebbee1c67da4e7af6d4715ef43ca39675189ef07929d6e92adf2b131459de"
+        },
+        {
+          "identity": "tradebot.execution.exposure_ledger_adapter",
+          "digest": "988b69534b99d668c59378417e18f53e1dc8012ef0598b9eb56515f8264da85d"
+        },
+        {
+          "identity": "tradebot.execution.handler",
+          "digest": "4a731de78759a64eae96ba44a1a36d96d9b09d1a4191c7501ad2bcf3d4bf0d1e"
+        },
+        {
+          "identity": "tradebot.execution.idempotency",
+          "digest": "6a40ec63d72443b9b262a3b54d627057571d0e0799d79bcabd8b4bebf6f4a53d"
+        },
+        {
+          "identity": "tradebot.execution.instruction_models",
+          "digest": "171e83a1b23ae6e5e41b11d66b7be6398c9c04c01a800deac9f0778e0c2f0baf"
+        },
+        {
+          "identity": "tradebot.execution.journal",
+          "digest": "2ba22af5304d17cb74cbc13a390fc443a5099e044f313dd3d7eaeff626ce63d6"
+        },
+        {
+          "identity": "tradebot.execution.oto_submitter",
+          "digest": "ba78200b732f03ca7fb269ec1e0c506fe3e995b940c7358d6de4693a48c01de1"
+        },
+        {
+          "identity": "tradebot.execution.replacement_models",
+          "digest": "09a8fac425f1fbc5e4538330c8c9006678b7a6176d42ea147ad877b1ab97c438"
+        },
+        {
+          "identity": "tradebot.execution.risk_evidence_composer",
+          "digest": "7091f299b4098d1f73adcd118cc56ae27dac68300afa2214bcc6cb97e9d406b2"
+        },
+        {
+          "identity": "tradebot.execution.risk_policy_adapter",
+          "digest": "35c7df50444f1f9f1a085dc275d14283a72060b77ffb67dc386240d4c8c3c48d"
+        },
+        {
+          "identity": "tradebot.execution.signal_envelope_adapter",
+          "digest": "9d8666ebdc59e86f2c95c9338529acd447e282048934055bdb15ad2ac8e1a721"
+        },
+        {
+          "identity": "tradebot.execution.spy_qqq_open_risk_adapter",
+          "digest": "dbd227d6082c6409cf791a757c4c6acdc850e60a76093b22ffda7ff0e28f1fb0"
+        },
+        {
+          "identity": "tradebot.risk.account_exclusivity",
+          "digest": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf"
+        },
+        {
+          "identity": "tradebot.risk.atr_evidence_authority",
+          "digest": "5fe2ddd243b7e9ac6a48c83394445d774b93147d5481758ce97826fafee02241"
+        },
+        {
+          "identity": "tradebot.risk.atr_stop_sizing",
+          "digest": "52e0be6e2dc177b890ff6e20ceb7391bb84520297cf7bc51398de72aa543890d"
+        },
+        {
+          "identity": "tradebot.risk.broker_snapshot_authority",
+          "digest": "4e6c43f019e4a108a91287bea0c5431f4ca7b29293743616ae50df0ce6b050c6"
+        },
+        {
+          "identity": "tradebot.risk.control_state",
+          "digest": "c8d2ba5b3c4e1928807fa0eadb9372f2afcc7fb3a6255d4d3057a49ca4e3d689"
+        },
+        {
+          "identity": "tradebot.risk.daily_loss_guard",
+          "digest": "5bb2f32ee25dfd9ef08f2bbc088532e689e2bc94df31eda3dd9558ba200be1f6"
+        },
+        {
+          "identity": "tradebot.risk.drawdown_guard",
+          "digest": "701bced10c7d0155db86112ddf397e25310728b0e11ad0beda23f49c5b8e9ff8"
+        },
+        {
+          "identity": "tradebot.risk.exposure_ledger",
+          "digest": "2b0beb53b0ad9dcc03eff74ac0eda7165ad8269dac4204e7494a91d9245d32cc"
+        },
+        {
+          "identity": "tradebot.risk.policy_authority",
+          "digest": "47a683b249a1a89a8db23a2af6b74bf451608c5782f5f44150a456ecaa22d321"
+        },
+        {
+          "identity": "tradebot.risk.position_limits",
+          "digest": "eedfbdee32f8cd34e1d3057b5e8909bbe94ebfa4280d0012afc6e5dba84c82e2"
+        },
+        {
+          "identity": "tradebot.risk.risk_on_correlation_guard",
+          "digest": "52f267eabc4c47f9b9a1401475cc0939250f3cf1d95f2df7a81977d4652b44ac"
+        },
+        {
+          "identity": "tradebot.risk.spy_qqq_open_risk_guard",
+          "digest": "0325b6a92069140de08750c8b86d9cecf84014fcfc21706fc6bee9ce0fe19ab6"
+        },
+        {
+          "identity": "tradebot.strategies.base",
+          "digest": "1259e2f3b88b3bc868bf8189e3ef769d873625fa8b48c6d1b64a5e58c1ace378"
+        },
+        {
+          "identity": "tradebot.strategies.errors",
+          "digest": "01466357fb234e4cb8c17e5272a9ba8eef747c343153967a267731a35d776fb8"
+        },
+        {
+          "identity": "tradebot.strategies.indicators",
+          "digest": "a00d8c27df50dc497a6693d88af5b12e7428622380ed308935c2cf0b0190b986"
+        },
+        {
+          "identity": "tradebot.strategies.mean_reversion",
+          "digest": "af1c10bad2798b27646e21c4aa2c6bd4fc90b7332c2b5d1f90476b10654f74f5"
+        },
+        {
+          "identity": "tradebot.strategies.momentum_breakout",
+          "digest": "b6c2feadbe10e95523e4827c8718ab25d91a9b0f7e14bdd090cf3b3af47cdd07"
+        },
+        {
+          "identity": "tradebot.strategies.registry_bootstrap",
+          "digest": "87f0a4b8cbeaff4a86a3cb20783e0266936fed02588bcb6043aa5af7cba7a827"
+        },
+        {
+          "identity": "tradebot.strategies.trend_following",
+          "digest": "48810e9540375ebfa9e4fecbb0620a9455e5624835d31bc8e0cb2e94381d70e8"
+        }
+      ]
+    },
+    "ordered_closure_entries": [
+      {
+        "identity": "scripts/run_backtest.py",
+        "path": "scripts/run_backtest.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "acb31e1b26789448ac00a4a2d8632e7e1fc7c860",
+        "git_mode": "100644",
+        "sha256": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "bytes": 15437,
+        "checkout_sha256": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "checkout_bytes": 15437,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.artifacts",
+        "path": "src/tradebot/backtest/artifacts.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "597d3a0cc3243de0818b1f87bb5fbef9d6e92d5a",
+        "git_mode": "100644",
+        "sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+        "bytes": 27433,
+        "checkout_sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+        "checkout_bytes": 27433,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.capital_safety_protocol",
+        "path": "src/tradebot/backtest/capital_safety_protocol.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "c59c6c579d9d03c32b099bd776fa3338c4c814bd",
+        "git_mode": "100644",
+        "sha256": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "bytes": 10092,
+        "checkout_sha256": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "checkout_bytes": 10092,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.config",
+        "path": "src/tradebot/backtest/config.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "85edc21919765b2f199c58d3ccf78de88145965f",
+        "git_mode": "100644",
+        "sha256": "f89432987bf25daf97d54d38c9aa193b3b9d88040ae66202b592ea0025321190",
+        "bytes": 11461,
+        "checkout_sha256": "f89432987bf25daf97d54d38c9aa193b3b9d88040ae66202b592ea0025321190",
+        "checkout_bytes": 11461,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.costs",
+        "path": "src/tradebot/backtest/costs.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "0db781003e13c1a3814cf2b7a864517c38170608",
+        "git_mode": "100644",
+        "sha256": "5563e7a9f5201af3c3b988e3dd896c6d9cd565d486e6c7d19a3da7703d28c7b0",
+        "bytes": 18616,
+        "checkout_sha256": "5563e7a9f5201af3c3b988e3dd896c6d9cd565d486e6c7d19a3da7703d28c7b0",
+        "checkout_bytes": 18616,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.execution",
+        "path": "src/tradebot/backtest/execution.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "202905c924c92a95c80f74c5eb994fdaefe192f5",
+        "git_mode": "100644",
+        "sha256": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0",
+        "bytes": 96130,
+        "checkout_sha256": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0",
+        "checkout_bytes": 96130,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.metrics",
+        "path": "src/tradebot/backtest/metrics.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "adb3df65e9664fd593aaffb103c830adfe06eb2f",
+        "git_mode": "100644",
+        "sha256": "76cf8fad93bdee30abca89bea30741e8f1dd6db877061b42e11c6466850be59e",
+        "bytes": 35453,
+        "checkout_sha256": "76cf8fad93bdee30abca89bea30741e8f1dd6db877061b42e11c6466850be59e",
+        "checkout_bytes": 35453,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.models",
+        "path": "src/tradebot/backtest/models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8bed7057486f6ccdd5cb8c684fbdc2ad813cf421",
+        "git_mode": "100644",
+        "sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+        "bytes": 29839,
+        "checkout_sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+        "checkout_bytes": 29839,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.portfolio",
+        "path": "src/tradebot/backtest/portfolio.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "331c9d1c6e879a317787cbf1071dc19b0e7202fa",
+        "git_mode": "100644",
+        "sha256": "df62c2a18a37b5d4c1ff6eba27ebc41b4bfcc167df87b7414c0d7e41bdf7ae0c",
+        "bytes": 27985,
+        "checkout_sha256": "df62c2a18a37b5d4c1ff6eba27ebc41b4bfcc167df87b7414c0d7e41bdf7ae0c",
+        "checkout_bytes": 27985,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.backtest.runner",
+        "path": "src/tradebot/backtest/runner.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8fbab4d52ad7025aea194813770b85ad28cc4c16",
+        "git_mode": "100644",
+        "sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+        "bytes": 168503,
+        "checkout_sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+        "checkout_bytes": 168503,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.atr_evidence",
+        "path": "src/tradebot/core/atr_evidence.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "74d00ab7cf459ad877387ce7a662cd31f28f7a7d",
+        "git_mode": "100644",
+        "sha256": "c9ae9d17e0483b09f09c6877cfc99980a990351dc4c6e743afb866579abd6ff7",
+        "bytes": 6900,
+        "checkout_sha256": "c9ae9d17e0483b09f09c6877cfc99980a990351dc4c6e743afb866579abd6ff7",
+        "checkout_bytes": 6900,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.config",
+        "path": "src/tradebot/core/config.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "9d3b120c1ee36790257f83a8e0e05f7b68f4f66f",
+        "git_mode": "100644",
+        "sha256": "d841fef01bab2ac96f4cbd119d0c83a857796464461d88994e28a698c745f3ab",
+        "bytes": 14171,
+        "checkout_sha256": "d841fef01bab2ac96f4cbd119d0c83a857796464461d88994e28a698c745f3ab",
+        "checkout_bytes": 14171,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.engine",
+        "path": "src/tradebot/core/engine.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "d648e2925eb7a31aaef69c409139c77a809d1d6f",
+        "git_mode": "100644",
+        "sha256": "1ed0aa74d0c8214baaaec300754f8e2ac01d16fbe2252b1684238f3bb4cbfe3a",
+        "bytes": 12075,
+        "checkout_sha256": "1ed0aa74d0c8214baaaec300754f8e2ac01d16fbe2252b1684238f3bb4cbfe3a",
+        "checkout_bytes": 12075,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.exposure_ledger",
+        "path": "src/tradebot/core/exposure_ledger.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "c0a37930743cc357cb9ae9863fe426616bedda4e",
+        "git_mode": "100644",
+        "sha256": "6a5e25824bb5388612287ce7c97d4474ce76a2588aadb116e1e626223b4a347d",
+        "bytes": 21657,
+        "checkout_sha256": "6a5e25824bb5388612287ce7c97d4474ce76a2588aadb116e1e626223b4a347d",
+        "checkout_bytes": 21657,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.identity",
+        "path": "src/tradebot/core/identity.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "825b4e9d8082a6d526b319c383a72925ce93a8cb",
+        "git_mode": "100644",
+        "sha256": "81f660f7331bc7e20a71fd2eba8767beb400eb2c9029389afcbc4e1db6859e51",
+        "bytes": 17689,
+        "checkout_sha256": "81f660f7331bc7e20a71fd2eba8767beb400eb2c9029389afcbc4e1db6859e51",
+        "checkout_bytes": 17689,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.market_context",
+        "path": "src/tradebot/core/market_context.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "65a519ca724e85b19a354e27291626092d1a45dc",
+        "git_mode": "100644",
+        "sha256": "711a9afd9f6529a706edaf50e29b16237b2409c8e931108689a1d0cb35f32dc6",
+        "bytes": 7407,
+        "checkout_sha256": "711a9afd9f6529a706edaf50e29b16237b2409c8e931108689a1d0cb35f32dc6",
+        "checkout_bytes": 7407,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.models",
+        "path": "src/tradebot/core/models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "a29f77dc9a28fcc51e2a0cb9c75e65c3a031b5cc",
+        "git_mode": "100644",
+        "sha256": "d1ddd155a22d13d1f88de9ff051f61025268cbebf8fe3407bee1d6c543417d40",
+        "bytes": 13222,
+        "checkout_sha256": "d1ddd155a22d13d1f88de9ff051f61025268cbebf8fe3407bee1d6c543417d40",
+        "checkout_bytes": 13222,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.portfolio_snapshot",
+        "path": "src/tradebot/core/portfolio_snapshot.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "c5b32ae6caa3056faceb0bbc37e5af8e8418ee8a",
+        "git_mode": "100644",
+        "sha256": "29852a7f4818cbca95161439049e70bdfdbf609375f1438e40e0ecd6b9f22d4d",
+        "bytes": 18675,
+        "checkout_sha256": "29852a7f4818cbca95161439049e70bdfdbf609375f1438e40e0ecd6b9f22d4d",
+        "checkout_bytes": 18675,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.position_reconstruction",
+        "path": "src/tradebot/core/position_reconstruction.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "a387c4f89d9c0be4a5753ef256dd13271744fa8b",
+        "git_mode": "100644",
+        "sha256": "d924254ad00d6a165a7cfbc066f86a18b374d15991478c928ad005c773cb4405",
+        "bytes": 2883,
+        "checkout_sha256": "d924254ad00d6a165a7cfbc066f86a18b374d15991478c928ad005c773cb4405",
+        "checkout_bytes": 2883,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.scaled_decimal",
+        "path": "src/tradebot/core/scaled_decimal.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8e1b1b598b0b5e565c4ddfa922dfe43e8693cf9e",
+        "git_mode": "100644",
+        "sha256": "4353405cf21b1ecac56308f04e6da6c9f7009cf12c03923ca1a76f5f5a792524",
+        "bytes": 9338,
+        "checkout_sha256": "4353405cf21b1ecac56308f04e6da6c9f7009cf12c03923ca1a76f5f5a792524",
+        "checkout_bytes": 9338,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.spy_qqq_open_risk_evidence",
+        "path": "src/tradebot/core/spy_qqq_open_risk_evidence.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "3b70b82543a54bac1b8127b8f58c4ba2ec69c939",
+        "git_mode": "100644",
+        "sha256": "f7b6aeb08afaf93acf8544a264211d195a6e584919cc2e9a34025ba0e012d26d",
+        "bytes": 13137,
+        "checkout_sha256": "f7b6aeb08afaf93acf8544a264211d195a6e584919cc2e9a34025ba0e012d26d",
+        "checkout_bytes": 13137,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.sqlite_util",
+        "path": "src/tradebot/core/sqlite_util.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "708bf0bb6b62dab171e74f69093b4e07c266a4f4",
+        "git_mode": "100644",
+        "sha256": "a76ebe69b208134a0fcdb11642aee91beee2a55a42fc07506402a8b4718e1c00",
+        "bytes": 2030,
+        "checkout_sha256": "a76ebe69b208134a0fcdb11642aee91beee2a55a42fc07506402a8b4718e1c00",
+        "checkout_bytes": 2030,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.core.timeframe",
+        "path": "src/tradebot/core/timeframe.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "e5b1a1c78e1d6cf825cb90c4e28ae6570edb475e",
+        "git_mode": "100644",
+        "sha256": "2b86e170b1b2e914cd210b2916c947252c22a483959c0e8dcf91667f1ae17ccb",
+        "bytes": 3768,
+        "checkout_sha256": "2b86e170b1b2e914cd210b2916c947252c22a483959c0e8dcf91667f1ae17ccb",
+        "checkout_bytes": 3768,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission",
+        "path": "src/tradebot/execution/admission/__init__.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "76453a59cd8aa9b8de33010bd9e004d6ba6e46ef",
+        "git_mode": "100644",
+        "sha256": "bcb050beb5e662250813b0fe8fc4a1a43b3b3dd2c119438fa2f728757fee838b",
+        "bytes": 621,
+        "checkout_sha256": "bcb050beb5e662250813b0fe8fc4a1a43b3b3dd2c119438fa2f728757fee838b",
+        "checkout_bytes": 621,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.execution_batch_receipt",
+        "path": "src/tradebot/execution/admission/execution_batch_receipt.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "cbce04b6083f93120dd495875d7f7309de878536",
+        "git_mode": "100644",
+        "sha256": "89d20065b11eca1d486b5d3245d74bb76397ee911fe81628b3767bc2927d0c83",
+        "bytes": 7591,
+        "checkout_sha256": "89d20065b11eca1d486b5d3245d74bb76397ee911fe81628b3767bc2927d0c83",
+        "checkout_bytes": 7591,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.execution_lifecycle_models",
+        "path": "src/tradebot/execution/admission/execution_lifecycle_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "d6eafdfaae134851f57f83d7520dfd638c5fb188",
+        "git_mode": "100644",
+        "sha256": "c00dc6be66d336d90145e0eb013afc485057ca1e84cabeaa7d10190566a0e011",
+        "bytes": 1748,
+        "checkout_sha256": "c00dc6be66d336d90145e0eb013afc485057ca1e84cabeaa7d10190566a0e011",
+        "checkout_bytes": 1748,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.execution_lifecycle_store",
+        "path": "src/tradebot/execution/admission/execution_lifecycle_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "bdad1fcc388b37f5b1d15dd5d28e5eac017a69a9",
+        "git_mode": "100644",
+        "sha256": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0",
+        "bytes": 46688,
+        "checkout_sha256": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0",
+        "checkout_bytes": 46688,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.models",
+        "path": "src/tradebot/execution/admission/models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "19f359bc96e4625c01e7456a587989bb86f987ec",
+        "git_mode": "100644",
+        "sha256": "4eba12e1e6ed592e1e69ffe6be3f35e898e646b96fe9cf505e121f7704b34996",
+        "bytes": 6422,
+        "checkout_sha256": "4eba12e1e6ed592e1e69ffe6be3f35e898e646b96fe9cf505e121f7704b34996",
+        "checkout_bytes": 6422,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.oto_protection_models",
+        "path": "src/tradebot/execution/admission/oto_protection_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "df8ea3d31420c7a93d5d01a3108b55dbf0e6a2f5",
+        "git_mode": "100644",
+        "sha256": "1c83b30d5886a9c5d111025f6b6a9f92e23cbf1fec32c95c3be2db74fdd6931b",
+        "bytes": 1755,
+        "checkout_sha256": "1c83b30d5886a9c5d111025f6b6a9f92e23cbf1fec32c95c3be2db74fdd6931b",
+        "checkout_bytes": 1755,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.oto_protection_store",
+        "path": "src/tradebot/execution/admission/oto_protection_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "d8ef2446d0cd474f0369b89d2a3b3e8171406c28",
+        "git_mode": "100644",
+        "sha256": "9838a715e61a05a97708688d0d824a3585cf59e0fb1ef8290d3910a0a20bf798",
+        "bytes": 56484,
+        "checkout_sha256": "9838a715e61a05a97708688d0d824a3585cf59e0fb1ef8290d3910a0a20bf798",
+        "checkout_bytes": 56484,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_attempt_store",
+        "path": "src/tradebot/execution/admission/phase7b_attempt_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "3e9eae4802136b45b27bc5d8c4308ca5398d3984",
+        "git_mode": "100644",
+        "sha256": "3c3f95f366d6bcd041ffcbe9193d4adae7c761050273ad8da33e072754e424ea",
+        "bytes": 25277,
+        "checkout_sha256": "3c3f95f366d6bcd041ffcbe9193d4adae7c761050273ad8da33e072754e424ea",
+        "checkout_bytes": 25277,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_close_reservation_models",
+        "path": "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "1500d8d42a9399aee2b3ca2294659e7f005601bc",
+        "git_mode": "100644",
+        "sha256": "c454b6f26101af2bead39207e6d1f778f3a3156608b9d888cb57612ac856136c",
+        "bytes": 24545,
+        "checkout_sha256": "c454b6f26101af2bead39207e6d1f778f3a3156608b9d888cb57612ac856136c",
+        "checkout_bytes": 24545,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_close_reservation_store",
+        "path": "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "babca35b575d82f23d22389d6e4f507ad52ead3f",
+        "git_mode": "100644",
+        "sha256": "424d643391bc2d6bb2a8304744fe7b1992bd42beeab30832627655f0d8eabb36",
+        "bytes": 147467,
+        "checkout_sha256": "424d643391bc2d6bb2a8304744fe7b1992bd42beeab30832627655f0d8eabb36",
+        "checkout_bytes": 147467,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_entry_reservation_models",
+        "path": "src/tradebot/execution/admission/phase7b_entry_reservation_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "5186cca68eb8e5c59e98cafd0944cef05096cc76",
+        "git_mode": "100644",
+        "sha256": "4a81d8a43e26d6f423034df962600c73cea80f98f82544ccb628fb1f4ec5ef3a",
+        "bytes": 7830,
+        "checkout_sha256": "4a81d8a43e26d6f423034df962600c73cea80f98f82544ccb628fb1f4ec5ef3a",
+        "checkout_bytes": 7830,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_entry_reservation_store",
+        "path": "src/tradebot/execution/admission/phase7b_entry_reservation_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "5f6db10310f281c6704d7123d1fe46d48213488a",
+        "git_mode": "100644",
+        "sha256": "143c369de9116ebe8c0168500f9299584cf42337449d02ec1826c1c6d5ca39b8",
+        "bytes": 28289,
+        "checkout_sha256": "143c369de9116ebe8c0168500f9299584cf42337449d02ec1826c1c6d5ca39b8",
+        "checkout_bytes": 28289,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_models",
+        "path": "src/tradebot/execution/admission/phase7b_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "bfad9cce80c190a7dc2edf32f0ca2c3083d81eb1",
+        "git_mode": "100644",
+        "sha256": "19a058b6e6b3b63bd8edf9897a4b743d2acb0860e797cbbeecd7247319e3cf8e",
+        "bytes": 7072,
+        "checkout_sha256": "19a058b6e6b3b63bd8edf9897a4b743d2acb0860e797cbbeecd7247319e3cf8e",
+        "checkout_bytes": 7072,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_schema",
+        "path": "src/tradebot/execution/admission/phase7b_schema.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "fedb5226475b80a703424aa7c053b96cd5287b64",
+        "git_mode": "100644",
+        "sha256": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244",
+        "bytes": 236916,
+        "checkout_sha256": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244",
+        "checkout_bytes": 236916,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_signal_intake_models",
+        "path": "src/tradebot/execution/admission/phase7b_signal_intake_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "f48e5af4180562d709bc730db1a284eca07ac926",
+        "git_mode": "100644",
+        "sha256": "5d773aceee9b0c75fbc2ea2838436a01c768a8a4e746cb642726150c42d06a0e",
+        "bytes": 7381,
+        "checkout_sha256": "5d773aceee9b0c75fbc2ea2838436a01c768a8a4e746cb642726150c42d06a0e",
+        "checkout_bytes": 7381,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_signal_intake_store",
+        "path": "src/tradebot/execution/admission/phase7b_signal_intake_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "fa9a5333d5b1bb65f29248b06e1f8d5595738fdc",
+        "git_mode": "100644",
+        "sha256": "dd4fa8255045426cad35433aae366b88a2929e579429ced7d2ffe235392401ac",
+        "bytes": 25304,
+        "checkout_sha256": "dd4fa8255045426cad35433aae366b88a2929e579429ced7d2ffe235392401ac",
+        "checkout_bytes": 25304,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7b_unit_of_work",
+        "path": "src/tradebot/execution/admission/phase7b_unit_of_work.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "f0097c8863f5b286437e79823bd9a1f2bc1fa55d",
+        "git_mode": "100644",
+        "sha256": "077a29b09731574ce09abc07e08bd872232aacefc766d5f2cbf7f3cf0fffb4d6",
+        "bytes": 3461,
+        "checkout_sha256": "077a29b09731574ce09abc07e08bd872232aacefc766d5f2cbf7f3cf0fffb4d6",
+        "checkout_bytes": 3461,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7d_capital_control_models",
+        "path": "src/tradebot/execution/admission/phase7d_capital_control_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "b9323addd32c48258aa7a6b1693ef96471a9cf6d",
+        "git_mode": "100644",
+        "sha256": "571b20a48a0e4160f9347a55e99bd61fef1f7d016fa8af0561220e20d7b16537",
+        "bytes": 7152,
+        "checkout_sha256": "571b20a48a0e4160f9347a55e99bd61fef1f7d016fa8af0561220e20d7b16537",
+        "checkout_bytes": 7152,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7d_capital_control_store",
+        "path": "src/tradebot/execution/admission/phase7d_capital_control_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "5cdd2d964019bc2a5be5b1aca3d987a5162b811b",
+        "git_mode": "100644",
+        "sha256": "c6ba8f906a26301e1048a9c3aba50cc87a7b2d120c977ab37bb6749c22050a9d",
+        "bytes": 81328,
+        "checkout_sha256": "c6ba8f906a26301e1048a9c3aba50cc87a7b2d120c977ab37bb6749c22050a9d",
+        "checkout_bytes": 81328,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7d_schema",
+        "path": "src/tradebot/execution/admission/phase7d_schema.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "3c1a5ea7d6ef97a371b97e5bf6e519f5cae1b005",
+        "git_mode": "100644",
+        "sha256": "bec9af8a1a9212d710f23d8b1a80329c0cb6a27fade7771a6d15d5ecc7fa6f38",
+        "bytes": 103092,
+        "checkout_sha256": "bec9af8a1a9212d710f23d8b1a80329c0cb6a27fade7771a6d15d5ecc7fa6f38",
+        "checkout_bytes": 103092,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase7e_admission_verdict_schema",
+        "path": "src/tradebot/execution/admission/phase7e_admission_verdict_schema.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "f4dd13492cdbf25f50d02531621b825c282be89c",
+        "git_mode": "100644",
+        "sha256": "815cf18bfcef6c758e480b9dcc3a6074e5dc86eed6999c95fd4cfa912df93fb9",
+        "bytes": 35983,
+        "checkout_sha256": "815cf18bfcef6c758e480b9dcc3a6074e5dc86eed6999c95fd4cfa912df93fb9",
+        "checkout_bytes": 35983,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.phase8_execution_schema",
+        "path": "src/tradebot/execution/admission/phase8_execution_schema.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "a0c261db5a14d6ac5c6b250a4cec0870a3409bcf",
+        "git_mode": "100644",
+        "sha256": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313",
+        "bytes": 259966,
+        "checkout_sha256": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313",
+        "checkout_bytes": 259966,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.protective_exit_handoff_models",
+        "path": "src/tradebot/execution/admission/protective_exit_handoff_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "3a733276136d4ecfdb8e42585d635b08e8a831f9",
+        "git_mode": "100644",
+        "sha256": "9be66d5d2057149918c65244d6fe3495f4d2363e821c68cc7eff78dadd78ed57",
+        "bytes": 8642,
+        "checkout_sha256": "9be66d5d2057149918c65244d6fe3495f4d2363e821c68cc7eff78dadd78ed57",
+        "checkout_bytes": 8642,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.protective_exit_handoff_store",
+        "path": "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "9bd46417d3bd986fba9b1e68c1899199f9499876",
+        "git_mode": "100644",
+        "sha256": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931",
+        "bytes": 390550,
+        "checkout_sha256": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931",
+        "checkout_bytes": 390550,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.risk_context_service",
+        "path": "src/tradebot/execution/admission/risk_context_service.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "d85e43784f4653a328a0d2bb9aafa2915f2c5cb5",
+        "git_mode": "100644",
+        "sha256": "6ffc2f3d53bfcab2876a505ebb59fe9e5eaaa44f11100a9ecdd624093a9e66d1",
+        "bytes": 182188,
+        "checkout_sha256": "6ffc2f3d53bfcab2876a505ebb59fe9e5eaaa44f11100a9ecdd624093a9e66d1",
+        "checkout_bytes": 182188,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.schema",
+        "path": "src/tradebot/execution/admission/schema.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "fd4ae29529286d413a9852cc6c2d6337cf32518f",
+        "git_mode": "100644",
+        "sha256": "b08ee5efc47da1c15ae618fcc354af65573774cc2928e5bee4cdd8b20f650aea",
+        "bytes": 23722,
+        "checkout_sha256": "b08ee5efc47da1c15ae618fcc354af65573774cc2928e5bee4cdd8b20f650aea",
+        "checkout_bytes": 23722,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.signal_authority_index",
+        "path": "src/tradebot/execution/admission/signal_authority_index.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "202d201504b8dce50ec74865bcfc26d7bc9852d9",
+        "git_mode": "100644",
+        "sha256": "7ba568f5c3b17b4535b2f16106221a1287ecf3a89244af60f0cb4ae3e5a2cba9",
+        "bytes": 100711,
+        "checkout_sha256": "7ba568f5c3b17b4535b2f16106221a1287ecf3a89244af60f0cb4ae3e5a2cba9",
+        "checkout_bytes": 100711,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission.store",
+        "path": "src/tradebot/execution/admission/store.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "c172b131bfdc6dc19910bd9eae1397934fe8e733",
+        "git_mode": "100644",
+        "sha256": "45560fc78c9c882847f7eef3a224ebc428616d2be2ee5f17fd093b8d94cfb652",
+        "bytes": 167450,
+        "checkout_sha256": "45560fc78c9c882847f7eef3a224ebc428616d2be2ee5f17fd093b8d94cfb652",
+        "checkout_bytes": 167450,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.admission_gateway",
+        "path": "src/tradebot/execution/admission_gateway.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "0eb1e27a1944a488d10d8a5985167751d3f5e8e3",
+        "git_mode": "100644",
+        "sha256": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170",
+        "bytes": 44673,
+        "checkout_sha256": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170",
+        "checkout_bytes": 44673,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.atr_evidence_adapter",
+        "path": "src/tradebot/execution/atr_evidence_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "4a7e0a0278c238d12109da2bc1b12c5721b6de78",
+        "git_mode": "100644",
+        "sha256": "294c0808632a31808c62fc4fb37219b483483762eb436457e3d996ca55250f8f",
+        "bytes": 4763,
+        "checkout_sha256": "294c0808632a31808c62fc4fb37219b483483762eb436457e3d996ca55250f8f",
+        "checkout_bytes": 4763,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.broker_evidence_adapter",
+        "path": "src/tradebot/execution/broker_evidence_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "2b2b3da9f514fd71701b9fcb7ec53ff57acf0835",
+        "git_mode": "100644",
+        "sha256": "849e122f59612520b18e90ba0ead4ec55f39a96079f64a655ecab31ed99c9f16",
+        "bytes": 5731,
+        "checkout_sha256": "849e122f59612520b18e90ba0ead4ec55f39a96079f64a655ecab31ed99c9f16",
+        "checkout_bytes": 5731,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.broker_position_stop_provenance_adapter",
+        "path": "src/tradebot/execution/broker_position_stop_provenance_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "ac196d7e244e974cc13b55bd97694cc6e1ca863b",
+        "git_mode": "100644",
+        "sha256": "18031ef83bd0633022f0618af287ce4a24cd51d47484dea234d5db23da93b6af",
+        "bytes": 133708,
+        "checkout_sha256": "18031ef83bd0633022f0618af287ce4a24cd51d47484dea234d5db23da93b6af",
+        "checkout_bytes": 133708,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.coherent_risk_evidence_bundle",
+        "path": "src/tradebot/execution/coherent_risk_evidence_bundle.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "39a4e9be3628eb103367f84938361439b7c26621",
+        "git_mode": "100644",
+        "sha256": "98f46880ccf16bcf09c0766d5f850f6dbc7e4cc52ac9efa255d7f85b86ae3f52",
+        "bytes": 15882,
+        "checkout_sha256": "98f46880ccf16bcf09c0766d5f850f6dbc7e4cc52ac9efa255d7f85b86ae3f52",
+        "checkout_bytes": 15882,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.control_state_adapter",
+        "path": "src/tradebot/execution/control_state_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "73990620eb9e83d0ab69adc061afad3a34cc963f",
+        "git_mode": "100644",
+        "sha256": "4aeebbee1c67da4e7af6d4715ef43ca39675189ef07929d6e92adf2b131459de",
+        "bytes": 4872,
+        "checkout_sha256": "4aeebbee1c67da4e7af6d4715ef43ca39675189ef07929d6e92adf2b131459de",
+        "checkout_bytes": 4872,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.exposure_ledger_adapter",
+        "path": "src/tradebot/execution/exposure_ledger_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "7f1e0c9747a5452b4364be3487fc5f3ed1956629",
+        "git_mode": "100644",
+        "sha256": "988b69534b99d668c59378417e18f53e1dc8012ef0598b9eb56515f8264da85d",
+        "bytes": 10126,
+        "checkout_sha256": "988b69534b99d668c59378417e18f53e1dc8012ef0598b9eb56515f8264da85d",
+        "checkout_bytes": 10126,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.handler",
+        "path": "src/tradebot/execution/handler.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "a3af6265fd3b066944584f7f20f5dabfd8ab627e",
+        "git_mode": "100644",
+        "sha256": "4a731de78759a64eae96ba44a1a36d96d9b09d1a4191c7501ad2bcf3d4bf0d1e",
+        "bytes": 2829,
+        "checkout_sha256": "4a731de78759a64eae96ba44a1a36d96d9b09d1a4191c7501ad2bcf3d4bf0d1e",
+        "checkout_bytes": 2829,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.idempotency",
+        "path": "src/tradebot/execution/idempotency.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "6e47c2c2620b49588340df3fa58bc4a26f6ac7b7",
+        "git_mode": "100644",
+        "sha256": "6a40ec63d72443b9b262a3b54d627057571d0e0799d79bcabd8b4bebf6f4a53d",
+        "bytes": 4603,
+        "checkout_sha256": "6a40ec63d72443b9b262a3b54d627057571d0e0799d79bcabd8b4bebf6f4a53d",
+        "checkout_bytes": 4603,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.instruction_models",
+        "path": "src/tradebot/execution/instruction_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "0bcb40fdb81708fa91101b54c23417ff25408cd8",
+        "git_mode": "100644",
+        "sha256": "171e83a1b23ae6e5e41b11d66b7be6398c9c04c01a800deac9f0778e0c2f0baf",
+        "bytes": 4047,
+        "checkout_sha256": "171e83a1b23ae6e5e41b11d66b7be6398c9c04c01a800deac9f0778e0c2f0baf",
+        "checkout_bytes": 4047,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.journal",
+        "path": "src/tradebot/execution/journal.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "e23438b91d813736978627dd3a89c0eed5491d68",
+        "git_mode": "100644",
+        "sha256": "2ba22af5304d17cb74cbc13a390fc443a5099e044f313dd3d7eaeff626ce63d6",
+        "bytes": 13582,
+        "checkout_sha256": "2ba22af5304d17cb74cbc13a390fc443a5099e044f313dd3d7eaeff626ce63d6",
+        "checkout_bytes": 13582,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.oto_submitter",
+        "path": "src/tradebot/execution/oto_submitter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "55bbafd238e2f4e6852133de870045e2a05d398e",
+        "git_mode": "100644",
+        "sha256": "ba78200b732f03ca7fb269ec1e0c506fe3e995b940c7358d6de4693a48c01de1",
+        "bytes": 8226,
+        "checkout_sha256": "ba78200b732f03ca7fb269ec1e0c506fe3e995b940c7358d6de4693a48c01de1",
+        "checkout_bytes": 8226,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.replacement_models",
+        "path": "src/tradebot/execution/replacement_models.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "4b7d0a97818dd6432f67da5aaa29be0ebbb4b011",
+        "git_mode": "100644",
+        "sha256": "09a8fac425f1fbc5e4538330c8c9006678b7a6176d42ea147ad877b1ab97c438",
+        "bytes": 28151,
+        "checkout_sha256": "09a8fac425f1fbc5e4538330c8c9006678b7a6176d42ea147ad877b1ab97c438",
+        "checkout_bytes": 28151,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.risk_evidence_composer",
+        "path": "src/tradebot/execution/risk_evidence_composer.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "afad570af902c8ded7ce48e9c298929f433eabf3",
+        "git_mode": "100644",
+        "sha256": "7091f299b4098d1f73adcd118cc56ae27dac68300afa2214bcc6cb97e9d406b2",
+        "bytes": 12302,
+        "checkout_sha256": "7091f299b4098d1f73adcd118cc56ae27dac68300afa2214bcc6cb97e9d406b2",
+        "checkout_bytes": 12302,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.risk_policy_adapter",
+        "path": "src/tradebot/execution/risk_policy_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "9c58198c31b6dafc9b40d9ba95fbefc00e99004c",
+        "git_mode": "100644",
+        "sha256": "35c7df50444f1f9f1a085dc275d14283a72060b77ffb67dc386240d4c8c3c48d",
+        "bytes": 6614,
+        "checkout_sha256": "35c7df50444f1f9f1a085dc275d14283a72060b77ffb67dc386240d4c8c3c48d",
+        "checkout_bytes": 6614,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.signal_envelope_adapter",
+        "path": "src/tradebot/execution/signal_envelope_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "20ed817134654d5b17d71212b6fe2c7f59b704f7",
+        "git_mode": "100644",
+        "sha256": "9d8666ebdc59e86f2c95c9338529acd447e282048934055bdb15ad2ac8e1a721",
+        "bytes": 18253,
+        "checkout_sha256": "9d8666ebdc59e86f2c95c9338529acd447e282048934055bdb15ad2ac8e1a721",
+        "checkout_bytes": 18253,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.execution.spy_qqq_open_risk_adapter",
+        "path": "src/tradebot/execution/spy_qqq_open_risk_adapter.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "6f961b391f6a5825b53a500362a75ac353714d27",
+        "git_mode": "100644",
+        "sha256": "dbd227d6082c6409cf791a757c4c6acdc850e60a76093b22ffda7ff0e28f1fb0",
+        "bytes": 11804,
+        "checkout_sha256": "dbd227d6082c6409cf791a757c4c6acdc850e60a76093b22ffda7ff0e28f1fb0",
+        "checkout_bytes": 11804,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.account_exclusivity",
+        "path": "src/tradebot/risk/account_exclusivity.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "b40e31070647bf746eab5f892d6e0ed84a37fb76",
+        "git_mode": "100644",
+        "sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf",
+        "bytes": 8217,
+        "checkout_sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf",
+        "checkout_bytes": 8217,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.atr_evidence_authority",
+        "path": "src/tradebot/risk/atr_evidence_authority.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "644cc66025e80f4f61646cf9fa3d4486460dc76f",
+        "git_mode": "100644",
+        "sha256": "5fe2ddd243b7e9ac6a48c83394445d774b93147d5481758ce97826fafee02241",
+        "bytes": 4640,
+        "checkout_sha256": "5fe2ddd243b7e9ac6a48c83394445d774b93147d5481758ce97826fafee02241",
+        "checkout_bytes": 4640,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.atr_stop_sizing",
+        "path": "src/tradebot/risk/atr_stop_sizing.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "ebc7934c553d4e85c2392cbe40612f24fab0d132",
+        "git_mode": "100644",
+        "sha256": "52e0be6e2dc177b890ff6e20ceb7391bb84520297cf7bc51398de72aa543890d",
+        "bytes": 18617,
+        "checkout_sha256": "52e0be6e2dc177b890ff6e20ceb7391bb84520297cf7bc51398de72aa543890d",
+        "checkout_bytes": 18617,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.broker_snapshot_authority",
+        "path": "src/tradebot/risk/broker_snapshot_authority.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "c4a4808d45c5ea99aacb2aa3244ded0be6aa847c",
+        "git_mode": "100644",
+        "sha256": "4e6c43f019e4a108a91287bea0c5431f4ca7b29293743616ae50df0ce6b050c6",
+        "bytes": 15755,
+        "checkout_sha256": "4e6c43f019e4a108a91287bea0c5431f4ca7b29293743616ae50df0ce6b050c6",
+        "checkout_bytes": 15755,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.control_state",
+        "path": "src/tradebot/risk/control_state.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "3b20d480de6aea70da76a71c1f0fdff45b6bfebd",
+        "git_mode": "100644",
+        "sha256": "c8d2ba5b3c4e1928807fa0eadb9372f2afcc7fb3a6255d4d3057a49ca4e3d689",
+        "bytes": 7505,
+        "checkout_sha256": "c8d2ba5b3c4e1928807fa0eadb9372f2afcc7fb3a6255d4d3057a49ca4e3d689",
+        "checkout_bytes": 7505,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.daily_loss_guard",
+        "path": "src/tradebot/risk/daily_loss_guard.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8d10619dc28a06c64c64dbe3a7aed015e1b9c8b5",
+        "git_mode": "100644",
+        "sha256": "5bb2f32ee25dfd9ef08f2bbc088532e689e2bc94df31eda3dd9558ba200be1f6",
+        "bytes": 7646,
+        "checkout_sha256": "5bb2f32ee25dfd9ef08f2bbc088532e689e2bc94df31eda3dd9558ba200be1f6",
+        "checkout_bytes": 7646,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.drawdown_guard",
+        "path": "src/tradebot/risk/drawdown_guard.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "15d6f6502244660a71a85310a6d64479753fe58c",
+        "git_mode": "100644",
+        "sha256": "701bced10c7d0155db86112ddf397e25310728b0e11ad0beda23f49c5b8e9ff8",
+        "bytes": 8817,
+        "checkout_sha256": "701bced10c7d0155db86112ddf397e25310728b0e11ad0beda23f49c5b8e9ff8",
+        "checkout_bytes": 8817,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.exposure_ledger",
+        "path": "src/tradebot/risk/exposure_ledger.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "f6e72ffd0627e024c866a9c1a088acfe48bfeaaf",
+        "git_mode": "100644",
+        "sha256": "2b0beb53b0ad9dcc03eff74ac0eda7165ad8269dac4204e7494a91d9245d32cc",
+        "bytes": 15771,
+        "checkout_sha256": "2b0beb53b0ad9dcc03eff74ac0eda7165ad8269dac4204e7494a91d9245d32cc",
+        "checkout_bytes": 15771,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.policy_authority",
+        "path": "src/tradebot/risk/policy_authority.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "f46d90c155fdfb6628fc3d6e360f2ee17a58be54",
+        "git_mode": "100644",
+        "sha256": "47a683b249a1a89a8db23a2af6b74bf451608c5782f5f44150a456ecaa22d321",
+        "bytes": 16757,
+        "checkout_sha256": "47a683b249a1a89a8db23a2af6b74bf451608c5782f5f44150a456ecaa22d321",
+        "checkout_bytes": 16757,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.position_limits",
+        "path": "src/tradebot/risk/position_limits.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8b8526c0b8d5562de5401a45471fab7736a91eb4",
+        "git_mode": "100644",
+        "sha256": "eedfbdee32f8cd34e1d3057b5e8909bbe94ebfa4280d0012afc6e5dba84c82e2",
+        "bytes": 17636,
+        "checkout_sha256": "eedfbdee32f8cd34e1d3057b5e8909bbe94ebfa4280d0012afc6e5dba84c82e2",
+        "checkout_bytes": 17636,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.risk_on_correlation_guard",
+        "path": "src/tradebot/risk/risk_on_correlation_guard.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "438077a509414754c45c70881a150fecca43df27",
+        "git_mode": "100644",
+        "sha256": "52f267eabc4c47f9b9a1401475cc0939250f3cf1d95f2df7a81977d4652b44ac",
+        "bytes": 20746,
+        "checkout_sha256": "52f267eabc4c47f9b9a1401475cc0939250f3cf1d95f2df7a81977d4652b44ac",
+        "checkout_bytes": 20746,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.risk.spy_qqq_open_risk_guard",
+        "path": "src/tradebot/risk/spy_qqq_open_risk_guard.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "7023767c8fe29ecc9c757f1faf527fb84372d0d3",
+        "git_mode": "100644",
+        "sha256": "0325b6a92069140de08750c8b86d9cecf84014fcfc21706fc6bee9ce0fe19ab6",
+        "bytes": 32758,
+        "checkout_sha256": "0325b6a92069140de08750c8b86d9cecf84014fcfc21706fc6bee9ce0fe19ab6",
+        "checkout_bytes": 32758,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.strategies.base",
+        "path": "src/tradebot/strategies/base.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "6287e88b9b90eaa3d40538c48605e2040a1728f4",
+        "git_mode": "100644",
+        "sha256": "1259e2f3b88b3bc868bf8189e3ef769d873625fa8b48c6d1b64a5e58c1ace378",
+        "bytes": 6764,
+        "checkout_sha256": "1259e2f3b88b3bc868bf8189e3ef769d873625fa8b48c6d1b64a5e58c1ace378",
+        "checkout_bytes": 6764,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.strategies.errors",
+        "path": "src/tradebot/strategies/errors.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "82a0156ffad0db67a5125feaef605838c01020d6",
+        "git_mode": "100644",
+        "sha256": "01466357fb234e4cb8c17e5272a9ba8eef747c343153967a267731a35d776fb8",
+        "bytes": 3055,
+        "checkout_sha256": "01466357fb234e4cb8c17e5272a9ba8eef747c343153967a267731a35d776fb8",
+        "checkout_bytes": 3055,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.strategies.indicators",
+        "path": "src/tradebot/strategies/indicators.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "a79a49bd71da1fc76948e27519f8fa1dceef987b",
+        "git_mode": "100644",
+        "sha256": "a00d8c27df50dc497a6693d88af5b12e7428622380ed308935c2cf0b0190b986",
+        "bytes": 4242,
+        "checkout_sha256": "a00d8c27df50dc497a6693d88af5b12e7428622380ed308935c2cf0b0190b986",
+        "checkout_bytes": 4242,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.strategies.mean_reversion",
+        "path": "src/tradebot/strategies/mean_reversion.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "d668da9108396ededff7b3e7a7f6a63106b33b0f",
+        "git_mode": "100644",
+        "sha256": "af1c10bad2798b27646e21c4aa2c6bd4fc90b7332c2b5d1f90476b10654f74f5",
+        "bytes": 3266,
+        "checkout_sha256": "af1c10bad2798b27646e21c4aa2c6bd4fc90b7332c2b5d1f90476b10654f74f5",
+        "checkout_bytes": 3266,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.strategies.momentum_breakout",
+        "path": "src/tradebot/strategies/momentum_breakout.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "0a3dd76679ce0d2053fc85127f1b1e5208c94b4d",
+        "git_mode": "100644",
+        "sha256": "b6c2feadbe10e95523e4827c8718ab25d91a9b0f7e14bdd090cf3b3af47cdd07",
+        "bytes": 4519,
+        "checkout_sha256": "b6c2feadbe10e95523e4827c8718ab25d91a9b0f7e14bdd090cf3b3af47cdd07",
+        "checkout_bytes": 4519,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.strategies.registry_bootstrap",
+        "path": "src/tradebot/strategies/registry_bootstrap.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "30120febcef0070166d4e38c86af99a8c3b8ad30",
+        "git_mode": "100644",
+        "sha256": "87f0a4b8cbeaff4a86a3cb20783e0266936fed02588bcb6043aa5af7cba7a827",
+        "bytes": 1119,
+        "checkout_sha256": "87f0a4b8cbeaff4a86a3cb20783e0266936fed02588bcb6043aa5af7cba7a827",
+        "checkout_bytes": 1119,
+        "checkout_relation": "byte_identical"
+      },
+      {
+        "identity": "tradebot.strategies.trend_following",
+        "path": "src/tradebot/strategies/trend_following.py",
+        "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+        "git_blob_oid": "8ac8c69c9fb6b35622a971ea46ef2b8aef4ff809",
+        "git_mode": "100644",
+        "sha256": "48810e9540375ebfa9e4fecbb0620a9455e5624835d31bc8e0cb2e94381d70e8",
+        "bytes": 4327,
+        "checkout_sha256": "48810e9540375ebfa9e4fecbb0620a9455e5624835d31bc8e0cb2e94381d70e8",
+        "checkout_bytes": 4327,
+        "checkout_relation": "byte_identical"
+      }
+    ],
+    "root_modules": [
+      "tradebot.core.engine",
+      "tradebot.execution.admission_gateway",
+      "tradebot.execution.admission.risk_context_service",
+      "tradebot.backtest.execution",
+      "tradebot.backtest.runner",
+      "tradebot.backtest.portfolio",
+      "tradebot.backtest.costs",
+      "tradebot.backtest.metrics",
+      "tradebot.backtest.artifacts",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.core.timeframe"
+    ],
+    "discovered_strategy_modules": [
+      "tradebot.strategies.base",
+      "tradebot.strategies.errors",
+      "tradebot.strategies.indicators",
+      "tradebot.strategies.mean_reversion",
+      "tradebot.strategies.momentum_breakout",
+      "tradebot.strategies.registry_bootstrap",
+      "tradebot.strategies.trend_following"
+    ],
+    "import_graph": {
+      "tradebot.core.timeframe": [],
+      "tradebot.core.scaled_decimal": [],
+      "tradebot.core.models": [
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.core.identity": [
+        "tradebot.core.models",
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.backtest.artifacts": [
+        "tradebot.backtest.config",
+        "tradebot.backtest.metrics",
+        "tradebot.backtest.models",
+        "tradebot.core.config"
+      ],
+      "tradebot.backtest.config": [
+        "tradebot.core.scaled_decimal"
+      ],
+      "tradebot.backtest.metrics": [
+        "tradebot.backtest.models"
+      ],
+      "tradebot.backtest.models": [
+        "tradebot.backtest.config",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.instruction_models"
+      ],
+      "tradebot.execution.instruction_models": [
+        "tradebot.core.models"
+      ],
+      "tradebot.core.config": [],
+      "tradebot.backtest.costs": [
+        "tradebot.backtest.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal"
+      ],
+      "tradebot.core.exposure_ledger": [
+        "tradebot.core.scaled_decimal"
+      ],
+      "tradebot.backtest.portfolio": [
+        "tradebot.backtest.config",
+        "tradebot.backtest.models",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal"
+      ],
+      "tradebot.backtest.runner": [
+        "tradebot.backtest.artifacts",
+        "tradebot.backtest.capital_safety_protocol",
+        "tradebot.backtest.config",
+        "tradebot.backtest.costs",
+        "tradebot.backtest.execution",
+        "tradebot.backtest.metrics",
+        "tradebot.backtest.models",
+        "tradebot.backtest.portfolio",
+        "tradebot.core.atr_evidence",
+        "tradebot.core.config",
+        "tradebot.core.engine",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.core.sqlite_util",
+        "tradebot.core.timeframe",
+        "tradebot.execution.admission.execution_lifecycle_store",
+        "tradebot.execution.admission.phase8_execution_schema",
+        "tradebot.execution.admission.protective_exit_handoff_models",
+        "tradebot.execution.admission.protective_exit_handoff_store",
+        "tradebot.execution.admission.risk_context_service",
+        "tradebot.execution.admission.signal_authority_index",
+        "tradebot.execution.admission.store",
+        "tradebot.execution.admission_gateway",
+        "tradebot.execution.idempotency",
+        "tradebot.execution.signal_envelope_adapter",
+        "tradebot.strategies.base",
+        "tradebot.strategies.indicators"
+      ],
+      "tradebot.core.sqlite_util": [],
+      "tradebot.execution.signal_envelope_adapter": [
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.execution.admission.protective_exit_handoff_models": [
+        "tradebot.core.models",
+        "tradebot.execution.instruction_models"
+      ],
+      "tradebot.execution.admission.execution_lifecycle_store": [
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.execution_batch_receipt",
+        "tradebot.execution.admission.execution_lifecycle_models",
+        "tradebot.execution.admission.oto_protection_models",
+        "tradebot.execution.admission.oto_protection_store",
+        "tradebot.execution.admission.phase7b_schema",
+        "tradebot.execution.admission.phase7b_unit_of_work",
+        "tradebot.execution.admission.phase8_execution_schema"
+      ],
+      "tradebot.execution.admission.phase7b_schema": [
+        "tradebot.execution.admission",
+        "tradebot.execution.admission.phase7d_schema",
+        "tradebot.execution.admission.phase8_execution_schema"
+      ],
+      "tradebot.execution.admission.phase8_execution_schema": [
+        "tradebot.core.config",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission",
+        "tradebot.execution.admission.phase7b_schema",
+        "tradebot.execution.admission.phase7d_schema",
+        "tradebot.execution.admission.phase7e_admission_verdict_schema",
+        "tradebot.execution.admission.store"
+      ],
+      "tradebot.execution.admission.phase7e_admission_verdict_schema": [],
+      "tradebot.execution.admission.store": [
+        "tradebot.core.config",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.core.sqlite_util",
+        "tradebot.execution.admission.models",
+        "tradebot.execution.admission.schema"
+      ],
+      "tradebot.execution.admission.schema": [
+        "tradebot.execution.journal"
+      ],
+      "tradebot.execution.journal": [
+        "tradebot.core.models"
+      ],
+      "tradebot.execution.admission.models": [],
+      "tradebot.execution.admission": [],
+      "tradebot.execution.admission.phase7d_schema": [
+        "tradebot.core.identity"
+      ],
+      "tradebot.execution.admission.phase7b_unit_of_work": [],
+      "tradebot.execution.admission.execution_lifecycle_models": [],
+      "tradebot.execution.admission.oto_protection_store": [
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.oto_protection_models",
+        "tradebot.execution.admission.phase7b_unit_of_work",
+        "tradebot.execution.idempotency"
+      ],
+      "tradebot.execution.admission.oto_protection_models": [],
+      "tradebot.execution.idempotency": [
+        "tradebot.core.models"
+      ],
+      "tradebot.execution.admission.execution_batch_receipt": [
+        "tradebot.execution.admission.execution_lifecycle_models"
+      ],
+      "tradebot.strategies.base": [
+        "tradebot.core.config",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+        "tradebot.strategies.errors",
+        "tradebot.strategies.registry_bootstrap"
+      ],
+      "tradebot.strategies.errors": [
+        "tradebot.core.models",
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.strategies.registry_bootstrap": [
+        "tradebot.strategies.mean_reversion",
+        "tradebot.strategies.momentum_breakout",
+        "tradebot.strategies.trend_following"
+      ],
+      "tradebot.strategies.momentum_breakout": [
+        "tradebot.core.config",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+        "tradebot.strategies.base",
+        "tradebot.strategies.indicators"
+      ],
+      "tradebot.strategies.indicators": [],
+      "tradebot.strategies.trend_following": [
+        "tradebot.core.config",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+        "tradebot.strategies.base",
+        "tradebot.strategies.indicators"
+      ],
+      "tradebot.strategies.mean_reversion": [
+        "tradebot.core.config",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+        "tradebot.strategies.base",
+        "tradebot.strategies.indicators"
+      ],
+      "tradebot.execution.admission.protective_exit_handoff_store": [
+        "tradebot.core.config",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.execution_batch_receipt",
+        "tradebot.execution.admission.phase7b_close_reservation_models",
+        "tradebot.execution.admission.phase7b_close_reservation_store",
+        "tradebot.execution.admission.phase7b_models",
+        "tradebot.execution.admission.phase7b_schema",
+        "tradebot.execution.admission.phase7b_unit_of_work",
+        "tradebot.execution.admission.phase8_execution_schema",
+        "tradebot.execution.admission.protective_exit_handoff_models",
+        "tradebot.execution.admission.risk_context_service",
+        "tradebot.execution.admission.signal_authority_index",
+        "tradebot.execution.broker_evidence_adapter",
+        "tradebot.execution.idempotency",
+        "tradebot.execution.instruction_models",
+        "tradebot.execution.replacement_models",
+        "tradebot.execution.risk_policy_adapter",
+        "tradebot.execution.signal_envelope_adapter"
+      ],
+      "tradebot.execution.admission.phase7b_close_reservation_models": [],
+      "tradebot.execution.admission.phase7b_models": [],
+      "tradebot.execution.broker_evidence_adapter": [
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot"
+      ],
+      "tradebot.core.portfolio_snapshot": [
+        "tradebot.core.models",
+        "tradebot.core.position_reconstruction"
+      ],
+      "tradebot.core.position_reconstruction": [
+        "tradebot.core.models"
+      ],
+      "tradebot.execution.replacement_models": [
+        "tradebot.core.models"
+      ],
+      "tradebot.execution.risk_policy_adapter": [
+        "tradebot.core.config",
+        "tradebot.risk.policy_authority"
+      ],
+      "tradebot.risk.policy_authority": [
+        "tradebot.core.config"
+      ],
+      "tradebot.execution.admission.phase7b_close_reservation_store": [
+        "tradebot.core.config",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.phase7b_close_reservation_models",
+        "tradebot.execution.admission.phase7b_schema",
+        "tradebot.execution.admission.phase7b_unit_of_work",
+        "tradebot.execution.broker_evidence_adapter",
+        "tradebot.execution.idempotency",
+        "tradebot.execution.journal"
+      ],
+      "tradebot.execution.admission.risk_context_service": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.identity",
+        "tradebot.core.market_context",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.core.sqlite_util",
+        "tradebot.execution.admission",
+        "tradebot.execution.admission.phase7b_attempt_store",
+        "tradebot.execution.admission.phase7b_entry_reservation_store",
+        "tradebot.execution.admission.phase7b_models",
+        "tradebot.execution.admission.phase7b_schema",
+        "tradebot.execution.admission.phase7b_signal_intake_models",
+        "tradebot.execution.admission.phase7b_signal_intake_store",
+        "tradebot.execution.admission.phase7d_capital_control_store",
+        "tradebot.execution.admission.phase7d_schema",
+        "tradebot.execution.admission.phase7e_admission_verdict_schema",
+        "tradebot.execution.admission.phase8_execution_schema",
+        "tradebot.execution.admission.schema",
+        "tradebot.execution.admission.store",
+        "tradebot.execution.atr_evidence_adapter",
+        "tradebot.execution.broker_evidence_adapter",
+        "tradebot.execution.broker_position_stop_provenance_adapter",
+        "tradebot.execution.control_state_adapter",
+        "tradebot.execution.risk_evidence_composer",
+        "tradebot.risk.account_exclusivity",
+        "tradebot.risk.atr_evidence_authority",
+        "tradebot.risk.atr_stop_sizing",
+        "tradebot.risk.broker_snapshot_authority",
+        "tradebot.risk.control_state",
+        "tradebot.risk.daily_loss_guard",
+        "tradebot.risk.drawdown_guard",
+        "tradebot.risk.policy_authority",
+        "tradebot.risk.position_limits",
+        "tradebot.risk.spy_qqq_open_risk_guard"
+      ],
+      "tradebot.risk.atr_stop_sizing": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.scaled_decimal"
+      ],
+      "tradebot.execution.admission.phase7d_capital_control_store": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.identity",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.phase7b_unit_of_work",
+        "tradebot.execution.admission.phase7d_capital_control_models",
+        "tradebot.risk.daily_loss_guard",
+        "tradebot.risk.drawdown_guard"
+      ],
+      "tradebot.risk.drawdown_guard": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.risk.position_limits"
+      ],
+      "tradebot.risk.position_limits": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger"
+      ],
+      "tradebot.risk.daily_loss_guard": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.risk.position_limits"
+      ],
+      "tradebot.execution.admission.phase7d_capital_control_models": [],
+      "tradebot.execution.admission.phase7b_attempt_store": [
+        "tradebot.execution.admission.phase7b_models",
+        "tradebot.execution.admission.phase7b_schema",
+        "tradebot.execution.admission.phase7b_unit_of_work"
+      ],
+      "tradebot.execution.admission.phase7b_entry_reservation_store": [
+        "tradebot.core.config",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.phase7b_entry_reservation_models",
+        "tradebot.execution.admission.phase7b_schema",
+        "tradebot.execution.admission.phase7b_unit_of_work",
+        "tradebot.execution.admission.store",
+        "tradebot.execution.idempotency"
+      ],
+      "tradebot.execution.admission.phase7b_entry_reservation_models": [],
+      "tradebot.core.market_context": [
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.execution.risk_evidence_composer": [
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.execution.coherent_risk_evidence_bundle",
+        "tradebot.execution.exposure_ledger_adapter",
+        "tradebot.execution.journal",
+        "tradebot.execution.risk_policy_adapter",
+        "tradebot.execution.signal_envelope_adapter",
+        "tradebot.execution.spy_qqq_open_risk_adapter",
+        "tradebot.risk.risk_on_correlation_guard"
+      ],
+      "tradebot.execution.coherent_risk_evidence_bundle": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.spy_qqq_open_risk_evidence",
+        "tradebot.core.timeframe",
+        "tradebot.execution.risk_policy_adapter",
+        "tradebot.execution.signal_envelope_adapter"
+      ],
+      "tradebot.core.spy_qqq_open_risk_evidence": [
+        "tradebot.core.exposure_ledger"
+      ],
+      "tradebot.execution.exposure_ledger_adapter": [
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.scaled_decimal",
+        "tradebot.risk.exposure_ledger"
+      ],
+      "tradebot.risk.exposure_ledger": [
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.risk.account_exclusivity",
+        "tradebot.risk.broker_snapshot_authority"
+      ],
+      "tradebot.risk.account_exclusivity": [
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.position_reconstruction"
+      ],
+      "tradebot.risk.broker_snapshot_authority": [
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot"
+      ],
+      "tradebot.risk.risk_on_correlation_guard": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.risk.position_limits"
+      ],
+      "tradebot.execution.spy_qqq_open_risk_adapter": [
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.scaled_decimal",
+        "tradebot.core.spy_qqq_open_risk_evidence",
+        "tradebot.risk.account_exclusivity",
+        "tradebot.risk.broker_snapshot_authority"
+      ],
+      "tradebot.execution.admission.phase7b_signal_intake_store": [
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+        "tradebot.execution.admission.phase7b_signal_intake_models",
+        "tradebot.execution.admission.phase7b_unit_of_work",
+        "tradebot.risk.policy_authority"
+      ],
+      "tradebot.execution.admission.phase7b_signal_intake_models": [
+        "tradebot.core.config",
+        "tradebot.core.models",
+        "tradebot.core.timeframe",
+        "tradebot.risk.policy_authority"
+      ],
+      "tradebot.risk.control_state": [],
+      "tradebot.execution.broker_position_stop_provenance_adapter": [
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.core.spy_qqq_open_risk_evidence",
+        "tradebot.execution.admission.phase7b_close_reservation_store",
+        "tradebot.execution.admission.phase7b_entry_reservation_models",
+        "tradebot.execution.admission.phase7b_entry_reservation_store",
+        "tradebot.execution.idempotency"
+      ],
+      "tradebot.execution.control_state_adapter": [
+        "tradebot.risk.control_state"
+      ],
+      "tradebot.execution.atr_evidence_adapter": [
+        "tradebot.core.atr_evidence",
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.core.atr_evidence": [
+        "tradebot.core.identity",
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.risk.spy_qqq_open_risk_guard": [
+        "tradebot.core.config",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.portfolio_snapshot",
+        "tradebot.core.spy_qqq_open_risk_evidence",
+        "tradebot.risk.position_limits"
+      ],
+      "tradebot.risk.atr_evidence_authority": [
+        "tradebot.core.atr_evidence",
+        "tradebot.core.timeframe"
+      ],
+      "tradebot.execution.admission.signal_authority_index": [
+        "tradebot.core.config",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.execution.admission.execution_batch_receipt",
+        "tradebot.execution.admission.execution_lifecycle_models",
+        "tradebot.execution.admission.phase7b_models",
+        "tradebot.execution.admission.phase8_execution_schema",
+        "tradebot.execution.admission.risk_context_service",
+        "tradebot.execution.idempotency",
+        "tradebot.execution.risk_policy_adapter",
+        "tradebot.risk.policy_authority"
+      ],
+      "tradebot.backtest.capital_safety_protocol": [],
+      "tradebot.core.engine": [
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.execution.admission_gateway",
+        "tradebot.strategies.base"
+      ],
+      "tradebot.execution.admission_gateway": [
+        "tradebot.backtest.models",
+        "tradebot.core.config",
+        "tradebot.core.identity",
+        "tradebot.core.models",
+        "tradebot.execution.admission.execution_lifecycle_models",
+        "tradebot.execution.admission.execution_lifecycle_store",
+        "tradebot.execution.admission.models",
+        "tradebot.execution.admission.protective_exit_handoff_models",
+        "tradebot.execution.admission.protective_exit_handoff_store",
+        "tradebot.execution.admission.risk_context_service",
+        "tradebot.execution.broker_evidence_adapter",
+        "tradebot.execution.handler",
+        "tradebot.execution.oto_submitter",
+        "tradebot.execution.replacement_models"
+      ],
+      "tradebot.execution.oto_submitter": [
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.models",
+        "tradebot.execution.admission.store"
+      ],
+      "tradebot.execution.handler": [
+        "tradebot.backtest.models",
+        "tradebot.core.models",
+        "tradebot.execution.replacement_models"
+      ],
+      "tradebot.backtest.execution": [
+        "tradebot.backtest.costs",
+        "tradebot.backtest.models",
+        "tradebot.backtest.portfolio",
+        "tradebot.core.exposure_ledger",
+        "tradebot.core.models",
+        "tradebot.core.scaled_decimal",
+        "tradebot.execution.admission.models",
+        "tradebot.execution.oto_submitter",
+        "tradebot.execution.replacement_models"
+      ]
+    },
+    "relative_imports": [],
+    "method": "Independently parse exact committed validation_runner.py roots; resolve committed module .py or package __init__.py paths; traverse absolute tradebot imports with ast.walk to a fixed point, including nested imports and resolvable from-import submodules; union the directly discovered strategy modules and scripts/run_backtest.py; hash raw stored blobs and construct the identity-sorted compact canonical payload. No production module or identity helper was imported or executed.",
+    "helper_binding": {
+      "path": "src/tradebot/backtest/validation_runner.py",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "e83ce3733c790730a8be80612b7a228aedf166d7",
+      "git_mode": "100644",
+      "sha256": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+      "bytes": 89060,
+      "checkout_sha256": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+      "checkout_bytes": 89060,
+      "checkout_relation": "byte_identical"
+    },
+    "predecessors": [
+      {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "root_modules": [
+          "tradebot.core.engine",
+          "tradebot.execution.admission_gateway",
+          "tradebot.execution.admission.risk_context_service",
+          "tradebot.backtest.execution",
+          "tradebot.backtest.runner",
+          "tradebot.backtest.portfolio",
+          "tradebot.backtest.costs",
+          "tradebot.backtest.metrics",
+          "tradebot.backtest.artifacts",
+          "tradebot.core.identity",
+          "tradebot.core.models",
+          "tradebot.core.scaled_decimal",
+          "tradebot.core.timeframe"
+        ],
+        "strategy_modules": [
+          "tradebot.strategies.base",
+          "tradebot.strategies.errors",
+          "tradebot.strategies.indicators",
+          "tradebot.strategies.mean_reversion",
+          "tradebot.strategies.momentum_breakout",
+          "tradebot.strategies.registry_bootstrap",
+          "tradebot.strategies.trend_following"
+        ],
+        "relative_imports": [],
+        "canonical_payload_bytes": 11383,
+        "identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d"
+      },
+      {
+        "commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+        "root_modules": [
+          "tradebot.core.engine",
+          "tradebot.execution.admission_gateway",
+          "tradebot.execution.admission.risk_context_service",
+          "tradebot.backtest.execution",
+          "tradebot.backtest.runner",
+          "tradebot.backtest.portfolio",
+          "tradebot.backtest.costs",
+          "tradebot.backtest.metrics",
+          "tradebot.backtest.artifacts",
+          "tradebot.core.identity",
+          "tradebot.core.models",
+          "tradebot.core.scaled_decimal",
+          "tradebot.core.timeframe"
+        ],
+        "strategy_modules": [
+          "tradebot.strategies.base",
+          "tradebot.strategies.errors",
+          "tradebot.strategies.indicators",
+          "tradebot.strategies.mean_reversion",
+          "tradebot.strategies.momentum_breakout",
+          "tradebot.strategies.registry_bootstrap",
+          "tradebot.strategies.trend_following"
+        ],
+        "relative_imports": [],
+        "canonical_payload_bytes": 11383,
+        "identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d"
+      }
+    ],
+    "closure_members_added": [],
+    "closure_members_removed": [],
+    "changed_closure_entry_count": 3,
+    "changed_closure_entries": [
+      {
+        "identity": "tradebot.backtest.artifacts",
+        "path": "src/tradebot/backtest/artifacts.py",
+        "sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+        "bytes": 27433,
+        "predecessor_sha256": "71cf4134f9bd5d467ff03a54dd59475d82d3c39ded6ef2bb2b2217fd3f633c22",
+        "predecessor_bytes": 26776
+      },
+      {
+        "identity": "tradebot.backtest.models",
+        "path": "src/tradebot/backtest/models.py",
+        "sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+        "bytes": 29839,
+        "predecessor_sha256": "b619ac1ea7ae6f06b700bd52910cd3245737ffb3aa90b5f2ee4533b43ddfce64",
+        "predecessor_bytes": 9111
+      },
+      {
+        "identity": "tradebot.backtest.runner",
+        "path": "src/tradebot/backtest/runner.py",
+        "sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+        "bytes": 168503,
+        "predecessor_sha256": "6a3262cf2533faf3fa46de4c0c0b24859c413acaa61133c747184bbc11b64670",
+        "predecessor_bytes": 165608
+      }
+    ],
+    "artifact_reader_separate_binding": {
+      "path": "src/tradebot/backtest/artifact_reader.py",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "bfcdab66009e9dd3731828f9a5e9f03f3df2e9fe",
+      "git_mode": "100644",
+      "sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229",
+      "bytes": 13351,
+      "checkout_sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229",
+      "checkout_bytes": 13351,
+      "checkout_relation": "byte_identical"
+    },
+    "matches_identity_report_all_entries": true,
+    "matches_original_gate_audit_payload": true,
+    "matches_identity_report_import_graph": true,
+    "independent_checks": {
+      "candidate_identity": true,
+      "predecessor_identity": true,
+      "assembled_payload": true,
+      "original_audit_payload": true,
+      "assembled_import_graph": true,
+      "assembled_all_87_entries": true,
+      "exact_eleven_scope": true,
+      "packet_provenance_chain": true,
+      "baseline_blobs": true,
+      "new_test_absent_at_start": true,
+      "closure_count_discovered": true,
+      "closure_members_unchanged": true,
+      "three_changed_closure_members": true,
+      "reader_outside_closure": true,
+      "candidate_checkout_exact": true
+    }
+  },
+  "implementation_history": {
+    "verdict": "PASS",
+    "source_report_binding": {
+      "path": ".superpowers/sdd/phase-9-a5-observability/task-1-report.md",
+      "sha256": "9beee1be72b82231a6cd1f234b40d109f1134540be8c98a1a7d03ee740db972b",
+      "bytes": 959893,
+      "committed": false,
+      "ignored": true
+    },
+    "structured_json_blocks_parsed": 89,
+    "all_structured_blocks_match_implementation_report_in_order": true,
+    "invalid_json_blocks": 0,
+    "corrected_red_baseline": {
+      "record": "a5-red-corrected-fixture-and-compatibility",
+      "failed": 47,
+      "passed": 9,
+      "four_production_blob_hashes_and_lengths_match_implementation_base": true,
+      "import_or_setup_failure_used_as_qualifying_red": false,
+      "already_passing_real_threshold_cases": 8,
+      "already_passing_engine_failure_case": 1
+    },
+    "chronology": [
+      {
+        "order": 1,
+        "result": "No production changes or tests; unavailable start binding then a frozen determinism-test scope conflict. Amendment 1 added exactly one test path. These stops receive no RED or GREEN credit.",
+        "stage": "preflight stops"
+      },
+      {
+        "failed": 42,
+        "order": 2,
+        "passed": 1,
+        "qualification": "Included uppercase OrderSide fixture setup failures, which do not qualify as behavior RED.",
+        "stage": "initial baseline"
+      },
+      {
+        "failed": 47,
+        "order": 3,
+        "passed": 9,
+        "qualification": "Four production source hashes equal committed baseline. Eight real-threshold cases and existing fail-closed engine behavior already passed and are not claimed as RED.",
+        "record_name": "a5-red-corrected-fixture-and-compatibility",
+        "stage": "corrected baseline RED before production"
+      },
+      {
+        "failed": 1,
+        "order": 4,
+        "passed": 54,
+        "qualification": "Writer test helper computed metrics on an invalid result before reaching writer; helper corrected using valid-result metrics.",
+        "stage": "first GREEN attempt"
+      },
+      {
+        "failed": 2,
+        "fix": "Add explicit per-symbol completed counters and accepted-fill identity binding.",
+        "order": 5,
+        "passed": 47,
+        "stage": "counter/integrity RED"
+      },
+      {
+        "failed": 1,
+        "fix": "Adapt allowed injected atomic-write failure to control_activations.jsonl after activity.json becomes alphabetically first; preserve existing assertions.",
+        "order": 6,
+        "passed": 446,
+        "skipped": 2,
+        "stage": "focused interim failure"
+      },
+      {
+        "failed": 3,
+        "fix": "Require explicit activity headers and scoped-equity consistency.",
+        "order": 7,
+        "passed": 50,
+        "stage": "header/score-binding RED"
+      },
+      {
+        "failed": 1,
+        "fix": "Remove pre-existing random internal handoff_id from observation projection; preserve durable identities and frozen execution owner.",
+        "order": 8,
+        "stage": "supplemental determinism RED"
+      },
+      {
+        "failed": 4,
+        "fix": "Reject boolean and nonnumeric quantity/price before coercion at writer/reader boundaries.",
+        "order": 9,
+        "passed": 55,
+        "stage": "raw fill-number RED"
+      },
+      {
+        "order": 10,
+        "qualification": "Initial True-vs-zero probe passed and receives no RED credit. Sharpened False-vs-zero probe failed; always-revalidate fixed the bypass.",
+        "stage": "unsafe-instance probes"
+      },
+      {
+        "a5_only_passed": 60,
+        "focused_normal": {
+          "passed": 458,
+          "skipped": 2
+        },
+        "focused_optimized": {
+          "passed": 458,
+          "skipped": 2
+        },
+        "order": 11,
+        "qualification": "Earlier 451-pass focused results and interrupted broad batches are preliminary. Unfinished gates receive no credit.",
+        "stage": "initial implementation GREEN after hardening"
+      },
+      {
+        "order": 12,
+        "review_round": 1,
+        "stage": "review remediation round 1"
+      },
+      {
+        "order": 13,
+        "review_round": 2,
+        "stage": "review remediation round 2"
+      },
+      {
+        "covering_gates": 14,
+        "order": 14,
+        "qualification": "Final 11-file hashes match exact committed candidate. Counts are overlapping pass instances, not unique total tests.",
+        "stage": "final round 2 gates"
+      },
+      {
+        "normal": {
+          "passed": 492,
+          "skipped": 2
+        },
+        "optimized": {
+          "passed": 492,
+          "skipped": 2
+        },
+        "order": 15,
+        "qualification": "Controller-supplied result; no raw controller command/output was supplied and assembler did not rerun suites.",
+        "stage": "controller fresh verification supplied in task"
+      }
+    ],
+    "independently_checked_rendered_red_green_records": [
+      {
+        "name": "a5-red-corrected-fixture-and-compatibility",
+        "ordinal": 4,
+        "exit_code": 1,
+        "raw_output_sha256_recorded": "72bd25441ec0ba1d75f54a5e7086608ce2e8b6c07ddabd46bac53f1534cfb014",
+        "raw_output_bytes_recorded": 140526,
+        "rendered_result_lines": [
+          "47 failed, 9 passed in 66.90s (0:01:06)\r\r"
+        ],
+        "missing_behavior_assertions": 80,
+        "did_not_raise": 0,
+        "import_error": false,
+        "failed_node_count": 47
+      },
+      {
+        "name": "round1-equity-coverage-red",
+        "ordinal": 50,
+        "exit_code": 1,
+        "raw_output_sha256_recorded": "4ee77982f4b3bb1901e0b8b657ca7b3e6c5647714171ca4d38cd0c842a156268",
+        "raw_output_bytes_recorded": 22301,
+        "rendered_result_lines": [
+          "18 failed, 2 passed, 60 deselected in 7.42s\r\r"
+        ],
+        "missing_behavior_assertions": 0,
+        "did_not_raise": 18,
+        "import_error": false,
+        "failed_node_count": 18
+      },
+      {
+        "name": "round1-equity-coverage-green",
+        "ordinal": 51,
+        "exit_code": 0,
+        "raw_output_sha256_recorded": "e5b6191de987af5e95e9521ee72364ccbfc9891321f38a659879a8b6d81bf43f",
+        "raw_output_bytes_recorded": 116,
+        "rendered_result_lines": [
+          "20 passed, 60 deselected in 0.96s\r\r"
+        ],
+        "missing_behavior_assertions": 0,
+        "did_not_raise": 0,
+        "import_error": false,
+        "failed_node_count": 0
+      },
+      {
+        "name": "round2-dropped-symbol-multiplicity-red",
+        "ordinal": 69,
+        "exit_code": 1,
+        "raw_output_sha256_recorded": "173d837303f6eb8fcb817f89337aec9e4b55c12f56bfc8a8acce01132c865dff",
+        "raw_output_bytes_recorded": 8230,
+        "rendered_result_lines": [
+          "6 failed, 4 passed, 80 deselected in 1.63s\r\r"
+        ],
+        "missing_behavior_assertions": 0,
+        "did_not_raise": 6,
+        "import_error": false,
+        "failed_node_count": 6
+      },
+      {
+        "name": "round2-dropped-symbol-multiplicity-green",
+        "ordinal": 70,
+        "exit_code": 0,
+        "raw_output_sha256_recorded": "01c9c1d569901d4d3af92ceceaa4486bc83b26265b8c62c16c853cc1d22b347e",
+        "raw_output_bytes_recorded": 116,
+        "rendered_result_lines": [
+          "10 passed, 80 deselected in 1.13s\r\r"
+        ],
+        "missing_behavior_assertions": 0,
+        "did_not_raise": 0,
+        "import_error": false,
+        "failed_node_count": 0
+      }
+    ],
+    "append_only_prefix_checks": [
+      {
+        "kind": "pre_addendum",
+        "bytes": 384995,
+        "claimed_sha256": "b3ac9e94d3207fb68408e7365da0fdb8390a62a00e6e4f7afbb4e56f33083804",
+        "actual_sha256": "b3ac9e94d3207fb68408e7365da0fdb8390a62a00e6e4f7afbb4e56f33083804",
+        "matches": true
+      }
+    ],
+    "historical_report_record_order_preserved": true,
+    "final_tdd_eleven_candidate_hashes_and_lengths_match_committed_candidate": true,
+    "historical_findings": [
+      {
+        "severity": "Important",
+        "round": 1,
+        "finding": "A nonempty retained equity curve could be combined with empty, truncated, or interior-missing bar observations.",
+        "red": {
+          "failed": 18,
+          "passed_controls": 2
+        },
+        "green": {
+          "passed": 20
+        },
+        "resolution": "Reviewed the retained-equity-to-observed-bar consistency check and the scoped/unscoped model, writer, and reader cases. Round 2 strengthens it to preserve multiplicity.",
+        "status": "RESOLVED_AT_EXACT_CANDIDATE"
+      },
+      {
+        "severity": "Important",
+        "round": 2,
+        "finding": "Set membership lost simultaneous timestamp multiplicity, allowing a QQQ stream and its rejected signal to disappear while SPY covered both equity marks.",
+        "red": {
+          "failed": 6,
+          "passed_controls": 4
+        },
+        "green": {
+          "passed": 10
+        },
+        "resolution": "Counter(retained equity timestamps) minus Counter(observed bar-end timestamps) must have no positive deficit. Reviewed rejection through model reconstruction, unsafe-copy writer reconstruction, and reader rehash cases, plus valid single/multi-symbol zero-signal controls.",
+        "status": "RESOLVED_AT_EXACT_CANDIDATE"
+      }
+    ],
+    "historical_evidence_rewrite": false,
+    "controller_492_result": {
+      "relied_on_for_gate_approval": false,
+      "raw_controller_output_available": false,
+      "explanation": "Preserved only as the implementation report's supplied controller claim. This review uses the independent audit's exact 14 gate command/output records, not the unsupported controller count."
+    },
+    "limitation": "Historical TDD execution is supported by the hash-bound report, its rendered failures, source snapshots, record ordering, and preserved prefix. This reviewer did not rerun historical RED or GREEN work and does not claim that Markdown-rendered output recreates original raw capture bytes."
+  },
+  "semantic_review": [
+    {
+      "requirement": "Five distinct stages",
+      "verdict": "PASS",
+      "evidence": "models.py derives emitted signals, durable admitted entries, accepted fill IDs, positive residual symbol positions, and the existing scored FIFO round-trip records independently. Action/side splits and per-symbol counts remain separate; no admission/fill/trade arithmetic equality is assumed."
+    },
+    {
+      "requirement": "Actual shared-engine observations",
+      "verdict": "PASS",
+      "evidence": "runner.py retains the successful EngineRunSummary and projects its contiguous advance/route trace. core/engine.py validates and routes each emitted Signal once. Counter extraction does not rerun strategies or infer emissions from trades and occurs before journal cleanup."
+    },
+    {
+      "requirement": "Admission retry identity and time attribution",
+      "verdict": "PASS",
+      "evidence": "Admissions are deduplicated globally by entry_reservation_id; trigger, parent order, symbol, and strategy must agree. Trigger and parent IDs cannot map to multiple reservations. Earliest observation time is retained before pre/in/post-score partitioning; rejected and exit receipts are excluded."
+    },
+    {
+      "requirement": "Accepted fills and partial quantities",
+      "verdict": "PASS",
+      "evidence": "Full execution_results are retained. Exact duplicate fill records count once; conflicting duplicates fail. BUY fills require a prior consistent parent admission. Quantity and price guards reject malformed, boolean, nonfinite, nonpositive, excessive-scale, and out-of-domain values; quantity arithmetic matches PortfolioLedger's exact scaled-integer rule."
+    },
+    {
+      "requirement": "Score-end inventory and partial FIFO portions",
+      "verdict": "PASS",
+      "evidence": "Inventory uses accepted BUY-minus-SELL quantities strictly before score_end, includes pre-score exposure, aggregates same-symbol strategies, and excludes fills at the end boundary. Post-score exits do not erase boundary inventory. Partial matched FIFO portions retain the existing trade-count meaning. Unscoped inventory is labelled replay_end."
+    },
+    {
+      "requirement": "Scoring unchanged",
+      "verdict": "PASS",
+      "evidence": "The existing entry-and-exit-inside score filter and equity filter remain unchanged. Accepted raw fills are not score-filtered. Selected replay trades must match result.round_trip_trades, and writer/reader recompute the unchanged metrics and strategy comparison. No liquidation, state reset, warm-up skipping, or parameter change is introduced."
+    },
+    {
+      "requirement": "Canonical activity integrity",
+      "verdict": "PASS",
+      "evidence": "Immutable activity records reject extras and revalidate nested instances. Bounds are paired and UTC; advance/route observations form a contiguous chronological trace. Derived counters, coverage, accepted IDs, inventory, and per-symbol trade totals are checked against canonical result evidence. Writer and reader reconstruct the result before accepting the artifact."
+    },
+    {
+      "requirement": "Coverage and multiplicity",
+      "verdict": "PASS",
+      "evidence": "Every retained equity timestamp is covered with multiplicity by observed bar-end timestamps. Coverage records per-symbol first/last bar end, observation count, exact-end presence, and boundary reach. Early truncation remains explicit. No exact end bar or supplied suffix causes invented observations or liquidation."
+    },
+    {
+      "requirement": "Unavailable versus evidenced zero",
+      "verdict": "PASS",
+      "evidence": "Legacy results write the exact unavailable marker, and the reader maps it to activity=None. Complete zero-activity evidence is explicit and distinct. Failed engine or observation extraction does not reach a successful artifact manifest; writer failure cannot create a new success manifest."
+    },
+    {
+      "requirement": "Deterministic serialization and identity",
+      "verdict": "PASS",
+      "evidence": "activity.json belongs to the exact manifest-bound artifact set; its bytes use canonical sorted-key JSON. Artifact and run-ID schemas both change from 3 to 4. Random internal handoff IDs are not projected; durable counter identities remain. Existing run-ID config/data/provenance/scoring-bound inputs are unchanged."
+    },
+    {
+      "requirement": "Exact SPY/QQQ thresholds",
+      "verdict": "PASS",
+      "evidence": "Eight literal prior-window cases use 20 alternating 99/101 closes with independently known mean 100 and population standard deviation 1. SPY 1.5 tests 98.49/98.50/98.51, QQQ 1.8 tests 98.19/98.20/98.21, and 98.35 distinguishes the symbols. Real-path synthetic tests use unchanged production parameter values with pre-score warm-up and an end boundary."
+    },
+    {
+      "requirement": "No execution or capital authority changes",
+      "verdict": "PASS",
+      "evidence": "Only the four authorized backtest reporting/model paths and seven test paths changed. Engine, strategies, broker interfaces, admission, protection, risk, simulator, ledger, metrics, costs, and production YAML are unchanged. All five committed strategy YAML files remain disabled."
+    }
+  ],
+  "gate_reconciliation": {
+    "verdict": "PASS_AFTER_CONCURRENT_EVIDENCE_RECONCILIATION",
+    "original_audit_verdict": "FAIL",
+    "original_audit_is_preserved": true,
+    "original_failure": "UNAPPROVED_CONCURRENT_UNTRACKED_ARTIFACT for the exact implementation report appearing during the audit.",
+    "original_gate_results_changed": false,
+    "original_fatal_error_is_scope_check_only": true,
+    "authorized_concurrent_paths": [
+      "reports/phase9/a5_observability_engine_identity.json",
+      "reports/phase9/a5_observability_implementation_report.json"
+    ],
+    "reconciliation_basis": "The append-only correction explicitly binds and reconciles the user-authorized concurrent evidence. Its original-audit, identity-report, and implementation-report digests/lengths match current bytes. Every required gate argv, exit result, stored raw stdout/stderr hash and length, summary count, and correction binding was independently checked.",
+    "gate_count": 14,
+    "gate_records": [
+      {
+        "name": "a5-focused-normal",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/strategies/test_mean_reversion.py",
+          "tests/backtest/test_models.py",
+          "tests/backtest/test_runner.py",
+          "tests/backtest/test_artifacts.py",
+          "tests/backtest/test_artifact_reader.py",
+          "tests/backtest/test_a5_observability.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 488,
+          "skipped": 2,
+          "warnings": 0,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "488 passed, 2 skipped in 69.82s (0:01:09)",
+        "warning_lines": [],
+        "stdout_bytes": 610,
+        "stdout_sha256": "92af217714867520ab84d0fb751912844cfcb8d7673312189797babc0fb05895",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 610,
+        "output_sha256": "92af217714867520ab84d0fb751912844cfcb8d7673312189797babc0fb05895",
+        "checks_pass": true
+      },
+      {
+        "name": "a5-focused-optimized",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-O",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/strategies/test_mean_reversion.py",
+          "tests/backtest/test_models.py",
+          "tests/backtest/test_runner.py",
+          "tests/backtest/test_artifacts.py",
+          "tests/backtest/test_artifact_reader.py",
+          "tests/backtest/test_a5_observability.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 488,
+          "skipped": 2,
+          "warnings": 1,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "488 passed, 2 skipped, 1 warning in 70.01s (0:01:10)",
+        "warning_lines": [
+          "C:\\Projects\\TradingBot\\.venv\\Lib\\site-packages\\_pytest\\config\\__init__.py:1346: PytestConfigWarning: assertions not in test modules or plugins will be ignored because assert statements are not executed by the underlying Python interpreter (are you using python -O?)"
+        ],
+        "stdout_bytes": 1159,
+        "stdout_sha256": "b9d0ff83a34d678e7bd4412a341304125fcc6352c88a3c429643f180959732ce",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 1159,
+        "output_sha256": "b9d0ff83a34d678e7bd4412a341304125fcc6352c88a3c429643f180959732ce",
+        "checks_pass": true
+      },
+      {
+        "name": "capital-full-ten-suite-normal",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/test_oto_protection_store.py",
+          "tests/test_execution_lifecycle_store.py",
+          "tests/backtest/test_execution.py",
+          "tests/backtest/test_runner.py",
+          "tests/backtest/test_partial_fill_protection_lifecycle.py",
+          "tests/test_phase7b_close_reservation_admission.py",
+          "tests/test_protective_exit_handoff.py",
+          "tests/test_admission_execution_gateway.py",
+          "tests/test_admission_phase7b_schema.py",
+          "tests/test_phase8_execution_schema.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 2037,
+          "skipped": 1,
+          "warnings": 0,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "2037 passed, 1 skipped in 462.37s (0:07:42)",
+        "warning_lines": [],
+        "stdout_bytes": 2394,
+        "stdout_sha256": "b279835bc7c3ec60471e4c789180b9b8c5fa6f37f7687cb1f7c8b7c7910a1dda",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 2394,
+        "output_sha256": "b279835bc7c3ec60471e4c789180b9b8c5fa6f37f7687cb1f7c8b7c7910a1dda",
+        "checks_pass": true
+      },
+      {
+        "name": "ruff-exact-allowed-paths",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "ruff",
+          "check",
+          "--no-cache",
+          "src/tradebot/backtest/models.py",
+          "src/tradebot/backtest/runner.py",
+          "src/tradebot/backtest/artifacts.py",
+          "src/tradebot/backtest/artifact_reader.py",
+          "tests/strategies/test_mean_reversion.py",
+          "tests/backtest/test_models.py",
+          "tests/backtest/test_runner.py",
+          "tests/backtest/test_artifacts.py",
+          "tests/backtest/test_artifact_reader.py",
+          "tests/backtest/test_a5_observability.py"
+        ],
+        "exit_code": 0,
+        "counts": null,
+        "rendered_summary": null,
+        "warning_lines": [],
+        "stdout_bytes": 19,
+        "stdout_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 19,
+        "output_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18",
+        "checks_pass": true
+      },
+      {
+        "name": "black-exact-allowed-paths",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "black",
+          "--check",
+          "src/tradebot/backtest/models.py",
+          "src/tradebot/backtest/runner.py",
+          "src/tradebot/backtest/artifacts.py",
+          "src/tradebot/backtest/artifact_reader.py",
+          "tests/strategies/test_mean_reversion.py",
+          "tests/backtest/test_models.py",
+          "tests/backtest/test_runner.py",
+          "tests/backtest/test_artifacts.py",
+          "tests/backtest/test_artifact_reader.py",
+          "tests/backtest/test_a5_observability.py"
+        ],
+        "exit_code": 0,
+        "counts": null,
+        "rendered_summary": null,
+        "warning_lines": [],
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_bytes": 71,
+        "stderr_sha256": "7afd99d56b9d551a4158f86ec96229763c57a59d97633d0ffc486b1edf9afe9a",
+        "output_bytes": 71,
+        "output_sha256": "7afd99d56b9d551a4158f86ec96229763c57a59d97633d0ffc486b1edf9afe9a",
+        "checks_pass": true
+      },
+      {
+        "name": "capital-full-ten-suite-optimized",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-O",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/test_oto_protection_store.py",
+          "tests/test_execution_lifecycle_store.py",
+          "tests/backtest/test_execution.py",
+          "tests/backtest/test_runner.py",
+          "tests/backtest/test_partial_fill_protection_lifecycle.py",
+          "tests/test_phase7b_close_reservation_admission.py",
+          "tests/test_protective_exit_handoff.py",
+          "tests/test_admission_execution_gateway.py",
+          "tests/test_admission_phase7b_schema.py",
+          "tests/test_phase8_execution_schema.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 2037,
+          "skipped": 1,
+          "warnings": 1,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "2037 passed, 1 skipped, 1 warning in 464.32s (0:07:44)",
+        "warning_lines": [
+          "C:\\Projects\\TradingBot\\.venv\\Lib\\site-packages\\_pytest\\config\\__init__.py:1346: PytestConfigWarning: assertions not in test modules or plugins will be ignored because assert statements are not executed by the underlying Python interpreter (are you using python -O?)"
+        ],
+        "stdout_bytes": 2943,
+        "stdout_sha256": "e4f344b14b822a20c4be873ed528b984d66f51c243465534d3df300646744927",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 2943,
+        "output_sha256": "e4f344b14b822a20c4be873ed528b984d66f51c243465534d3df300646744927",
+        "checks_pass": true
+      },
+      {
+        "name": "diff-check",
+        "argv": [
+          "git",
+          "diff",
+          "--check",
+          "034d204ea4563e85dbd409981575936da541168f",
+          "--"
+        ],
+        "exit_code": 0,
+        "counts": null,
+        "rendered_summary": null,
+        "warning_lines": [],
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 0,
+        "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "checks_pass": true
+      },
+      {
+        "name": "staged-diff-check",
+        "argv": [
+          "git",
+          "diff",
+          "--cached",
+          "--check"
+        ],
+        "exit_code": 0,
+        "counts": null,
+        "rendered_summary": null,
+        "warning_lines": [],
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 0,
+        "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "checks_pass": true
+      },
+      {
+        "name": "cross-mode-and-artifact-regression-normal",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/test_engine.py",
+          "tests/test_architecture_boundaries.py",
+          "tests/backtest/test_fixture_streams.py",
+          "tests/backtest/test_all_strategies_e2e.py",
+          "tests/backtest/test_all_five_entry_protection_e2e.py",
+          "tests/backtest/test_portfolio.py",
+          "tests/backtest/test_metrics.py",
+          "tests/backtest/test_determinism_e2e.py",
+          "tests/backtest/test_validation_runner.py",
+          "tests/backtest/test_validation_scoring.py",
+          "tests/backtest/test_validation_report.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 614,
+          "skipped": 0,
+          "warnings": 0,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "614 passed in 541.93s (0:09:01)",
+        "warning_lines": [],
+        "stdout_bytes": 762,
+        "stdout_sha256": "5f2993160afde2639fe4d1039dc943932455f9caa5260b2dc8343aab4bc3746c",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 762,
+        "output_sha256": "5f2993160afde2639fe4d1039dc943932455f9caa5260b2dc8343aab4bc3746c",
+        "checks_pass": true
+      },
+      {
+        "name": "amendment-1-ruff-added-path",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "ruff",
+          "check",
+          "--no-cache",
+          "tests/backtest/test_determinism_e2e.py"
+        ],
+        "exit_code": 0,
+        "counts": null,
+        "rendered_summary": null,
+        "warning_lines": [],
+        "stdout_bytes": 19,
+        "stdout_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 19,
+        "output_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18",
+        "checks_pass": true
+      },
+      {
+        "name": "amendment-1-black-added-path",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "black",
+          "--check",
+          "tests/backtest/test_determinism_e2e.py"
+        ],
+        "exit_code": 0,
+        "counts": null,
+        "rendered_summary": null,
+        "warning_lines": [],
+        "stdout_bytes": 0,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_bytes": 69,
+        "stderr_sha256": "59eb072df6cede0c1b085c9cc085ba2e09ae4303e8ccb249050fe82d1b5eb378",
+        "output_bytes": 69,
+        "output_sha256": "59eb072df6cede0c1b085c9cc085ba2e09ae4303e8ccb249050fe82d1b5eb378",
+        "checks_pass": true
+      },
+      {
+        "name": "cross-mode-and-artifact-regression-optimized",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-O",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/test_engine.py",
+          "tests/test_architecture_boundaries.py",
+          "tests/backtest/test_fixture_streams.py",
+          "tests/backtest/test_all_strategies_e2e.py",
+          "tests/backtest/test_all_five_entry_protection_e2e.py",
+          "tests/backtest/test_portfolio.py",
+          "tests/backtest/test_metrics.py",
+          "tests/backtest/test_determinism_e2e.py",
+          "tests/backtest/test_validation_runner.py",
+          "tests/backtest/test_validation_scoring.py",
+          "tests/backtest/test_validation_report.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 614,
+          "skipped": 0,
+          "warnings": 1,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "614 passed, 1 warning in 542.30s (0:09:02)",
+        "warning_lines": [
+          "C:\\Projects\\TradingBot\\.venv\\Lib\\site-packages\\_pytest\\config\\__init__.py:1346: PytestConfigWarning: assertions not in test modules or plugins will be ignored because assert statements are not executed by the underlying Python interpreter (are you using python -O?)"
+        ],
+        "stdout_bytes": 1311,
+        "stdout_sha256": "2d999ec512362a17ed663f819ee73948b1891a672c595887bfb1d5a8c1e2f772",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 1311,
+        "output_sha256": "2d999ec512362a17ed663f819ee73948b1891a672c595887bfb1d5a8c1e2f772",
+        "checks_pass": true
+      },
+      {
+        "name": "amendment-1-determinism-normal",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/backtest/test_determinism_e2e.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 4,
+          "skipped": 0,
+          "warnings": 0,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "4 passed in 270.92s (0:04:30)",
+        "warning_lines": [],
+        "stdout_bytes": 112,
+        "stdout_sha256": "c7d2ddd7ba293df4465e76445e8b7b26a1f16b1a892a567f49ce950b9bce808b",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 112,
+        "output_sha256": "c7d2ddd7ba293df4465e76445e8b7b26a1f16b1a892a567f49ce950b9bce808b",
+        "checks_pass": true
+      },
+      {
+        "name": "amendment-1-determinism-optimized",
+        "argv": [
+          "C:/Projects/TradingBot/.venv/Scripts/python.exe",
+          "-B",
+          "-O",
+          "-m",
+          "pytest",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "tests/backtest/test_determinism_e2e.py"
+        ],
+        "exit_code": 0,
+        "counts": {
+          "deselected": 0,
+          "errors": 0,
+          "failed": 0,
+          "passed": 4,
+          "skipped": 0,
+          "warnings": 1,
+          "xfailed": 0,
+          "xpassed": 0
+        },
+        "rendered_summary": "4 passed, 1 warning in 271.40s (0:04:31)",
+        "warning_lines": [
+          "C:\\Projects\\TradingBot\\.venv\\Lib\\site-packages\\_pytest\\config\\__init__.py:1346: PytestConfigWarning: assertions not in test modules or plugins will be ignored because assert statements are not executed by the underlying Python interpreter (are you using python -O?)"
+        ],
+        "stdout_bytes": 661,
+        "stdout_sha256": "dfbb411662c85d8e829f633048d79ad338f24bfaa2f464674a4e2cfa426151ac",
+        "stderr_bytes": 0,
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "output_bytes": 661,
+        "output_sha256": "dfbb411662c85d8e829f633048d79ad338f24bfaa2f464674a4e2cfa426151ac",
+        "checks_pass": true
+      }
+    ],
+    "test_totals": {
+      "normal": {
+        "passed": 3143,
+        "skipped": 3,
+        "failed": 0,
+        "errors": 0,
+        "deselected": 0,
+        "xfailed": 0,
+        "xpassed": 0,
+        "warnings": 0
+      },
+      "optimized": {
+        "passed": 3143,
+        "skipped": 3,
+        "failed": 0,
+        "errors": 0,
+        "deselected": 0,
+        "xfailed": 0,
+        "xpassed": 0,
+        "warnings": 4
+      }
+    },
+    "count_semantics": "Pass and skip execution instances summed across four overlapping requested test gates per interpreter mode, not unique test counts.",
+    "approved_skipped_nodes": [
+      "tests/backtest/test_artifact_reader.py::TestPathContainment::test_rejects_run_dir_symlink",
+      "tests/backtest/test_artifact_reader.py::TestPathContainment::test_rejects_artifact_file_that_is_itself_a_symlink_escaping_run_dir",
+      "tests/test_protective_exit_handoff.py::TestReplay::test_replay_is_select_only_under_update_hook"
+    ],
+    "skip_reasons": {
+      "windows_symlink_creation_unavailable": 2,
+      "sqlite_connection_set_update_hook_unavailable": 1
+    },
+    "optimized_warning_policy": "Exactly one established PytestConfigWarning per optimized pytest gate, four total; no new warning type. Normal gates have zero warnings.",
+    "broad_suites_rerun_by_this_reviewer": false,
+    "focused_probes_run_by_this_reviewer": false,
+    "reason_no_rerun": "No concrete unresolved suspected defect required a focused runtime probe. Existing exact-candidate gate evidence was reconciled without re-executing suites.",
+    "independent_reconciliation_checks": {
+      "a5-focused-normal:output_bytes": true,
+      "a5-focused-normal:output_hashes": true,
+      "a5-focused-normal:argv": true,
+      "a5-focused-normal:exit": true,
+      "a5-focused-normal:correction_binding": true,
+      "a5-focused-normal:counts": true,
+      "a5-focused-normal:warnings": true,
+      "a5-focused-optimized:output_bytes": true,
+      "a5-focused-optimized:output_hashes": true,
+      "a5-focused-optimized:argv": true,
+      "a5-focused-optimized:exit": true,
+      "a5-focused-optimized:correction_binding": true,
+      "a5-focused-optimized:counts": true,
+      "a5-focused-optimized:warnings": true,
+      "capital-full-ten-suite-normal:output_bytes": true,
+      "capital-full-ten-suite-normal:output_hashes": true,
+      "capital-full-ten-suite-normal:argv": true,
+      "capital-full-ten-suite-normal:exit": true,
+      "capital-full-ten-suite-normal:correction_binding": true,
+      "capital-full-ten-suite-normal:counts": true,
+      "capital-full-ten-suite-normal:warnings": true,
+      "ruff-exact-allowed-paths:output_bytes": true,
+      "ruff-exact-allowed-paths:output_hashes": true,
+      "ruff-exact-allowed-paths:argv": true,
+      "ruff-exact-allowed-paths:exit": true,
+      "ruff-exact-allowed-paths:correction_binding": true,
+      "black-exact-allowed-paths:output_bytes": true,
+      "black-exact-allowed-paths:output_hashes": true,
+      "black-exact-allowed-paths:argv": true,
+      "black-exact-allowed-paths:exit": true,
+      "black-exact-allowed-paths:correction_binding": true,
+      "capital-full-ten-suite-optimized:output_bytes": true,
+      "capital-full-ten-suite-optimized:output_hashes": true,
+      "capital-full-ten-suite-optimized:argv": true,
+      "capital-full-ten-suite-optimized:exit": true,
+      "capital-full-ten-suite-optimized:correction_binding": true,
+      "capital-full-ten-suite-optimized:counts": true,
+      "capital-full-ten-suite-optimized:warnings": true,
+      "diff-check:output_bytes": true,
+      "diff-check:output_hashes": true,
+      "diff-check:argv": true,
+      "diff-check:exit": true,
+      "diff-check:correction_binding": true,
+      "staged-diff-check:output_bytes": true,
+      "staged-diff-check:output_hashes": true,
+      "staged-diff-check:argv": true,
+      "staged-diff-check:exit": true,
+      "staged-diff-check:correction_binding": true,
+      "cross-mode-and-artifact-regression-normal:output_bytes": true,
+      "cross-mode-and-artifact-regression-normal:output_hashes": true,
+      "cross-mode-and-artifact-regression-normal:argv": true,
+      "cross-mode-and-artifact-regression-normal:exit": true,
+      "cross-mode-and-artifact-regression-normal:correction_binding": true,
+      "cross-mode-and-artifact-regression-normal:counts": true,
+      "cross-mode-and-artifact-regression-normal:warnings": true,
+      "amendment-1-ruff-added-path:output_bytes": true,
+      "amendment-1-ruff-added-path:output_hashes": true,
+      "amendment-1-ruff-added-path:argv": true,
+      "amendment-1-ruff-added-path:exit": true,
+      "amendment-1-ruff-added-path:correction_binding": true,
+      "amendment-1-black-added-path:output_bytes": true,
+      "amendment-1-black-added-path:output_hashes": true,
+      "amendment-1-black-added-path:argv": true,
+      "amendment-1-black-added-path:exit": true,
+      "amendment-1-black-added-path:correction_binding": true,
+      "cross-mode-and-artifact-regression-optimized:output_bytes": true,
+      "cross-mode-and-artifact-regression-optimized:output_hashes": true,
+      "cross-mode-and-artifact-regression-optimized:argv": true,
+      "cross-mode-and-artifact-regression-optimized:exit": true,
+      "cross-mode-and-artifact-regression-optimized:correction_binding": true,
+      "cross-mode-and-artifact-regression-optimized:counts": true,
+      "cross-mode-and-artifact-regression-optimized:warnings": true,
+      "amendment-1-determinism-normal:output_bytes": true,
+      "amendment-1-determinism-normal:output_hashes": true,
+      "amendment-1-determinism-normal:argv": true,
+      "amendment-1-determinism-normal:exit": true,
+      "amendment-1-determinism-normal:correction_binding": true,
+      "amendment-1-determinism-normal:counts": true,
+      "amendment-1-determinism-normal:warnings": true,
+      "amendment-1-determinism-optimized:output_bytes": true,
+      "amendment-1-determinism-optimized:output_hashes": true,
+      "amendment-1-determinism-optimized:argv": true,
+      "amendment-1-determinism-optimized:exit": true,
+      "amendment-1-determinism-optimized:correction_binding": true,
+      "amendment-1-determinism-optimized:counts": true,
+      "amendment-1-determinism-optimized:warnings": true,
+      "exact_14_gate_set": true,
+      "totals_match_both_artifacts": true,
+      "original_fail_only_scope": true,
+      "correction_checks_all_pass": true,
+      "correction_exact_bound_inputs": true,
+      "original_audit_preserved": true,
+      "current_index_matches_audits": true,
+      "supplemental-approved-skip-evidence-normal:raw_hash": true,
+      "supplemental-approved-skip-evidence-optimized:raw_hash": true,
+      "red_baseline_production_blobs": true,
+      "red_before_green_order": true,
+      "final_tdd_candidate_blobs": true,
+      "original_tracked_before_after_reconstructed": true,
+      "current_all_521_raw_files_match_gate_snapshot": true
+    },
+    "unresolved_checks": []
+  },
+  "tracked_tree_verification": {
+    "verdict": "PASS",
+    "head_and_local_origin_exact": true,
+    "tracked_changes": [],
+    "tracked_file_count": 521,
+    "tracked_raw_snapshot_sha256": "85bb2602a1c3121b321735b77baac1e1ebb8714bbec7bae62f8e84618f5ea03f",
+    "tracked_raw_snapshot_serialization": "SHA-256 of UTF-8 json.dumps(path-to-{bytes,sha256} mapping, sort_keys=True, separators=(',', ':')), no trailing newline.",
+    "all_current_raw_bytes_match_original_audit_before_and_after": true,
+    "all_tracked_blobs_match_candidate_after_only_proven_newline_equivalence": true,
+    "content_mismatches": [],
+    "newline_only_count": 62,
+    "newline_only_paths": [
+      "PROJECT.md",
+      "reports/phase9/_debug_repro_attempt4_result.json",
+      "reports/phase9/adjudicated_focused_normal.log",
+      "reports/phase9/adjudicated_focused_optimized.log",
+      "reports/phase9/authority_runner_post_remediation_normal.log",
+      "reports/phase9/authority_runner_post_remediation_optimized.log",
+      "reports/phase9/backtest_neighbor_final.log",
+      "reports/phase9/backtest_post_remediation_normal.log",
+      "reports/phase9/btc_native_hourly_diagnostic.json",
+      "reports/phase9/capital_neighbor_post_remediation_normal.log",
+      "reports/phase9/capital_neighbor_post_remediation_optimized.log",
+      "reports/phase9/final_adjudicated_focused_normal.log",
+      "reports/phase9/final_adjudicated_focused_optimized.log",
+      "reports/phase9/final_candidate_authority_runner_normal.log",
+      "reports/phase9/final_candidate_authority_runner_optimized.log",
+      "reports/phase9/final_candidate_backtest_normal.log",
+      "reports/phase9/final_candidate_capital_neighbor_normal.log",
+      "reports/phase9/final_candidate_capital_neighbor_optimized.log",
+      "reports/phase9/final_candidate_exact_all_five_normal.log",
+      "reports/phase9/final_candidate_exact_all_five_optimized.log",
+      "reports/phase9/final_candidate_packet_b_normal.log",
+      "reports/phase9/final_candidate_packet_b_optimized.log",
+      "reports/phase9/final_important_focused_normal.log",
+      "reports/phase9/final_important_focused_optimized.log",
+      "reports/phase9/important_remediation_focused_normal.log",
+      "reports/phase9/important_remediation_focused_optimized.log",
+      "reports/phase9/marker_post_format_normal.log",
+      "reports/phase9/marker_post_format_optimized.log",
+      "reports/phase9/packet_b_exact_all_five_normal.log",
+      "reports/phase9/packet_b_exact_all_five_optimized.log",
+      "reports/phase9/packet_b_final_focused_normal.log",
+      "reports/phase9/packet_b_final_focused_optimized.log",
+      "reports/phase9/packet_b_post_remediation_normal.log",
+      "reports/phase9/packet_b_post_remediation_optimized.log",
+      "reports/phase9/shared_closure_focused_normal.log",
+      "reports/phase9/shared_closure_focused_optimized.log",
+      "reports/phase9/task8_d_capital_neighbor_normal.log",
+      "reports/phase9/task8_d_capital_neighbor_optimized.log",
+      "reports/phase9/task8_d_focused_normal.log",
+      "reports/phase9/task8_d_focused_optimized.log",
+      "reports/phase9/task8_option_e_execution_incident.json",
+      "reports/phase9/task8_option_e_execution_incident_codex_review.json",
+      "reports/phase9/task8_option_e_execution_incident_cowork_request.json",
+      "reports/phase9/task8_option_e_execution_incident_file_manifest.json",
+      "reports/phase9/task8_option_e_zero_trade_explanation.json",
+      "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "reports/phase9/task8_partial_fill_lifecycle_implementation_report.json",
+      "reports/phase9/task8_partial_fill_lifecycle_phase8_scope_amendment_cowork_request.json",
+      "reports/phase9/task8_partial_fill_lifecycle_red_workspace_capture.json",
+      "reports/phase9/task8_partial_fill_lifecycle_schema_red_workspace_capture.json",
+      "reports/phase9/task8_partial_fill_lifecycle_schema_scope_amendment_cowork_request.json",
+      "reports/phase9/task8_partial_fill_lifecycle_scope_amendment_cowork_request.json",
+      "reports/phase9/task8_v10_btc_preflight.json",
+      "reports/phase9/task8_v10_btc_preflight_attempt2.json",
+      "reports/phase9/task8_v10_btc_preflight_attempt3.json",
+      "reports/phase9/task8_v10_btc_preflight_attempt4.json",
+      "reports/phase9/task8_v10_btc_preflight_attempt5.json",
+      "reports/phase9/task8_v10_btc_preflight_attempt7.json",
+      "reports/phase9/task8_v10_canonical.log",
+      "reports/phase9/task8_v9_btc_failure_graph.json",
+      "reports/phase9/task8_v9_btc_partial_fill_graph.json",
+      "reports/phase9/task8_v9_last_wave_diagnostic.json"
+    ],
+    "newline_policy": "Raw checkout bytes are recorded separately. Only replacing CRLF with LF where that produces the exact committed blob is classified as line_endings_only. No normalization is applied to primary committed SHA-256 values. All 11 changed paths are raw byte-identical to their committed blobs.",
+    "tree_listing_sha256": "011dcc3460f10f354a96604fe48f37c7b13310740c1e9b573ac940f243767050",
+    "tree_listing_bytes": 51258,
+    "index_entries_sha256": "150e0e5750ac8ffc2134143c93b7c231e9e1b5dd78d167ec7393ae1be9f19ec3",
+    "untracked_before_review_write": [
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase9-runner/SKILL.md",
+      "reports/phase9/COWORK_SESSION_HANDOFF.md",
+      "reports/phase9/PHASE9_RESEAL_HANDOFF.md",
+      "reports/phase9/a5_observability_engine_identity.json",
+      "reports/phase9/a5_observability_gate_audit.json",
+      "reports/phase9/a5_observability_gate_audit_correction.json",
+      "reports/phase9/a5_observability_implementation_report.json"
+    ],
+    "historical_unrelated_paths": [
+      {
+        "path": ".claude/agents/phase9-implementer.md",
+        "bytes": 2922,
+        "sha256": "131da52ef3764c16722eab835eadcbde88cdddc4453460cbd713fc53724f14ec",
+        "unchanged_from_original_audit": true
+      },
+      {
+        "path": ".claude/skills/phase9-runner/SKILL.md",
+        "bytes": 4481,
+        "sha256": "4d3c0d99a85c2260617ab0a74c0cc3c294c128863ec7d0b6cd9d0240547e88fb",
+        "unchanged_from_original_audit": true
+      },
+      {
+        "path": "reports/phase9/COWORK_SESSION_HANDOFF.md",
+        "bytes": 13653,
+        "sha256": "382918cbe500383d9571e5001a4246d5bbedf65cadc6b50a811c56dcdeb09a6e",
+        "unchanged_from_original_audit": true
+      },
+      {
+        "path": "reports/phase9/PHASE9_RESEAL_HANDOFF.md",
+        "bytes": 8295,
+        "sha256": "bf44af4c195d0c67180fd2ab57bc296cc13f7a0e4b8984fe4c4c61bc832d5e1d",
+        "unchanged_from_original_audit": true
+      }
+    ],
+    "sole_expected_new_path": "reports/phase9/a5_observability_codex_review.json",
+    "ignored_evidence_note": "The specifically bound TDD report is ignored and does not appear in ordinary untracked status. No general inventory or authorization of other ignored files is claimed.",
+    "checks": {
+      "head_exact": true,
+      "origin_local_exact": true,
+      "index_matches_audit": true,
+      "recorded_tracked_before_after_identical": true,
+      "current_tracked_raw_matches_audit": true,
+      "current_tracked_canonical_candidate": true,
+      "tracked_clean": true,
+      "historical_untracked_unchanged": true,
+      "exact_expected_untracked_set": true
+    }
+  },
+  "governance": {
+    "a5_status": "OPEN",
+    "a5_non_downgradeable": true,
+    "cowork_a5_closure_granted": false,
+    "cowork_exact_candidate_closure_required": true,
+    "phase9_governance_and_evidence": "COMPLETE",
+    "prior_cowork_approval_candidate": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+    "task8_disposition": "EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A",
+    "historical_scored_round_trips": 30,
+    "required_round_trips": 100,
+    "gate_a_status": "BLOCKED",
+    "gate_a_authorized": false,
+    "gate_b_authorized": false,
+    "paper_authorized": false,
+    "live_authorized": false,
+    "phase10_authorized": false,
+    "holdout_access_or_execution_authorized": false,
+    "broker_account_order_endpoints_authorized": false,
+    "credentials_authorized": false,
+    "network_authorized": false,
+    "option_e_authority": "EXHAUSTED",
+    "historical_receipt_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "historical_receipts": 12,
+    "historical_terminal_records": 3,
+    "all_five_strategy_configs_disabled": true,
+    "closure_effect": "This review does not close A-5, convert 30/100 into qualifying evidence, authorize Gate A or trading, or grant any holdout, broker, network, or credentials authority. Future holdout adjudication still requires Cowork A-5 closure, fresh explicit Mark authorization, and separate Cowork execution adjudication."
+  },
+  "review_methods": {
+    "code_source": "Exact committed blobs at 9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb and the exact committed base-to-candidate diff; no working-tree code substitutes.",
+    "actions": [
+      "Read and inspect the requested manifests and evidence; parse strict JSON with duplicate-key and nonfinite-constant rejection.",
+      "Inspect the complete eleven-path committed diff and counter, engine, ledger, artifact, threshold, failure, and scoring context.",
+      "Independently reconstruct the committed engine closure, prior closure, all raw entry hashes/lengths, aggregate payload, and separately bound reader.",
+      "Validate historical TDD block preservation, corrected baseline source identity, failure chronology, final candidate bindings, and both prior Important fixes.",
+      "Rehash stored gate stdout/stderr, reconstruct counts and warning/skip classifications, and reconcile the original FAIL with its append-only correction.",
+      "Compare all 521 tracked raw files with recorded audit snapshots and canonical committed blobs; verify current local refs, index, exact untracked scope, and historical unrelated path bytes.",
+      "Compute the canonical evidence/candidate manifest digest and write only this review artifact."
+    ],
+    "production_modules_imported": false,
+    "production_code_executed": false,
+    "tests_executed": false,
+    "lint_executed": false,
+    "network_accessed": false,
+    "holdout_accessed": false,
+    "credentials_accessed": false,
+    "broker_accessed": false,
+    "paper_or_live_accessed": false,
+    "commit_or_push_performed": false,
+    "implementation_files_modified": false
+  },
+  "residual_limitations": [
+    "Approval covers this exact code candidate and bound evidence, not profitability, successful validation, Cowork A-5 closure, Gate A, or trading.",
+    "The reviewer did not rerun tests. Current gate acceptance rests on the exact independent audit outputs whose bytes, counts, scope, and candidate stability were rechecked.",
+    "The two Windows symlink tests and one SQLite update-hook test are approved environment-dependent skips; those behaviors were not executed on this host.",
+    "Artifact consistency cannot establish authenticity of an entirely fabricated mutually consistent source-observation set. Raw observations remain the evidence authority.",
+    "Equity timestamps have no symbol ownership field. Multiplicity is checked, but the model cannot infer symbol ownership from a symbol-less EquityPoint.",
+    "Coverage describes observed bars and whether their ends reach a boundary; it is not proof of gap-free market-data coverage.",
+    "Historical TDD raw capture digests are retained as report evidence; only the preserved prefix and structured/rendered records were independently checked, without replaying the historical development sequence.",
+    "Origin equality refers only to the local remote-tracking ref. No remote freshness, containing evidence commit, or subsequent state is claimed."
+  ],
+  "files_changed": [
+    "reports/phase9/a5_observability_codex_review.json"
+  ]
+}

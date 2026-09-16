@@ -1,0 +1,2443 @@
+{
+  "added_closure_entries": [],
+  "algorithm": {
+    "algorithm": "sha256",
+    "ast_scope_note": "Match actual helper ast.walk, including nested absolute imports. Relative ImportFrom nodes are ignored by the documented helper. Strategy discovery is a post-walk union, not an additional invented recursive root traversal.",
+    "canonical_payload_bytes": 11383,
+    "canonical_payload_has_bom": false,
+    "canonical_payload_has_trailing_newline": false,
+    "canonical_payload_method": "json.dumps({'artifact_schema_version': ARTIFACT_SCHEMA_VERSION, 'source_digests': identity-sorted [{'identity': identity, 'digest': sha256(committed_blob_bytes).hexdigest()}], 'run_id_schema_version': RUN_ID_SCHEMA_VERSION}, sort_keys=True, separators=(',', ':')).encode('utf-8')",
+    "canonical_payload_sha256": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+    "checkout_difference_rule": "line_endings_only is assigned only when replacing CRLF with LF in checkout bytes exactly reproduces the stored blob. Primary hashes use unchanged stored blobs.",
+    "closure_method": "Parse committed validation_runner.py and literal-evaluate _ENGINE_SOURCE_MODULES. Iterate ast.walk of reachable committed module source to a fixed point, following absolute tradebot/tradebot.* ImportFrom modules and Import aliases. For each from-import alias, add a submodule only if its .py or /__init__.py exists in the committed tree. Then union all direct strategies/*.py modules except __init__.py, as the production helper does, and add scripts/run_backtest.py. Sort identity ascending. The closure is discovered, not a handpicked file list.",
+    "discovered_strategy_modules": [
+      "tradebot.strategies.base",
+      "tradebot.strategies.errors",
+      "tradebot.strategies.indicators",
+      "tradebot.strategies.mean_reversion",
+      "tradebot.strategies.momentum_breakout",
+      "tradebot.strategies.registry_bootstrap",
+      "tradebot.strategies.trend_following"
+    ],
+    "helper_binding": {
+      "checkout_bytes": 89060,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "e83ce3733c790730a8be80612b7a228aedf166d7",
+      "git_mode": "100644",
+      "path": "src/tradebot/backtest/validation_runner.py",
+      "stored_blob_bytes": 89060,
+      "stored_blob_sha256": "925b9b284e8ac68286deeb2bffb6811f910c18bbfcc9d54082e9c03c0297f8d1"
+    },
+    "module_resolution": "Resolve committed src/<dotted-name>.py or src/<dotted-name>/__init__.py without importing production code. Reproduce all approved predecessor entries and the aggregate identity to validate equivalence for this graph.",
+    "primary_byte_source": "Raw canonical stored Git blob content bytes at candidate_commit, excluding Git object headers. Git OIDs are recorded separately.",
+    "production_helper_executed": false,
+    "production_implementation": "tradebot.backtest.validation_runner._engine_version",
+    "production_modules_imported": false,
+    "root_modules": [
+      "tradebot.core.engine",
+      "tradebot.execution.admission_gateway",
+      "tradebot.execution.admission.risk_context_service",
+      "tradebot.backtest.execution",
+      "tradebot.backtest.runner",
+      "tradebot.backtest.portfolio",
+      "tradebot.backtest.costs",
+      "tradebot.backtest.metrics",
+      "tradebot.backtest.artifacts",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.core.timeframe"
+    ],
+    "script_identity": "scripts/run_backtest.py",
+    "secondary_byte_source": "Raw checkout filesystem bytes, without normalization."
+  },
+  "approved_prior_identity_bindings": [
+    {
+      "checkout_bytes": 22233,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "896b8df1314bf7756cebec4ea0713fc43e458c3287f513c83b0a4fe4eca93eee",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "e704a76f76d05ea3d9cfadaa1b38151e16ab9a90",
+      "git_mode": "100644",
+      "path": "reports/phase9/phase9_engine_identity.json",
+      "stored_blob_bytes": 22233,
+      "stored_blob_sha256": "896b8df1314bf7756cebec4ea0713fc43e458c3287f513c83b0a4fe4eca93eee"
+    },
+    {
+      "checkout_bytes": 21940,
+      "checkout_relation": "line_endings_only",
+      "checkout_sha256": "d483ed030daf5cb42c29b0c26fa249d8e3415c6f9af35423ac555cb89d0e0fe0",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "dd4bebbec1ac2c2b6dfac37ff5c1069e5353c72d",
+      "git_mode": "100644",
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity.json",
+      "stored_blob_bytes": 21457,
+      "stored_blob_sha256": "2caa0b6ce8198e4c1bcc2eceb14408eb523a8dac27e04c63b47d02fa309030c3"
+    },
+    {
+      "checkout_bytes": 8521,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "ecd60ac817c08b3100b0f7362c0cd6ad384ee2306b7ac44e9a9260a50741f2be",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "730d3ee81fc5f200748b2c2d9cd9ffd4c729c0cb",
+      "git_mode": "100644",
+      "path": "reports/phase9/task8_partial_fill_lifecycle_engine_identity_amendment.json",
+      "stored_blob_bytes": 8521,
+      "stored_blob_sha256": "ecd60ac817c08b3100b0f7362c0cd6ad384ee2306b7ac44e9a9260a50741f2be"
+    }
+  ],
+  "artifact_reader_separate_binding": {
+    "checkout_bytes": 13351,
+    "checkout_relation": "byte_identical",
+    "checkout_sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229",
+    "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "git_blob_oid": "bfcdab66009e9dd3731828f9a5e9f03f3df2e9fe",
+    "git_mode": "100644",
+    "in_engine_closure": false,
+    "path": "src/tradebot/backtest/artifact_reader.py",
+    "predecessor": {
+      "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+      "git_blob_oid": "999455b2a773f5596cef32b4613fab3648b63c46",
+      "stored_blob_bytes": 11987,
+      "stored_blob_sha256": "b0ebbeb8b4727b50cead25fdb431b8f8096ec7a45ad4f3becea339d06bc6d06d"
+    },
+    "stored_blob_bytes": 13351,
+    "stored_blob_sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229"
+  },
+  "candidate_changed_paths": [
+    {
+      "change": "M",
+      "checkout_bytes": 13351,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "bfcdab66009e9dd3731828f9a5e9f03f3df2e9fe",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "src/tradebot/backtest/artifact_reader.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "999455b2a773f5596cef32b4613fab3648b63c46",
+        "stored_blob_bytes": 11987,
+        "stored_blob_sha256": "b0ebbeb8b4727b50cead25fdb431b8f8096ec7a45ad4f3becea339d06bc6d06d"
+      },
+      "stored_blob_bytes": 13351,
+      "stored_blob_sha256": "ac5add85a0260a607ce305d48045ffbe3346ef7f6eeeb14cc754dd4b13551229"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 27433,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "597d3a0cc3243de0818b1f87bb5fbef9d6e92d5a",
+      "git_mode": "100644",
+      "in_engine_closure": true,
+      "path": "src/tradebot/backtest/artifacts.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "e855f35aaea3c0ebea4702802673189292afa04f",
+        "stored_blob_bytes": 26776,
+        "stored_blob_sha256": "71cf4134f9bd5d467ff03a54dd59475d82d3c39ded6ef2bb2b2217fd3f633c22"
+      },
+      "stored_blob_bytes": 27433,
+      "stored_blob_sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 29839,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8bed7057486f6ccdd5cb8c684fbdc2ad813cf421",
+      "git_mode": "100644",
+      "in_engine_closure": true,
+      "path": "src/tradebot/backtest/models.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "00a626518d9523eef2babc6a2f5126eb85cf90ff",
+        "stored_blob_bytes": 9111,
+        "stored_blob_sha256": "b619ac1ea7ae6f06b700bd52910cd3245737ffb3aa90b5f2ee4533b43ddfce64"
+      },
+      "stored_blob_bytes": 29839,
+      "stored_blob_sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 168503,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8fbab4d52ad7025aea194813770b85ad28cc4c16",
+      "git_mode": "100644",
+      "in_engine_closure": true,
+      "path": "src/tradebot/backtest/runner.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "02b8a260a74698f266a1690ab1db3c7f86c3693a",
+        "stored_blob_bytes": 165608,
+        "stored_blob_sha256": "6a3262cf2533faf3fa46de4c0c0b24859c413acaa61133c747184bbc11b64670"
+      },
+      "stored_blob_bytes": 168503,
+      "stored_blob_sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f"
+    },
+    {
+      "change": "A",
+      "checkout_bytes": 34302,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "31294b5e7dfc3542814968ec05cb76fdd31a0edb73938cee4e93c9bfd039de34",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "c43f7a37318f83df20514d4c839330809a208270",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "tests/backtest/test_a5_observability.py",
+      "predecessor": null,
+      "stored_blob_bytes": 34302,
+      "stored_blob_sha256": "31294b5e7dfc3542814968ec05cb76fdd31a0edb73938cee4e93c9bfd039de34"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 17463,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "2ec699f0b5a724e592716e36f06afb5d7bafe98f8c2beb841f008e8845307a51",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "fbac572882e2af016246e7fc13fa25dd46d392be",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "tests/backtest/test_artifact_reader.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "386140bf0a130bdbf2cb5dd1f41f5b31839c0cbc",
+        "stored_blob_bytes": 17020,
+        "stored_blob_sha256": "165a0cd287ce2f432f2d2bb2668cc14a0022c2ae2c2dc55fe73e58fffd9f10f8"
+      },
+      "stored_blob_bytes": 17463,
+      "stored_blob_sha256": "2ec699f0b5a724e592716e36f06afb5d7bafe98f8c2beb841f008e8845307a51"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 63111,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "3136e8c46de38e749f69272f416b735e095e3bd068064dd647e76f22c985bf82",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "cca6e836c83e3fef025c1d75035840096b17fa28",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "tests/backtest/test_artifacts.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "428e812b0dab1be10c012789a9eb89adce9b0d72",
+        "stored_blob_bytes": 62900,
+        "stored_blob_sha256": "da5b0565918082e001db77f46eff63a6fbd4db7c023ea665bbc9ea8eb5be8ec4"
+      },
+      "stored_blob_bytes": 63111,
+      "stored_blob_sha256": "3136e8c46de38e749f69272f416b735e095e3bd068064dd647e76f22c985bf82"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 19541,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "6fb10235e4d3f75db6dfd957b1c6104f4eb2cffe90384fac3c8cb1f93edc30ae",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "a39375f1bc8b0da79d2fd07dd29644f37aa51830",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "tests/backtest/test_determinism_e2e.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "ece55e5570861009f3e453dfbb8a7240c0178f71",
+        "stored_blob_bytes": 18762,
+        "stored_blob_sha256": "f57b29f66b970ffd6e99d4a1a9d1d9c002723de7a06b1f29f270ed808c66edc3"
+      },
+      "stored_blob_bytes": 19541,
+      "stored_blob_sha256": "6fb10235e4d3f75db6dfd957b1c6104f4eb2cffe90384fac3c8cb1f93edc30ae"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 22703,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "9c4538d7d8d633b4d7825a3e81158069011565164fef6204293925708237c31a",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "df775539fdacba46f03717daf37d5e78643991de",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "tests/backtest/test_models.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "8f378ca4f4b8663d5e2489781c4e78eb5a6365d8",
+        "stored_blob_bytes": 22430,
+        "stored_blob_sha256": "177ca7b5f3a3d0d67ac07d2f469da4da2e4794957e7c86073e0ab4de7e586702"
+      },
+      "stored_blob_bytes": 22703,
+      "stored_blob_sha256": "9c4538d7d8d633b4d7825a3e81158069011565164fef6204293925708237c31a"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 153992,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "33ea9899cf30e3fa435a591fec67fa8f8d43a50327186349bf3a761b27360ecc",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "30b3677b789db46e7c8a7b2e774f7ebe9beb0f03",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "tests/backtest/test_runner.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "1292bb7dbcc9bd0fb70e4414fc52e8eefcd2da58",
+        "stored_blob_bytes": 153155,
+        "stored_blob_sha256": "a832ae56e73b365589cf12b64a7148ad04b1000af17230bf2067a41b9aee8163"
+      },
+      "stored_blob_bytes": 153992,
+      "stored_blob_sha256": "33ea9899cf30e3fa435a591fec67fa8f8d43a50327186349bf3a761b27360ecc"
+    },
+    {
+      "change": "M",
+      "checkout_bytes": 18010,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "7ffe9224df98826262d7ecb6edda527eb2c2b97e53c228dd652e127731ef6b8f",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "5aab3bac7a803aeb206fd4d3e05ed086d92ca408",
+      "git_mode": "100644",
+      "in_engine_closure": false,
+      "path": "tests/strategies/test_mean_reversion.py",
+      "predecessor": {
+        "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+        "git_blob_oid": "ff94bc1cd314605f3547ed4fd22793d621009ed3",
+        "stored_blob_bytes": 16807,
+        "stored_blob_sha256": "47309689aabc1beb48b0466f24d7f073be8492edcab8da575b59ede74abf03ed"
+      },
+      "stored_blob_bytes": 18010,
+      "stored_blob_sha256": "7ffe9224df98826262d7ecb6edda527eb2c2b97e53c228dd652e127731ef6b8f"
+    }
+  ],
+  "canonical_payload": {
+    "artifact_schema_version": 4,
+    "run_id_schema_version": 4,
+    "source_digests": [
+      {
+        "digest": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+        "identity": "scripts/run_backtest.py"
+      },
+      {
+        "digest": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+        "identity": "tradebot.backtest.artifacts"
+      },
+      {
+        "digest": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+        "identity": "tradebot.backtest.capital_safety_protocol"
+      },
+      {
+        "digest": "f89432987bf25daf97d54d38c9aa193b3b9d88040ae66202b592ea0025321190",
+        "identity": "tradebot.backtest.config"
+      },
+      {
+        "digest": "5563e7a9f5201af3c3b988e3dd896c6d9cd565d486e6c7d19a3da7703d28c7b0",
+        "identity": "tradebot.backtest.costs"
+      },
+      {
+        "digest": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0",
+        "identity": "tradebot.backtest.execution"
+      },
+      {
+        "digest": "76cf8fad93bdee30abca89bea30741e8f1dd6db877061b42e11c6466850be59e",
+        "identity": "tradebot.backtest.metrics"
+      },
+      {
+        "digest": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+        "identity": "tradebot.backtest.models"
+      },
+      {
+        "digest": "df62c2a18a37b5d4c1ff6eba27ebc41b4bfcc167df87b7414c0d7e41bdf7ae0c",
+        "identity": "tradebot.backtest.portfolio"
+      },
+      {
+        "digest": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+        "identity": "tradebot.backtest.runner"
+      },
+      {
+        "digest": "c9ae9d17e0483b09f09c6877cfc99980a990351dc4c6e743afb866579abd6ff7",
+        "identity": "tradebot.core.atr_evidence"
+      },
+      {
+        "digest": "d841fef01bab2ac96f4cbd119d0c83a857796464461d88994e28a698c745f3ab",
+        "identity": "tradebot.core.config"
+      },
+      {
+        "digest": "1ed0aa74d0c8214baaaec300754f8e2ac01d16fbe2252b1684238f3bb4cbfe3a",
+        "identity": "tradebot.core.engine"
+      },
+      {
+        "digest": "6a5e25824bb5388612287ce7c97d4474ce76a2588aadb116e1e626223b4a347d",
+        "identity": "tradebot.core.exposure_ledger"
+      },
+      {
+        "digest": "81f660f7331bc7e20a71fd2eba8767beb400eb2c9029389afcbc4e1db6859e51",
+        "identity": "tradebot.core.identity"
+      },
+      {
+        "digest": "711a9afd9f6529a706edaf50e29b16237b2409c8e931108689a1d0cb35f32dc6",
+        "identity": "tradebot.core.market_context"
+      },
+      {
+        "digest": "d1ddd155a22d13d1f88de9ff051f61025268cbebf8fe3407bee1d6c543417d40",
+        "identity": "tradebot.core.models"
+      },
+      {
+        "digest": "29852a7f4818cbca95161439049e70bdfdbf609375f1438e40e0ecd6b9f22d4d",
+        "identity": "tradebot.core.portfolio_snapshot"
+      },
+      {
+        "digest": "d924254ad00d6a165a7cfbc066f86a18b374d15991478c928ad005c773cb4405",
+        "identity": "tradebot.core.position_reconstruction"
+      },
+      {
+        "digest": "4353405cf21b1ecac56308f04e6da6c9f7009cf12c03923ca1a76f5f5a792524",
+        "identity": "tradebot.core.scaled_decimal"
+      },
+      {
+        "digest": "f7b6aeb08afaf93acf8544a264211d195a6e584919cc2e9a34025ba0e012d26d",
+        "identity": "tradebot.core.spy_qqq_open_risk_evidence"
+      },
+      {
+        "digest": "a76ebe69b208134a0fcdb11642aee91beee2a55a42fc07506402a8b4718e1c00",
+        "identity": "tradebot.core.sqlite_util"
+      },
+      {
+        "digest": "2b86e170b1b2e914cd210b2916c947252c22a483959c0e8dcf91667f1ae17ccb",
+        "identity": "tradebot.core.timeframe"
+      },
+      {
+        "digest": "bcb050beb5e662250813b0fe8fc4a1a43b3b3dd2c119438fa2f728757fee838b",
+        "identity": "tradebot.execution.admission"
+      },
+      {
+        "digest": "89d20065b11eca1d486b5d3245d74bb76397ee911fe81628b3767bc2927d0c83",
+        "identity": "tradebot.execution.admission.execution_batch_receipt"
+      },
+      {
+        "digest": "c00dc6be66d336d90145e0eb013afc485057ca1e84cabeaa7d10190566a0e011",
+        "identity": "tradebot.execution.admission.execution_lifecycle_models"
+      },
+      {
+        "digest": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0",
+        "identity": "tradebot.execution.admission.execution_lifecycle_store"
+      },
+      {
+        "digest": "4eba12e1e6ed592e1e69ffe6be3f35e898e646b96fe9cf505e121f7704b34996",
+        "identity": "tradebot.execution.admission.models"
+      },
+      {
+        "digest": "1c83b30d5886a9c5d111025f6b6a9f92e23cbf1fec32c95c3be2db74fdd6931b",
+        "identity": "tradebot.execution.admission.oto_protection_models"
+      },
+      {
+        "digest": "9838a715e61a05a97708688d0d824a3585cf59e0fb1ef8290d3910a0a20bf798",
+        "identity": "tradebot.execution.admission.oto_protection_store"
+      },
+      {
+        "digest": "3c3f95f366d6bcd041ffcbe9193d4adae7c761050273ad8da33e072754e424ea",
+        "identity": "tradebot.execution.admission.phase7b_attempt_store"
+      },
+      {
+        "digest": "c454b6f26101af2bead39207e6d1f778f3a3156608b9d888cb57612ac856136c",
+        "identity": "tradebot.execution.admission.phase7b_close_reservation_models"
+      },
+      {
+        "digest": "424d643391bc2d6bb2a8304744fe7b1992bd42beeab30832627655f0d8eabb36",
+        "identity": "tradebot.execution.admission.phase7b_close_reservation_store"
+      },
+      {
+        "digest": "4a81d8a43e26d6f423034df962600c73cea80f98f82544ccb628fb1f4ec5ef3a",
+        "identity": "tradebot.execution.admission.phase7b_entry_reservation_models"
+      },
+      {
+        "digest": "143c369de9116ebe8c0168500f9299584cf42337449d02ec1826c1c6d5ca39b8",
+        "identity": "tradebot.execution.admission.phase7b_entry_reservation_store"
+      },
+      {
+        "digest": "19a058b6e6b3b63bd8edf9897a4b743d2acb0860e797cbbeecd7247319e3cf8e",
+        "identity": "tradebot.execution.admission.phase7b_models"
+      },
+      {
+        "digest": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244",
+        "identity": "tradebot.execution.admission.phase7b_schema"
+      },
+      {
+        "digest": "5d773aceee9b0c75fbc2ea2838436a01c768a8a4e746cb642726150c42d06a0e",
+        "identity": "tradebot.execution.admission.phase7b_signal_intake_models"
+      },
+      {
+        "digest": "dd4fa8255045426cad35433aae366b88a2929e579429ced7d2ffe235392401ac",
+        "identity": "tradebot.execution.admission.phase7b_signal_intake_store"
+      },
+      {
+        "digest": "077a29b09731574ce09abc07e08bd872232aacefc766d5f2cbf7f3cf0fffb4d6",
+        "identity": "tradebot.execution.admission.phase7b_unit_of_work"
+      },
+      {
+        "digest": "571b20a48a0e4160f9347a55e99bd61fef1f7d016fa8af0561220e20d7b16537",
+        "identity": "tradebot.execution.admission.phase7d_capital_control_models"
+      },
+      {
+        "digest": "c6ba8f906a26301e1048a9c3aba50cc87a7b2d120c977ab37bb6749c22050a9d",
+        "identity": "tradebot.execution.admission.phase7d_capital_control_store"
+      },
+      {
+        "digest": "bec9af8a1a9212d710f23d8b1a80329c0cb6a27fade7771a6d15d5ecc7fa6f38",
+        "identity": "tradebot.execution.admission.phase7d_schema"
+      },
+      {
+        "digest": "815cf18bfcef6c758e480b9dcc3a6074e5dc86eed6999c95fd4cfa912df93fb9",
+        "identity": "tradebot.execution.admission.phase7e_admission_verdict_schema"
+      },
+      {
+        "digest": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313",
+        "identity": "tradebot.execution.admission.phase8_execution_schema"
+      },
+      {
+        "digest": "9be66d5d2057149918c65244d6fe3495f4d2363e821c68cc7eff78dadd78ed57",
+        "identity": "tradebot.execution.admission.protective_exit_handoff_models"
+      },
+      {
+        "digest": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931",
+        "identity": "tradebot.execution.admission.protective_exit_handoff_store"
+      },
+      {
+        "digest": "6ffc2f3d53bfcab2876a505ebb59fe9e5eaaa44f11100a9ecdd624093a9e66d1",
+        "identity": "tradebot.execution.admission.risk_context_service"
+      },
+      {
+        "digest": "b08ee5efc47da1c15ae618fcc354af65573774cc2928e5bee4cdd8b20f650aea",
+        "identity": "tradebot.execution.admission.schema"
+      },
+      {
+        "digest": "7ba568f5c3b17b4535b2f16106221a1287ecf3a89244af60f0cb4ae3e5a2cba9",
+        "identity": "tradebot.execution.admission.signal_authority_index"
+      },
+      {
+        "digest": "45560fc78c9c882847f7eef3a224ebc428616d2be2ee5f17fd093b8d94cfb652",
+        "identity": "tradebot.execution.admission.store"
+      },
+      {
+        "digest": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170",
+        "identity": "tradebot.execution.admission_gateway"
+      },
+      {
+        "digest": "294c0808632a31808c62fc4fb37219b483483762eb436457e3d996ca55250f8f",
+        "identity": "tradebot.execution.atr_evidence_adapter"
+      },
+      {
+        "digest": "849e122f59612520b18e90ba0ead4ec55f39a96079f64a655ecab31ed99c9f16",
+        "identity": "tradebot.execution.broker_evidence_adapter"
+      },
+      {
+        "digest": "18031ef83bd0633022f0618af287ce4a24cd51d47484dea234d5db23da93b6af",
+        "identity": "tradebot.execution.broker_position_stop_provenance_adapter"
+      },
+      {
+        "digest": "98f46880ccf16bcf09c0766d5f850f6dbc7e4cc52ac9efa255d7f85b86ae3f52",
+        "identity": "tradebot.execution.coherent_risk_evidence_bundle"
+      },
+      {
+        "digest": "4aeebbee1c67da4e7af6d4715ef43ca39675189ef07929d6e92adf2b131459de",
+        "identity": "tradebot.execution.control_state_adapter"
+      },
+      {
+        "digest": "988b69534b99d668c59378417e18f53e1dc8012ef0598b9eb56515f8264da85d",
+        "identity": "tradebot.execution.exposure_ledger_adapter"
+      },
+      {
+        "digest": "4a731de78759a64eae96ba44a1a36d96d9b09d1a4191c7501ad2bcf3d4bf0d1e",
+        "identity": "tradebot.execution.handler"
+      },
+      {
+        "digest": "6a40ec63d72443b9b262a3b54d627057571d0e0799d79bcabd8b4bebf6f4a53d",
+        "identity": "tradebot.execution.idempotency"
+      },
+      {
+        "digest": "171e83a1b23ae6e5e41b11d66b7be6398c9c04c01a800deac9f0778e0c2f0baf",
+        "identity": "tradebot.execution.instruction_models"
+      },
+      {
+        "digest": "2ba22af5304d17cb74cbc13a390fc443a5099e044f313dd3d7eaeff626ce63d6",
+        "identity": "tradebot.execution.journal"
+      },
+      {
+        "digest": "ba78200b732f03ca7fb269ec1e0c506fe3e995b940c7358d6de4693a48c01de1",
+        "identity": "tradebot.execution.oto_submitter"
+      },
+      {
+        "digest": "09a8fac425f1fbc5e4538330c8c9006678b7a6176d42ea147ad877b1ab97c438",
+        "identity": "tradebot.execution.replacement_models"
+      },
+      {
+        "digest": "7091f299b4098d1f73adcd118cc56ae27dac68300afa2214bcc6cb97e9d406b2",
+        "identity": "tradebot.execution.risk_evidence_composer"
+      },
+      {
+        "digest": "35c7df50444f1f9f1a085dc275d14283a72060b77ffb67dc386240d4c8c3c48d",
+        "identity": "tradebot.execution.risk_policy_adapter"
+      },
+      {
+        "digest": "9d8666ebdc59e86f2c95c9338529acd447e282048934055bdb15ad2ac8e1a721",
+        "identity": "tradebot.execution.signal_envelope_adapter"
+      },
+      {
+        "digest": "dbd227d6082c6409cf791a757c4c6acdc850e60a76093b22ffda7ff0e28f1fb0",
+        "identity": "tradebot.execution.spy_qqq_open_risk_adapter"
+      },
+      {
+        "digest": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf",
+        "identity": "tradebot.risk.account_exclusivity"
+      },
+      {
+        "digest": "5fe2ddd243b7e9ac6a48c83394445d774b93147d5481758ce97826fafee02241",
+        "identity": "tradebot.risk.atr_evidence_authority"
+      },
+      {
+        "digest": "52e0be6e2dc177b890ff6e20ceb7391bb84520297cf7bc51398de72aa543890d",
+        "identity": "tradebot.risk.atr_stop_sizing"
+      },
+      {
+        "digest": "4e6c43f019e4a108a91287bea0c5431f4ca7b29293743616ae50df0ce6b050c6",
+        "identity": "tradebot.risk.broker_snapshot_authority"
+      },
+      {
+        "digest": "c8d2ba5b3c4e1928807fa0eadb9372f2afcc7fb3a6255d4d3057a49ca4e3d689",
+        "identity": "tradebot.risk.control_state"
+      },
+      {
+        "digest": "5bb2f32ee25dfd9ef08f2bbc088532e689e2bc94df31eda3dd9558ba200be1f6",
+        "identity": "tradebot.risk.daily_loss_guard"
+      },
+      {
+        "digest": "701bced10c7d0155db86112ddf397e25310728b0e11ad0beda23f49c5b8e9ff8",
+        "identity": "tradebot.risk.drawdown_guard"
+      },
+      {
+        "digest": "2b0beb53b0ad9dcc03eff74ac0eda7165ad8269dac4204e7494a91d9245d32cc",
+        "identity": "tradebot.risk.exposure_ledger"
+      },
+      {
+        "digest": "47a683b249a1a89a8db23a2af6b74bf451608c5782f5f44150a456ecaa22d321",
+        "identity": "tradebot.risk.policy_authority"
+      },
+      {
+        "digest": "eedfbdee32f8cd34e1d3057b5e8909bbe94ebfa4280d0012afc6e5dba84c82e2",
+        "identity": "tradebot.risk.position_limits"
+      },
+      {
+        "digest": "52f267eabc4c47f9b9a1401475cc0939250f3cf1d95f2df7a81977d4652b44ac",
+        "identity": "tradebot.risk.risk_on_correlation_guard"
+      },
+      {
+        "digest": "0325b6a92069140de08750c8b86d9cecf84014fcfc21706fc6bee9ce0fe19ab6",
+        "identity": "tradebot.risk.spy_qqq_open_risk_guard"
+      },
+      {
+        "digest": "1259e2f3b88b3bc868bf8189e3ef769d873625fa8b48c6d1b64a5e58c1ace378",
+        "identity": "tradebot.strategies.base"
+      },
+      {
+        "digest": "01466357fb234e4cb8c17e5272a9ba8eef747c343153967a267731a35d776fb8",
+        "identity": "tradebot.strategies.errors"
+      },
+      {
+        "digest": "a00d8c27df50dc497a6693d88af5b12e7428622380ed308935c2cf0b0190b986",
+        "identity": "tradebot.strategies.indicators"
+      },
+      {
+        "digest": "af1c10bad2798b27646e21c4aa2c6bd4fc90b7332c2b5d1f90476b10654f74f5",
+        "identity": "tradebot.strategies.mean_reversion"
+      },
+      {
+        "digest": "b6c2feadbe10e95523e4827c8718ab25d91a9b0f7e14bdd090cf3b3af47cdd07",
+        "identity": "tradebot.strategies.momentum_breakout"
+      },
+      {
+        "digest": "87f0a4b8cbeaff4a86a3cb20783e0266936fed02588bcb6043aa5af7cba7a827",
+        "identity": "tradebot.strategies.registry_bootstrap"
+      },
+      {
+        "digest": "48810e9540375ebfa9e4fecbb0620a9455e5624835d31bc8e0cb2e94381d70e8",
+        "identity": "tradebot.strategies.trend_following"
+      }
+    ]
+  },
+  "changed_closure_entries": [
+    {
+      "candidate_sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+      "change": "modified",
+      "identity": "tradebot.backtest.artifacts",
+      "path": "src/tradebot/backtest/artifacts.py",
+      "predecessor_sha256": "71cf4134f9bd5d467ff03a54dd59475d82d3c39ded6ef2bb2b2217fd3f633c22"
+    },
+    {
+      "candidate_sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+      "change": "modified",
+      "identity": "tradebot.backtest.models",
+      "path": "src/tradebot/backtest/models.py",
+      "predecessor_sha256": "b619ac1ea7ae6f06b700bd52910cd3245737ffb3aa90b5f2ee4533b43ddfce64"
+    },
+    {
+      "candidate_sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+      "change": "modified",
+      "identity": "tradebot.backtest.runner",
+      "path": "src/tradebot/backtest/runner.py",
+      "predecessor_sha256": "6a3262cf2533faf3fa46de4c0c0b24859c413acaa61133c747184bbc11b64670"
+    }
+  ],
+  "changed_closure_entry_count": 3,
+  "engine_version": {
+    "artifact_schema_version": 4,
+    "input_file_count": 87,
+    "run_id_schema_version": 4,
+    "value": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb"
+  },
+  "exact_candidate_diff": {
+    "argv": [
+      "git",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--binary",
+      "--full-index",
+      "--unified=3",
+      "221ddac51f620c47a6104bafff844745e22d1351",
+      "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "--"
+    ],
+    "base_commit": "221ddac51f620c47a6104bafff844745e22d1351",
+    "bytes": 80102,
+    "candidate_commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "changed_path_count": 11,
+    "changed_paths": [
+      {
+        "path": "src/tradebot/backtest/artifact_reader.py",
+        "status": "M"
+      },
+      {
+        "path": "src/tradebot/backtest/artifacts.py",
+        "status": "M"
+      },
+      {
+        "path": "src/tradebot/backtest/models.py",
+        "status": "M"
+      },
+      {
+        "path": "src/tradebot/backtest/runner.py",
+        "status": "M"
+      },
+      {
+        "path": "tests/backtest/test_a5_observability.py",
+        "status": "A"
+      },
+      {
+        "path": "tests/backtest/test_artifact_reader.py",
+        "status": "M"
+      },
+      {
+        "path": "tests/backtest/test_artifacts.py",
+        "status": "M"
+      },
+      {
+        "path": "tests/backtest/test_determinism_e2e.py",
+        "status": "M"
+      },
+      {
+        "path": "tests/backtest/test_models.py",
+        "status": "M"
+      },
+      {
+        "path": "tests/backtest/test_runner.py",
+        "status": "M"
+      },
+      {
+        "path": "tests/strategies/test_mean_reversion.py",
+        "status": "M"
+      }
+    ],
+    "sha256": "65e77bca53ee08d6e0c9ff8cfcf787ac467e2a5986f98759ec55cf004b127065"
+  },
+  "governance": {
+    "a5_non_downgradeable": true,
+    "a5_status": "OPEN",
+    "closure_effect": "Evidence assembly grants no Gate A, Gate B, paper, live, holdout or Phase 10 authorization.",
+    "cowork_a5_closure": "PENDING",
+    "gate_a": "BLOCKED_AND_UNAUTHORIZED",
+    "gate_b": "UNAUTHORIZED",
+    "historical_receipts": 12,
+    "historical_receipts_engine_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "historical_receipts_reinterpreted": false,
+    "historical_scored_round_trips": 30,
+    "historical_terminal_records": 3,
+    "history_policy": "Historical receipts, seals, sidecars and terminal records retain their original engine identity and interpretation. This evidence does not re-score, reinterpret or synthesize historical receipts/counters or change the 30/100 result.",
+    "holdout_authorized": false,
+    "independent_exact_candidate_audit": "PENDING",
+    "independent_exact_candidate_review": "PENDING",
+    "live_authorized": false,
+    "option_e_authority": "EXHAUSTED",
+    "paper_authorized": false,
+    "phase10_authorized": false,
+    "required_round_trips": 100
+  },
+  "import_graph": {
+    "tradebot.backtest.artifacts": [
+      "tradebot.backtest.config",
+      "tradebot.backtest.metrics",
+      "tradebot.backtest.models",
+      "tradebot.core.config"
+    ],
+    "tradebot.backtest.capital_safety_protocol": [],
+    "tradebot.backtest.config": [
+      "tradebot.core.scaled_decimal"
+    ],
+    "tradebot.backtest.costs": [
+      "tradebot.backtest.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal"
+    ],
+    "tradebot.backtest.execution": [
+      "tradebot.backtest.costs",
+      "tradebot.backtest.models",
+      "tradebot.backtest.portfolio",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.models",
+      "tradebot.execution.oto_submitter",
+      "tradebot.execution.replacement_models"
+    ],
+    "tradebot.backtest.metrics": [
+      "tradebot.backtest.models"
+    ],
+    "tradebot.backtest.models": [
+      "tradebot.backtest.config",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.instruction_models"
+    ],
+    "tradebot.backtest.portfolio": [
+      "tradebot.backtest.config",
+      "tradebot.backtest.models",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal"
+    ],
+    "tradebot.backtest.runner": [
+      "tradebot.backtest.artifacts",
+      "tradebot.backtest.capital_safety_protocol",
+      "tradebot.backtest.config",
+      "tradebot.backtest.costs",
+      "tradebot.backtest.execution",
+      "tradebot.backtest.metrics",
+      "tradebot.backtest.models",
+      "tradebot.backtest.portfolio",
+      "tradebot.core.atr_evidence",
+      "tradebot.core.config",
+      "tradebot.core.engine",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.core.sqlite_util",
+      "tradebot.core.timeframe",
+      "tradebot.execution.admission.execution_lifecycle_store",
+      "tradebot.execution.admission.phase8_execution_schema",
+      "tradebot.execution.admission.protective_exit_handoff_models",
+      "tradebot.execution.admission.protective_exit_handoff_store",
+      "tradebot.execution.admission.risk_context_service",
+      "tradebot.execution.admission.signal_authority_index",
+      "tradebot.execution.admission.store",
+      "tradebot.execution.admission_gateway",
+      "tradebot.execution.idempotency",
+      "tradebot.execution.signal_envelope_adapter",
+      "tradebot.strategies.base",
+      "tradebot.strategies.indicators"
+    ],
+    "tradebot.core.atr_evidence": [
+      "tradebot.core.identity",
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.core.config": [],
+    "tradebot.core.engine": [
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.execution.admission_gateway",
+      "tradebot.strategies.base"
+    ],
+    "tradebot.core.exposure_ledger": [
+      "tradebot.core.scaled_decimal"
+    ],
+    "tradebot.core.identity": [
+      "tradebot.core.models",
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.core.market_context": [
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.core.models": [
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.core.portfolio_snapshot": [
+      "tradebot.core.models",
+      "tradebot.core.position_reconstruction"
+    ],
+    "tradebot.core.position_reconstruction": [
+      "tradebot.core.models"
+    ],
+    "tradebot.core.scaled_decimal": [],
+    "tradebot.core.spy_qqq_open_risk_evidence": [
+      "tradebot.core.exposure_ledger"
+    ],
+    "tradebot.core.sqlite_util": [],
+    "tradebot.core.timeframe": [],
+    "tradebot.execution.admission": [],
+    "tradebot.execution.admission.execution_batch_receipt": [
+      "tradebot.execution.admission.execution_lifecycle_models"
+    ],
+    "tradebot.execution.admission.execution_lifecycle_models": [],
+    "tradebot.execution.admission.execution_lifecycle_store": [
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.execution_batch_receipt",
+      "tradebot.execution.admission.execution_lifecycle_models",
+      "tradebot.execution.admission.oto_protection_models",
+      "tradebot.execution.admission.oto_protection_store",
+      "tradebot.execution.admission.phase7b_schema",
+      "tradebot.execution.admission.phase7b_unit_of_work",
+      "tradebot.execution.admission.phase8_execution_schema"
+    ],
+    "tradebot.execution.admission.models": [],
+    "tradebot.execution.admission.oto_protection_models": [],
+    "tradebot.execution.admission.oto_protection_store": [
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.oto_protection_models",
+      "tradebot.execution.admission.phase7b_unit_of_work",
+      "tradebot.execution.idempotency"
+    ],
+    "tradebot.execution.admission.phase7b_attempt_store": [
+      "tradebot.execution.admission.phase7b_models",
+      "tradebot.execution.admission.phase7b_schema",
+      "tradebot.execution.admission.phase7b_unit_of_work"
+    ],
+    "tradebot.execution.admission.phase7b_close_reservation_models": [],
+    "tradebot.execution.admission.phase7b_close_reservation_store": [
+      "tradebot.core.config",
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.phase7b_close_reservation_models",
+      "tradebot.execution.admission.phase7b_schema",
+      "tradebot.execution.admission.phase7b_unit_of_work",
+      "tradebot.execution.broker_evidence_adapter",
+      "tradebot.execution.idempotency",
+      "tradebot.execution.journal"
+    ],
+    "tradebot.execution.admission.phase7b_entry_reservation_models": [],
+    "tradebot.execution.admission.phase7b_entry_reservation_store": [
+      "tradebot.core.config",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.phase7b_entry_reservation_models",
+      "tradebot.execution.admission.phase7b_schema",
+      "tradebot.execution.admission.phase7b_unit_of_work",
+      "tradebot.execution.admission.store",
+      "tradebot.execution.idempotency"
+    ],
+    "tradebot.execution.admission.phase7b_models": [],
+    "tradebot.execution.admission.phase7b_schema": [
+      "tradebot.execution.admission",
+      "tradebot.execution.admission.phase7d_schema",
+      "tradebot.execution.admission.phase8_execution_schema"
+    ],
+    "tradebot.execution.admission.phase7b_signal_intake_models": [
+      "tradebot.core.config",
+      "tradebot.core.models",
+      "tradebot.core.timeframe",
+      "tradebot.risk.policy_authority"
+    ],
+    "tradebot.execution.admission.phase7b_signal_intake_store": [
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.timeframe",
+      "tradebot.execution.admission.phase7b_signal_intake_models",
+      "tradebot.execution.admission.phase7b_unit_of_work",
+      "tradebot.risk.policy_authority"
+    ],
+    "tradebot.execution.admission.phase7b_unit_of_work": [],
+    "tradebot.execution.admission.phase7d_capital_control_models": [],
+    "tradebot.execution.admission.phase7d_capital_control_store": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.identity",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.phase7b_unit_of_work",
+      "tradebot.execution.admission.phase7d_capital_control_models",
+      "tradebot.risk.daily_loss_guard",
+      "tradebot.risk.drawdown_guard"
+    ],
+    "tradebot.execution.admission.phase7d_schema": [
+      "tradebot.core.identity"
+    ],
+    "tradebot.execution.admission.phase7e_admission_verdict_schema": [],
+    "tradebot.execution.admission.phase8_execution_schema": [
+      "tradebot.core.config",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission",
+      "tradebot.execution.admission.phase7b_schema",
+      "tradebot.execution.admission.phase7d_schema",
+      "tradebot.execution.admission.phase7e_admission_verdict_schema",
+      "tradebot.execution.admission.store"
+    ],
+    "tradebot.execution.admission.protective_exit_handoff_models": [
+      "tradebot.core.models",
+      "tradebot.execution.instruction_models"
+    ],
+    "tradebot.execution.admission.protective_exit_handoff_store": [
+      "tradebot.core.config",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.execution_batch_receipt",
+      "tradebot.execution.admission.phase7b_close_reservation_models",
+      "tradebot.execution.admission.phase7b_close_reservation_store",
+      "tradebot.execution.admission.phase7b_models",
+      "tradebot.execution.admission.phase7b_schema",
+      "tradebot.execution.admission.phase7b_unit_of_work",
+      "tradebot.execution.admission.phase8_execution_schema",
+      "tradebot.execution.admission.protective_exit_handoff_models",
+      "tradebot.execution.admission.risk_context_service",
+      "tradebot.execution.admission.signal_authority_index",
+      "tradebot.execution.broker_evidence_adapter",
+      "tradebot.execution.idempotency",
+      "tradebot.execution.instruction_models",
+      "tradebot.execution.replacement_models",
+      "tradebot.execution.risk_policy_adapter",
+      "tradebot.execution.signal_envelope_adapter"
+    ],
+    "tradebot.execution.admission.risk_context_service": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.identity",
+      "tradebot.core.market_context",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.core.sqlite_util",
+      "tradebot.execution.admission",
+      "tradebot.execution.admission.phase7b_attempt_store",
+      "tradebot.execution.admission.phase7b_entry_reservation_store",
+      "tradebot.execution.admission.phase7b_models",
+      "tradebot.execution.admission.phase7b_schema",
+      "tradebot.execution.admission.phase7b_signal_intake_models",
+      "tradebot.execution.admission.phase7b_signal_intake_store",
+      "tradebot.execution.admission.phase7d_capital_control_store",
+      "tradebot.execution.admission.phase7d_schema",
+      "tradebot.execution.admission.phase7e_admission_verdict_schema",
+      "tradebot.execution.admission.phase8_execution_schema",
+      "tradebot.execution.admission.schema",
+      "tradebot.execution.admission.store",
+      "tradebot.execution.atr_evidence_adapter",
+      "tradebot.execution.broker_evidence_adapter",
+      "tradebot.execution.broker_position_stop_provenance_adapter",
+      "tradebot.execution.control_state_adapter",
+      "tradebot.execution.risk_evidence_composer",
+      "tradebot.risk.account_exclusivity",
+      "tradebot.risk.atr_evidence_authority",
+      "tradebot.risk.atr_stop_sizing",
+      "tradebot.risk.broker_snapshot_authority",
+      "tradebot.risk.control_state",
+      "tradebot.risk.daily_loss_guard",
+      "tradebot.risk.drawdown_guard",
+      "tradebot.risk.policy_authority",
+      "tradebot.risk.position_limits",
+      "tradebot.risk.spy_qqq_open_risk_guard"
+    ],
+    "tradebot.execution.admission.schema": [
+      "tradebot.execution.journal"
+    ],
+    "tradebot.execution.admission.signal_authority_index": [
+      "tradebot.core.config",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.execution.admission.execution_batch_receipt",
+      "tradebot.execution.admission.execution_lifecycle_models",
+      "tradebot.execution.admission.phase7b_models",
+      "tradebot.execution.admission.phase8_execution_schema",
+      "tradebot.execution.admission.risk_context_service",
+      "tradebot.execution.idempotency",
+      "tradebot.execution.risk_policy_adapter",
+      "tradebot.risk.policy_authority"
+    ],
+    "tradebot.execution.admission.store": [
+      "tradebot.core.config",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.core.sqlite_util",
+      "tradebot.execution.admission.models",
+      "tradebot.execution.admission.schema"
+    ],
+    "tradebot.execution.admission_gateway": [
+      "tradebot.backtest.models",
+      "tradebot.core.config",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.execution.admission.execution_lifecycle_models",
+      "tradebot.execution.admission.execution_lifecycle_store",
+      "tradebot.execution.admission.models",
+      "tradebot.execution.admission.protective_exit_handoff_models",
+      "tradebot.execution.admission.protective_exit_handoff_store",
+      "tradebot.execution.admission.risk_context_service",
+      "tradebot.execution.broker_evidence_adapter",
+      "tradebot.execution.handler",
+      "tradebot.execution.oto_submitter",
+      "tradebot.execution.replacement_models"
+    ],
+    "tradebot.execution.atr_evidence_adapter": [
+      "tradebot.core.atr_evidence",
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.execution.broker_evidence_adapter": [
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot"
+    ],
+    "tradebot.execution.broker_position_stop_provenance_adapter": [
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.scaled_decimal",
+      "tradebot.core.spy_qqq_open_risk_evidence",
+      "tradebot.execution.admission.phase7b_close_reservation_store",
+      "tradebot.execution.admission.phase7b_entry_reservation_models",
+      "tradebot.execution.admission.phase7b_entry_reservation_store",
+      "tradebot.execution.idempotency"
+    ],
+    "tradebot.execution.coherent_risk_evidence_bundle": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.core.spy_qqq_open_risk_evidence",
+      "tradebot.core.timeframe",
+      "tradebot.execution.risk_policy_adapter",
+      "tradebot.execution.signal_envelope_adapter"
+    ],
+    "tradebot.execution.control_state_adapter": [
+      "tradebot.risk.control_state"
+    ],
+    "tradebot.execution.exposure_ledger_adapter": [
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.core.scaled_decimal",
+      "tradebot.risk.exposure_ledger"
+    ],
+    "tradebot.execution.handler": [
+      "tradebot.backtest.models",
+      "tradebot.core.models",
+      "tradebot.execution.replacement_models"
+    ],
+    "tradebot.execution.idempotency": [
+      "tradebot.core.models"
+    ],
+    "tradebot.execution.instruction_models": [
+      "tradebot.core.models"
+    ],
+    "tradebot.execution.journal": [
+      "tradebot.core.models"
+    ],
+    "tradebot.execution.oto_submitter": [
+      "tradebot.core.scaled_decimal",
+      "tradebot.execution.admission.models",
+      "tradebot.execution.admission.store"
+    ],
+    "tradebot.execution.replacement_models": [
+      "tradebot.core.models"
+    ],
+    "tradebot.execution.risk_evidence_composer": [
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.execution.coherent_risk_evidence_bundle",
+      "tradebot.execution.exposure_ledger_adapter",
+      "tradebot.execution.journal",
+      "tradebot.execution.risk_policy_adapter",
+      "tradebot.execution.signal_envelope_adapter",
+      "tradebot.execution.spy_qqq_open_risk_adapter",
+      "tradebot.risk.risk_on_correlation_guard"
+    ],
+    "tradebot.execution.risk_policy_adapter": [
+      "tradebot.core.config",
+      "tradebot.risk.policy_authority"
+    ],
+    "tradebot.execution.signal_envelope_adapter": [
+      "tradebot.core.identity",
+      "tradebot.core.models",
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.execution.spy_qqq_open_risk_adapter": [
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.core.scaled_decimal",
+      "tradebot.core.spy_qqq_open_risk_evidence",
+      "tradebot.risk.account_exclusivity",
+      "tradebot.risk.broker_snapshot_authority"
+    ],
+    "tradebot.risk.account_exclusivity": [
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.core.position_reconstruction"
+    ],
+    "tradebot.risk.atr_evidence_authority": [
+      "tradebot.core.atr_evidence",
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.risk.atr_stop_sizing": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.scaled_decimal"
+    ],
+    "tradebot.risk.broker_snapshot_authority": [
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot"
+    ],
+    "tradebot.risk.control_state": [],
+    "tradebot.risk.daily_loss_guard": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.risk.position_limits"
+    ],
+    "tradebot.risk.drawdown_guard": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.risk.position_limits"
+    ],
+    "tradebot.risk.exposure_ledger": [
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.risk.account_exclusivity",
+      "tradebot.risk.broker_snapshot_authority"
+    ],
+    "tradebot.risk.policy_authority": [
+      "tradebot.core.config"
+    ],
+    "tradebot.risk.position_limits": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger"
+    ],
+    "tradebot.risk.risk_on_correlation_guard": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.risk.position_limits"
+    ],
+    "tradebot.risk.spy_qqq_open_risk_guard": [
+      "tradebot.core.config",
+      "tradebot.core.exposure_ledger",
+      "tradebot.core.models",
+      "tradebot.core.portfolio_snapshot",
+      "tradebot.core.spy_qqq_open_risk_evidence",
+      "tradebot.risk.position_limits"
+    ],
+    "tradebot.strategies.base": [
+      "tradebot.core.config",
+      "tradebot.core.models",
+      "tradebot.core.timeframe",
+      "tradebot.strategies.errors",
+      "tradebot.strategies.registry_bootstrap"
+    ],
+    "tradebot.strategies.errors": [
+      "tradebot.core.models",
+      "tradebot.core.timeframe"
+    ],
+    "tradebot.strategies.indicators": [],
+    "tradebot.strategies.mean_reversion": [
+      "tradebot.core.config",
+      "tradebot.core.models",
+      "tradebot.core.timeframe",
+      "tradebot.strategies.base",
+      "tradebot.strategies.indicators"
+    ],
+    "tradebot.strategies.momentum_breakout": [
+      "tradebot.core.config",
+      "tradebot.core.models",
+      "tradebot.core.timeframe",
+      "tradebot.strategies.base",
+      "tradebot.strategies.indicators"
+    ],
+    "tradebot.strategies.registry_bootstrap": [
+      "tradebot.strategies.mean_reversion",
+      "tradebot.strategies.momentum_breakout",
+      "tradebot.strategies.trend_following"
+    ],
+    "tradebot.strategies.trend_following": [
+      "tradebot.core.config",
+      "tradebot.core.models",
+      "tradebot.core.timeframe",
+      "tradebot.strategies.base",
+      "tradebot.strategies.indicators"
+    ]
+  },
+  "kind": "phase9_a5_observability_engine_identity",
+  "new_engine_identity": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+  "ordered_closure_entries": [
+    {
+      "checkout_bytes": 15437,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "acb31e1b26789448ac00a4a2d8632e7e1fc7c860",
+      "git_mode": "100644",
+      "identity": "scripts/run_backtest.py",
+      "path": "scripts/run_backtest.py",
+      "stored_blob_bytes": 15437,
+      "stored_blob_sha256": "f300435a51a58b14a19eee6a673a3a92feaa941dd10bf9d8c9fd9b8f5169eb74"
+    },
+    {
+      "checkout_bytes": 27433,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "597d3a0cc3243de0818b1f87bb5fbef9d6e92d5a",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.artifacts",
+      "path": "src/tradebot/backtest/artifacts.py",
+      "stored_blob_bytes": 27433,
+      "stored_blob_sha256": "da7c50ea9716605f8a90f047a613b8ee55c9b821201488f79c8ec1397a596e3d"
+    },
+    {
+      "checkout_bytes": 10092,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "c59c6c579d9d03c32b099bd776fa3338c4c814bd",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.capital_safety_protocol",
+      "path": "src/tradebot/backtest/capital_safety_protocol.py",
+      "stored_blob_bytes": 10092,
+      "stored_blob_sha256": "d88204bf986b4974fe3a5fd0986f1fce8570c268608f588ce41be81d1f62650d"
+    },
+    {
+      "checkout_bytes": 11461,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "f89432987bf25daf97d54d38c9aa193b3b9d88040ae66202b592ea0025321190",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "85edc21919765b2f199c58d3ccf78de88145965f",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.config",
+      "path": "src/tradebot/backtest/config.py",
+      "stored_blob_bytes": 11461,
+      "stored_blob_sha256": "f89432987bf25daf97d54d38c9aa193b3b9d88040ae66202b592ea0025321190"
+    },
+    {
+      "checkout_bytes": 18616,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "5563e7a9f5201af3c3b988e3dd896c6d9cd565d486e6c7d19a3da7703d28c7b0",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "0db781003e13c1a3814cf2b7a864517c38170608",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.costs",
+      "path": "src/tradebot/backtest/costs.py",
+      "stored_blob_bytes": 18616,
+      "stored_blob_sha256": "5563e7a9f5201af3c3b988e3dd896c6d9cd565d486e6c7d19a3da7703d28c7b0"
+    },
+    {
+      "checkout_bytes": 96130,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "202905c924c92a95c80f74c5eb994fdaefe192f5",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.execution",
+      "path": "src/tradebot/backtest/execution.py",
+      "stored_blob_bytes": 96130,
+      "stored_blob_sha256": "b74388913492f3adbc0c68ca3a6cceab1eb40191f29003e038e7f43b547f7fe0"
+    },
+    {
+      "checkout_bytes": 35453,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "76cf8fad93bdee30abca89bea30741e8f1dd6db877061b42e11c6466850be59e",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "adb3df65e9664fd593aaffb103c830adfe06eb2f",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.metrics",
+      "path": "src/tradebot/backtest/metrics.py",
+      "stored_blob_bytes": 35453,
+      "stored_blob_sha256": "76cf8fad93bdee30abca89bea30741e8f1dd6db877061b42e11c6466850be59e"
+    },
+    {
+      "checkout_bytes": 29839,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8bed7057486f6ccdd5cb8c684fbdc2ad813cf421",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.models",
+      "path": "src/tradebot/backtest/models.py",
+      "stored_blob_bytes": 29839,
+      "stored_blob_sha256": "16d27d6972e248c1dddffa714a8d8f0f6e4d50e1f72770e46cfda9deaa729b28"
+    },
+    {
+      "checkout_bytes": 27985,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "df62c2a18a37b5d4c1ff6eba27ebc41b4bfcc167df87b7414c0d7e41bdf7ae0c",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "331c9d1c6e879a317787cbf1071dc19b0e7202fa",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.portfolio",
+      "path": "src/tradebot/backtest/portfolio.py",
+      "stored_blob_bytes": 27985,
+      "stored_blob_sha256": "df62c2a18a37b5d4c1ff6eba27ebc41b4bfcc167df87b7414c0d7e41bdf7ae0c"
+    },
+    {
+      "checkout_bytes": 168503,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8fbab4d52ad7025aea194813770b85ad28cc4c16",
+      "git_mode": "100644",
+      "identity": "tradebot.backtest.runner",
+      "path": "src/tradebot/backtest/runner.py",
+      "stored_blob_bytes": 168503,
+      "stored_blob_sha256": "8e9148b24c9da3a626ade85375dc46cb52de1e72ee2038a4677b9872c455f20f"
+    },
+    {
+      "checkout_bytes": 6900,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "c9ae9d17e0483b09f09c6877cfc99980a990351dc4c6e743afb866579abd6ff7",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "74d00ab7cf459ad877387ce7a662cd31f28f7a7d",
+      "git_mode": "100644",
+      "identity": "tradebot.core.atr_evidence",
+      "path": "src/tradebot/core/atr_evidence.py",
+      "stored_blob_bytes": 6900,
+      "stored_blob_sha256": "c9ae9d17e0483b09f09c6877cfc99980a990351dc4c6e743afb866579abd6ff7"
+    },
+    {
+      "checkout_bytes": 14171,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "d841fef01bab2ac96f4cbd119d0c83a857796464461d88994e28a698c745f3ab",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "9d3b120c1ee36790257f83a8e0e05f7b68f4f66f",
+      "git_mode": "100644",
+      "identity": "tradebot.core.config",
+      "path": "src/tradebot/core/config.py",
+      "stored_blob_bytes": 14171,
+      "stored_blob_sha256": "d841fef01bab2ac96f4cbd119d0c83a857796464461d88994e28a698c745f3ab"
+    },
+    {
+      "checkout_bytes": 12075,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "1ed0aa74d0c8214baaaec300754f8e2ac01d16fbe2252b1684238f3bb4cbfe3a",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "d648e2925eb7a31aaef69c409139c77a809d1d6f",
+      "git_mode": "100644",
+      "identity": "tradebot.core.engine",
+      "path": "src/tradebot/core/engine.py",
+      "stored_blob_bytes": 12075,
+      "stored_blob_sha256": "1ed0aa74d0c8214baaaec300754f8e2ac01d16fbe2252b1684238f3bb4cbfe3a"
+    },
+    {
+      "checkout_bytes": 21657,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "6a5e25824bb5388612287ce7c97d4474ce76a2588aadb116e1e626223b4a347d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "c0a37930743cc357cb9ae9863fe426616bedda4e",
+      "git_mode": "100644",
+      "identity": "tradebot.core.exposure_ledger",
+      "path": "src/tradebot/core/exposure_ledger.py",
+      "stored_blob_bytes": 21657,
+      "stored_blob_sha256": "6a5e25824bb5388612287ce7c97d4474ce76a2588aadb116e1e626223b4a347d"
+    },
+    {
+      "checkout_bytes": 17689,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "81f660f7331bc7e20a71fd2eba8767beb400eb2c9029389afcbc4e1db6859e51",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "825b4e9d8082a6d526b319c383a72925ce93a8cb",
+      "git_mode": "100644",
+      "identity": "tradebot.core.identity",
+      "path": "src/tradebot/core/identity.py",
+      "stored_blob_bytes": 17689,
+      "stored_blob_sha256": "81f660f7331bc7e20a71fd2eba8767beb400eb2c9029389afcbc4e1db6859e51"
+    },
+    {
+      "checkout_bytes": 7407,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "711a9afd9f6529a706edaf50e29b16237b2409c8e931108689a1d0cb35f32dc6",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "65a519ca724e85b19a354e27291626092d1a45dc",
+      "git_mode": "100644",
+      "identity": "tradebot.core.market_context",
+      "path": "src/tradebot/core/market_context.py",
+      "stored_blob_bytes": 7407,
+      "stored_blob_sha256": "711a9afd9f6529a706edaf50e29b16237b2409c8e931108689a1d0cb35f32dc6"
+    },
+    {
+      "checkout_bytes": 13222,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "d1ddd155a22d13d1f88de9ff051f61025268cbebf8fe3407bee1d6c543417d40",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "a29f77dc9a28fcc51e2a0cb9c75e65c3a031b5cc",
+      "git_mode": "100644",
+      "identity": "tradebot.core.models",
+      "path": "src/tradebot/core/models.py",
+      "stored_blob_bytes": 13222,
+      "stored_blob_sha256": "d1ddd155a22d13d1f88de9ff051f61025268cbebf8fe3407bee1d6c543417d40"
+    },
+    {
+      "checkout_bytes": 18675,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "29852a7f4818cbca95161439049e70bdfdbf609375f1438e40e0ecd6b9f22d4d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "c5b32ae6caa3056faceb0bbc37e5af8e8418ee8a",
+      "git_mode": "100644",
+      "identity": "tradebot.core.portfolio_snapshot",
+      "path": "src/tradebot/core/portfolio_snapshot.py",
+      "stored_blob_bytes": 18675,
+      "stored_blob_sha256": "29852a7f4818cbca95161439049e70bdfdbf609375f1438e40e0ecd6b9f22d4d"
+    },
+    {
+      "checkout_bytes": 2883,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "d924254ad00d6a165a7cfbc066f86a18b374d15991478c928ad005c773cb4405",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "a387c4f89d9c0be4a5753ef256dd13271744fa8b",
+      "git_mode": "100644",
+      "identity": "tradebot.core.position_reconstruction",
+      "path": "src/tradebot/core/position_reconstruction.py",
+      "stored_blob_bytes": 2883,
+      "stored_blob_sha256": "d924254ad00d6a165a7cfbc066f86a18b374d15991478c928ad005c773cb4405"
+    },
+    {
+      "checkout_bytes": 9338,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "4353405cf21b1ecac56308f04e6da6c9f7009cf12c03923ca1a76f5f5a792524",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8e1b1b598b0b5e565c4ddfa922dfe43e8693cf9e",
+      "git_mode": "100644",
+      "identity": "tradebot.core.scaled_decimal",
+      "path": "src/tradebot/core/scaled_decimal.py",
+      "stored_blob_bytes": 9338,
+      "stored_blob_sha256": "4353405cf21b1ecac56308f04e6da6c9f7009cf12c03923ca1a76f5f5a792524"
+    },
+    {
+      "checkout_bytes": 13137,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "f7b6aeb08afaf93acf8544a264211d195a6e584919cc2e9a34025ba0e012d26d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "3b70b82543a54bac1b8127b8f58c4ba2ec69c939",
+      "git_mode": "100644",
+      "identity": "tradebot.core.spy_qqq_open_risk_evidence",
+      "path": "src/tradebot/core/spy_qqq_open_risk_evidence.py",
+      "stored_blob_bytes": 13137,
+      "stored_blob_sha256": "f7b6aeb08afaf93acf8544a264211d195a6e584919cc2e9a34025ba0e012d26d"
+    },
+    {
+      "checkout_bytes": 2030,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "a76ebe69b208134a0fcdb11642aee91beee2a55a42fc07506402a8b4718e1c00",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "708bf0bb6b62dab171e74f69093b4e07c266a4f4",
+      "git_mode": "100644",
+      "identity": "tradebot.core.sqlite_util",
+      "path": "src/tradebot/core/sqlite_util.py",
+      "stored_blob_bytes": 2030,
+      "stored_blob_sha256": "a76ebe69b208134a0fcdb11642aee91beee2a55a42fc07506402a8b4718e1c00"
+    },
+    {
+      "checkout_bytes": 3768,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "2b86e170b1b2e914cd210b2916c947252c22a483959c0e8dcf91667f1ae17ccb",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "e5b1a1c78e1d6cf825cb90c4e28ae6570edb475e",
+      "git_mode": "100644",
+      "identity": "tradebot.core.timeframe",
+      "path": "src/tradebot/core/timeframe.py",
+      "stored_blob_bytes": 3768,
+      "stored_blob_sha256": "2b86e170b1b2e914cd210b2916c947252c22a483959c0e8dcf91667f1ae17ccb"
+    },
+    {
+      "checkout_bytes": 621,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "bcb050beb5e662250813b0fe8fc4a1a43b3b3dd2c119438fa2f728757fee838b",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "76453a59cd8aa9b8de33010bd9e004d6ba6e46ef",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission",
+      "path": "src/tradebot/execution/admission/__init__.py",
+      "stored_blob_bytes": 621,
+      "stored_blob_sha256": "bcb050beb5e662250813b0fe8fc4a1a43b3b3dd2c119438fa2f728757fee838b"
+    },
+    {
+      "checkout_bytes": 7591,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "89d20065b11eca1d486b5d3245d74bb76397ee911fe81628b3767bc2927d0c83",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "cbce04b6083f93120dd495875d7f7309de878536",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.execution_batch_receipt",
+      "path": "src/tradebot/execution/admission/execution_batch_receipt.py",
+      "stored_blob_bytes": 7591,
+      "stored_blob_sha256": "89d20065b11eca1d486b5d3245d74bb76397ee911fe81628b3767bc2927d0c83"
+    },
+    {
+      "checkout_bytes": 1748,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "c00dc6be66d336d90145e0eb013afc485057ca1e84cabeaa7d10190566a0e011",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "d6eafdfaae134851f57f83d7520dfd638c5fb188",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.execution_lifecycle_models",
+      "path": "src/tradebot/execution/admission/execution_lifecycle_models.py",
+      "stored_blob_bytes": 1748,
+      "stored_blob_sha256": "c00dc6be66d336d90145e0eb013afc485057ca1e84cabeaa7d10190566a0e011"
+    },
+    {
+      "checkout_bytes": 46688,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "bdad1fcc388b37f5b1d15dd5d28e5eac017a69a9",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.execution_lifecycle_store",
+      "path": "src/tradebot/execution/admission/execution_lifecycle_store.py",
+      "stored_blob_bytes": 46688,
+      "stored_blob_sha256": "2dbc68dec118e990c3f022598355bb93f46313151c2f31f48743c23d6c310ad0"
+    },
+    {
+      "checkout_bytes": 6422,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "4eba12e1e6ed592e1e69ffe6be3f35e898e646b96fe9cf505e121f7704b34996",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "19f359bc96e4625c01e7456a587989bb86f987ec",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.models",
+      "path": "src/tradebot/execution/admission/models.py",
+      "stored_blob_bytes": 6422,
+      "stored_blob_sha256": "4eba12e1e6ed592e1e69ffe6be3f35e898e646b96fe9cf505e121f7704b34996"
+    },
+    {
+      "checkout_bytes": 1755,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "1c83b30d5886a9c5d111025f6b6a9f92e23cbf1fec32c95c3be2db74fdd6931b",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "df8ea3d31420c7a93d5d01a3108b55dbf0e6a2f5",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.oto_protection_models",
+      "path": "src/tradebot/execution/admission/oto_protection_models.py",
+      "stored_blob_bytes": 1755,
+      "stored_blob_sha256": "1c83b30d5886a9c5d111025f6b6a9f92e23cbf1fec32c95c3be2db74fdd6931b"
+    },
+    {
+      "checkout_bytes": 56484,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "9838a715e61a05a97708688d0d824a3585cf59e0fb1ef8290d3910a0a20bf798",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "d8ef2446d0cd474f0369b89d2a3b3e8171406c28",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.oto_protection_store",
+      "path": "src/tradebot/execution/admission/oto_protection_store.py",
+      "stored_blob_bytes": 56484,
+      "stored_blob_sha256": "9838a715e61a05a97708688d0d824a3585cf59e0fb1ef8290d3910a0a20bf798"
+    },
+    {
+      "checkout_bytes": 25277,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "3c3f95f366d6bcd041ffcbe9193d4adae7c761050273ad8da33e072754e424ea",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "3e9eae4802136b45b27bc5d8c4308ca5398d3984",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_attempt_store",
+      "path": "src/tradebot/execution/admission/phase7b_attempt_store.py",
+      "stored_blob_bytes": 25277,
+      "stored_blob_sha256": "3c3f95f366d6bcd041ffcbe9193d4adae7c761050273ad8da33e072754e424ea"
+    },
+    {
+      "checkout_bytes": 24545,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "c454b6f26101af2bead39207e6d1f778f3a3156608b9d888cb57612ac856136c",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "1500d8d42a9399aee2b3ca2294659e7f005601bc",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_close_reservation_models",
+      "path": "src/tradebot/execution/admission/phase7b_close_reservation_models.py",
+      "stored_blob_bytes": 24545,
+      "stored_blob_sha256": "c454b6f26101af2bead39207e6d1f778f3a3156608b9d888cb57612ac856136c"
+    },
+    {
+      "checkout_bytes": 147467,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "424d643391bc2d6bb2a8304744fe7b1992bd42beeab30832627655f0d8eabb36",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "babca35b575d82f23d22389d6e4f507ad52ead3f",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_close_reservation_store",
+      "path": "src/tradebot/execution/admission/phase7b_close_reservation_store.py",
+      "stored_blob_bytes": 147467,
+      "stored_blob_sha256": "424d643391bc2d6bb2a8304744fe7b1992bd42beeab30832627655f0d8eabb36"
+    },
+    {
+      "checkout_bytes": 7830,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "4a81d8a43e26d6f423034df962600c73cea80f98f82544ccb628fb1f4ec5ef3a",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "5186cca68eb8e5c59e98cafd0944cef05096cc76",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_entry_reservation_models",
+      "path": "src/tradebot/execution/admission/phase7b_entry_reservation_models.py",
+      "stored_blob_bytes": 7830,
+      "stored_blob_sha256": "4a81d8a43e26d6f423034df962600c73cea80f98f82544ccb628fb1f4ec5ef3a"
+    },
+    {
+      "checkout_bytes": 28289,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "143c369de9116ebe8c0168500f9299584cf42337449d02ec1826c1c6d5ca39b8",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "5f6db10310f281c6704d7123d1fe46d48213488a",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_entry_reservation_store",
+      "path": "src/tradebot/execution/admission/phase7b_entry_reservation_store.py",
+      "stored_blob_bytes": 28289,
+      "stored_blob_sha256": "143c369de9116ebe8c0168500f9299584cf42337449d02ec1826c1c6d5ca39b8"
+    },
+    {
+      "checkout_bytes": 7072,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "19a058b6e6b3b63bd8edf9897a4b743d2acb0860e797cbbeecd7247319e3cf8e",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "bfad9cce80c190a7dc2edf32f0ca2c3083d81eb1",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_models",
+      "path": "src/tradebot/execution/admission/phase7b_models.py",
+      "stored_blob_bytes": 7072,
+      "stored_blob_sha256": "19a058b6e6b3b63bd8edf9897a4b743d2acb0860e797cbbeecd7247319e3cf8e"
+    },
+    {
+      "checkout_bytes": 236916,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "fedb5226475b80a703424aa7c053b96cd5287b64",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_schema",
+      "path": "src/tradebot/execution/admission/phase7b_schema.py",
+      "stored_blob_bytes": 236916,
+      "stored_blob_sha256": "0088658720675a4d7f55020e867a5420f28c1edf664fe70322e8cb8afff68244"
+    },
+    {
+      "checkout_bytes": 7381,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "5d773aceee9b0c75fbc2ea2838436a01c768a8a4e746cb642726150c42d06a0e",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "f48e5af4180562d709bc730db1a284eca07ac926",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_signal_intake_models",
+      "path": "src/tradebot/execution/admission/phase7b_signal_intake_models.py",
+      "stored_blob_bytes": 7381,
+      "stored_blob_sha256": "5d773aceee9b0c75fbc2ea2838436a01c768a8a4e746cb642726150c42d06a0e"
+    },
+    {
+      "checkout_bytes": 25304,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "dd4fa8255045426cad35433aae366b88a2929e579429ced7d2ffe235392401ac",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "fa9a5333d5b1bb65f29248b06e1f8d5595738fdc",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_signal_intake_store",
+      "path": "src/tradebot/execution/admission/phase7b_signal_intake_store.py",
+      "stored_blob_bytes": 25304,
+      "stored_blob_sha256": "dd4fa8255045426cad35433aae366b88a2929e579429ced7d2ffe235392401ac"
+    },
+    {
+      "checkout_bytes": 3461,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "077a29b09731574ce09abc07e08bd872232aacefc766d5f2cbf7f3cf0fffb4d6",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "f0097c8863f5b286437e79823bd9a1f2bc1fa55d",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7b_unit_of_work",
+      "path": "src/tradebot/execution/admission/phase7b_unit_of_work.py",
+      "stored_blob_bytes": 3461,
+      "stored_blob_sha256": "077a29b09731574ce09abc07e08bd872232aacefc766d5f2cbf7f3cf0fffb4d6"
+    },
+    {
+      "checkout_bytes": 7152,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "571b20a48a0e4160f9347a55e99bd61fef1f7d016fa8af0561220e20d7b16537",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "b9323addd32c48258aa7a6b1693ef96471a9cf6d",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7d_capital_control_models",
+      "path": "src/tradebot/execution/admission/phase7d_capital_control_models.py",
+      "stored_blob_bytes": 7152,
+      "stored_blob_sha256": "571b20a48a0e4160f9347a55e99bd61fef1f7d016fa8af0561220e20d7b16537"
+    },
+    {
+      "checkout_bytes": 81328,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "c6ba8f906a26301e1048a9c3aba50cc87a7b2d120c977ab37bb6749c22050a9d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "5cdd2d964019bc2a5be5b1aca3d987a5162b811b",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7d_capital_control_store",
+      "path": "src/tradebot/execution/admission/phase7d_capital_control_store.py",
+      "stored_blob_bytes": 81328,
+      "stored_blob_sha256": "c6ba8f906a26301e1048a9c3aba50cc87a7b2d120c977ab37bb6749c22050a9d"
+    },
+    {
+      "checkout_bytes": 103092,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "bec9af8a1a9212d710f23d8b1a80329c0cb6a27fade7771a6d15d5ecc7fa6f38",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "3c1a5ea7d6ef97a371b97e5bf6e519f5cae1b005",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7d_schema",
+      "path": "src/tradebot/execution/admission/phase7d_schema.py",
+      "stored_blob_bytes": 103092,
+      "stored_blob_sha256": "bec9af8a1a9212d710f23d8b1a80329c0cb6a27fade7771a6d15d5ecc7fa6f38"
+    },
+    {
+      "checkout_bytes": 35983,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "815cf18bfcef6c758e480b9dcc3a6074e5dc86eed6999c95fd4cfa912df93fb9",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "f4dd13492cdbf25f50d02531621b825c282be89c",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase7e_admission_verdict_schema",
+      "path": "src/tradebot/execution/admission/phase7e_admission_verdict_schema.py",
+      "stored_blob_bytes": 35983,
+      "stored_blob_sha256": "815cf18bfcef6c758e480b9dcc3a6074e5dc86eed6999c95fd4cfa912df93fb9"
+    },
+    {
+      "checkout_bytes": 259966,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "a0c261db5a14d6ac5c6b250a4cec0870a3409bcf",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.phase8_execution_schema",
+      "path": "src/tradebot/execution/admission/phase8_execution_schema.py",
+      "stored_blob_bytes": 259966,
+      "stored_blob_sha256": "e44ecae389d2467268dd33668132f4367cac3bd5822fe71006a4eaab3a3ca313"
+    },
+    {
+      "checkout_bytes": 8642,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "9be66d5d2057149918c65244d6fe3495f4d2363e821c68cc7eff78dadd78ed57",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "3a733276136d4ecfdb8e42585d635b08e8a831f9",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.protective_exit_handoff_models",
+      "path": "src/tradebot/execution/admission/protective_exit_handoff_models.py",
+      "stored_blob_bytes": 8642,
+      "stored_blob_sha256": "9be66d5d2057149918c65244d6fe3495f4d2363e821c68cc7eff78dadd78ed57"
+    },
+    {
+      "checkout_bytes": 390550,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "9bd46417d3bd986fba9b1e68c1899199f9499876",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.protective_exit_handoff_store",
+      "path": "src/tradebot/execution/admission/protective_exit_handoff_store.py",
+      "stored_blob_bytes": 390550,
+      "stored_blob_sha256": "be39dcb0c2a78ef8f2d9eff34d1d12e92c3c673c931d6cc1a7b50a05a01af931"
+    },
+    {
+      "checkout_bytes": 182188,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "6ffc2f3d53bfcab2876a505ebb59fe9e5eaaa44f11100a9ecdd624093a9e66d1",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "d85e43784f4653a328a0d2bb9aafa2915f2c5cb5",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.risk_context_service",
+      "path": "src/tradebot/execution/admission/risk_context_service.py",
+      "stored_blob_bytes": 182188,
+      "stored_blob_sha256": "6ffc2f3d53bfcab2876a505ebb59fe9e5eaaa44f11100a9ecdd624093a9e66d1"
+    },
+    {
+      "checkout_bytes": 23722,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "b08ee5efc47da1c15ae618fcc354af65573774cc2928e5bee4cdd8b20f650aea",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "fd4ae29529286d413a9852cc6c2d6337cf32518f",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.schema",
+      "path": "src/tradebot/execution/admission/schema.py",
+      "stored_blob_bytes": 23722,
+      "stored_blob_sha256": "b08ee5efc47da1c15ae618fcc354af65573774cc2928e5bee4cdd8b20f650aea"
+    },
+    {
+      "checkout_bytes": 100711,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "7ba568f5c3b17b4535b2f16106221a1287ecf3a89244af60f0cb4ae3e5a2cba9",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "202d201504b8dce50ec74865bcfc26d7bc9852d9",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.signal_authority_index",
+      "path": "src/tradebot/execution/admission/signal_authority_index.py",
+      "stored_blob_bytes": 100711,
+      "stored_blob_sha256": "7ba568f5c3b17b4535b2f16106221a1287ecf3a89244af60f0cb4ae3e5a2cba9"
+    },
+    {
+      "checkout_bytes": 167450,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "45560fc78c9c882847f7eef3a224ebc428616d2be2ee5f17fd093b8d94cfb652",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "c172b131bfdc6dc19910bd9eae1397934fe8e733",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission.store",
+      "path": "src/tradebot/execution/admission/store.py",
+      "stored_blob_bytes": 167450,
+      "stored_blob_sha256": "45560fc78c9c882847f7eef3a224ebc428616d2be2ee5f17fd093b8d94cfb652"
+    },
+    {
+      "checkout_bytes": 44673,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "0eb1e27a1944a488d10d8a5985167751d3f5e8e3",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.admission_gateway",
+      "path": "src/tradebot/execution/admission_gateway.py",
+      "stored_blob_bytes": 44673,
+      "stored_blob_sha256": "44c3158179ac911fde7f5a91cab67211f0bc892433ab24a57a6d66ac4d2dd170"
+    },
+    {
+      "checkout_bytes": 4763,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "294c0808632a31808c62fc4fb37219b483483762eb436457e3d996ca55250f8f",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "4a7e0a0278c238d12109da2bc1b12c5721b6de78",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.atr_evidence_adapter",
+      "path": "src/tradebot/execution/atr_evidence_adapter.py",
+      "stored_blob_bytes": 4763,
+      "stored_blob_sha256": "294c0808632a31808c62fc4fb37219b483483762eb436457e3d996ca55250f8f"
+    },
+    {
+      "checkout_bytes": 5731,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "849e122f59612520b18e90ba0ead4ec55f39a96079f64a655ecab31ed99c9f16",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "2b2b3da9f514fd71701b9fcb7ec53ff57acf0835",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.broker_evidence_adapter",
+      "path": "src/tradebot/execution/broker_evidence_adapter.py",
+      "stored_blob_bytes": 5731,
+      "stored_blob_sha256": "849e122f59612520b18e90ba0ead4ec55f39a96079f64a655ecab31ed99c9f16"
+    },
+    {
+      "checkout_bytes": 133708,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "18031ef83bd0633022f0618af287ce4a24cd51d47484dea234d5db23da93b6af",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "ac196d7e244e974cc13b55bd97694cc6e1ca863b",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.broker_position_stop_provenance_adapter",
+      "path": "src/tradebot/execution/broker_position_stop_provenance_adapter.py",
+      "stored_blob_bytes": 133708,
+      "stored_blob_sha256": "18031ef83bd0633022f0618af287ce4a24cd51d47484dea234d5db23da93b6af"
+    },
+    {
+      "checkout_bytes": 15882,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "98f46880ccf16bcf09c0766d5f850f6dbc7e4cc52ac9efa255d7f85b86ae3f52",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "39a4e9be3628eb103367f84938361439b7c26621",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.coherent_risk_evidence_bundle",
+      "path": "src/tradebot/execution/coherent_risk_evidence_bundle.py",
+      "stored_blob_bytes": 15882,
+      "stored_blob_sha256": "98f46880ccf16bcf09c0766d5f850f6dbc7e4cc52ac9efa255d7f85b86ae3f52"
+    },
+    {
+      "checkout_bytes": 4872,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "4aeebbee1c67da4e7af6d4715ef43ca39675189ef07929d6e92adf2b131459de",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "73990620eb9e83d0ab69adc061afad3a34cc963f",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.control_state_adapter",
+      "path": "src/tradebot/execution/control_state_adapter.py",
+      "stored_blob_bytes": 4872,
+      "stored_blob_sha256": "4aeebbee1c67da4e7af6d4715ef43ca39675189ef07929d6e92adf2b131459de"
+    },
+    {
+      "checkout_bytes": 10126,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "988b69534b99d668c59378417e18f53e1dc8012ef0598b9eb56515f8264da85d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "7f1e0c9747a5452b4364be3487fc5f3ed1956629",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.exposure_ledger_adapter",
+      "path": "src/tradebot/execution/exposure_ledger_adapter.py",
+      "stored_blob_bytes": 10126,
+      "stored_blob_sha256": "988b69534b99d668c59378417e18f53e1dc8012ef0598b9eb56515f8264da85d"
+    },
+    {
+      "checkout_bytes": 2829,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "4a731de78759a64eae96ba44a1a36d96d9b09d1a4191c7501ad2bcf3d4bf0d1e",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "a3af6265fd3b066944584f7f20f5dabfd8ab627e",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.handler",
+      "path": "src/tradebot/execution/handler.py",
+      "stored_blob_bytes": 2829,
+      "stored_blob_sha256": "4a731de78759a64eae96ba44a1a36d96d9b09d1a4191c7501ad2bcf3d4bf0d1e"
+    },
+    {
+      "checkout_bytes": 4603,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "6a40ec63d72443b9b262a3b54d627057571d0e0799d79bcabd8b4bebf6f4a53d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "6e47c2c2620b49588340df3fa58bc4a26f6ac7b7",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.idempotency",
+      "path": "src/tradebot/execution/idempotency.py",
+      "stored_blob_bytes": 4603,
+      "stored_blob_sha256": "6a40ec63d72443b9b262a3b54d627057571d0e0799d79bcabd8b4bebf6f4a53d"
+    },
+    {
+      "checkout_bytes": 4047,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "171e83a1b23ae6e5e41b11d66b7be6398c9c04c01a800deac9f0778e0c2f0baf",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "0bcb40fdb81708fa91101b54c23417ff25408cd8",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.instruction_models",
+      "path": "src/tradebot/execution/instruction_models.py",
+      "stored_blob_bytes": 4047,
+      "stored_blob_sha256": "171e83a1b23ae6e5e41b11d66b7be6398c9c04c01a800deac9f0778e0c2f0baf"
+    },
+    {
+      "checkout_bytes": 13582,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "2ba22af5304d17cb74cbc13a390fc443a5099e044f313dd3d7eaeff626ce63d6",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "e23438b91d813736978627dd3a89c0eed5491d68",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.journal",
+      "path": "src/tradebot/execution/journal.py",
+      "stored_blob_bytes": 13582,
+      "stored_blob_sha256": "2ba22af5304d17cb74cbc13a390fc443a5099e044f313dd3d7eaeff626ce63d6"
+    },
+    {
+      "checkout_bytes": 8226,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "ba78200b732f03ca7fb269ec1e0c506fe3e995b940c7358d6de4693a48c01de1",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "55bbafd238e2f4e6852133de870045e2a05d398e",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.oto_submitter",
+      "path": "src/tradebot/execution/oto_submitter.py",
+      "stored_blob_bytes": 8226,
+      "stored_blob_sha256": "ba78200b732f03ca7fb269ec1e0c506fe3e995b940c7358d6de4693a48c01de1"
+    },
+    {
+      "checkout_bytes": 28151,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "09a8fac425f1fbc5e4538330c8c9006678b7a6176d42ea147ad877b1ab97c438",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "4b7d0a97818dd6432f67da5aaa29be0ebbb4b011",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.replacement_models",
+      "path": "src/tradebot/execution/replacement_models.py",
+      "stored_blob_bytes": 28151,
+      "stored_blob_sha256": "09a8fac425f1fbc5e4538330c8c9006678b7a6176d42ea147ad877b1ab97c438"
+    },
+    {
+      "checkout_bytes": 12302,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "7091f299b4098d1f73adcd118cc56ae27dac68300afa2214bcc6cb97e9d406b2",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "afad570af902c8ded7ce48e9c298929f433eabf3",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.risk_evidence_composer",
+      "path": "src/tradebot/execution/risk_evidence_composer.py",
+      "stored_blob_bytes": 12302,
+      "stored_blob_sha256": "7091f299b4098d1f73adcd118cc56ae27dac68300afa2214bcc6cb97e9d406b2"
+    },
+    {
+      "checkout_bytes": 6614,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "35c7df50444f1f9f1a085dc275d14283a72060b77ffb67dc386240d4c8c3c48d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "9c58198c31b6dafc9b40d9ba95fbefc00e99004c",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.risk_policy_adapter",
+      "path": "src/tradebot/execution/risk_policy_adapter.py",
+      "stored_blob_bytes": 6614,
+      "stored_blob_sha256": "35c7df50444f1f9f1a085dc275d14283a72060b77ffb67dc386240d4c8c3c48d"
+    },
+    {
+      "checkout_bytes": 18253,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "9d8666ebdc59e86f2c95c9338529acd447e282048934055bdb15ad2ac8e1a721",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "20ed817134654d5b17d71212b6fe2c7f59b704f7",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.signal_envelope_adapter",
+      "path": "src/tradebot/execution/signal_envelope_adapter.py",
+      "stored_blob_bytes": 18253,
+      "stored_blob_sha256": "9d8666ebdc59e86f2c95c9338529acd447e282048934055bdb15ad2ac8e1a721"
+    },
+    {
+      "checkout_bytes": 11804,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "dbd227d6082c6409cf791a757c4c6acdc850e60a76093b22ffda7ff0e28f1fb0",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "6f961b391f6a5825b53a500362a75ac353714d27",
+      "git_mode": "100644",
+      "identity": "tradebot.execution.spy_qqq_open_risk_adapter",
+      "path": "src/tradebot/execution/spy_qqq_open_risk_adapter.py",
+      "stored_blob_bytes": 11804,
+      "stored_blob_sha256": "dbd227d6082c6409cf791a757c4c6acdc850e60a76093b22ffda7ff0e28f1fb0"
+    },
+    {
+      "checkout_bytes": 8217,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "b40e31070647bf746eab5f892d6e0ed84a37fb76",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.account_exclusivity",
+      "path": "src/tradebot/risk/account_exclusivity.py",
+      "stored_blob_bytes": 8217,
+      "stored_blob_sha256": "05b6f58387ba86087bb9502783f00f2596ed427c4ad780f3db13c41bf1a24ccf"
+    },
+    {
+      "checkout_bytes": 4640,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "5fe2ddd243b7e9ac6a48c83394445d774b93147d5481758ce97826fafee02241",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "644cc66025e80f4f61646cf9fa3d4486460dc76f",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.atr_evidence_authority",
+      "path": "src/tradebot/risk/atr_evidence_authority.py",
+      "stored_blob_bytes": 4640,
+      "stored_blob_sha256": "5fe2ddd243b7e9ac6a48c83394445d774b93147d5481758ce97826fafee02241"
+    },
+    {
+      "checkout_bytes": 18617,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "52e0be6e2dc177b890ff6e20ceb7391bb84520297cf7bc51398de72aa543890d",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "ebc7934c553d4e85c2392cbe40612f24fab0d132",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.atr_stop_sizing",
+      "path": "src/tradebot/risk/atr_stop_sizing.py",
+      "stored_blob_bytes": 18617,
+      "stored_blob_sha256": "52e0be6e2dc177b890ff6e20ceb7391bb84520297cf7bc51398de72aa543890d"
+    },
+    {
+      "checkout_bytes": 15755,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "4e6c43f019e4a108a91287bea0c5431f4ca7b29293743616ae50df0ce6b050c6",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "c4a4808d45c5ea99aacb2aa3244ded0be6aa847c",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.broker_snapshot_authority",
+      "path": "src/tradebot/risk/broker_snapshot_authority.py",
+      "stored_blob_bytes": 15755,
+      "stored_blob_sha256": "4e6c43f019e4a108a91287bea0c5431f4ca7b29293743616ae50df0ce6b050c6"
+    },
+    {
+      "checkout_bytes": 7505,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "c8d2ba5b3c4e1928807fa0eadb9372f2afcc7fb3a6255d4d3057a49ca4e3d689",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "3b20d480de6aea70da76a71c1f0fdff45b6bfebd",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.control_state",
+      "path": "src/tradebot/risk/control_state.py",
+      "stored_blob_bytes": 7505,
+      "stored_blob_sha256": "c8d2ba5b3c4e1928807fa0eadb9372f2afcc7fb3a6255d4d3057a49ca4e3d689"
+    },
+    {
+      "checkout_bytes": 7646,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "5bb2f32ee25dfd9ef08f2bbc088532e689e2bc94df31eda3dd9558ba200be1f6",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8d10619dc28a06c64c64dbe3a7aed015e1b9c8b5",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.daily_loss_guard",
+      "path": "src/tradebot/risk/daily_loss_guard.py",
+      "stored_blob_bytes": 7646,
+      "stored_blob_sha256": "5bb2f32ee25dfd9ef08f2bbc088532e689e2bc94df31eda3dd9558ba200be1f6"
+    },
+    {
+      "checkout_bytes": 8817,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "701bced10c7d0155db86112ddf397e25310728b0e11ad0beda23f49c5b8e9ff8",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "15d6f6502244660a71a85310a6d64479753fe58c",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.drawdown_guard",
+      "path": "src/tradebot/risk/drawdown_guard.py",
+      "stored_blob_bytes": 8817,
+      "stored_blob_sha256": "701bced10c7d0155db86112ddf397e25310728b0e11ad0beda23f49c5b8e9ff8"
+    },
+    {
+      "checkout_bytes": 15771,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "2b0beb53b0ad9dcc03eff74ac0eda7165ad8269dac4204e7494a91d9245d32cc",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "f6e72ffd0627e024c866a9c1a088acfe48bfeaaf",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.exposure_ledger",
+      "path": "src/tradebot/risk/exposure_ledger.py",
+      "stored_blob_bytes": 15771,
+      "stored_blob_sha256": "2b0beb53b0ad9dcc03eff74ac0eda7165ad8269dac4204e7494a91d9245d32cc"
+    },
+    {
+      "checkout_bytes": 16757,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "47a683b249a1a89a8db23a2af6b74bf451608c5782f5f44150a456ecaa22d321",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "f46d90c155fdfb6628fc3d6e360f2ee17a58be54",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.policy_authority",
+      "path": "src/tradebot/risk/policy_authority.py",
+      "stored_blob_bytes": 16757,
+      "stored_blob_sha256": "47a683b249a1a89a8db23a2af6b74bf451608c5782f5f44150a456ecaa22d321"
+    },
+    {
+      "checkout_bytes": 17636,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "eedfbdee32f8cd34e1d3057b5e8909bbe94ebfa4280d0012afc6e5dba84c82e2",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8b8526c0b8d5562de5401a45471fab7736a91eb4",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.position_limits",
+      "path": "src/tradebot/risk/position_limits.py",
+      "stored_blob_bytes": 17636,
+      "stored_blob_sha256": "eedfbdee32f8cd34e1d3057b5e8909bbe94ebfa4280d0012afc6e5dba84c82e2"
+    },
+    {
+      "checkout_bytes": 20746,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "52f267eabc4c47f9b9a1401475cc0939250f3cf1d95f2df7a81977d4652b44ac",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "438077a509414754c45c70881a150fecca43df27",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.risk_on_correlation_guard",
+      "path": "src/tradebot/risk/risk_on_correlation_guard.py",
+      "stored_blob_bytes": 20746,
+      "stored_blob_sha256": "52f267eabc4c47f9b9a1401475cc0939250f3cf1d95f2df7a81977d4652b44ac"
+    },
+    {
+      "checkout_bytes": 32758,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "0325b6a92069140de08750c8b86d9cecf84014fcfc21706fc6bee9ce0fe19ab6",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "7023767c8fe29ecc9c757f1faf527fb84372d0d3",
+      "git_mode": "100644",
+      "identity": "tradebot.risk.spy_qqq_open_risk_guard",
+      "path": "src/tradebot/risk/spy_qqq_open_risk_guard.py",
+      "stored_blob_bytes": 32758,
+      "stored_blob_sha256": "0325b6a92069140de08750c8b86d9cecf84014fcfc21706fc6bee9ce0fe19ab6"
+    },
+    {
+      "checkout_bytes": 6764,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "1259e2f3b88b3bc868bf8189e3ef769d873625fa8b48c6d1b64a5e58c1ace378",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "6287e88b9b90eaa3d40538c48605e2040a1728f4",
+      "git_mode": "100644",
+      "identity": "tradebot.strategies.base",
+      "path": "src/tradebot/strategies/base.py",
+      "stored_blob_bytes": 6764,
+      "stored_blob_sha256": "1259e2f3b88b3bc868bf8189e3ef769d873625fa8b48c6d1b64a5e58c1ace378"
+    },
+    {
+      "checkout_bytes": 3055,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "01466357fb234e4cb8c17e5272a9ba8eef747c343153967a267731a35d776fb8",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "82a0156ffad0db67a5125feaef605838c01020d6",
+      "git_mode": "100644",
+      "identity": "tradebot.strategies.errors",
+      "path": "src/tradebot/strategies/errors.py",
+      "stored_blob_bytes": 3055,
+      "stored_blob_sha256": "01466357fb234e4cb8c17e5272a9ba8eef747c343153967a267731a35d776fb8"
+    },
+    {
+      "checkout_bytes": 4242,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "a00d8c27df50dc497a6693d88af5b12e7428622380ed308935c2cf0b0190b986",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "a79a49bd71da1fc76948e27519f8fa1dceef987b",
+      "git_mode": "100644",
+      "identity": "tradebot.strategies.indicators",
+      "path": "src/tradebot/strategies/indicators.py",
+      "stored_blob_bytes": 4242,
+      "stored_blob_sha256": "a00d8c27df50dc497a6693d88af5b12e7428622380ed308935c2cf0b0190b986"
+    },
+    {
+      "checkout_bytes": 3266,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "af1c10bad2798b27646e21c4aa2c6bd4fc90b7332c2b5d1f90476b10654f74f5",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "d668da9108396ededff7b3e7a7f6a63106b33b0f",
+      "git_mode": "100644",
+      "identity": "tradebot.strategies.mean_reversion",
+      "path": "src/tradebot/strategies/mean_reversion.py",
+      "stored_blob_bytes": 3266,
+      "stored_blob_sha256": "af1c10bad2798b27646e21c4aa2c6bd4fc90b7332c2b5d1f90476b10654f74f5"
+    },
+    {
+      "checkout_bytes": 4519,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "b6c2feadbe10e95523e4827c8718ab25d91a9b0f7e14bdd090cf3b3af47cdd07",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "0a3dd76679ce0d2053fc85127f1b1e5208c94b4d",
+      "git_mode": "100644",
+      "identity": "tradebot.strategies.momentum_breakout",
+      "path": "src/tradebot/strategies/momentum_breakout.py",
+      "stored_blob_bytes": 4519,
+      "stored_blob_sha256": "b6c2feadbe10e95523e4827c8718ab25d91a9b0f7e14bdd090cf3b3af47cdd07"
+    },
+    {
+      "checkout_bytes": 1119,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "87f0a4b8cbeaff4a86a3cb20783e0266936fed02588bcb6043aa5af7cba7a827",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "30120febcef0070166d4e38c86af99a8c3b8ad30",
+      "git_mode": "100644",
+      "identity": "tradebot.strategies.registry_bootstrap",
+      "path": "src/tradebot/strategies/registry_bootstrap.py",
+      "stored_blob_bytes": 1119,
+      "stored_blob_sha256": "87f0a4b8cbeaff4a86a3cb20783e0266936fed02588bcb6043aa5af7cba7a827"
+    },
+    {
+      "checkout_bytes": 4327,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "48810e9540375ebfa9e4fecbb0620a9455e5624835d31bc8e0cb2e94381d70e8",
+      "commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "git_blob_oid": "8ac8c69c9fb6b35622a971ea46ef2b8aef4ff809",
+      "git_mode": "100644",
+      "identity": "tradebot.strategies.trend_following",
+      "path": "src/tradebot/strategies/trend_following.py",
+      "stored_blob_bytes": 4327,
+      "stored_blob_sha256": "48810e9540375ebfa9e4fecbb0620a9455e5624835d31bc8e0cb2e94381d70e8"
+    }
+  ],
+  "packet_bindings": [
+    {
+      "candidate_blob_identical": true,
+      "checkout_bytes": 14977,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "b0fde65d6f5d7e8bd7ffc925905234ef6f446bbf5916212309e899b7bee64cd7",
+      "commit": "221ddac51f620c47a6104bafff844745e22d1351",
+      "git_blob_oid": "dc54ad9a48b019d2209eaf8dee94f061a55f2d19",
+      "git_mode": "100644",
+      "parent_commit": "72371b8e184412c4ec0f393aa5665333c8c83f92",
+      "path": "automation/manifests/phase-9-a5-observability-amendment-1.json",
+      "sole_parent_diff_addition": "automation/manifests/phase-9-a5-observability-amendment-1.json",
+      "stored_blob_bytes": 14977,
+      "stored_blob_sha256": "b0fde65d6f5d7e8bd7ffc925905234ef6f446bbf5916212309e899b7bee64cd7"
+    },
+    {
+      "candidate_blob_identical": true,
+      "checkout_bytes": 37808,
+      "checkout_relation": "byte_identical",
+      "checkout_sha256": "e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960",
+      "commit": "72371b8e184412c4ec0f393aa5665333c8c83f92",
+      "git_blob_oid": "da2be523a5d667339dec1a0c96949bd17d999eaf",
+      "git_mode": "100644",
+      "parent_commit": "034d204ea4563e85dbd409981575936da541168f",
+      "path": "automation/manifests/phase-9-a5-observability.json",
+      "sole_parent_diff_addition": "automation/manifests/phase-9-a5-observability.json",
+      "stored_blob_bytes": 37808,
+      "stored_blob_sha256": "e6ede214b3124c641a1e3576dae0f002ededd391494dc9fc10363be14e8c5960"
+    }
+  ],
+  "predecessor": {
+    "also_reproduced_at_commit": "221ddac51f620c47a6104bafff844745e22d1351",
+    "artifact_schema_version": 3,
+    "canonical_payload_bytes": 11383,
+    "closure_count": 87,
+    "commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+    "identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "run_id_schema_version": 3
+  },
+  "relative_imports_ignored_by_documented_method": [],
+  "removed_closure_entries": [],
+  "repository": {
+    "candidate_commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "candidate_is_committed": true,
+    "containing_commit_policy": "The reports describe the existing exact candidate and are not committed by this assembler. No future containing commit is claimed.",
+    "implementation_base_commit": "221ddac51f620c47a6104bafff844745e22d1351",
+    "origin_verification_scope": "Local refs/remotes/origin/codex/phase-9 only; no fetch or remote query.",
+    "report_containing_commit": null,
+    "tracked_changes_at_entry": [],
+    "unrelated_untracked_paths_at_entry": [
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase9-runner/SKILL.md",
+      "reports/phase9/COWORK_SESSION_HANDOFF.md",
+      "reports/phase9/PHASE9_RESEAL_HANDOFF.md"
+    ],
+    "verified_head": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "verified_local_origin_codex_phase9_ref": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "workspace": "C:/Projects/TradingBot/.worktrees/phase-9"
+  },
+  "schema_changes": {
+    "artifact_schema_version": {
+      "from": 3,
+      "to": 4
+    },
+    "run_id_schema_version": {
+      "from": 3,
+      "to": 4
+    }
+  },
+  "schema_version": 1,
+  "status": "ASSEMBLED_PENDING_INDEPENDENT_AUDIT_REVIEW_AND_COWORK_CLOSURE",
+  "tdd_report_binding": {
+    "checkout_bytes": 959893,
+    "checkout_sha256": "9beee1be72b82231a6cd1f234b40d109f1134540be8c98a1a7d03ee740db972b",
+    "committed": false,
+    "ignored": true,
+    "path": ".superpowers/sdd/phase-9-a5-observability/task-1-report.md",
+    "stored_blob_bytes": null,
+    "stored_blob_sha256": null
+  },
+  "validation": {
+    "all_eleven_final_report_candidate_blobs_match": true,
+    "all_read_evidence_stable_before_write": true,
+    "approved_predecessor_entries_reproduced": true,
+    "approved_predecessor_import_graph_reproduced": true,
+    "baseline_source_bindings_verified": true,
+    "candidate_closure_count": 87,
+    "candidate_diff_exact_eleven_allowed_paths": true,
+    "canonical_payload_hash_and_length_verified": true,
+    "closure_checkout_content_difference_count": 0,
+    "closure_checkout_mismatch_count": 0,
+    "corrected_red_baseline_production_hashes_verified": true,
+    "final_gate_argv_match_packets": true,
+    "final_gate_ledger_internal_consistency": true,
+    "head_and_local_origin_exact": true,
+    "no_tracked_changes_at_entry": true,
+    "packet_digests_and_checkout_bytes_verified": true,
+    "packet_only_commit_chains_verified": true,
+    "predecessor_at_implementation_base_reproduced": true,
+    "scope": "Local deterministic identity and evidence assembly, not independent safety approval or test-suite execution.",
+    "status": "PASS",
+    "strict_json_roundtrip_verified": true,
+    "test_suites_run_by_assembler": false,
+    "unique_sorted_closure_entries_verified": true
+  }
+}
