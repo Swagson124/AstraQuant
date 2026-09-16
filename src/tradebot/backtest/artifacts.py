@@ -48,7 +48,7 @@ from tradebot.backtest.metrics import (
 from tradebot.backtest.models import BacktestResult, ExecutionResult, RoundTripTrade
 from tradebot.core.config import RiskConfig, Settings, StrategyConfig
 
-ARTIFACT_SCHEMA_VERSION = 3
+ARTIFACT_SCHEMA_VERSION = 4
 """The one canonical Phase 8 artifact-set schema version this module
 produces. A future incompatible change to the artifact set/shape bumps
 this constant; nothing here ever writes an artifact without recording it
@@ -59,9 +59,11 @@ run's own composition was built from) to the closed artifact set. v3
 hash-bound ``control_activations.jsonl`` artifact -- ``metrics.json``'s own
 ``control_activations`` field is always recomputed from it (via the
 canonical ``BacktestResult.control_activations`` authority), never
-self-authenticated from ``metrics.json`` alone."""
+self-authenticated from ``metrics.json`` alone. v4 adds ``activity.json``:
+successful activity is independently derived from canonical run evidence;
+legacy in-memory results explicitly report unavailable observability."""
 
-RUN_ID_SCHEMA_VERSION = 3
+RUN_ID_SCHEMA_VERSION = 4
 """v2 (Task 9) replaces v1's optional, raw-byte-hashed
 ``strategy_config_dir`` binding with a required, parsed-and-validated
 ``BacktestRunProvenance`` binding -- content-sensitive (any real
@@ -71,7 +73,8 @@ laid-out but semantically identical YAML always agree). v3 (Phase 9 Packet B
 v6a remediation, invariant (B)) additionally binds an optional, validated
 ``score_start``/``score_end`` scoring window -- so a run scored over one
 interval and an otherwise-identical run scored over a different interval (or
-unscored) never collide on the same run ID."""
+unscored) never collide on the same run ID. v4 isolates the activity-artifact
+contract from historical output namespaces."""
 
 
 class BacktestRunProvenance(BaseModel):
@@ -196,6 +199,7 @@ its own `read_bytes()`/`exists()`), the original intent, while actually
 accepting ordinary `Path` instances."""
 
 _ARTIFACT_NAMES = (
+    "activity.json",
     "config.json",
     "control_activations.jsonl",
     "equity_curve.jsonl",
@@ -524,6 +528,15 @@ class BacktestArtifactWriter:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         contents: dict[str, bytes] = {
+            "activity.json": _canonical_json_bytes(
+                canonical_result.activity.model_dump(mode="json")
+                if canonical_result.activity is not None
+                else {
+                    "schema_version": 1,
+                    "availability": "unavailable",
+                    "reason": "legacy_result_without_activity",
+                }
+            ),
             "config.json": _canonical_json_bytes(canonical_result.config.model_dump(mode="json")),
             "control_activations.jsonl": _canonical_jsonl_bytes(
                 [

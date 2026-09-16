@@ -50,11 +50,13 @@ from tradebot.backtest.metrics import (
     compute_metrics,
 )
 from tradebot.backtest.models import (
+    ActivityEvidence,
     BacktestResult,
     ControlActivationRecord,
     EquityPoint,
     ExecutionResult,
     RoundTripTrade,
+    _require_activity_fill_numbers,
 )
 
 __all__ = [
@@ -215,6 +217,24 @@ def read_verified_backtest_artifacts(run_dir: Path) -> VerifiedBacktestArtifacts
     contents = _verified_contents(root, recorded_hashes)
 
     try:
+        activity_payload = _load_json_bytes(contents["activity.json"], "activity.json")
+        if (
+            not isinstance(activity_payload, dict)
+            or not {"schema_version", "availability"} <= activity_payload.keys()
+        ):
+            raise ArtifactIntegrityError(
+                "activity.json must explicitly record schema and availability"
+            )
+        if activity_payload == {
+            "schema_version": 1,
+            "availability": "unavailable",
+            "reason": "legacy_result_without_activity",
+        }:
+            if type(activity_payload["schema_version"]) is not int:
+                raise ArtifactIntegrityError("activity schema_version must be an exact integer")
+            activity = None
+        else:
+            activity = ActivityEvidence.model_validate(activity_payload)
         config = BacktestConfig.model_validate(
             _load_json_bytes(contents["config.json"], "config.json")
         )
@@ -222,12 +242,18 @@ def read_verified_backtest_artifacts(run_dir: Path) -> VerifiedBacktestArtifacts
             EquityPoint.model_validate(row)
             for row in _load_jsonl_bytes(contents["equity_curve.jsonl"], "equity_curve.jsonl")
         )
-        execution_results = tuple(
-            ExecutionResult.model_validate(row)
-            for row in _load_jsonl_bytes(
-                contents["execution_results.jsonl"], "execution_results.jsonl"
-            )
+        execution_payloads = _load_jsonl_bytes(
+            contents["execution_results.jsonl"], "execution_results.jsonl"
         )
+        if activity is not None:
+            try:
+                for row in execution_payloads:
+                    if type(row) is not dict:
+                        raise ValueError("activity execution record must be an object")
+                    _require_activity_fill_numbers(row.get("fill"))
+            except ValueError as exc:
+                raise ArtifactIntegrityError(f"activity fill failed validation: {exc}") from exc
+        execution_results = tuple(ExecutionResult.model_validate(row) for row in execution_payloads)
         round_trip_trades = tuple(
             RoundTripTrade.model_validate(row)
             for row in _load_jsonl_bytes(
@@ -259,6 +285,7 @@ def read_verified_backtest_artifacts(run_dir: Path) -> VerifiedBacktestArtifacts
             execution_results=execution_results,
             round_trip_trades=round_trip_trades,
             control_activations=control_activations,
+            activity=activity,
         )
     except ValidationError as exc:
         raise ArtifactIntegrityError(

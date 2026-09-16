@@ -40,6 +40,14 @@ from tradebot.core.models import Fill, OrderSide, OrderType, TimeInForce
 NOW = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
 
 
+def test_a5_legacy_activity_is_explicitly_unavailable():
+    result = BacktestResult(
+        config=BacktestConfig(), equity_curve=(), execution_results=(), round_trip_trades=()
+    )
+    assert "activity" in type(result).model_fields
+    assert result.activity is None
+
+
 class _HostileDecimalSubclass(Decimal):
     """A Decimal subclass — used to prove the shared CanonicalDecimal type
     rejects it outright rather than silently accepting its

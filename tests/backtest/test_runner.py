@@ -79,6 +79,7 @@ _TF = Timeframe(amount=1, unit=TimeframeUnit.MINUTE, anchor=AnchorMode.CALENDAR)
 
 EXPECTED_ARTIFACT_NAMES = frozenset(
     {
+        "activity.json",
         "config.json",
         "control_activations.jsonl",
         "equity_curve.jsonl",
@@ -106,6 +107,21 @@ def _reset_risk_context_service():
 # ---------------------------------------------------------------------------
 # Fixture builders
 # ---------------------------------------------------------------------------
+
+
+def test_a5_successful_inactive_run_has_evidenced_zero_activity(tmp_path):
+    config_path = _write_config(tmp_path)
+    data_path = _write_bars(tmp_path, "a5.jsonl", [_bar_payload("SPY", i) for i in range(3)])
+    run_dir = run_backtest(str(config_path), [str(data_path)], str(tmp_path / "out"))
+    assert (run_dir / "activity.json").is_file()
+    activity = json.loads((run_dir / "activity.json").read_bytes())
+    assert activity["availability"] == "complete"
+    assert activity["inventory_boundary"] == "replay_end"
+    whole = next(
+        c for c in activity["counters"] if c["scope"] == "whole_replay" and c["symbol"] is None
+    )
+    assert whole["emitted_signals"] == whole["admitted_entries"] == whole["fills"] == 0
+    assert activity["open_positions"] == activity["completed_round_trips"] == 0
 
 
 class _NoopParameters(BaseModel):

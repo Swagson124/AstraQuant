@@ -21,6 +21,18 @@ from tradebot.core.config import DEFAULT_CONFIG_DIR, load_risk_config, load_sett
 _VALID_RUN_ID = "a" * 64
 
 
+def test_a5_legacy_output_is_unavailable_never_zero(tmp_path):
+    run_dir = _write_run(tmp_path)
+    assert (run_dir / "activity.json").is_file()
+    payload = json.loads((run_dir / "activity.json").read_bytes())
+    assert payload == {
+        "schema_version": 1,
+        "availability": "unavailable",
+        "reason": "legacy_result_without_activity",
+    }
+    assert read_verified_backtest_artifacts(run_dir).result.activity is None
+
+
 def _default_provenance() -> BacktestRunProvenance:
     return BacktestRunProvenance(
         settings=load_settings(DEFAULT_CONFIG_DIR),

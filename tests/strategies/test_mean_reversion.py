@@ -534,3 +534,38 @@ def test_module_source_has_no_forbidden_imports():
     )
     for forbidden in forbidden_packages:
         assert forbidden not in source
+
+
+@pytest.mark.parametrize(
+    "symbol,sigma,close,enters",
+    [
+        ("SPY", 1.5, 98.49, True),
+        ("SPY", 1.5, 98.50, True),
+        ("SPY", 1.5, 98.51, False),
+        ("QQQ", 1.8, 98.19, True),
+        ("QQQ", 1.8, 98.20, True),
+        ("QQQ", 1.8, 98.21, False),
+        ("SPY", 1.5, 98.35, True),
+        ("QQQ", 1.8, 98.35, False),
+    ],
+)
+def test_a5_real_threshold_prior_window(symbol, sigma, close, enters):
+    """Literal prior mean=100/std=1; no production indicator oracle."""
+    strategy = _strategy(
+        symbol=symbol,
+        parameters=MeanReversionParameters(
+            moving_average_period=20, entry_threshold_sigma=sigma, exit_target="mean"
+        ),
+    )
+    start = datetime(2026, 6, 15, 13, 30, tzinfo=UTC)
+    for index, value in enumerate([99.0, 101.0] * 10):
+        assert (
+            strategy.on_bar(
+                _bar(symbol=symbol, start=start + timedelta(minutes=15 * index), close=value)
+            )
+            == []
+        )
+    signals = strategy.on_bar(
+        _bar(symbol=symbol, start=start + timedelta(minutes=300), close=close)
+    )
+    assert [signal.action for signal in signals] == ([SignalAction.ENTER_LONG] if enters else [])

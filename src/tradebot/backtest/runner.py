@@ -176,7 +176,7 @@ from tradebot.backtest.config import BacktestConfig
 from tradebot.backtest.costs import CompositeCostModel
 from tradebot.backtest.execution import SimulatedExecutionHandler
 from tradebot.backtest.metrics import ControlActivationRecord, compare_strategies, compute_metrics
-from tradebot.backtest.models import BacktestResult
+from tradebot.backtest.models import BacktestResult, build_activity_evidence
 from tradebot.backtest.portfolio import PortfolioLedger
 from tradebot.core.atr_evidence import ATR_EVIDENCE_SCHEMA_VERSION, AtrEvidence
 from tradebot.core.config import (
@@ -919,13 +919,24 @@ def _scope_result_to_scoring_window(
         for trade in result.round_trip_trades
         if trade.entry_time >= score_start and trade.exit_time < score_end
     )
-    return BacktestResult(
+    scoped = BacktestResult(
         config=result.config,
         equity_curve=scoped_equity_curve,
         execution_results=result.execution_results,
         round_trip_trades=scoped_round_trip_trades,
         control_activations=result.control_activations,
     )
+    if result.activity is not None:
+        activity = build_activity_evidence(
+            result=scoped,
+            bar_observations=result.activity.bar_observations,
+            route_observations=result.activity.route_observations,
+            replay_round_trip_trades=result.activity.replay_round_trip_trades,
+            score_start=score_start,
+            score_end=score_end,
+        )
+        scoped = BacktestResult(**{**scoped.model_dump(mode="python"), "activity": activity})
+    return scoped
 
 
 def _activations_overlapping_scoring_window(
@@ -3200,7 +3211,7 @@ def run_backtest(
 
             engine = EventDrivenEngine(observing_feed, strategies, gateway)
             try:
-                engine.run()
+                engine_summary = engine.run()
             except ProtectiveExitHandoffInterveningStrategySignalMismatchError as exc:
                 # Capital-safety candidate falsification (module docstring
                 # addendum): only this one narrow, structured-causal-origin
@@ -3251,6 +3262,47 @@ def run_backtest(
             )
             if score_start is not None:
                 result = _scope_result_to_scoring_window(result, score_start, score_end)
+            # Projection occurs only after a successful run, before cleanup.
+            # No strategy is called again and no journal is changed here.
+            bar_observations = []
+            route_observations = []
+            for event in engine_summary.events:
+                if event.kind == "advance":
+                    bar_observations.append(
+                        dict(sequence=event.sequence, symbol=event.symbol, bar_end=event.bar_end)
+                    )
+                elif event.kind == "route" and event.route_receipt is not None:
+                    receipt = event.route_receipt
+                    route_observations.append(
+                        dict(
+                            sequence=event.sequence,
+                            at=event.bar_end,
+                            symbol=event.symbol,
+                            strategy_id=event.strategy_id,
+                            action=receipt.signal_action.name,
+                            outcome=receipt.outcome,
+                            trigger_key=receipt.trigger_key,
+                            rejection_reason=receipt.rejection_reason,
+                            entry_reservation_id=receipt.entry_reservation_id,
+                            parent_client_order_id=receipt.parent_client_order_id,
+                            contingent_authorization_id=receipt.contingent_authorization_id,
+                            protective_client_order_id=receipt.protective_client_order_id,
+                            replacement_outcome=receipt.replacement_outcome,
+                        )
+                    )
+                else:
+                    raise ValueError("incomplete successful engine activity evidence")
+            if len(bar_observations) != engine_summary.bars_processed:
+                raise ValueError("engine activity bar count disagrees with successful summary")
+            activity = build_activity_evidence(
+                result=result,
+                bar_observations=tuple(bar_observations),
+                route_observations=tuple(route_observations),
+                replay_round_trip_trades=ledger.round_trip_trades,
+                score_start=score_start,
+                score_end=score_end,
+            )
+            result = BacktestResult(**{**result.model_dump(mode="python"), "activity": activity})
             metrics = compute_metrics(result)
             comparison = compare_strategies(metrics)
 

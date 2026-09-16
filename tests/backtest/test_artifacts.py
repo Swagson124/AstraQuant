@@ -52,6 +52,7 @@ NOW = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
 # a future accidental edit to that constant (without a matching, deliberate
 # update here) is caught rather than silently rubber-stamped.
 EXPECTED_ARTIFACT_NAMES = (
+    "activity.json",
     "config.json",
     "control_activations.jsonl",
     "equity_curve.jsonl",
@@ -61,6 +62,11 @@ EXPECTED_ARTIFACT_NAMES = (
     "round_trip_trades.jsonl",
     "strategy_comparison.json",
 )
+
+
+def test_a5_artifact_and_run_id_namespace_are_version_four():
+    assert ARTIFACT_SCHEMA_VERSION == 4
+    assert RUN_ID_SCHEMA_VERSION == 4
 
 
 # ---------------------------------------------------------------------------
@@ -1292,8 +1298,7 @@ class TestAtomicCompletion:
         assert leftover_tmp_files == []
 
     def test_files_written_before_the_failure_point_remain_intact(self, tmp_path: Path) -> None:
-        """The first artifact (config.json, alphabetically first in
-        _ARTIFACT_NAMES) must still exist and be complete even though a
+        """The activity and config artifacts must remain complete when a
         later file's write failed -- each file's own atomic rename is an
         independent commit, not part of one larger transaction."""
         result, metrics, comparison = _artifact_inputs()
@@ -1301,15 +1306,13 @@ class TestAtomicCompletion:
         run_id = "f" * 64
 
         real_replace = os.replace
-        call_count = {"n": 0}
 
-        def _fail_second_replace(src, dst):
-            call_count["n"] += 1
-            if call_count["n"] == 2:
+        def _fail_after_config(src, dst):
+            if Path(dst).name == "control_activations.jsonl":
                 raise OSError("injected failure")
             return real_replace(src, dst)
 
-        with patch("tradebot.backtest.artifacts.os.replace", side_effect=_fail_second_replace):
+        with patch("tradebot.backtest.artifacts.os.replace", side_effect=_fail_after_config):
             with pytest.raises(OSError):
                 writer.write(
                     run_id=run_id,
@@ -1323,6 +1326,8 @@ class TestAtomicCompletion:
         assert (run_dir / "config.json").exists()
         parsed = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
         assert parsed["currency"] == "USD"
+        assert json.loads((run_dir / "activity.json").read_bytes())["availability"] == "unavailable"
+        assert not (run_dir / "manifest.json").exists()
 
     def test_transient_permission_error_on_replace_is_retried_and_succeeds(
         self, tmp_path: Path

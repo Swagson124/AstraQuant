@@ -39,6 +39,7 @@ subject to that identical, pre-existing, environment-only gap.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from decimal import Decimal
@@ -67,6 +68,7 @@ _EXPECTED_STRATEGY_SYMBOL_PAIRS = frozenset(
 
 EXPECTED_ARTIFACT_NAMES = frozenset(
     {
+        "activity.json",
         "config.json",
         "control_activations.jsonl",
         "equity_curve.jsonl",
@@ -281,6 +283,22 @@ def test_two_fresh_output_dirs_produce_the_identical_run_id_and_byte_identical_a
         content_a = (result_a / name).read_bytes()
         content_b = (result_b / name).read_bytes()
         assert content_a == content_b, f"{name} differs between fresh output directories"
+
+    activity_digests = []
+    for run_dir in (result_a, result_b):
+        activity_bytes = (run_dir / "activity.json").read_bytes()
+        assert activity_bytes == (
+            json.dumps(
+                json.loads(activity_bytes), sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+            + "\n"
+        ).encode("utf-8")
+        manifest = json.loads((run_dir / "manifest.json").read_bytes())
+        entries = [entry for entry in manifest["files"] if entry["name"] == "activity.json"]
+        assert len(entries) == 1
+        assert entries[0]["sha256"] == hashlib.sha256(activity_bytes).hexdigest()
+        activity_digests.append(entries[0]["sha256"])
+    assert activity_digests[0] == activity_digests[1]
 
     _assert_full_five_stream_accounting(result_a)
 
