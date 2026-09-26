@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "status": "in_progress",
+  "status": "human_required",
   "worktree": "C:\\Projects\\TradingBot\\.worktrees\\phase-9",
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
@@ -36,24 +36,21 @@
     "phase9-task8-partial-fill-remediation-codex-review-approved-acddf79",
     "phase9-task8-executed-evidence-preserved-result-insufficient-for-gate-a",
     "phase-9-task-9-documentation-and-audit-ready-closure",
-    "phase-9-consolidated-cowork-audit"
+    "phase-9-consolidated-cowork-audit",
+    "phase-9-a5-observability-cowork-closure"
   ],
-  "next_task": "phase-9-a5-observability-remediation",
-  "remaining_roadmap": [
-    "phase-9-a5-observability-remediation"
-  ],
+  "next_task": "phase-9-insufficient-validation-roadmap-decision",
+  "remaining_roadmap": [],
   "open_findings": [
-    "A-5 remains OPEN and non-downgradeable. It blocks any future holdout execution adjudication request until the pipeline separately counts emitted signals, admitted entries, fills, open-at-end positions and scored completed round trips, with synthetic SPY at exactly 1.5 sigma and QQQ at exactly 1.8 sigma coverage including pre-score warm-up and a score boundary. Independent Codex review and Cowork closure remain required.",
-    "Validation remains insufficient for Gate A: 30 scored round trips vs 100 required. Neither Phase 9 approval nor A-5 closure makes this result eligible."
+    "Validation remains insufficient for Gate A: 30 scored round trips vs 100 minimum. This result is unchanged and unimproved; qualifying validation evidence is absent."
   ],
   "human_boundaries": [
-    "Option E authority is exhausted. No reuse, extension, reinterpretation, retry, resume, holdout rerun, or retroactive completion marker is authorized.",
-    "Any future holdout execution requires A-5 closure, fresh explicit Mark authorization, and separate Cowork execution adjudication. The consumed 2025-08-01..2026-08-01 window cannot be reused or assigned a new dataset or policy identity.",
-    "A-5 remains OPEN and non-downgradeable until independent Codex review and Cowork closure; the approved Phase 9 audit does not satisfy or waive it.",
-    "Gate A is not reached and remains unauthorized: 30 scored round trips vs 100 required. Mark's explicit Gate A decision requires qualifying validation evidence; closing A-5 alone is insufficient.",
-    "Mark's standing instruction to continue doing what is necessary to reach paper trading selects the bounded A-5 observability remediation path. The roadmap selection is resolved; it does not authorize Gate A, paper, live, broker/account/order endpoints, credentials/network, data access, holdout reuse/rerun, or future holdout execution.",
-    "All strategy YAML remains disabled. No candidate, parameter, fold, window, cost, data or policy-semantic change is authorized by this transition.",
-    "Live trading additionally requires Mark's explicit in-session confirmation. Phase 10 is not started.",
+    "Mark must choose a roadmap response to insufficient validation evidence: 30 scored round trips vs 100 minimum. An affirmative Gate A decision is not supportable on current evidence; no paper trading is authorized.",
+    "Option E authority is exhausted. No reuse, extension, reinterpretation, retry, resume, holdout rerun, retroactive completion marker or retrospective counters over historical receipts is authorized.",
+    "A-5 closure removes only the observability prerequisite. Any future holdout execution still requires fresh explicit Mark authorization and separate Cowork execution adjudication, with CW-A5-F1 process controls addressed first. The consumed 2025-08-01..2026-08-01 window cannot be reused or assigned a new dataset or policy identity.",
+    "Gate A remains blocked; Gate B, paper and live trading remain unauthorized. No broker/account/order endpoints, credentials, network or data access is authorized.",
+    "All strategy YAML remains disabled. No candidate, strategy, configuration, parameter, fold, window, cost, data or policy-semantic change is authorized by this transition.",
+    "Live trading additionally requires Mark's explicit in-session confirmation. Phase 10 is not started or authorized.",
     "Original seal, incident, rejection, receipt, sidecar, terminal and historical audit evidence remains immutable."
   ],
   "terminal_states": [
@@ -61,7 +58,7 @@
     "human_required",
     "complete"
   ],
-  "notes": "Phase 9 governance/evidence deliverables are complete; the consolidated Cowork audit is APPROVED and recorded once in completed_gates. Task 8 is closed exactly as EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A. Task 9 is complete as documentation and evidence reseal. The current status in_progress and remaining_roadmap apply only to bounded post-audit A-5 observability remediation through independent Codex review and Cowork closure; Phase 9 itself is complete, Gate A is not reached, and Phase 10 is not started. Mark has resolved the roadmap selection in favor of A-5, not approved trading or future holdout execution. See reports/phase9/phase9_governance_transition.json for the separate audited-candidate and approval-artifact bindings. last_completed_head and last_completed_head_subject remain the historical remediation checkpoint, not the audited candidate or a future containing commit. The 12 receipts and 3 terminal records retain predecessor identity f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174; final engine identity remains acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d. Option E authority is exhausted and historical evidence remains immutable.",
+  "notes": "Phase 9 and A-5 engineering/audit are complete. The consolidated Phase 9 Cowork approval remains unchanged. Task 8 remains exactly EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A. Task 9 remains complete as documentation and evidence reseal. remaining_roadmap is empty because Phase 9 and A-5 engineering/audit are complete. This does not mean Gate A eligibility or project completion. Phase 10 is not started; the insufficient-validation roadmap decision requires Mark. Mark must choose a roadmap response to insufficient validation evidence: 30 scored round trips vs 100 minimum. An affirmative Gate A decision is not supportable on current evidence; no paper trading is authorized. The historical last_completed_head and last_completed_head_subject remain unchanged; they are not the A-5 code candidate or a future containing commit. Current bindings and the audit pair are recorded in reports/phase9/a5_observability_governance_transition.json and PROJECT.md section 97.",
   "phase9_governance_evidence_complete": true,
   "audit": {
     "decision": "APPROVED",
@@ -82,16 +79,18 @@
     "observability_closure_changes_this_result": false
   },
   "roadmap_decision": {
-    "status": "RESOLVED",
-    "authority": "Mark's explicit current-session interpretation of his standing direction",
-    "decision": "Mark's standing instruction to continue doing what is necessary to reach paper trading selects the bounded A-5 observability remediation path. The roadmap selection is resolved; it does not authorize Gate A, paper, live, broker/account/order endpoints, credentials/network, data access, holdout reuse/rerun, or future holdout execution.",
-    "selected_task": "phase-9-a5-observability-remediation",
-    "pending_reselection": false
+    "status": "HUMAN_REQUIRED",
+    "authority": "Mark must choose the response; this integration does not select or authorize further work.",
+    "decision": null,
+    "required_decision_wording": "Mark must choose a roadmap response to insufficient validation evidence: 30 scored round trips vs 100 minimum. An affirmative Gate A decision is not supportable on current evidence; no paper trading is authorized.",
+    "next_task": "phase-9-insufficient-validation-roadmap-decision",
+    "pending_reselection": true,
+    "prior_a5_selection": "Completed; the earlier bounded A-5 selection is preserved historically in PROJECT.md section 96 and reports/phase9/phase9_governance_transition.json."
   },
-  "remaining_roadmap_scope": "Bounded synthetic-only A-5 observability remediation through independent Codex review and Cowork closure. Phase 9 governance/evidence deliverables are already complete; this is a post-audit follow-up, not Phase 10.",
+  "remaining_roadmap_scope": "remaining_roadmap is empty because Phase 9 and A-5 engineering/audit are complete. This does not mean Gate A eligibility or project completion. Phase 10 is not started; the insufficient-validation roadmap decision requires Mark.",
   "a5": {
     "id": "A-5",
-    "status": "OPEN",
+    "status": "CLOSED",
     "non_downgradeable": true,
     "required_counters": [
       "emitted signals",
@@ -106,14 +105,42 @@
       "pre-score warm-up",
       "score boundary"
     ],
-    "closure_requires": [
-      "Independent Codex review of the bounded remediation and its evidence",
-      "Cowork closure of A-5"
-    ],
-    "blocks": "Any request for future holdout execution adjudication",
-    "satisfied_by_governance_transition": false
+    "satisfied_by_governance_transition": false,
+    "requirement_disposition": "MET",
+    "waiver_disposition": "NOT_WAIVED",
+    "closure_basis": "MET_NOT_WAIVED",
+    "closure_evidence": "Independent Codex review and Cowork adjudication are complete for the bound candidate. Documentation records satisfaction by the implementation and evidence; it does not itself satisfy or waive the requirement.",
+    "completed_gate": "phase-9-a5-observability-cowork-closure",
+    "bindings": {
+      "code_candidate_commit": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+      "evidence_commit": "c73accb431d2bc6ec0a50a6d7d0e6746eda15f9e",
+      "adjudication_commit": "0b893547e6f9d72ff301e0e60a9e76eeb2ad0381",
+      "governance_baseline_head": "0b893547e6f9d72ff301e0e60a9e76eeb2ad0381",
+      "observed_local_origin_codex_phase_9": "0b893547e6f9d72ff301e0e60a9e76eeb2ad0381",
+      "engine_identity": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+      "predecessor_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+      "historical_holdout_receipt_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+      "predecessor_engine_baseline_commit": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
+      "identity_semantics": "Code, evidence and adjudication commits are distinct. The post-A-5 engine uses artifact/run-ID schema 4/4; its predecessor uses 3/3. The 12 historical holdout receipts and 3 terminal records retain their separate original identity. No historical evidence is rescored, reinterpreted or retrospectively instrumented."
+    },
+    "adjudication": {
+      "verdict": "APPROVE",
+      "path": "reports/phase9/a5_observability_cowork_adjudication.json",
+      "sha256": "ae20894f5047051f7dd95898b63e750a8788a9b88b9dfd5aac4ea926a09dd07f",
+      "bytes": 34876,
+      "commit": "0b893547e6f9d72ff301e0e60a9e76eeb2ad0381",
+      "adjudicated_at_utc": "2026-09-16",
+      "finding_counts": {
+        "Blocking": 0,
+        "Critical": 0,
+        "Important": 0,
+        "Minor": 1,
+        "Observation": 4
+      },
+      "byte_binding": "SHA-256 and length bind exact adjudication file bytes; validation also compares these bytes with the committed blob at adjudication_commit."
+    }
   },
-  "cowork_test_execution_limitation": "Cowork did not execute pytest, Ruff, Black or production code. Its acceptance of the 2,036 passed and 1 skipped normal and optimized results rests on the independent final gate audit at remediation commit 7fbcb39ef3d248b7d75281d4c52c948ed54136b8, with its append-only correction; this transition reruns none of those checks.",
+  "cowork_test_execution_limitation": "Cowork did not rerun suites itself: no pytest, Ruff, Black or production code was executed by Cowork. Acceptance of 3,143 passed / 3 skipped in both normal and optimized modes rests on the original gate audit FAIL and its append-only correction as an inseparable pair. The correction reran no gates. This governance transition runs no suites and makes no fresh test-result claim.",
   "authorizations": {
     "gate_a": false,
     "paper_trading": false,
@@ -128,6 +155,53 @@
     "option_e_reuse_extension_reinterpretation": false,
     "retroactive_completion_markers": false,
     "strategy_enablement": false,
-    "candidate_parameter_fold_window_cost_data_policy_semantic_changes": false
-  }
+    "candidate_parameter_fold_window_cost_data_policy_semantic_changes": false,
+    "gate_b": false,
+    "phase10_entry": false
+  },
+  "a5_audit_evidence_pair": {
+    "original": {
+      "path": "reports/phase9/a5_observability_gate_audit.json",
+      "sha256": "5f8305d923e046ab32301d3fddac3f99d234c3a2515356f08ae0121d15c25025",
+      "bytes": 1674034,
+      "verdict": "FAIL"
+    },
+    "correction": {
+      "path": "reports/phase9/a5_observability_gate_audit_correction.json",
+      "sha256": "5c96ed7e12007fe7ffea808a61710a50f5cdd52b130d0feec87894f87f40d713",
+      "verdict": "PASS_AFTER_CONCURRENT_EVIDENCE_RECONCILIATION",
+      "gates_rerun": false
+    },
+    "rule": "Always cite the original FAIL and append-only correction together. The FAIL remains immutable, has not been withdrawn or overwritten, and was a scope tripwire after fourteen gates recorded exit code 0; it is not a fresh successful rerun."
+  },
+  "a5_future_audit_process_control": {
+    "finding_id": "CW-A5-F1",
+    "severity": "Minor",
+    "disposition": "Carried as mandatory future audit process control; not an open A-5 engineering finding.",
+    "future_audit_rule": "CW-A5-F1 (Minor): parallel evidence writers in one audited worktree tripped scope. Before any future exact-candidate audit or future holdout execution adjudication request, use isolated worktrees or serialize evidence assembly and gate auditing, or predeclare every exact concurrent output path in the audit request. Never widen preflight to tolerate unexpected paths in general.",
+    "narrow_reconciliation_rule": "The reconciliation/waiver precedent is limited to the two named artifacts with their exact hashes and byte counts. The in-session human waiver is not independently reproducible from artifacts (CW-A5-F2). It is not a blanket waiver, reusable authority, file-category exception or time-window exception; any future reconciliation needs its own explicit authority and exact path/hash/byte bindings.",
+    "exact_reconciled_artifacts": [
+      {
+        "path": "reports/phase9/a5_observability_engine_identity.json",
+        "sha256": "9f8c329c084bb1cbae24e9cd34275c4566a8687b01c37dbfaf9fe957982b11a6",
+        "bytes": 109326
+      },
+      {
+        "path": "reports/phase9/a5_observability_implementation_report.json",
+        "sha256": "13a26f7cc70e70fdaee87f5dae1fe299665be1b147215bdda54c8e697b5b7832",
+        "bytes": 308243
+      }
+    ],
+    "observations": [
+      "CW-A5-F2: the narrow human waiver is not independently reproducible from artifacts.",
+      "CW-A5-F3: historical RED/TDD ordering was not independently reproduced.",
+      "CW-A5-F4: Cowork did not execute suites; acceptance relies on the bound audit pair.",
+      "CW-A5-F5: schema 4/4 breaks the pre-A-5 comparison namespace; future comparisons must account for it explicitly without interpreting it as a policy change."
+    ]
+  },
+  "historical_phase9_cowork_test_execution_limitation": "Cowork did not execute pytest, Ruff, Black or production code. Its acceptance of the 2,036 passed and 1 skipped normal and optimized results rests on the independent final gate audit at remediation commit 7fbcb39ef3d248b7d75281d4c52c948ed54136b8, with its append-only correction; this transition reruns none of those checks.",
+  "governance_transition": "reports/phase9/a5_observability_governance_transition.json",
+  "updated_at_utc": "2026-09-26",
+  "project_complete": false,
+  "a5_engineering_audit_complete": true
 }
