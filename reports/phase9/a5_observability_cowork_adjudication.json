@@ -1,0 +1,384 @@
+{
+  "schema_version": 1,
+  "kind": "phase9_a5_observability_cowork_adjudication",
+  "decision": "APPROVE",
+  "determination": "A-5 MAY CLOSE",
+  "a5_status_after_this_adjudication": "CLOSED_BECAUSE_MET",
+  "a5_closure_basis": "MET_NOT_WAIVED",
+  "adjudicated_by": "Cowork (independent auditor; not the implementer)",
+  "adjudicated_at_utc": "2026-09-16",
+  "append_only_note": "This artifact is append-only. It does not edit, supersede or retract any prior Cowork adjudication, Codex review, gate audit, incident record, receipt, terminal record, sidecar or the original holdout seal. The 2026-08-22 consolidated rejection, the Task 8 remediation review and the Phase 9 consolidated audit all stand exactly as written.",
+  "question_answered": "Can the A-5 observability condition close for exact code candidate 9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb and engine identity 3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb?",
+  "answer": "Yes. A-5 is met on its own terms and may close. Closing it removes one prerequisite and creates no authority.",
+  "bindings": {
+    "branch": "codex/phase-9",
+    "a5_code_candidate": "9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb",
+    "evidence_commit": "c73accb431d2bc6ec0a50a6d7d0e6746eda15f9e",
+    "new_engine_identity": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+    "previous_engine_identity": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "historical_holdout_receipt_identity": "f9f52f498e0ae03f8ec1af8a3f6d31ee6802e52f51c9f6d7cfd631e0dffcd174",
+    "prior_approved_phase9_audit_candidate": "9979d0fc5422d3622e4a45140cbfa15ff542efde",
+    "task8_remediation_baseline": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8"
+  },
+  "actions_taken": {
+    "read_only_review": true,
+    "production_or_test_code_edited": false,
+    "candidate_modified": false,
+    "tests_executed": false,
+    "validation_or_holdout_executed": false,
+    "holdout_or_seal_read": false,
+    "credentials_or_network_accessed": false,
+    "broker_account_or_order_endpoint_accessed": false,
+    "strategy_yaml_enabled": false,
+    "git_state_modified": false,
+    "commit_or_push_performed": false,
+    "phase9_state_modified": false,
+    "prior_evidence_altered": false
+  },
+  "candidate_binding_verification": {
+    "observed_head": "c73accb431d2bc6ec0a50a6d7d0e6746eda15f9e",
+    "observed_origin_codex_phase_9": "c73accb431d2bc6ec0a50a6d7d0e6746eda15f9e",
+    "observed_local_branch": "c73accb431d2bc6ec0a50a6d7d0e6746eda15f9e",
+    "all_three_equal": true,
+    "code_candidate_is_ancestor_of_evidence_commit": true,
+    "commits_since_approved_phase9_audit": [
+      "f737bd4 audit: record phase 9 cowork approval",
+      "034d204 docs: record phase 9 audit transition",
+      "72371b8 chore: bind phase 9 a5 observability packet",
+      "221ddac chore: amend a5 determinism test scope",
+      "9fc8a09 feat: add phase 9 a5 observability evidence",
+      "c73accb audit: seal phase 9 a5 observability evidence"
+    ],
+    "all_code_confined_to_the_code_candidate": true,
+    "evidence_commit_code_changes": 0,
+    "evidence_commit_contents": "7 report artifacts, 43,178 insertions, zero source/test/config/data/script paths",
+    "tracked_working_tree_divergence": "none",
+    "untracked_paths_excluded": [
+      ".claude/agents/phase9-implementer.md",
+      ".claude/skills/phase9-runner/",
+      "reports/phase9/COWORK_SESSION_HANDOFF.md",
+      "reports/phase9/PHASE9_RESEAL_HANDOFF.md"
+    ],
+    "review_basis": "Every determination was read from the committed object database. No working-tree content was substituted for a commit."
+  },
+  "a5_requirement_determination": {
+    "requirement_text": "The pipeline must separately count emitted signals, admitted entries, fills, open-at-end positions, and scored completed round trips, with synthetic coverage at the exact SPY 1.5 sigma and QQQ 1.8 sigma thresholds including pre-score warm-up and a score boundary.",
+    "counter_1_emitted_signals": {
+      "status": "MET",
+      "where": "ActivityCounts.emitted_signals, with entry_signals/exit_signals split and a validator enforcing emitted_signals == entry_signals + exit_signals."
+    },
+    "counter_2_admitted_entries": {
+      "status": "MET",
+      "where": "ActivityCounts.admitted_entries, derived only from route observations whose outcome is ADMITTED and which carry a durable entry_reservation_id and parent_client_order_id. ActivityRouteObservation._admission_identity rejects an admission without durable identity and rejects a non-admission that claims one."
+    },
+    "counter_3_fills": {
+      "status": "MET",
+      "where": "ActivityCounts.fills, with buy_fills/sell_fills split and a validator enforcing fills == buy_fills + sell_fills. Fills are de-duplicated by fill_id and a conflicting repeat of the same fill_id fails closed."
+    },
+    "counter_4_open_at_end_positions": {
+      "status": "MET",
+      "where": "ActivityEvidence.open_positions, computed from integer-scaled inventory at the labelled boundary, with inventory_boundary explicitly 'score_end_minus' when scoped and 'replay_end' when unscoped. A negative inventory fails closed."
+    },
+    "counter_5_scored_completed_round_trips": {
+      "status": "MET",
+      "where": "ActivityEvidence.completed_round_trips, selected by score_start <= entry_time <= exit_time < score_end, plus per-symbol ActivityRoundTripCount. The selection is cross-checked against BacktestResult.round_trip_trades and raises on any disagreement.",
+      "cowork_note": "This is exactly the scoring rule Cowork recorded in self-correction SC-1 during the Option E review, and the implementation reproduces it rather than inventing a second definition."
+    },
+    "separateness": {
+      "status": "MET",
+      "basis": "The five counters are distinct fields, not a derived aggregate. They are emitted per scope (whole_replay, pre_score, in_score, post_score) and per symbol plus an unscoped total, so a symbol that emitted signals but scored no round trip is legible as such rather than collapsing to a single zero."
+    },
+    "threshold_coverage_spy_1_5_sigma": {
+      "status": "MET",
+      "test": "tests/strategies/test_mean_reversion.py::test_a5_real_threshold_prior_window",
+      "cases": "close 98.49 enters, 98.50 enters (inclusive at the exact threshold), 98.51 does not",
+      "cowork_arithmetic_check": "The prior window is [99.0, 101.0] x 10, so mean = 100.0 and population standard deviation = 1.0. The 1.5 sigma entry boundary is therefore exactly 98.50, which the parameterization brackets on both sides and pins at the boundary itself."
+    },
+    "threshold_coverage_qqq_1_8_sigma": {
+      "status": "MET",
+      "test": "same test, symbol QQQ",
+      "cases": "close 98.19 enters, 98.20 enters (inclusive at the exact threshold), 98.21 does not",
+      "cowork_arithmetic_check": "The 1.8 sigma boundary against the same mean and standard deviation is exactly 98.20, bracketed and pinned identically."
+    },
+    "threshold_cross_discrimination": {
+      "status": "MET_AND_STRONGER_THAN_REQUIRED",
+      "detail": "A shared close of 98.35 is asserted to enter for SPY and not to enter for QQQ. That single parameterization proves the two thresholds are genuinely distinct rather than both resolving to one value, which a pair of independent single-symbol tests would not have caught.",
+      "method_note": "The expected boundary values are independent literals derived from a hand-constructed window, not read back from the production indicator. The test's own docstring records this: 'Literal prior mean=100/std=1; no production indicator oracle.' A test that asked the implementation what the threshold was would have proved nothing."
+    },
+    "pre_score_warm_up": {
+      "status": "MET",
+      "test": "tests/backtest/test_a5_observability.py::test_pre_score_admission_and_in_score_fill_have_separate_times",
+      "detail": "An entry admitted before score_start whose fill lands inside the scoring window yields pre_score.admitted_entries == 1, in_score.admitted_entries == 0 and in_score.buy_fills == 1. Warm-up activity is attributed to the correct scope on each counter independently rather than being discarded or double-counted.",
+      "supporting": "The strategy-level threshold test additionally asserts that all twenty warm-up bars emit no signal before the window is full."
+    },
+    "score_boundary": {
+      "status": "MET",
+      "tests": [
+        "test_scoring_boundary_inventory_uses_fill_time",
+        "test_no_exact_end_bar_retains_suffix_and_boundary_inventory",
+        "test_early_truncation_never_claims_boundary_coverage",
+        "test_activity_bounds_cannot_relabel_an_outside_equity_mark"
+      ],
+      "detail": "Entry and exit times are parameterized around the boundary and asserted against open_positions and completed_round_trips. The boundary test additionally asserts completed_round_trips == compute_metrics(result).trades.trade_count, binding the new counter to the existing scoring authority so the two can never drift, and asserts a conservation identity: for every one of the five sub-counters, whole_replay equals pre_score + in_score + post_score.",
+      "cowork_note": "The conservation identity is what makes the scope decomposition trustworthy. Without it, a scope could silently drop or duplicate events and every individual assertion would still pass."
+    },
+    "overall": "MET. Every element of A-5's text is satisfied, and two elements (cross-threshold discrimination and scope conservation) are satisfied more strongly than the text required."
+  },
+  "the_decisive_verification": {
+    "why_a5_existed": "During the one authorized Option E holdout pass, SPY and QQQ produced trade_count 0. That single number could not distinguish 'the strategy never signalled' from 'it signalled, was rejected' from 'it signalled, was admitted, and simply never closed a round trip inside the scoring window'. Cowork raised A-5 because a future holdout run through that pipeline would spend a scarce window on numbers nobody could interpret.",
+    "test": "tests/backtest/test_a5_observability.py::test_zero_rejected_and_unfilled_are_distinct",
+    "what_it_asserts": "The helper _five(result) returns exactly the five A-5 counters as a tuple, and the parameterization asserts three distinct outcomes: no signal at all yields (0, 0, 0, 0, 0); a signal emitted and rejected yields (1, 0, 0, 0, 0); a signal emitted and admitted but never filled yields (1, 1, 0, 0, 0).",
+    "cowork_assessment": "The three states that were indistinguishable during the holdout now produce three different tuples, and that distinction is pinned by a regression test rather than by convention. This is the specific defect A-5 named, and it is closed.",
+    "end_to_end_confirmation": {
+      "test": "test_real_threshold_shared_engine_to_verified_activity, parameterized by symbol",
+      "detail": "A real replay is run, artifacts are published, and the hash-verified artifacts are read back. It then asserts emitted_signals == 2, admitted_entries == 1, buy_fills >= 1, open_positions == 1 and completed_round_trips == verified.metrics.trades.trade_count == 0.",
+      "cowork_note": "That assertion set is the SPY/QQQ situation itself: signals emitted, an entry admitted, a fill taken, a position still open at the boundary, and zero scored round trips. Under the old pipeline this was reported as '0 trades' and was uninterpretable. It is now fully legible end to end, through the verified artifact reader rather than only in memory."
+    },
+    "unavailable_is_never_zero": {
+      "status": "MET",
+      "layers": [
+        "Model: a legacy BacktestResult has activity None, which is absence, not zero (test_a5_legacy_activity_is_explicitly_unavailable).",
+        "Writer and reader: a legacy result publishes activity.json with availability 'unavailable' and reason 'legacy_result_without_activity', and the reader returns activity None (test_a5_legacy_output_is_unavailable_never_zero).",
+        "Runner: a genuinely inactive but successful run publishes availability 'complete' with all counters explicitly 0 and inventory_boundary 'replay_end' (test_a5_successful_inactive_run_has_evidenced_zero_activity)."
+      ],
+      "cowork_assessment": "'We did not measure' and 'we measured zero' can no longer be confused in either direction. Given that A-5 exists because a zero was misread, this distinction matters as much as the counters themselves, and it is the part of the design Cowork would have flagged had it been missing."
+    }
+  },
+  "design_integrity_findings": {
+    "evidence_cannot_be_asserted": {
+      "mechanism": "_derive_activity_fields is a pure projection over raw bar and route observations, accepted fills and ledger trades. BacktestResult._validate re-derives every claimed field and raises 'activity claimed fields disagree with canonical run evidence' on any mismatch, and model_config now carries revalidate_instances='always' so reconstruction is revalidated too.",
+      "cowork_assessment": "The counters are not a reporting layer bolted onto the run; they are re-derived and cross-checked against the canonical result. A report that claimed numbers the run did not produce would fail construction. This is the difference between observability that can be trusted under adversarial conditions and observability that merely looks informative."
+    },
+    "fail_closed_at_production": {
+      "mechanism": "run_backtest raises 'incomplete successful engine activity evidence' if any engine event is neither an advance nor a route with a receipt, and raises if len(bar_observations) != engine_summary.bars_processed.",
+      "cowork_assessment": "Evidence is produced or the run fails. The field is Optional in the model only so that legacy results remain representable as explicitly unavailable; on the live path it is not optional in practice."
+    },
+    "no_manufactured_trades": {
+      "mechanism": "The derivation checks existing FIFO records against accepted legs and raises 'activity replay round trips disagree with accepted fill quantities'. Its comment states the intent: check the existing records 'without manufacturing trades or redefining partial matches as closed episodes'.",
+      "cowork_assessment": "Given that Phase 9's capital-safety incident was a partial-fill lifecycle defect, an observability layer that quietly reclassified partial matches as closed round trips would have been worse than no observability. It does not."
+    },
+    "honest_coverage_semantics": {
+      "mechanism": "ActivityCoverage's docstring states it reports 'Observed bar-end coverage, not an assertion of gap-free market data', and boundary_reached / exact_end_bar are None when unscoped.",
+      "cowork_assessment": "Correctly scoped. Coverage claims only what was observed."
+    },
+    "scoped_rebuild": {
+      "mechanism": "_scope_result_to_scoring_window rebuilds activity with the scoping bounds rather than carrying forward unscoped counters.",
+      "cowork_assessment": "Correct; otherwise a scoped result would carry whole-replay counters and reintroduce the ambiguity A-5 removes."
+    }
+  },
+  "gate_audit_fail_determination": {
+    "cowork_position": "The formal FAIL is a scope tripwire, not a gate failure. Cowork verified this from the audit's own structure rather than accepting the framing in the request.",
+    "component_verdicts_recorded_by_the_auditor": {
+      "committed_and_tracked_paths": "PASS",
+      "independent_closure_identity": "PASS",
+      "required_execution_gates": "PASS",
+      "untracked_scope": "FAIL"
+    },
+    "sole_blocking_finding": {
+      "id": "UNAPPROVED_CONCURRENT_UNTRACKED_ARTIFACT",
+      "path": "reports/phase9/a5_observability_implementation_report.json",
+      "bytes": 308243,
+      "sha256": "13a26f7cc70e70fdaee87f5dae1fe299665be1b147215bdda54c8e697b5b7832",
+      "auditor_note": "created_by_this_auditor false; contents_used_as_gate_evidence false",
+      "mechanism": "The preflight assertion no_unapproved_extra_untracked_paths raised a RuntimeError, which aborted the run with a FAIL verdict after all fourteen gates had already returned exit code 0."
+    },
+    "what_cowork_verified_independently": [
+      "All 14 gates recorded exit code 0: a5-focused normal and optimized, capital-full-ten-suite normal and optimized, cross-mode-and-artifact-regression normal and optimized, amendment-1 determinism normal and optimized, amendment-1 ruff and black on the added path, ruff and black on the exact allowed paths, diff-check and staged-diff-check.",
+      "66 recorded checks contain no failing entry; the only failure was the aborting preflight assertion.",
+      "The index SHA-256 is identical before and after the gate run (150e0e5750ac8ffc2134143c93b7c231e9e1b5dd78d167ec7393ae1be9f19ec3), and HEAD and origin were 9fc8a097 at both ends, so no tracked file changed during the audit.",
+      "Exactly two untracked paths appeared during the run, and both are now committed with the hashes stated in this request.",
+      "The engine identity artifact's concurrent appearance was expressly contemplated in the request and was recorded separately; only the implementation report was not, which is why it tripped the wire."
+    ],
+    "correction_assessment": {
+      "verdict_recorded": "PASS_AFTER_CONCURRENT_EVIDENCE_RECONCILIATION",
+      "original_preserved_byte_for_byte": true,
+      "original_fail_overwritten": false,
+      "original_gate_result_values_changed": false,
+      "cowork_verified_original_audit_hash": "5f8305d923e046ab32301d3fddac3f99d234c3a2515356f08ae0121d15c25025 matches the committed blob",
+      "failed_checks_in_correction": 0,
+      "gates_rerun_by_correction": false,
+      "correction_states_this_plainly": true,
+      "reconciliation_scope": "Two named paths with exact bound hashes, not a blanket waiver."
+    },
+    "cowork_conclusion": "The auditor behaved correctly. An auditor that shrugged at unexpected files appearing mid-run would be worth nothing, and this one refused to proceed even though every substantive gate had passed. The correction is append-only, preserves the original bytes, reruns nothing it did not verify, and says so. Cowork accepts the pair as the audit record, reading the FAIL and the correction together as the request asks. The FAIL does not reflect any defect in the candidate."
+  },
+  "engine_identity_verification": {
+    "method": "Cowork read the 87-entry ordered closure manifest, independently hashed every path with git cat-file blob at the code candidate, and rebuilt sha256(json.dumps({'artifact_schema_version': ASV, 'source_digests': identity-sorted, 'run_id_schema_version': RSV}, sort_keys=True, separators=(',',':'))). Cowork did not import or execute the production helper.",
+    "closure_entries": 87,
+    "per_entry_mismatches_vs_committed_blobs": 0,
+    "canonical_payload_bytes": 11383,
+    "cowork_recomputed_new_identity": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+    "expected_new_identity": "3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb",
+    "match": true,
+    "cowork_recomputed_predecessor_at_7fbcb39_with_schema_3": "acddf79d8298aaa115874f76b143af4dc4157ce65195568ecc0779fb4eea2b9d",
+    "predecessor_match": true,
+    "changed_closure_entries": 3,
+    "changed_closure_identities": [
+      "tradebot.backtest.artifacts",
+      "tradebot.backtest.models",
+      "tradebot.backtest.runner"
+    ],
+    "added_or_removed_closure_entries": 0,
+    "artifact_reader_outside_closure": {
+      "claimed": false,
+      "cowork_verified": false,
+      "note": "src/tradebot/backtest/artifact_reader.py is a consumer, not an engine module. The artifact's claim that it lies outside the 87-entry closure is correct, and it is separately hash-bound rather than omitted silently."
+    },
+    "schema_version_effect": {
+      "artifact_schema_version": "3 -> 4",
+      "run_id_schema_version": "3 -> 4",
+      "cowork_control_computation": "Recomputing the same 87 candidate digests under the old 3/3 constants yields 77e0ab0d5d060be9c16588810332fb94371814f09a190a0d7862d0db1ae06c9b, which is not the claimed identity. The schema bump is therefore a real and correctly captured contributor to 3f6dd377, not an unrecorded change.",
+      "assessment": "Correct and desirable. The run-ID namespace break guarantees a post-A-5 run can never collide with a pre-A-5 run ID, so the 12 preserved receipts remain unambiguously distinguishable from anything produced later."
+    }
+  },
+  "prohibition_verification": {
+    "config_changes": 0,
+    "data_changes": 0,
+    "scripts_changes": 0,
+    "strategy_yaml_changes": 0,
+    "gate_a_thresholds_at_candidate": {
+      "minimum_oos_round_trips": 100,
+      "minimum_oos_profit_factor": "1.2",
+      "maximum_drawdown_pct": "10.0",
+      "final_holdout_months": 12,
+      "worker_count": 14,
+      "unchanged": true
+    },
+    "strategies_enabled": 0,
+    "task8_seal_receipt_sidecar_terminal_incident_manifest_artifacts_modified": 0,
+    "repo_wide_skip_xfail_markers": "26 at the approved Phase 9 candidate, 26 at the A-5 candidate — unchanged",
+    "three_approved_skips_are_pre_existing_environment_conditionals": {
+      "verified": true,
+      "detail": "test_rejects_run_dir_symlink (Windows symlink creation unavailable), test_replay_is_select_only_under_update_hook (this sqlite3 build lacks Connection.set_update_hook), and test_environment_guard_rejects_each_known_bypass (mutation syntax unavailable) all exist at the previously approved candidate 9979d0fc. A-5 introduced no new skip or xfail."
+    },
+    "test_deletions": {
+      "total_deleted_lines_across_test_files": 7,
+      "all_in": "tests/backtest/test_artifacts.py",
+      "nature": "The expected-artifact-name tuple gained activity.json, a docstring was updated, and one failure-injection switched from 'fail the second os.replace call' to 'fail when the destination is control_activations.jsonl'. The positional form broke only because activity.json became alphabetically first; the name-based form is strictly more robust.",
+      "assessment": "This is the permitted category of changed expectation: an intentional schema change forced a mechanical update, and the update strengthens the test rather than weakening it. No test function was deleted, renamed away, skipped, xfailed or had an assertion weakened."
+    },
+    "prior_cowork_verdicts_committed_byte_unaltered": {
+      "task8_partial_fill_lifecycle_cowork_review.json": "616bf0dedaa673b0b9a503ba4bde1221d2d3eef5671ab3c2aa1fe09037c092bb — verified unaltered",
+      "phase9_cowork_audit.json": "8904cc434a4a286a127f96895c9cd5d4cd094b2e0f7bdc22455056fbdce21fa6 — verified unaltered",
+      "superseded_2026_08_22_rejection": "c1e571cdb5e682fd559c17765ce567ae187af59943608b23c993446b3af65592 — still recoverable at 9979d0fc and earlier"
+    },
+    "evidence_hashes_verified": {
+      "method": "Every stated hash recomputed from the committed blob at the evidence commit.",
+      "implementation_report": "13a26f7cc70e70fdaee87f5dae1fe299665be1b147215bdda54c8e697b5b7832 — MATCH",
+      "engine_identity": "9f8c329c084bb1cbae24e9cd34275c4566a8687b01c37dbfaf9fe957982b11a6 — MATCH",
+      "original_gate_audit": "5f8305d923e046ab32301d3fddac3f99d234c3a2515356f08ae0121d15c25025 — MATCH",
+      "gate_audit_correction": "5c96ed7e12007fe7ffea808a61710a50f5cdd52b130d0feec87894f87f40d713 — MATCH",
+      "codex_review": "265be30f632a44e7472d308a8ceb6b8cded96df3e3354d76a7788f057a8be5b3 — MATCH",
+      "reseal": "136ddade679cde3c65613970117e96c18df30cb897ee81deec1dd8a1c6ed19ff — MATCH",
+      "cowork_request": "38a47a95dbe8509abe84c049ea69e131d2c854cd98a468276a64286aa0424ff7 — MATCH",
+      "mismatches": 0
+    }
+  },
+  "findings": [
+    {
+      "id": "CW-A5-F1",
+      "severity": "MINOR",
+      "class": "process",
+      "title": "Two authorized agents wrote into one worktree during an active gate audit",
+      "detail": "The FAIL was produced because an independently dispatched identity/evidence assembler wrote reports/phase9/a5_observability_engine_identity.json and reports/phase9/a5_observability_implementation_report.json into the same worktree while the gate audit was running. The identity artifact had been contemplated in the audit request; the implementation report had not, so it tripped the no_unapproved_extra_untracked_paths preflight.",
+      "impact": "None on the candidate. All fourteen gates had already passed, the index was byte-identical before and after, and neither concurrent artifact was used as gate evidence. The cost was an aborted audit and a second reconciliation pass.",
+      "why_cowork_records_it": "The auditor was right and the process was wrong. The durable risk is not this FAIL but the precedent: every time a FAIL is correctly explained away, the next explanation is cheaper to accept. A gate audit is the one place where an unexplained file appearing mid-run must remain alarming.",
+      "recommendation": "Serialize evidence assembly and gate auditing, or enumerate every expected concurrent artifact path in the audit request before the audit starts. Do not widen the preflight to tolerate unexpected paths in general."
+    },
+    {
+      "id": "CW-A5-F2",
+      "severity": "OBSERVATION",
+      "class": "evidence_chain",
+      "title": "The reconciliation rests on an in-session human waiver, which is the one link not reproducible from artifacts",
+      "detail": "The correction records reconciliation_authority.source as 'Explicit user instruction in this correction task'. Everything else in this chain can be re-derived from committed bytes; this step cannot.",
+      "mitigating": "The waiver is narrowly scoped to two named paths with exact bound hashes and byte counts, and both artifacts are now committed at exactly those hashes, which Cowork verified. That is the correct way to grant such a waiver.",
+      "recommendation": "Keep the precedent narrow. A future reconciliation should again name exact paths and hashes rather than a category of file or a time window."
+    },
+    {
+      "id": "CW-A5-F3",
+      "severity": "OBSERVATION",
+      "class": "disclosed_limitation",
+      "title": "Historical RED evidence was not reproduced, and could not be",
+      "detail": "The gate audit records not_rerun: a5-red-before-production, reason 'Historical RED cannot be reproduced at GREEN committed candidate without unauthorized changes'. That is correct and unavoidable.",
+      "impact": "Cowork's acceptance that the tests were written before the implementation rests on the implementation report's RED record, not on anything Cowork or the gate auditor observed. The tests' content is independently persuasive regardless of authoring order, so this does not affect the determination.",
+      "recommendation": "None. Recorded so no reader mistakes TDD ordering for something independently reproduced."
+    },
+    {
+      "id": "CW-A5-F4",
+      "severity": "OBSERVATION",
+      "class": "disclosed_auditor_limitation",
+      "title": "Cowork could not execute the test suite and did not",
+      "detail": "The shell available to this session is a Linux VM running Python 3.10.12; the project requires a newer interpreter and its virtual environment is a Windows .venv that cannot be executed from that VM. Cowork ran no pytest, no ruff, no black and no production code.",
+      "what_cowork_did_instead": "Read the production and test source at the exact candidate and assessed it directly; independently recomputed the 87-entry engine identity and its predecessor; independently recomputed all seven evidence hashes; independently checked the threshold arithmetic; verified the index-stability and gate-exit evidence inside the audit; and verified the prohibition set against the committed tree.",
+      "impact": "Cowork's acceptance of 3,143 passed / 3 skipped in both modes rests on the gate audit and its correction. Cowork verified their candidate binding, index stability, per-gate exit codes and engine-identity method, but did not re-execute the runs.",
+      "recommendation": "State this limitation in any handoff that relies on this adjudication."
+    },
+    {
+      "id": "CW-A5-F5",
+      "severity": "OBSERVATION",
+      "class": "forward_compatibility",
+      "title": "The artifact and run-ID schema bump to 4 breaks the comparison namespace with all pre-A-5 output",
+      "detail": "ARTIFACT_SCHEMA_VERSION and RUN_ID_SCHEMA_VERSION both move 3 to 4, which changes the engine identity and the run-ID derivation. This is declared, intentional, and the reason acddf79d becomes 3f6dd377.",
+      "assessment": "Correct and beneficial: a post-A-5 run can never collide with a pre-A-5 run ID, so the 12 preserved receipts and 3 terminal records under f9f52f49 stay unambiguously separate from anything produced later.",
+      "recommendation": "Any future comparison against pre-A-5 artifacts must account for the namespace break explicitly. Do not let a later reader mistake this identity change for a semantic or policy change; it is neither."
+    }
+  ],
+  "finding_counts": {
+    "Blocking": 0,
+    "Critical": 0,
+    "Important": 0,
+    "Minor": 1,
+    "Observation": 4
+  },
+  "closure_effect": {
+    "what_closing_a5_does": "It removes the observability prerequisite that Cowork attached to any future holdout execution adjudication. The pipeline can now distinguish 'no signal' from 'signalled and rejected' from 'signalled, admitted, unfilled' from 'no scored round trip', so a future holdout window would produce numbers that can be interpreted.",
+    "what_closing_a5_does_not_do": [
+      "It does not change the existing result. Task 8 remains EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A, and 30 scored round trips against a required 100 is unchanged and unimproved.",
+      "It does not re-score, reinterpret or retrospectively instrument the 12 receipts or 3 terminal records. They remain bound to engine identity f9f52f49 and to their original interpretation.",
+      "It does not authorize a future holdout execution. That still requires fresh explicit authorization from Mark followed by a separate Cowork execution adjudication.",
+      "It does not authorize Gate A, Gate B, paper trading, live trading, Phase 10, broker, account or order endpoints, credentials, network access, strategy enablement, or any strategy, configuration, parameter, policy, window or cost change.",
+      "It does not reuse, extend or reinterpret the exhausted Option E authority, and the 2025-08-01..2026-08-01 window remains consumed."
+    ],
+    "a5_was_met_not_waived": "A-5 was recorded as non-downgradeable specifically so it could not be weakened or declared satisfied by assertion. It closes here because it was met on its literal terms, each of which Cowork checked against the committed source and tests rather than against the implementation report's claims."
+  },
+  "authorizations_granted": [
+    "Closure of condition A-5 for exact code candidate 9fc8a09794be21dc1f8bd6fde682c8614d8bbfeb and engine identity 3f6dd377780a7874820aabe21421d35250e6e964059143fa9e306264404d54bb.",
+    "Recording A-5 as CLOSED (met, not waived) in the phase state and project documentation."
+  ],
+  "authorizations_withheld": [
+    "any holdout execution, rerun, retry, resume or reuse",
+    "reuse, extension or reinterpretation of the exhausted Option E authority",
+    "any retroactive completion marker or retrospective counters over historical receipts",
+    "Gate A",
+    "Gate B",
+    "paper trading",
+    "live trading",
+    "Phase 10 entry",
+    "broker, account or order endpoint access",
+    "credential access",
+    "network access",
+    "strategy enablement",
+    "any strategy, configuration, parameter, policy, fold, window, cost or data change",
+    "any modification to the original seal or to incident, rejection, receipt, sidecar or terminal evidence"
+  ],
+  "conditions_on_this_closure": [
+    {
+      "id": "CL-1",
+      "condition": "Record A-5 as CLOSED with the basis MET_NOT_WAIVED, bound to exact candidate 9fc8a097 and engine identity 3f6dd377. A future reader must be able to see that it closed because the requirement was satisfied, not because it was set aside."
+    },
+    {
+      "id": "CL-2",
+      "condition": "The original gate audit FAIL and its append-only correction are an inseparable evidence pair. Cite them together. The FAIL must not be described anywhere as if it had been withdrawn, and the correction must not be cited alone."
+    },
+    {
+      "id": "CL-3",
+      "condition": "Before any future holdout execution adjudication is requested, address CW-A5-F1: serialize evidence assembly against gate auditing, or pre-declare every expected concurrent artifact path. The next audit should not trip the same wire."
+    },
+    {
+      "id": "CL-4",
+      "condition": "Any future request that relies on this adjudication must carry the 30-against-100 result verbatim alongside it, so that closing an observability prerequisite is never read as progress toward Gate A."
+    }
+  ],
+  "cowork_statement": "Cowork adjudicated only whether A-5 may close, and read the exact committed candidate rather than any working-tree substitute. Where a claim could be reproduced rather than accepted, Cowork reproduced it: the 87-entry engine identity at schema 4/4 and its predecessor at 3/3, the control computation showing the schema bump is a real contributor, all seven evidence hashes, the sigma boundary arithmetic from the literal prior window, and the prohibition set against the committed tree. Cowork read the production code and the tests directly rather than relying on the implementation report, because A-5 is a claim about what the pipeline can distinguish and only the code and its regressions can settle that. The formal FAIL was examined on its own terms and found to be a scope tripwire that fired after all fourteen gates had passed, with the index byte-identical before and after; the auditor was right to stop, and the correction is append-only and honest about what it did not rerun. Cowork could not run the suite and says so rather than implying otherwise. A-5 closes because it was met. It does not make the strategies work, it does not improve 30 scored round trips against a required 100, and it authorizes nothing. What it does is ensure that the next scarce holdout window, if Mark ever chooses to spend one, produces numbers somebody can read. That was the whole point of raising it.",
+  "next_required_step": "Record A-5 as CLOSED under CL-1 through CL-4. Phase 9 governance and evidence remain complete and the Phase 9 consolidated audit at 9979d0fc remains approved and unaffected. No further Cowork determination is outstanding on A-5. Any future holdout execution remains Mark's decision, requires fresh explicit authorization, and requires a separate Cowork execution adjudication."
+}
