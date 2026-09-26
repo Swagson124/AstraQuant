@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "artifact_kind": "phase9b_spec_review_approval",
+  "record_policy": "append_only",
+  "recorded_at_utc": "2026-09-26",
+  "status": "plan_review_remediated_pending_human_review",
+  "prompt_context": {
+    "assistant_statement": "Phase 9B written specification is independently approved, committed, and pushed at e5dfa8142e3bf2c5d4dec89bdd7002da910b186a.",
+    "assistant_review_question": "Does it capture what you want? Reply yes to authorize creation of the detailed implementation plan.",
+    "user_reply_verbatim": "yes",
+    "user_reply_is_verbatim": true,
+    "interpretation": "Mark approved the written specification and authorized creation and review of the detailed implementation-plan package only."
+  },
+  "approved_specification": {
+    "path": "docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md",
+    "commit": "e5dfa8142e3bf2c5d4dec89bdd7002da910b186a",
+    "sha256": "f1e329f734392eb60a53f03bd65372cd78499ecc3ad705d657b61a5a182c73b5",
+    "bytes": 49110,
+    "approval_scope": "The concrete written specification as committed; no source, test, configuration, data or execution action is included."
+  },
+  "plan_package": {
+    "plan_path": "docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md",
+    "plan_sha256": "b7216cb33eff15b8667929622b01093e7e2b912eff43a4eecfb03d0ce9793d05",
+    "plan_bytes": 237208,
+    "task_count": 26,
+    "action_count": 130,
+    "project_path": "PROJECT.md",
+    "readme_path": "README.md",
+    "state_path": "automation/claude/phase9-state.json",
+    "approval_record_path": "reports/phase9b/phase9b_spec_review_approval.json",
+    "status_after_write": "plan_review_remediated_pending_human_review",
+    "next_task": "phase-9b-implementation-plan-review"
+  },
+  "independent_review_remediation": {
+    "status": "COMPLETE_PENDING_HUMAN_REVIEW_AFTER_SECOND_FRESH_REJECTION_REMEDIATION",
+    "scope_unchanged": true,
+    "approved_specification_changed": false,
+    "implementation_authorized": false,
+    "resolved_findings": [
+      "Authenticated typed development-data capability is mandatory and reverified at every library boundary before non-authority I/O or execution.",
+      "Git sealing uses the one canonical predecessor-only I -> H -> E -> A chain, with H^ == I, E^ == H, A^ == E, exact implementation/evidence no-drift comparisons, and no containing-commit self-claim.",
+      "Candidate fields use lifetime_bars, neutral_rearm_bars, window and entry_threshold end to end without alias translation.",
+      "Every custody, preflight, manifest validator/sealer, typed raw-loader, trial-ledger append, receipt read, bound-file verifier, cache lookup, runner, coordinator entry, reporter, implementation-review verifier, independent evidence reviewer, development-review verifier, Cowork verifier and post-audit-state verifier boundary has the nine-case authority matrix, boundary-local downstream spies, zero-call assertions and a valid positive control.",
+      "The typed raw-byte parser has concrete expected-code coverage for canonical time and 15-minute identity, recursive duplicate keys, symbol/timeframe/fields, exact half-open bounds, duplicates/conflicts, OHLC, finite positive prices, finite nonnegative volume, session/calendar, partial/missing bars and adjustment lineage, including positive boundary controls.",
+      "H1 contains the concrete ARMED/ACTIVE/WAIT_NEUTRAL implementation and training-prefix warm-up retained into the first score bar; Task 17 uses a separate post-human-approval record plus literal allowed/governance/gate/review/evidence paths; Task 14 owns typed command/result capture and every pre-candidate verifier; pseudo-values and unnamed principal helpers are removed.",
+      "Required costs validate as exactly (1, 2) at runtime and CLI prohibition tests recurse through all subparsers."
+    ],
+    "next_task": "phase-9b-implementation-plan-review"
+  },
+  "final_plan_review_remediation": {
+    "status": "SECOND_FRESH_REVIEW_REMEDIATED_PENDING_HUMAN_REVIEW",
+    "task_heading_count": 26,
+    "checkbox_action_count": 130,
+    "task_reference_protocol": "The explicit 1-26 task-number/title map is normative; every Task N reference resolves through it.",
+    "resolved_findings": [
+      "H1 training-prefix warm-up retains exactly 20 prior closes into the first score bar, suppresses warm-up signals/orders, starts score ARMED and carries no portfolio/risk/journal state; lifetime_bars age-zero, exact lifetime exit, exact neutral_rearm_bars arming and next-bar-only re-entry have named owning regressions.",
+      "Gate evidence has typed passed, failed, errors, skipped, xfailed, and xpassed counts with fail-closed exact-baseline acceptance.",
+      "Candidate, evidence-seal, and Cowork boundaries reject both Git index drift and working-tree drift.",
+      "Episode floors are tested independently at costs 1 and 2 for total 99/100 and per-fold 19/20 boundaries.",
+      "Runtime cost multipliers equal exactly (1, 2), rejecting duplicate, reversed, and extra tuples.",
+      "CLI prohibition auditing recursively visits every nested subparser action with a nested forbidden-option probe.",
+      "All five Review Focus entries name their owning task or tasks and exact test function."
+    ],
+    "governance_execution_order": "After human plan approval: Task 17 creates governance bootstrap G over committed package P; Tasks 1-16 end at S; Task 18 creates human custody-preparation authority commit C with C^ == S; Task 19 seals the manifest in M with M^ == C; Task 20 designates I == M and performs gates/review; Task 21 creates execution-authority commit H with H^ == I; then E^ == H and A^ == E.",
+    "custody_and_execution_are_distinct_human_stops": true,
+    "project_milestone": 100,
+    "implementation_authorized": false,
+    "data_access_authorized": false,
+    "trading_authorized": false
+  },
+  "final_independent_review_corrections": {
+    "status": "COMPLETE_PENDING_HUMAN_REVIEW",
+    "scope_unchanged": true,
+    "task_heading_count": 26,
+    "checkbox_action_count": 130,
+    "resolved_findings": [
+      "Phase9BPolicy enforces the complete exact ordered baseline, hypothesis identifiers, H1 lifetime/rearm values, H2 windows/thresholds and instrument-disposition map; parameterized regressions reject missing, extra, duplicate, reordered and changed values in every tuple/map dimension, and strict YAML loading rejects duplicate keys.",
+      "Custody sealing records partial rows as immutable exclusion evidence while excluding them from coverage; authenticated load rechecks the same evidence and requires one complete eligible bar for every expected slot. Seal-through-load accepts partial-plus-complete for one slot and sealing rejects partial-only coverage before writing.",
+      "Task 17 receives the actual human plan-approval response as explicit external input, requires exact equality to yes before any write, records the received value unchanged and proves absent or non-exact responses cause zero artifact writes."
+    ],
+    "approved_specification_changed": false,
+    "implementation_authorized": false,
+    "data_access_authorized": false,
+    "trading_authorized": false
+  },
+  "canonical_partial_evidence_correction": {
+    "status": "COMPLETE_PENDING_HUMAN_REVIEW",
+    "scope_unchanged": true,
+    "shared_constructor": "build_partial_bar_evidence",
+    "sealed_fields": [
+      "source_repo_relative_path",
+      "source_sha256",
+      "line_number",
+      "timestamp",
+      "end_timestamp",
+      "symbol",
+      "timeframe",
+      "row_identity_sha256"
+    ],
+    "seal_and_load_use_identical_constructor_arguments": true,
+    "positive_exact_round_trip_regression": "test_seal_through_load_accepts_partial_plus_complete_for_same_expected_slot",
+    "partial_only_missing_slot_regression": "test_seal_rejects_expected_slot_covered_only_by_partial_row",
+    "direct_ad_hoc_evidence_construction_forbidden": true,
+    "implementation_authorized": false,
+    "data_access_authorized": false,
+    "trading_authorized": false
+  },
+  "remediated_package_bindings": {
+    "binding_rule": "Exact checkout bytes for the four non-self package files after review remediation; this artifact's own identity is reported externally.",
+    "files": [
+      {
+        "path": "PROJECT.md",
+        "bytes": 763652,
+        "sha256": "0020f194a895431fe314c82406d041223c8669082304ae348093276b604c1acc"
+      },
+      {
+        "path": "README.md",
+        "bytes": 14470,
+        "sha256": "2cc1ebef5ced03f8735f1cbdf468fd49d501a2ca470248ef039f33dbff3091d3"
+      },
+      {
+        "path": "automation/claude/phase9-state.json",
+        "bytes": 17215,
+        "sha256": "bae7ffc4ffc3e6648e2c17f3e4e7e1f56ea768fb9ad7471a8f8d3511bb64c2ef"
+      },
+      {
+        "path": "docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md",
+        "bytes": 237208,
+        "sha256": "b7216cb33eff15b8667929622b01093e7e2b912eff43a4eecfb03d0ce9793d05"
+      }
+    ]
+  },
+  "authority_granted": {
+    "write_detailed_implementation_plan": true,
+    "self_review_plan": true,
+    "independent_read_only_plan_review": true,
+    "update_project_readme_state_for_plan_review_status": true,
+    "create_this_append_only_approval_record": true
+  },
+  "allowed_paths": [
+    "PROJECT.md",
+    "README.md",
+    "automation/claude/phase9-state.json",
+    "docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md",
+    "reports/phase9b/phase9b_spec_review_approval.json"
+  ],
+  "withheld_authorities": {
+    "implementation": false,
+    "source_changes": false,
+    "test_changes_or_execution": false,
+    "configuration_changes": false,
+    "raw_data_access_or_preparation": false,
+    "development_data_execution": false,
+    "backtests": false,
+    "network": false,
+    "credentials": false,
+    "broker_account_or_order_endpoints": false,
+    "future_holdout_access_or_execution": false,
+    "consumed_holdout_reuse": false,
+    "gate_a": false,
+    "gate_b": false,
+    "phase10_entry": false,
+    "paper_trading": false,
+    "live_trading": false,
+    "strategy_enablement": false,
+    "staging_commit_or_push": false
+  },
+  "preserved_facts": {
+    "phase9_and_a5_complete": true,
+    "a5_disposition": "CLOSED_MET_NOT_WAIVED",
+    "task8_disposition": "EXECUTED_EVIDENCE_PRESERVED_RESULT_INSUFFICIENT_FOR_GATE_A",
+    "historical_scored_round_trips": 30,
+    "historical_minimum_round_trips": 100,
+    "gate_a_blocked": true,
+    "all_deployed_strategies_disabled": true,
+    "option_e_exhausted": true,
+    "prior_evidence_immutable": true
+  },
+  "canonical_future_git_chain": "I -> H -> E -> A",
+  "pre_candidate_governance_chain": "P -> G -> T01 through T16 (S) -> C -> M, with I == M",
+  "git_chain_rule": "I is the implementation candidate; H^ == I with no implementation drift; E^ == H with no implementation drift; A^ == E with no implementation or evidence drift. Cowork receives all identities externally.",
+  "non_self_reference_rule": "This artifact does not contain its own SHA-256, byte length, or a future containing-commit claim. Exact checkout-byte identity is reported externally after writing.",
+  "implementation_authorized": false,
+  "data_access_authorized": false,
+  "trading_authorized": false
+}

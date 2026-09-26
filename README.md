@@ -32,12 +32,34 @@ The predecessor engine identity remains
 at `7fbcb39ef3d248b7d75281d4c52c948ed54136b8`; artifact/run-ID schema 4/4 is distinct
 from predecessor 3/3 and from historical holdout evidence.
 
-**Phase 9B SPY redesign is `design_approved_spec_pending_review`.** Mark approved the roadmap
-amendment before Phase 10 and authorized writing its specification only. Implementation and data
+**Phase 9B SPY redesign is `plan_review_remediated_pending_human_review`.** Mark approved the
+written specification with the exact reply `yes`; the approved specification is committed at
+`e5dfa8142e3bf2c5d4dec89bdd7002da910b186a`. The 26-task/130-action plan has incorporated the three
+final independent-review corrections and is frozen for human plan review. Implementation and data
 execution have not begun. Workflow status is `human_required`; `next_task` is
-`phase-9b-written-spec-review`. The remaining roadmap is written-spec review, then
-implementation-plan approval. See the
-[Phase 9B design](docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md).
+`phase-9b-implementation-plan-review`. PROJECT.md section 100 governs the current milestone. See
+the [Phase 9B design](docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md)
+and [remediated plan](docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md).
+
+The future Git custody chain is exactly `I -> H -> E -> A`: implementation candidate `I`, separate
+authority-record commit `H`, evidence commit `E`, and audit-ready commit `A`. Each commit binds only
+predecessors; no file claims its own containing commit. Cowork must receive all four identities and
+verify `H^ == I`, `E^ == H`, `A^ == E`, zero implementation drift after `I`, and zero evidence
+drift from `E` to `A`.
+
+Before that canonical candidate chain, governance bootstrap `G` follows the committed approved-plan
+package `P`; implementation Tasks 1-16 end at `S`; a separate human custody-preparation authority is
+committed as `C` with `C^ == S`; and manifest-seal commit `M` has `M^ == C` and is designated `I`.
+Custody authority permits only literal development-input inspection and manifest sealing. A later,
+distinct human execution authority is required for `H`; no raw input opens before `C`, and no run
+starts before `H`.
+
+The policy accepts only the complete exact ordered candidate grid and exact ordered instrument
+dispositions. One shared canonical constructor binds every excluded partial row identically during
+seal and load to its normalized repository-relative path, exact source hash, one-based line and row
+identity. Partial rows remain immutable exclusion evidence, never coverage, and every expected
+eligible slot still requires a complete bar. Future Task 17 approval recording requires
+the actual external response to equal `yes` before any write and records that received value.
 
 The design limits future authorized research to local SPY development data in half-open
 `[2021-01-04, 2025-08-01)`. The consumed `[2025-08-01, 2026-08-01)` year is permanently excluded
@@ -175,9 +197,12 @@ python scripts/run_validation.py --validation-config <validation.yaml> --dataset
 
 This tooling is implemented, with historical verification recorded in the approved evidence.
 Phase 9 governance/evidence deliverables are complete; Task 8 remains insufficient for Gate A.
-Phase 9 and A-5 engineering/audit are complete. Phase 9B has a written design pending Mark's
-review, followed by implementation-plan approval. No implementation or data execution has begun.
-Gate A remains blocked and no paper trading is authorized.
+Phase 9 and A-5 engineering/audit are complete. Mark approved the written Phase 9B specification;
+the detailed implementation plan has incorporated the three final independent-review corrections and remains pending
+his review. Its 26 tasks require authenticated authority at every data/execution/review boundary and use
+non-self-referential implementation/evidence/audit commits. Implementation and raw development-data
+access remain unauthorized. Gate A remains blocked, Phase 10 has not started, and no paper or live
+trading is authorized.
 
 ## Repository map and docs index
 
@@ -194,6 +219,8 @@ reports/        Machine-readable generated artifacts for downstream review
 - [`AGENTS.md`](AGENTS.md) — standing repository and automation instructions.
 - [`CLAUDE.md`](CLAUDE.md) — provider-quota-only implementation-worker guidance.
 - [`SPEC.md`](SPEC.md) — original requirements and strategy hypotheses.
+- [`docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md`](docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md) — human-approved Phase 9B design.
+- [`docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md`](docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md) — final-review-corrected 26-task/130-action Phase 9B plan pending human review; not implementation, custody, data, or execution authority.
 - [`config/`](config/) — configuration files; secrets belong only in `.env`.
 - [`src/tradebot/`](src/tradebot/) — application source.
 - [`tests/`](tests/) — automated tests.

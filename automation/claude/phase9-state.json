@@ -5,8 +5,8 @@
   "branch": "codex/phase-9",
   "phase8_audited_commit": "5d036f951f939801b6fdcce34221e776ccb16a92",
   "phase9_base_commit": "469031ae2328eaf77cc0351dbf91196b6ccc4228",
-  "last_completed_head": "7fbcb39ef3d248b7d75281d4c52c948ed54136b8",
-  "last_completed_head_subject": "fix: harden partial-fill lifecycle remediation",
+  "last_completed_head": "e5dfa8142e3bf2c5d4dec89bdd7002da910b186a",
+  "last_completed_head_subject": "docs: approve phase 9b spy redesign specification",
   "completed_gates": [
     "phase8-consolidated-cowork-audit",
     "phase9-canonical-stage-path-ordering",
@@ -37,18 +37,18 @@
     "phase9-task8-executed-evidence-preserved-result-insufficient-for-gate-a",
     "phase-9-task-9-documentation-and-audit-ready-closure",
     "phase-9-consolidated-cowork-audit",
-    "phase-9-a5-observability-cowork-closure"
+    "phase-9-a5-observability-cowork-closure",
+    "phase-9b-written-spec-human-approved"
   ],
-  "next_task": "phase-9b-written-spec-review",
+  "next_task": "phase-9b-implementation-plan-review",
   "remaining_roadmap": [
-    "phase-9b-written-spec-review",
     "phase-9b-implementation-plan-approval"
   ],
   "open_findings": [
     "Validation remains insufficient for Gate A: 30 scored round trips vs 100 minimum. This result is unchanged and unimproved; qualifying validation evidence is absent."
   ],
   "human_boundaries": [
-    "Mark approved the Phase 9B roadmap amendment and specification writing only. Review the written specification, then approve a separate implementation plan. No implementation or data access/execution is authorized by the in-session yes or this writing milestone.",
+    "Mark approved the written Phase 9B specification with the exact reply yes. The detailed implementation plan is drafted and now requires human review. This approval authorizes plan writing/review only; no implementation or data access/execution is authorized.",
     "Option E authority is exhausted. No reuse, extension, reinterpretation, retry, resume, holdout rerun, retroactive completion marker or retrospective counters over historical receipts is authorized.",
     "A-5 closure removes only the observability prerequisite. Any future holdout execution still requires fresh explicit Mark authorization and separate Cowork execution adjudication, with CW-A5-F1 process controls addressed first. The consumed 2025-08-01..2026-08-01 window cannot be reused or assigned a new dataset or policy identity.",
     "Gate A remains blocked; Gate B, paper and live trading remain unauthorized. No broker/account/order endpoints, credentials, network or data access is authorized.",
@@ -61,7 +61,7 @@
     "human_required",
     "complete"
   ],
-  "notes": "Phase 9 and A-5 engineering/audit remain complete; A-5 is CLOSED / MET / NOT_WAIVED. Task 8 remains EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A: 30 scored round trips vs 100 minimum, unchanged and unimproved. Phase 9B is design_approved_spec_pending_review. Mark approved the roadmap amendment before Phase 10 and authorized writing the specification only. The workflow is human_required for written-spec review, then implementation-plan approval. No implementation or data execution has begun. Historical last_completed_head/subject and all completed gates remain unchanged. PROJECT.md section 98 and reports/phase9b/phase9b_design_authorization.json govern the current writing milestone; section 97 and the original A-5 audit/correction pair retain their historical authority and limitations. Gate A is blocked and Phase 10 is not started.",
+  "notes": "Phase 9 and A-5 engineering/audit remain complete; A-5 is CLOSED / MET / NOT_WAIVED. Task 8 remains EXECUTED, EVIDENCE PRESERVED, RESULT INSUFFICIENT FOR GATE A: 30 scored round trips vs 100 minimum, unchanged and unimproved. Mark approved the written Phase 9B specification with the exact reply yes at e5dfa8142e3bf2c5d4dec89bdd7002da910b186a. The 26-task/130-action implementation plan has incorporated the final independent-review corrections, including one shared canonical partial-evidence constructor used identically by seal and load with exact path/hash/line/row identity round-trip proof. It remains pending human review; implementation and data execution remain unauthorized. The canonical future chain is I -> H -> E -> A with no containing-commit self-claim. PROJECT.md section 100 and reports/phase9b/phase9b_spec_review_approval.json govern the current plan-writing milestone; section 97 and the original A-5 audit/correction pair retain their historical authority and limitations. Gate A is blocked and Phase 10 is not started.",
   "phase9_governance_evidence_complete": true,
   "audit": {
     "decision": "APPROVED",
@@ -82,15 +82,15 @@
     "observability_closure_changes_this_result": false
   },
   "roadmap_decision": {
-    "status": "design_approved_spec_pending_review",
-    "authority": "Mark in-session response yes, supplied in the current writing request; preceding design recorded as a governance summary, not a verbatim transcript.",
-    "decision": "Phase 9B SPY-only bounded redesign and development revalidation amendment before Phase 10; specification writing only.",
-    "required_decision_wording": "Mark must review the written Phase 9B specification; implementation-plan approval follows. No implementation or data execution is authorized now.",
-    "next_task": "phase-9b-written-spec-review",
+    "status": "plan_review_remediated_pending_human_review",
+    "authority": "Mark's exact in-session reply yes to the explicit written-spec review question authorizes writing and reviewing the detailed implementation plan only.",
+    "decision": "The written Phase 9B SPY-only specification is human-approved; the detailed implementation plan is independently reviewed, remediated and pending human review.",
+    "required_decision_wording": "Mark must review the detailed Phase 9B implementation plan and confirm it captures the approved specification. No implementation or data execution is authorized now.",
+    "next_task": "phase-9b-implementation-plan-review",
     "pending_reselection": false,
     "prior_a5_selection": "Completed; preserved historically in PROJECT.md sections 96-97 and reports/phase9/phase9_governance_transition.json."
   },
-  "remaining_roadmap_scope": "Written-spec review followed by implementation-plan approval for Phase 9B only. Phase 9/A-5 engineering and audits remain complete. No implementation/data execution, future holdout, Gate A, Phase 10 or trading authority is implied.",
+  "remaining_roadmap_scope": "Implementation-plan review/approval for Phase 9B only. Phase 9/A-5 engineering and audits remain complete. No implementation/data execution, future holdout, Gate A, Phase 10 or trading authority is implied.",
   "a5": {
     "id": "A-5",
     "status": "CLOSED",
@@ -203,20 +203,39 @@
     ]
   },
   "historical_phase9_cowork_test_execution_limitation": "Cowork did not execute pytest, Ruff, Black or production code. Its acceptance of the 2,036 passed and 1 skipped normal and optimized results rests on the independent final gate audit at remediation commit 7fbcb39ef3d248b7d75281d4c52c948ed54136b8, with its append-only correction; this transition reruns none of those checks.",
-  "governance_transition": "reports/phase9b/phase9b_design_authorization.json",
+  "governance_transition": "reports/phase9b/phase9b_spec_review_approval.json",
   "updated_at_utc": "2026-09-26",
   "project_complete": false,
   "a5_engineering_audit_complete": true,
   "phase9b": {
-    "status": "design_approved_spec_pending_review",
+    "status": "plan_review_remediated_pending_human_review",
     "baseline_commit": "4168b4e965f96551ccd588b8441f0dc3358a029d",
     "spec_path": "docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md",
     "authorization_path": "reports/phase9b/phase9b_design_authorization.json",
-    "project_milestone": 98,
+    "spec_approval_path": "reports/phase9b/phase9b_spec_review_approval.json",
+    "spec_approval_commit": "e5dfa8142e3bf2c5d4dec89bdd7002da910b186a",
+    "spec_sha256": "f1e329f734392eb60a53f03bd65372cd78499ecc3ad705d657b61a5a182c73b5",
+    "plan_path": "docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md",
+    "plan_sha256": "b7216cb33eff15b8667929622b01093e7e2b912eff43a4eecfb03d0ce9793d05",
+    "plan_bytes": 237208,
+    "plan_task_count": 26,
+    "plan_action_count": 130,
+    "independent_plan_review_remediated": true,
+    "final_independent_review_corrections_complete": true,
+    "canonical_partial_evidence_correction_complete": true,
+    "canonical_future_git_chain": "I -> H -> E -> A",
+    "pre_candidate_governance_chain": "P -> G -> T01 through T16 (S) -> C -> M, with I == M",
+    "authority_record_commit_required": true,
+    "project_milestone": 100,
     "verbatim_response": "yes",
-    "authorized_action": "write_specification_only",
+    "authorized_action": "write_and_review_implementation_plan_only",
+    "spec_human_approved": true,
+    "plan_drafted": true,
+    "plan_human_approved": false,
     "implementation_started": false,
     "implementation_authorized": false,
+    "custody_preparation_authorized": false,
+    "development_dataset_manifest_sealed": false,
     "data_access_authorized": false,
     "data_execution_authorized": false,
     "strategy_enablement_authorized": false,
