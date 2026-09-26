@@ -32,11 +32,35 @@ The predecessor engine identity remains
 at `7fbcb39ef3d248b7d75281d4c52c948ed54136b8`; artifact/run-ID schema 4/4 is distinct
 from predecessor 3/3 and from historical holdout evidence.
 
-Workflow status is `human_required`; `next_task` is
-`phase-9-insufficient-validation-roadmap-decision`. `remaining_roadmap` is empty for completed
-Phase 9/A-5 engineering/audit. This does not mean Gate A eligibility or project completion.
+**Phase 9B SPY redesign is `design_approved_spec_pending_review`.** Mark approved the roadmap
+amendment before Phase 10 and authorized writing its specification only. Implementation and data
+execution have not begun. Workflow status is `human_required`; `next_task` is
+`phase-9b-written-spec-review`. The remaining roadmap is written-spec review, then
+implementation-plan approval. See the
+[Phase 9B design](docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md).
 
-Mark must choose a roadmap response to insufficient validation evidence: 30 scored round trips vs 100 minimum. An affirmative Gate A decision is not supportable on current evidence; no paper trading is authorized.
+The design limits future authorized research to local SPY development data in half-open
+`[2021-01-04, 2025-08-01)`. The consumed `[2025-08-01, 2026-08-01)` year is permanently excluded
+from training, warm-up, scoring, state reconstruction, calibration, debugging and provider
+substitution. All data >=2026-08-01 remains untouched and inaccessible in Phase 9B. QQQ is frozen,
+GLD/BTC parked and USO unchanged/disabled. Signal-episode rearming/lifetime and causal detrended
+volatility-normalized displacement are separate bounded hypotheses. Neither is implemented here.
+The shared engine, risk, sizing, protection and UTC/session contracts remain frozen.
+
+Five chronological nested outer folds use inner-only selection. At each of 1x and 2x costs,
+require >=100 completed entry-to-flat episodes per selected strategy procedure, >=20 per fold,
+positive net, PF >=1.2, drawdown <10%, profitable neighboring parameters, and zero-inclusive
+risk-control visibility with activation behavior proven by synthetic gates. Absence of natural
+market-period activations is acceptable and must not incentivize parameter manipulation. 3x is
+diagnostic. Existing completed FIFO round-trip reporting stays separate. A-5
+counters are diagnostic only; never pool costs, instruments, candidate runs, partial fills or
+overlapping folds to inflate the sample. If both bounded hypotheses fail, stop and park SPY.
+No automatic combination, expansion, profitability claim or paper-trading date is promised.
+
+Future confirmation requires its own seal, explicit Mark authorization, Cowork execution
+adjudication and genuinely untouched data. That protocol must define fresh permitted warm-up and
+state rebuilding without bridging the forbidden year. No future holdout access is authorized.
+The existing 30 scored round trips vs 100 minimum result is unchanged; Gate A remains blocked.
 
 The original `reports/phase9/a5_observability_gate_audit.json` **FAIL**
 (SHA-256 `5f8305d923e046ab32301d3fddac3f99d234c3a2515356f08ae0121d15c25025`) and
@@ -70,8 +94,9 @@ additionally requires Mark's explicit in-session confirmation. All strategies re
 No candidate, strategy, configuration, parameter, fold, window, cost, data or policy-semantic
 change is authorized. All seals and historical evidence remain immutable.
 
-Current governance is recorded in `reports/phase9/a5_observability_governance_transition.json`
-and PROJECT.md section 97. The earlier `reports/phase9/phase9_governance_transition.json`
+Current Phase 9B governance is recorded in `reports/phase9b/phase9b_design_authorization.json`
+and PROJECT.md section 98. A-5 closure remains recorded in
+`reports/phase9/a5_observability_governance_transition.json` and section 97. The earlier `reports/phase9/phase9_governance_transition.json`
 and historical milestones remain unchanged. This repository is development software, not financial
 advice, and no command documented here places paper or live orders.
 
@@ -150,8 +175,9 @@ python scripts/run_validation.py --validation-config <validation.yaml> --dataset
 
 This tooling is implemented, with historical verification recorded in the approved evidence.
 Phase 9 governance/evidence deliverables are complete; Task 8 remains insufficient for Gate A.
-Phase 9 and A-5 engineering/audit are complete; the workflow is human_required for Mark's
-insufficient-validation roadmap decision. Gate A remains blocked and no paper trading is authorized.
+Phase 9 and A-5 engineering/audit are complete. Phase 9B has a written design pending Mark's
+review, followed by implementation-plan approval. No implementation or data execution has begun.
+Gate A remains blocked and no paper trading is authorized.
 
 ## Repository map and docs index
 
