@@ -233,6 +233,33 @@ def test_policy_rejects_nonfinite_thresholds(field: str, bad: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "spellings",
+    (
+        ("1.00", "1.50", "2.00"),
+        ("1", "1.5", "2.0"),
+        ("1.0", "1.50", "2.0"),
+    ),
+)
+def test_policy_rejects_noncanonical_h2_threshold_spellings(
+    spellings: tuple[str, str, str],
+) -> None:
+    payload = committed_policy_payload()
+    set_nested(payload, "h2.entry_thresholds", spellings)
+    with pytest.raises(ValidationError, match="approved exact ordered"):
+        Phase9BPolicy.model_validate(payload)
+
+
+def test_every_accepted_policy_builds_the_exact_registry() -> None:
+    policy = Phase9BPolicy.model_validate(committed_policy_payload())
+    assert policy.h2.entry_thresholds == ("1.0", "1.5", "2.0")
+    assert tuple(item.candidate_id for item in build_candidate_registry(policy)) == (
+        "B0",
+        *(f"H1-L{lifetime:03d}-R{rearm}" for lifetime in (8, 16, 32) for rearm in (1, 2, 3)),
+        *(f"H2-N{window:03d}-K{code}" for window in (20, 40, 80) for code in (100, 150, 200)),
+    )
+
+
+@pytest.mark.parametrize(
     "field,bad",
     (
         ("required_cost_multipliers", [True, 2]),

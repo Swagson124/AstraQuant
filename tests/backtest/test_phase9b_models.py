@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
@@ -138,6 +138,66 @@ def test_models_are_frozen_and_reject_unknown_fields() -> None:
         )
 
 
+def test_nested_mapping_fields_are_immutable_after_validation() -> None:
+    policy = committed_policy()
+    dataset_file = Phase9BDatasetFile(
+        relative_path="data/spy.jsonl",
+        byte_length=1,
+        content_sha256="a" * 64,
+        row_count=1,
+        complete_row_count=1,
+        partial_row_count=0,
+        first_timestamp=utc("2021-01-04"),
+        last_timestamp=utc("2021-01-04"),
+        symbol="SPY",
+        timeframe="15min",
+        provenance={"provider": "sealed-local"},
+    )
+    manifest = Phase9BDatasetManifest(
+        schema_version=1,
+        symbol="SPY",
+        timeframe="15min",
+        start=utc("2021-01-04"),
+        end=utc("2025-08-01"),
+        files=(dataset_file,),
+        allowed_relative_paths=("data/spy.jsonl",),
+        adjustment_lineage={"status": "known_nonconflicting"},
+        calendar_identity={"name": "XNYS"},
+        coverage={"expected_count": 1},
+        excluded_partial_bars=({"identity": {"symbol": "SPY"}},),
+        custody_authority_sha256="b" * 64,
+    )
+    mutations = (
+        (policy.instrument_dispositions, "SPY", "frozen"),
+        (dataset_file.provenance, "provider", "changed"),
+        (manifest.adjustment_lineage, "status", "changed"),
+        (manifest.calendar_identity, "name", "changed"),
+        (manifest.coverage, "expected_count", 2),
+        (manifest.excluded_partial_bars[0], "identity", {"symbol": "QQQ"}),
+        (manifest.excluded_partial_bars[0]["identity"], "symbol", "QQQ"),
+    )
+    for mapping, key, value in mutations:
+        with pytest.raises(TypeError):
+            mapping[key] = value
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    (
+        Phase9BPolicy,
+        Phase9BDatasetManifest,
+        Phase9BRunKey,
+        Phase9BTrialRecord,
+        Phase9BRunReceipt,
+    ),
+)
+@pytest.mark.parametrize("bad", (True, 1.0))
+def test_every_schema_version_rejects_bool_and_float(model_type: type[object], bad: object) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        model_type.model_validate({"schema_version": bad})
+    assert ("schema_version",) in {tuple(error["loc"]) for error in exc_info.value.errors()}
+
+
 @pytest.mark.parametrize(
     "start,end",
     (
@@ -207,6 +267,20 @@ def test_candidate_registry_is_exact_and_ordered() -> None:
         *(f"H2-N{window:03d}-K{code}" for window in (20, 40, 80) for code in (100, 150, 200)),
     )
     assert items[0].parameters == ()
+
+
+@pytest.mark.parametrize("precision", (1, 2))
+def test_candidate_ids_and_neighbors_ignore_ambient_decimal_precision(precision: int) -> None:
+    expected_ids = tuple(item.candidate_id for item in registry())
+    expected_neighbors = immediate_neighbor_ids(candidate("H2-N040-K150"), registry())
+    with localcontext() as context:
+        context.prec = precision
+        hostile_registry = registry()
+        hostile_candidate = next(
+            item for item in hostile_registry if item.candidate_id == "H2-N040-K150"
+        )
+        assert tuple(item.candidate_id for item in hostile_registry) == expected_ids
+        assert immediate_neighbor_ids(hostile_candidate, hostile_registry) == expected_neighbors
 
 
 @pytest.mark.parametrize(

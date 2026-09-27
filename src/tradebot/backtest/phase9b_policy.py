@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 from pathlib import Path
 
 import yaml
@@ -11,6 +10,7 @@ from tradebot.backtest.phase9b_models import (
     Phase9BCandidate,
     Phase9BFamily,
     Phase9BPolicy,
+    phase9b_h2_threshold_code,
 )
 
 
@@ -71,10 +71,10 @@ def build_candidate_registry(policy: Phase9BPolicy) -> tuple[Phase9BCandidate, .
     )
     candidates.extend(
         Phase9BCandidate(
-            candidate_id=f"H2-N{window:03d}-K{int(threshold * 100):03d}",
+            candidate_id=f"H2-N{window:03d}-K{phase9b_h2_threshold_code(threshold):03d}",
             family=Phase9BFamily.H2,
             parameters=(
-                ("entry_threshold", format(threshold, "f")),
+                ("entry_threshold", threshold),
                 ("window", str(window)),
             ),
         )
@@ -103,15 +103,15 @@ def _exact_registry() -> tuple[Phase9BCandidate, ...]:
     )
     candidates.extend(
         Phase9BCandidate(
-            candidate_id=f"H2-N{window:03d}-K{int(threshold * 100):03d}",
+            candidate_id=f"H2-N{window:03d}-K{phase9b_h2_threshold_code(threshold):03d}",
             family=Phase9BFamily.H2,
             parameters=(
-                ("entry_threshold", format(threshold, "f")),
+                ("entry_threshold", threshold),
                 ("window", str(window)),
             ),
         )
         for window in (20, 40, 80)
-        for threshold in (Decimal("1.0"), Decimal("1.5"), Decimal("2.0"))
+        for threshold in ("1.0", "1.5", "2.0")
     )
     return tuple(candidates)
 
@@ -140,13 +140,16 @@ def immediate_neighbor_ids(
         first_axis = (8, 16, 32)
         second_axis = (1, 2, 3)
     else:
-        coordinates = (int(values["window"]), int(Decimal(values["entry_threshold"]) * 100))
+        coordinates = (
+            int(values["window"]),
+            phase9b_h2_threshold_code(values["entry_threshold"]),
+        )
 
         def coordinates_for(item: Phase9BCandidate) -> tuple[int, int]:
             item_values = dict(item.parameters)
             return (
                 int(item_values["window"]),
-                int(Decimal(item_values["entry_threshold"]) * 100),
+                phase9b_h2_threshold_code(item_values["entry_threshold"]),
             )
 
         first_axis = (20, 40, 80)

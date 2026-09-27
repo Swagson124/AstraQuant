@@ -2,19 +2,102 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 CandidateParameters = tuple[tuple[str, str], ...]
+PHASE9B_H2_ENTRY_THRESHOLD_CODES = (("1.0", 100), ("1.5", 150), ("2.0", 200))
+
+
+class FrozenMapping(Mapping[str, object]):
+    """Tuple-backed recursively immutable mapping with deterministic order."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, value: Mapping[str, object]) -> None:
+        object.__setattr__(
+            self,
+            "_items",
+            tuple((key, _freeze_value(item)) for key, item in value.items()),
+        )
+
+    def __getitem__(self, key: str) -> object:
+        for candidate, value in self._items:
+            if candidate == key:
+                return value
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return (key for key, _ in self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise TypeError("FrozenMapping is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise TypeError("FrozenMapping is immutable")
+
+
+def _freeze_value(value: object) -> object:
+    if isinstance(value, FrozenMapping):
+        return value
+    if isinstance(value, Mapping):
+        return FrozenMapping(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_value(item) for item in value)
+    return value
+
+
+def _thaw_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _thaw_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_thaw_value(item) for item in value)
+    if isinstance(value, frozenset):
+        return tuple(_thaw_value(item) for item in value)
+    return value
+
+
+def phase9b_h2_threshold_code(value: str) -> int:
+    """Return the fixed ID code for one canonical H2 threshold spelling."""
+    for threshold, code in PHASE9B_H2_ENTRY_THRESHOLD_CODES:
+        if value == threshold:
+            return code
+    raise ValueError("H2 entry_threshold is outside the approved canonical vocabulary")
 
 
 class _Phase9BModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
+
+
+class _Phase9BSchemaModel(_Phase9BModel):
+    schema_version: StrictInt
+
+    @field_validator("schema_version")
+    @classmethod
+    def _exact_schema_version(cls, value: int) -> int:
+        if value != 1:
+            raise ValueError("schema_version must equal integer 1")
+        return value
 
 
 def _require_utc(value: datetime) -> datetime:
@@ -125,7 +208,7 @@ class Phase9BCandidate(_Phase9BModel):
                 raise ValueError("H2 entry_threshold is outside the approved grid")
             if values["window"] not in {"20", "40", "80"}:
                 raise ValueError("H2 window is outside the approved grid")
-            code = int(Decimal(values["entry_threshold"]) * 100)
+            code = phase9b_h2_threshold_code(values["entry_threshold"])
             expected_id = f"H2-N{int(values['window']):03d}-K{code:03d}"
             expected_parameters = self.parameters
         if self.candidate_id != expected_id or self.parameters != expected_parameters:
@@ -171,10 +254,19 @@ class Phase9BDatasetFile(_Phase9BModel):
     last_timestamp: datetime
     symbol: Literal["SPY"]
     timeframe: Literal["15min"]
-    provenance: dict[str, str]
+    provenance: Mapping[str, str]
 
     _utc_first = field_validator("first_timestamp")(_require_utc)
     _utc_last = field_validator("last_timestamp")(_require_utc)
+
+    @field_validator("provenance")
+    @classmethod
+    def _immutable_provenance(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+        return FrozenMapping(value)
+
+    @field_serializer("provenance")
+    def _serialize_provenance(self, value: Mapping[str, str]) -> object:
+        return _thaw_value(value)
 
     @model_validator(mode="after")
     def _counts_and_bounds(self) -> Phase9BDatasetFile:
@@ -185,22 +277,42 @@ class Phase9BDatasetFile(_Phase9BModel):
         return self
 
 
-class Phase9BDatasetManifest(_Phase9BModel):
-    schema_version: Literal[1]
+class Phase9BDatasetManifest(_Phase9BSchemaModel):
     symbol: Literal["SPY"]
     timeframe: Literal["15min"]
     start: datetime
     end: datetime
     files: tuple[Phase9BDatasetFile, ...]
     allowed_relative_paths: tuple[str, ...]
-    adjustment_lineage: dict[str, str]
-    calendar_identity: dict[str, str]
-    coverage: dict[str, int | str]
-    excluded_partial_bars: tuple[dict[str, object], ...]
+    adjustment_lineage: Mapping[str, str]
+    calendar_identity: Mapping[str, str]
+    coverage: Mapping[str, int | str]
+    excluded_partial_bars: tuple[Mapping[str, object], ...]
     custody_authority_sha256: Sha256
 
     _utc_start = field_validator("start")(_require_utc)
     _utc_end = field_validator("end")(_require_utc)
+
+    @field_validator("adjustment_lineage", "calendar_identity", "coverage")
+    @classmethod
+    def _immutable_metadata(cls, value: Mapping[str, object]) -> Mapping[str, object]:
+        return FrozenMapping(value)
+
+    @field_validator("excluded_partial_bars")
+    @classmethod
+    def _immutable_partial_bars(
+        cls, value: tuple[Mapping[str, object], ...]
+    ) -> tuple[Mapping[str, object], ...]:
+        return tuple(FrozenMapping(item) for item in value)
+
+    @field_serializer(
+        "adjustment_lineage",
+        "calendar_identity",
+        "coverage",
+        "excluded_partial_bars",
+    )
+    def _serialize_manifest_mapping(self, value: object) -> object:
+        return _thaw_value(value)
 
     @model_validator(mode="after")
     def _ordered_manifest(self) -> Phase9BDatasetManifest:
@@ -212,9 +324,8 @@ class Phase9BDatasetManifest(_Phase9BModel):
         return self
 
 
-class Phase9BRunKey(_Phase9BModel):
+class Phase9BRunKey(_Phase9BSchemaModel):
     namespace: Literal["phase9b-spy-redesign-v1"]
-    schema_version: Literal[1]
     policy_sha256: Sha256
     plan_sha256: Sha256
     candidate: Phase9BCandidate
@@ -240,8 +351,7 @@ class Phase9BFileBinding(_Phase9BModel):
     sha256: Sha256
 
 
-class Phase9BTrialRecord(_Phase9BModel):
-    schema_version: Literal[1]
+class Phase9BTrialRecord(_Phase9BSchemaModel):
     run_key: Phase9BRunKey
     attempt_id: str
     parent_retry_id: str | None
@@ -261,8 +371,7 @@ class Phase9BTrialRecord(_Phase9BModel):
         return None if value is None else _require_utc(value)
 
 
-class Phase9BRunReceipt(_Phase9BModel):
-    schema_version: Literal[1]
+class Phase9BRunReceipt(_Phase9BSchemaModel):
     run_key: Phase9BRunKey
     attempt_id: str
     output_files: tuple[Phase9BFileBinding, ...]
@@ -404,12 +513,11 @@ class H1Grid(_Phase9BModel):
 
 class H2Grid(_Phase9BModel):
     windows: tuple[StrictInt, ...]
-    entry_thresholds: tuple[Decimal, ...]
+    entry_thresholds: tuple[StrictStr, ...]
 
 
-class Phase9BPolicy(_Phase9BModel):
+class Phase9BPolicy(_Phase9BSchemaModel):
     namespace: Literal["phase9b-spy-redesign-v1"]
-    schema_version: Literal[1]
     instrument: Literal["SPY"]
     timeframe: Literal["15min"]
     development: Phase9BInterval
@@ -426,12 +534,21 @@ class Phase9BPolicy(_Phase9BModel):
     minimum_profit_factor: Decimal
     maximum_drawdown_pct: Decimal
     seed: StrictInt
-    instrument_dispositions: dict[str, str]
+    instrument_dispositions: Mapping[str, str]
 
     _utc_reserved = field_validator("reserved_from")(_require_utc)
     _finite_thresholds = field_validator("minimum_profit_factor", "maximum_drawdown_pct")(
         _require_finite
     )
+
+    @field_validator("instrument_dispositions")
+    @classmethod
+    def _immutable_dispositions(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+        return FrozenMapping(value)
+
+    @field_serializer("instrument_dispositions")
+    def _serialize_dispositions(self, value: Mapping[str, str]) -> object:
+        return _thaw_value(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -439,12 +556,16 @@ class Phase9BPolicy(_Phase9BModel):
         if not isinstance(raw, dict):
             raise ValueError("Phase 9B policy must be a mapping")
         dispositions = raw.get("instrument_dispositions")
-        if not isinstance(dispositions, dict) or tuple(dispositions.items()) != (
-            ("SPY", "redesign"),
-            ("QQQ", "frozen"),
-            ("GLD", "parked"),
-            ("BTC/USD", "parked"),
-            ("USO", "unchanged_disabled_control"),
+        if dispositions is not None and (
+            not isinstance(dispositions, Mapping)
+            or tuple(dispositions.items())
+            != (
+                ("SPY", "redesign"),
+                ("QQQ", "frozen"),
+                ("GLD", "parked"),
+                ("BTC/USD", "parked"),
+                ("USO", "unchanged_disabled_control"),
+            )
         ):
             raise ValueError("instrument_dispositions must equal the approved exact ordered map")
         return raw
@@ -458,7 +579,7 @@ class Phase9BPolicy(_Phase9BModel):
             (
                 "H2 entry_thresholds",
                 self.h2.entry_thresholds,
-                (Decimal("1.0"), Decimal("1.5"), Decimal("2.0")),
+                tuple(value for value, _ in PHASE9B_H2_ENTRY_THRESHOLD_CODES),
             ),
             ("hypothesis_ids", self.hypothesis_ids, ("H1", "H2")),
         )
