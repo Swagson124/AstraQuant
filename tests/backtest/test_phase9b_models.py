@@ -181,6 +181,96 @@ def test_nested_mapping_fields_are_immutable_after_validation() -> None:
             mapping[key] = value
 
 
+def complete_schema_payload(model_type: type[object]) -> dict[str, object]:
+    if model_type is Phase9BPolicy:
+        return committed_policy().model_dump(mode="python")
+
+    dataset_file = Phase9BDatasetFile(
+        relative_path="data/spy.jsonl",
+        byte_length=1,
+        content_sha256="a" * 64,
+        row_count=1,
+        complete_row_count=1,
+        partial_row_count=0,
+        first_timestamp=utc("2021-01-04"),
+        last_timestamp=utc("2021-01-04"),
+        symbol="SPY",
+        timeframe="15min",
+        provenance={"provider": "sealed-local"},
+    )
+    manifest = Phase9BDatasetManifest(
+        schema_version=1,
+        symbol="SPY",
+        timeframe="15min",
+        start=utc("2021-01-04"),
+        end=utc("2025-08-01"),
+        files=(dataset_file,),
+        allowed_relative_paths=("data/spy.jsonl",),
+        adjustment_lineage={"status": "known_nonconflicting"},
+        calendar_identity={"name": "XNYS"},
+        coverage={"expected_count": 1},
+        excluded_partial_bars=(),
+        custody_authority_sha256="b" * 64,
+    )
+    if model_type is Phase9BDatasetManifest:
+        return manifest.model_dump(mode="python")
+
+    fold = Phase9BOuterFold(
+        fold_id="O1",
+        training=Phase9BInterval(start=utc("2021-01-04"), end=utc("2022-08-01")),
+        score=Phase9BInterval(start=utc("2022-08-01"), end=utc("2023-02-01")),
+    )
+    run_key = Phase9BRunKey(
+        schema_version=1,
+        namespace="phase9b-spy-redesign-v1",
+        policy_sha256="c" * 64,
+        plan_sha256="d" * 64,
+        candidate=candidate("H1-L008-R1"),
+        code_closure_sha256="e" * 64,
+        engine_sha256="f" * 64,
+        risk_sha256="1" * 64,
+        config_sha256="2" * 64,
+        cost_sha256="3" * 64,
+        dataset_sha256="4" * 64,
+        transform_sha256="5" * 64,
+        calendar_sha256="6" * 64,
+        fold=fold,
+        role="outer",
+        cost_multiplier=1,
+        environment_sha256="7" * 64,
+        seed=0,
+        digest="8" * 64,
+    )
+    if model_type is Phase9BRunKey:
+        return run_key.model_dump(mode="python")
+
+    if model_type is Phase9BTrialRecord:
+        return Phase9BTrialRecord(
+            schema_version=1,
+            run_key=run_key,
+            attempt_id="attempt-0001",
+            parent_retry_id=None,
+            creation_reason="preregistered",
+            selection_visible=False,
+            result="not_run",
+            primary_classification="INCOMPLETE_EXECUTION",
+            failure_reasons=(),
+            artifact_sha256s=(),
+            disposition="preserve",
+        ).model_dump(mode="python")
+
+    if model_type is Phase9BRunReceipt:
+        return Phase9BRunReceipt(
+            schema_version=1,
+            run_key=run_key,
+            attempt_id="attempt-0001",
+            output_files=(),
+            status="complete",
+        ).model_dump(mode="python")
+
+    pytest.fail(f"unhandled schema-bearing model: {model_type!r}")
+
+
 @pytest.mark.parametrize(
     "model_type",
     (
@@ -193,9 +283,10 @@ def test_nested_mapping_fields_are_immutable_after_validation() -> None:
 )
 @pytest.mark.parametrize("bad", (True, 1.0))
 def test_every_schema_version_rejects_bool_and_float(model_type: type[object], bad: object) -> None:
-    with pytest.raises(ValidationError) as exc_info:
-        model_type.model_validate({"schema_version": bad})
-    assert ("schema_version",) in {tuple(error["loc"]) for error in exc_info.value.errors()}
+    payload = complete_schema_payload(model_type)
+    model_type.model_validate(payload)
+    with pytest.raises(ValidationError, match="schema_version"):
+        model_type.model_validate(payload | {"schema_version": bad})
 
 
 @pytest.mark.parametrize(
