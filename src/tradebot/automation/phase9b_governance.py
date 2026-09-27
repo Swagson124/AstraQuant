@@ -184,6 +184,7 @@ def _require_local_approval_path(
         str(path).startswith(("\\\\", "//"))
         or path.suffix != suffix
         or (path.drive and not path.is_absolute())
+        or any(part.endswith((".", " ")) for part in path.parts if part != path.anchor)
         or any(part.casefold() in {"..", ".env", "data"} for part in path.parts)
         or any(":" in part for part in path.parts if part != path.anchor)
     ):

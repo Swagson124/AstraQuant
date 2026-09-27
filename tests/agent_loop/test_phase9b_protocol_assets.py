@@ -628,6 +628,115 @@ def test_unsafe_path_fails_before_read(
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    "component",
+    (
+        "data",
+        "DATA",
+        "DaTa",
+        "data.",
+        "data ",
+        "DATA..",
+        "DaTa .",
+        "DaTa. ",
+        "data... ",
+        "data . .",
+        ".env",
+        ".ENV",
+        ".env.",
+        ".EnV ",
+        ".ENV .",
+        ".env   ",
+        "..",
+        ".. ",
+        "...",
+        "reports.",
+        "reports ",
+        "report notes.",
+        "report notes ",
+        "folder.. ",
+        "folder .",
+        "ordinary..",
+        "ordinary   ",
+    ),
+)
+@pytest.mark.parametrize("nested", (False, True))
+@pytest.mark.parametrize(
+    "boundary", ("approval-loader", "packet-loader", "governance-reader", "publisher", "builder")
+)
+def test_windows_alias_components_rejected_with_zero_filesystem_io(
+    governance: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    component: str,
+    nested: bool,
+    boundary: str,
+) -> None:
+    module = importlib.import_module("tradebot.automation.phase9b_governance")
+    content = canonical_json_bytes(record_fixture(governance))
+    parent = tmp_path / "outer" / component / "inner" if nested else tmp_path / component
+    path = parent / "approval.json"
+    calls = {"read": 0, "stat": 0, "write": 0, "git": 0}
+
+    def forbid(operation: str) -> Any:
+        def fail(*args: Any, **kwargs: Any) -> Any:
+            calls[operation] += 1
+            raise AssertionError(f"unexpected filesystem operation: {operation}")
+
+        return fail
+
+    with monkeypatch.context() as patch:
+        for name in ("read_bytes", "read_text", "open"):
+            patch.setattr(Path, name, forbid("read"))
+        for name in ("stat", "lstat", "resolve"):
+            patch.setattr(Path, name, forbid("stat"))
+        for name in ("write_bytes", "write_text", "mkdir"):
+            patch.setattr(Path, name, forbid("write"))
+        patch.setattr(module, "_write_once", forbid("write"))
+        patch.setattr(module, "_git", forbid("git"))
+        if boundary in ("publisher", "builder"):
+            patch.setattr(module, "_REPOSITORY", parent)
+        with pytest.raises(module.Phase9BGovernanceError, match="path|local|noncanonical"):
+            if boundary == "approval-loader":
+                module.load_verified_plan_approval(path, PACKAGE)
+            elif boundary == "packet-loader":
+                module.load_verified_phase9b_slice_manifest(path, 1)
+            elif boundary == "governance-reader":
+                module._read_local_governance(path)
+            elif boundary == "publisher":
+                module._persist_approval(Path(APPROVAL), content)
+            else:
+                module.build_phase9b_slice_manifest(1)
+    assert calls == {"read": 0, "stat": 0, "write": 0, "git": 0}
+
+
+@pytest.mark.parametrize(
+    "component", ("reports", "REPORTS", "report.v1", "review notes", "metadata", ".hidden")
+)
+@pytest.mark.parametrize("relative", (False, True))
+def test_canonical_local_components_still_publish_replay_and_load(
+    governance: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    component: str,
+    relative: bool,
+) -> None:
+    module = importlib.import_module("tradebot.automation.phase9b_governance")
+    approval = record_fixture(governance)
+    content = canonical_json_bytes(approval)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_REPOSITORY", tmp_path / component)
+        module._persist_approval(Path(APPROVAL), content)
+        module._persist_approval(Path(APPROVAL), content)
+    path = tmp_path / component / APPROVAL
+    with monkeypatch.context() as patch:
+        if relative:
+            patch.chdir(tmp_path)
+            path = Path(component) / APPROVAL
+        assert module.load_verified_plan_approval(path, PACKAGE) == approval
+        assert path.read_bytes() == content
+
+
 def test_reparse_parent_fails_before_read(
     governance: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
