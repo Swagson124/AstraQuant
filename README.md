@@ -32,12 +32,14 @@ The predecessor engine identity remains
 at `7fbcb39ef3d248b7d75281d4c52c948ed54136b8`; artifact/run-ID schema 4/4 is distinct
 from predecessor 3/3 and from historical holdout evidence.
 
-**Phase 9B SPY redesign is `plan_review_remediated_pending_human_review`.** Mark approved the
-written specification with the exact reply `yes`; the approved specification is committed at
-`e5dfa8142e3bf2c5d4dec89bdd7002da910b186a`. The 26-task/130-action plan has incorporated the three
-final independent-review corrections and is frozen for human plan review. Implementation and data
-execution have not begun. Workflow status is `human_required`; `next_task` is
-`phase-9b-implementation-plan-review`. PROJECT.md section 100 governs the current milestone. See
+**Phase 9B Task 17 establishes implementation governance before Tasks 1-16.** Mark's exact external
+plan-review reply `yes` binds approved package `d8de0f4d5701b891cc504fbfd81a70b5cdd978ec` in
+`reports/phase9b/phase9b_plan_approval.json`; the specification commit remains
+`e5dfa8142e3bf2c5d4dec89bdd7002da910b186a`. Workflow status is `in_progress`; `next_task` is
+`phase9b_synthetic_candidate_review`. Governance commit G must directly follow approved package P
+before Tasks 1-16 start in numeric order, followed by Tasks 18-26. PROJECT.md section 101 governs
+this milestone. Data access/execution, future holdout, Gate A, Gate B, Phase 10 and paper/live remain
+unauthorized. This is not Cowork readiness. See
 the [Phase 9B design](docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md)
 and [remediated plan](docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md).
 
@@ -116,8 +118,9 @@ additionally requires Mark's explicit in-session confirmation. All strategies re
 No candidate, strategy, configuration, parameter, fold, window, cost, data or policy-semantic
 change is authorized. All seals and historical evidence remain immutable.
 
-Current Phase 9B governance is recorded in `reports/phase9b/phase9b_design_authorization.json`
-and PROJECT.md section 98. A-5 closure remains recorded in
+Current Phase 9B governance is recorded in `reports/phase9b/phase9b_plan_approval.json`,
+`automation/manifests/phase-9b-implementation.json` and PROJECT.md section 101. Earlier design and
+plan-review records remain immutable history. A-5 closure remains recorded in
 `reports/phase9/a5_observability_governance_transition.json` and section 97. The earlier `reports/phase9/phase9_governance_transition.json`
 and historical milestones remain unchanged. This repository is development software, not financial
 advice, and no command documented here places paper or live orders.
@@ -197,12 +200,15 @@ python scripts/run_validation.py --validation-config <validation.yaml> --dataset
 
 This tooling is implemented, with historical verification recorded in the approved evidence.
 Phase 9 governance/evidence deliverables are complete; Task 8 remains insufficient for Gate A.
-Phase 9 and A-5 engineering/audit are complete. Mark approved the written Phase 9B specification;
-the detailed implementation plan has incorporated the three final independent-review corrections and remains pending
-his review. Its 26 tasks require authenticated authority at every data/execution/review boundary and use
-non-self-referential implementation/evidence/audit commits. Implementation and raw development-data
-access remain unauthorized. Gate A remains blocked, Phase 10 has not started, and no paper or live
-trading is authorized.
+Phase 9 and A-5 engineering/audit are complete. Mark approved the Phase 9B specification and plan;
+Task 17 starts implementation governance, with Tasks 1-16 still pending. The 26 tasks require
+authenticated authority at every data/execution/review boundary and use predecessor-only commits.
+Task 8 remains 30 scored round trips vs 100 minimum. Raw development-data access remains
+unauthorized. Gate A and Gate B remain blocked, Phase 10 has not started, and no paper or live
+trading is authorized. Evidence assembly and audit stay serialized; future Claude packets must
+be disjoint. The literal Task 17 manifest is a governance contract: its command-string gates and
+artifact paths are incompatible with the generic supervisor's `SliceManifest` schema. Do not
+dispatch it through that supervisor until the schema mismatch is resolved.
 
 ## Repository map and docs index
 
@@ -220,7 +226,7 @@ reports/        Machine-readable generated artifacts for downstream review
 - [`CLAUDE.md`](CLAUDE.md) — provider-quota-only implementation-worker guidance.
 - [`SPEC.md`](SPEC.md) — original requirements and strategy hypotheses.
 - [`docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md`](docs/superpowers/specs/2026-09-26-phase-9b-spy-redesign-validation-design.md) — human-approved Phase 9B design.
-- [`docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md`](docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md) — final-review-corrected 26-task/130-action Phase 9B plan pending human review; not implementation, custody, data, or execution authority.
+- [`docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md`](docs/superpowers/plans/2026-09-26-phase-9b-spy-redesign-validation-plan.md) — approved 26-task/130-action Phase 9B plan; implementation approval is separate from custody, data and execution authority.
 - [`config/`](config/) — configuration files; secrets belong only in `.env`.
 - [`src/tradebot/`](src/tradebot/) — application source.
 - [`tests/`](tests/) — automated tests.
