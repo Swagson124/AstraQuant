@@ -206,9 +206,15 @@ authenticated authority at every data/execution/review boundary and use predeces
 Task 8 remains 30 scored round trips vs 100 minimum. Raw development-data access remains
 unauthorized. Gate A and Gate B remain blocked, Phase 10 has not started, and no paper or live
 trading is authorized. Evidence assembly and audit stay serialized; future Claude packets must
-be disjoint. The literal Task 17 manifest is a governance contract: its command-string gates and
-artifact paths are incompatible with the generic supervisor's `SliceManifest` schema. Do not
-dispatch it through that supervisor until the schema mismatch is resolved.
+be disjoint. The rich Task 17 manifest remains the immutable governance source.
+`build_phase9b_slice_manifest(task_id)` derives generic `SliceManifest`-valid packets for Tasks 1-17,
+with typed task-specific gates, closed paths and exactly the supervisor's two output artifacts.
+Build at the current committed predecessor, freeze the canonical packet for review, and verify
+it with `load_verified_phase9b_slice_manifest(path, task_id)` before dispatch. Changed sources,
+paths, gates, authority or predecessor invalidate the packet. The generic schema is unchanged;
+Tasks 18-26 and all human-only authority/evidence writes remain outside these implementation packets.
+The rich source and approval record remain read-only even where the original Task 16/17 text
+listed source updates. Packet construction itself grants no execution or data authority.
 
 ## Repository map and docs index
 

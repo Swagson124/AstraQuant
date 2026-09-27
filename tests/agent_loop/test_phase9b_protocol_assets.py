@@ -9,15 +9,17 @@ import json
 import re
 import stat
 import subprocess
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import RootModel, ValidationError
 
 from tradebot.automation.artifacts import ArtifactConflictError, _write_once
+from tradebot.automation.context import build_context_packet, validate_context_packet
 from tradebot.automation.models import (
     ModelBudget,
     ModelRouting,
@@ -143,10 +145,297 @@ def test_plan_approval_binds_prior_committed_package_and_exact_yes(governance: A
     )
 
 
-def test_literal_manifest_does_not_grant_generic_supervisor_dispatch_authority() -> None:
-    manifest = json.loads((ROOT / MANIFEST).read_bytes())
-    with pytest.raises(ValidationError):
-        SliceManifest.model_validate(manifest)
+def packet_builder(governance: Any) -> Any:
+    assert hasattr(governance, "build_phase9b_slice_manifest"), "per-task adapter is missing"
+    return governance.build_phase9b_slice_manifest
+
+
+def task_oracle(task_id: int) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    section = committed(PLAN).decode().split(f"### Task {task_id}:", 1)[1]
+    section = section.split("\n### Task ", 1)[0]
+    files = section.split("**Files:**", 1)[1].split("**Interfaces:**", 1)[0]
+    allowed = re.findall(r"^- (?:Create|Modify)[^`]*`([^`]+)`", files, re.M)
+    if task_id == 17:
+        allowed.append(MODULE)
+    allowed = tuple(path for path in allowed if path not in (MANIFEST, APPROVAL))
+    commands = [line[6:-1] for line in section.splitlines() if line.startswith("Run: `")]
+    normal = next(
+        command for command in reversed(commands) if command.startswith("python -m pytest ")
+    )
+    optimized = next(
+        (command for command in reversed(commands) if command.startswith("python -O -m pytest ")),
+        normal.replace("python -m", "python -O -m", 1),
+    )
+    return allowed, tuple(normal.split()[3:]), tuple(optimized.split()[4:])
+
+
+@pytest.mark.parametrize("task_id", range(1, 18))
+def test_every_implementation_packet_is_generic_valid_exact_and_closed(
+    governance: Any, task_id: int
+) -> None:
+    source_bytes = (ROOT / MANIFEST).read_bytes()
+    source = json.loads(source_bytes)
+    packet = packet_builder(governance)(task_id)
+    assert SliceManifest.model_validate_json(canonical_json_bytes(packet)) == packet
+    allowed, normal, optimized = task_oracle(task_id)
+    assert packet.allowed_paths == allowed
+    assert packet.slice_id == f"{source['slice_id']}-task-{task_id:02d}"
+    assert packet.artifact_paths == (
+        f"reports/agent-loop/{packet.slice_id}/cowork-audit.json",
+        f"reports/agent-loop/{packet.slice_id}/final-result.json",
+    )
+    assert (
+        packet.baseline_commit
+        == subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True
+        ).stdout.strip()
+    )
+    assert packet.candidate_commit is None
+    assert len(packet.gates) == 5
+    assert [gate.name for gate in packet.gates] == ["normal", "optimized", "ruff", "black", "diff"]
+    assert packet.gates[0].argv[:2] == ("python", "-c")
+    assert packet.gates[0].argv[3:] == normal
+    assert packet.gates[1].argv[:3] == ("python", "-O", "-c")
+    assert packet.gates[1].argv[4:] == optimized
+    assert "sys.path.insert(0, 'src')" in packet.gates[0].argv[2]
+    assert packet.gates[0].argv[2] == packet.gates[1].argv[3]
+    python_paths = tuple(path for path in allowed if path.endswith(".py"))
+    assert packet.gates[2].argv == ("python", "-m", "ruff", "check", *python_paths)
+    assert packet.gates[3].argv == ("python", "-m", "black", "--check", *python_paths)
+    assert packet.gates[4].argv == ("git", "diff", "--check")
+    assert all(
+        gate.expected_exit_code == 0 and gate.timeout_seconds == 600 for gate in packet.gates
+    )
+    expected_forbidden = (
+        set(source["forbidden_paths"])
+        | set(source["allowed_paths"])
+        | set(source["artifact_paths"])
+        | set(source["requirement_sources"])
+        | {MANIFEST, "src/tradebot/automation/models.py"}
+    ) - set(allowed)
+    assert packet.forbidden_paths == tuple(sorted(expected_forbidden))
+    assert not set(allowed) & set(packet.forbidden_paths)
+    assert not set(packet.artifact_paths) & set(packet.forbidden_paths)
+    assert set(allowed) <= set(source["allowed_paths"])
+    assert not any(path.endswith("/") or re.search(r"[?*\[\\]", path) for path in allowed)
+    assert packet.human_only_actions == tuple(source["human_only_actions"])
+    assert packet.cowork_required is source["cowork_required"] is True
+    assert packet.model_routing.model_dump(mode="json") == source["model_routing"]
+    assert packet.reviewer_criteria[: len(source["reviewer_criteria"])] == tuple(
+        source["reviewer_criteria"]
+    )
+    assert packet.invariants[: len(source["invariants"])] == tuple(source["invariants"])
+    assert hashlib.sha256(source_bytes).hexdigest() in " ".join(packet.invariants)
+    for name in ("implementation_budget", "remediation_budget"):
+        assert getattr(packet, name).model_dump(mode="json") == source[name]
+    assert packet.max_remediation_passes is None
+    assert packet.same_finding_limit == source["same_finding_limit"]
+    assert MANIFEST in packet.requirement_sources
+    assert packet.context_sources[0].path == PLAN
+    assert any(
+        heading.startswith(f"### Task {task_id}:") for heading in packet.context_sources[0].headings
+    )
+    assert (ROOT / MANIFEST).read_bytes() == source_bytes
+
+
+@pytest.mark.parametrize("task_id", range(1, 18))
+def test_packet_source_equivalence_round_trip_is_deterministic(
+    governance: Any, tmp_path: Path, task_id: int
+) -> None:
+    builder = packet_builder(governance)
+    packet = builder(task_id)
+    encoded = canonical_json_bytes(packet)
+    assert encoded == canonical_json_bytes(builder(task_id))
+    path = tmp_path / "packet.json"
+    path.write_bytes(encoded)
+    assert governance.load_verified_phase9b_slice_manifest(path, task_id) == packet
+
+
+@pytest.mark.parametrize("task_id", range(1, 18))
+def test_each_adapted_packet_builds_bounded_generic_worker_context(
+    governance: Any, tmp_path: Path, task_id: int
+) -> None:
+    manifest = packet_builder(governance)(task_id)
+    plan_path = tmp_path / PLAN
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_bytes(committed(PLAN))
+    context = build_context_packet(
+        tmp_path, manifest, output_root=tmp_path / ".agent-loop" / manifest.slice_id
+    )
+    validate_context_packet(tmp_path, context)
+    assert context.worker_contract == manifest
+    assert context.byte_count <= manifest.implementation_budget.max_context_bytes
+    assert len(context.excerpts) == 2
+    assert context.excerpts[0].heading == "## Global Constraints"
+    assert context.excerpts[1].heading.startswith(f"### Task {task_id}:")
+
+
+def test_task17_adapted_pytest_gate_preserves_args_and_worktree_import_order(
+    governance: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    manifest = packet_builder(governance)(17)
+    observed: list[Any] = []
+
+    def capture(arguments: list[str]) -> int:
+        observed.append((tuple(arguments), sys.path[0]))
+        return 0
+
+    monkeypatch.setattr(pytest, "main", capture)
+    for gate in manifest.gates[:2]:
+        marker = gate.argv.index("-c")
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", ["-c", *gate.argv[marker + 2 :]])
+            patch.setattr(sys, "path", list(sys.path))
+            with pytest.raises(SystemExit) as result:
+                exec(gate.argv[marker + 1], {})
+            assert result.value.code == 0
+    assert observed == [(task_oracle(17)[1], "src"), (task_oracle(17)[2], "src")]
+
+
+def test_predecessor_drift_invalidates_a_previously_derived_packet(
+    governance: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = packet_builder(governance)(1)
+    path = tmp_path / "packet.json"
+    path.write_bytes(canonical_json_bytes(manifest))
+    module = importlib.import_module("tradebot.automation.phase9b_governance")
+    original = module._git
+
+    def git(*args: str) -> bytes:
+        if args == ("rev-parse", "HEAD"):
+            return b"a" * 40 + b"\n"
+        if args[:2] == ("merge-base", "--is-ancestor") and args[-1] == "a" * 40:
+            return b""
+        return original(*args)
+
+    monkeypatch.setattr(module, "_git", git)
+    with pytest.raises(governance.Phase9BGovernanceError, match="derivation"):
+        governance.load_verified_phase9b_slice_manifest(path, 1)
+
+
+@pytest.mark.parametrize("task_id", (0, 18, 19, 20, 21, 26, -1, True, "1", 1.0, None))
+def test_nonimplementation_task_rejected_before_any_io(
+    governance: Any, monkeypatch: pytest.MonkeyPatch, task_id: Any
+) -> None:
+    builder = packet_builder(governance)
+    calls: list[Any] = []
+    monkeypatch.setattr(Path, "read_bytes", lambda *args: calls.append(args))
+    monkeypatch.setattr(governance.subprocess, "run", lambda *args, **kwargs: calls.append(args))
+    with pytest.raises(governance.Phase9BGovernanceError, match="implementation task"):
+        builder(task_id)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    (
+        ("allowed_paths", ["src/"]),
+        ("allowed_paths", ["src/tradebot/brokers/adapter.py"]),
+        ("allowed_paths", [MANIFEST]),
+        ("allowed_paths", [APPROVAL]),
+        ("allowed_paths", ["reports/phase9b/phase9b_custody_preparation_authority.json"]),
+        ("forbidden_paths", [".env"]),
+        ("artifact_paths", ["reports/phase9b/phase9b_cowork_audit.json"]),
+        ("baseline_commit", PACKAGE),
+        ("candidate_commit", PACKAGE),
+        ("slice_id", "other-slice"),
+        ("human_only_actions", ["live trading"]),
+        ("cowork_required", False),
+        ("invariants", ["data access authorized"]),
+        ("reviewer_criteria", ["automatic approval"]),
+        ("requirement_sources", ["README.md"]),
+        ("max_remediation_passes", 1),
+        ("same_finding_limit", 6),
+    ),
+)
+def test_verified_packet_rejects_path_and_authority_mutations(
+    governance: Any, tmp_path: Path, field: str, value: Any
+) -> None:
+    packet = packet_builder(governance)(1)
+    payload = packet.model_dump(mode="json")
+    payload[field] = value
+    path = tmp_path / "packet.json"
+    path.write_bytes(canonical_json_bytes(RootModel[dict](payload)))
+    with pytest.raises(governance.Phase9BGovernanceError):
+        governance.load_verified_phase9b_slice_manifest(path, 1)
+
+
+@pytest.mark.parametrize(
+    "change", ("command", "drop", "add", "exit", "timeout", "routing", "budget")
+)
+def test_verified_packet_rejects_gate_routing_and_budget_mutations(
+    governance: Any, tmp_path: Path, change: str
+) -> None:
+    payload = packet_builder(governance)(1).model_dump(mode="json")
+    if change == "command":
+        payload["gates"][0]["argv"] = ["python", "scripts/run_live.py"]
+    elif change == "drop":
+        payload["gates"].pop(1)
+    elif change == "add":
+        payload["gates"].append({"name": "extra", "argv": ["python", "scripts/run_phase9b.py"]})
+    elif change == "exit":
+        payload["gates"][0]["expected_exit_code"] = 1
+    elif change == "timeout":
+        payload["gates"][0]["timeout_seconds"] = 3600
+    elif change == "routing":
+        payload["model_routing"]["claude_effort"] = "medium"
+    else:
+        payload["implementation_budget"]["max_turns"] = 1
+    path = tmp_path / "packet.json"
+    path.write_bytes(canonical_json_bytes(RootModel[dict](payload)))
+    with pytest.raises(governance.Phase9BGovernanceError):
+        governance.load_verified_phase9b_slice_manifest(path, 1)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    (
+        ("allowed_paths", ["src/"]),
+        ("forbidden_paths", []),
+        ("gates", ["python scripts/run_live.py"]),
+        ("artifact_paths", []),
+        ("human_only_actions", []),
+        ("cowork_required", False),
+        ("baseline_commit", "0" * 40),
+        ("invariants", ["data access authorized"]),
+        (
+            "implementation_budget",
+            {"max_turns": 1, "max_budget_usd": "1", "max_context_bytes": 80000},
+        ),
+    ),
+)
+def test_rich_source_mutation_cannot_broaden_derived_packet(
+    governance: Any, monkeypatch: pytest.MonkeyPatch, field: str, value: Any
+) -> None:
+    builder = packet_builder(governance)
+    original = Path.read_bytes
+    mutated = deepcopy(json.loads(original(ROOT / MANIFEST)))
+    mutated[field] = value
+    raw = canonical_json_bytes(RootModel[dict](mutated))
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda path: raw if path == ROOT / MANIFEST else original(path)
+    )
+    with pytest.raises(governance.Phase9BGovernanceError, match="source.*drift|source.*changed"):
+        builder(1)
+
+
+@pytest.mark.parametrize("kind", ("duplicate", "nan", "whitespace", "wrong-task"))
+def test_packet_loader_rejects_noncanonical_or_wrong_task_bytes(
+    governance: Any, tmp_path: Path, kind: str
+) -> None:
+    content = canonical_json_bytes(packet_builder(governance)(1))
+    if kind == "duplicate":
+        content = content.replace(b'"schema_version":1', b'"schema_version":1,"schema_version":1')
+    elif kind == "nan":
+        content = content.replace(b'"candidate_commit":null', b'"candidate_commit":NaN')
+    elif kind == "whitespace":
+        content += b"\n"
+    path = tmp_path / "packet.json"
+    path.write_bytes(content)
+    with pytest.raises(governance.Phase9BGovernanceError):
+        governance.load_verified_phase9b_slice_manifest(path, 2 if kind == "wrong-task" else 1)
 
 
 @pytest.mark.parametrize("response", (None, "", "no", "Yes", " yes", "yes ", "yes\n", 1, True))
