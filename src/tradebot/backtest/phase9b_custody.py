@@ -271,6 +271,24 @@ def _parse_manifest(raw: bytes) -> Phase9BDatasetManifest:
         raise Phase9BDataError("INVALID_PROVENANCE", str(exc)) from exc
 
 
+def _require_exact_manifest_allowlist(manifest: Phase9BDatasetManifest) -> None:
+    """Check ordered file bindings and uniqueness before hashes or path operations."""
+    try:
+        if type(manifest) is not Phase9BDatasetManifest:
+            raise ValueError("exact Phase9BDatasetManifest instance required")
+        if type(manifest.files) is not tuple or type(manifest.allowed_relative_paths) is not tuple:
+            raise ValueError("manifest files and allowlist must be immutable tuples")
+        if any(type(item) is not Phase9BDatasetFile for item in manifest.files):
+            raise ValueError("manifest files must be exact typed dataset files")
+        paths = tuple(item.relative_path for item in manifest.files)
+        if paths != manifest.allowed_relative_paths:
+            raise ValueError("ordered manifest files must exactly equal the allowlist")
+        if len(paths) != len(set(path.casefold() for path in paths)):
+            raise ValueError("manifest file paths must be unique and unaliased")
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise Phase9BDataError("INVALID_PROVENANCE", str(exc)) from exc
+
+
 def _checked_manifest(
     manifest: Phase9BDatasetManifest,
     verified: Phase9BDevelopmentDataAuthority,
@@ -278,7 +296,9 @@ def _checked_manifest(
     policy: Phase9BPolicy,
 ) -> Phase9BDatasetManifest:
     try:
+        _require_exact_manifest_allowlist(manifest)
         result = _rebuild(manifest, Phase9BDatasetManifest)
+        _require_exact_manifest_allowlist(result)
         if not result.files or (result.start, result.end) != (
             policy.development.start,
             policy.development.end,
@@ -348,6 +368,7 @@ def validate_manifest_metadata_and_paths(
     verified = require_development_data_authority(
         authority, authority_context, Phase9BOperation.CUSTODY_MANIFEST_VALIDATE
     )
+    _require_exact_manifest_allowlist(manifest)
     _requested_paths(authority_context, input_root=input_root)
     checked_policy = _checked_policy(policy, authority_context)
     canonical = _checked_manifest(manifest, verified, authority_context, checked_policy)

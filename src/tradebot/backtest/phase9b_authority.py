@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal, TypeVar
@@ -159,11 +159,14 @@ def _nonfinite(value: str) -> None:
     raise ValueError("nonfinite JSON constant")
 
 
-def _strict_json(raw: bytes) -> Any:
+def _strict_json(raw: bytes, *, parse_float: Callable[[str], Any] = float) -> Any:
     if type(raw) is not bytes or raw.startswith(b"\xef\xbb\xbf"):
         raise ValueError("UTF-8 bytes without BOM required")
     return json.loads(
-        raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_nonfinite
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_nonfinite,
+        parse_float=parse_float,
     )
 
 

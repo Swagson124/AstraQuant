@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Protocol
 
@@ -148,7 +149,7 @@ def _parse_rows(raw: bytes, policy: Phase9BPolicy) -> tuple[tuple[int, Bar], ...
             raise ValueError("nonempty UTF-8 JSONL without BOM required")
         rows = []
         for line_number, line in enumerate(raw.splitlines(), 1):
-            payload = _strict_json(line)
+            payload = _strict_json(line, parse_float=Decimal)
             if type(payload) is not dict or set(payload) != required:
                 raise ValueError("bar has missing or undeclared fields")
             if payload["symbol"] != "SPY" or payload["timeframe"] != "15min":
@@ -166,17 +167,35 @@ def _parse_rows(raw: bytes, policy: Phase9BPolicy) -> tuple[tuple[int, Bar], ...
                 raise ValueError("complete bar duration is not 15 minutes")
             if not policy.development.start <= start < end < policy.development.end:
                 raise ValueError("bar outside exact half-open development bounds")
-            values = {}
+            exact_values: dict[str, Decimal] = {}
             for field in ("open", "high", "low", "close", "volume"):
                 value = payload[field]
-                if type(value) not in {int, float, str}:
+                if type(value) not in {int, Decimal, str}:
                     raise ValueError("price/volume must be finite numeric values")
                 if type(value) is str and not re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?", value):
                     raise ValueError("noncanonical numeric string")
-                number = float(value)
-                if not math.isfinite(number) or (number < 0 if field == "volume" else number <= 0):
+                try:
+                    number = Decimal(value)
+                except (InvalidOperation, ValueError) as exc:
+                    raise ValueError("invalid decimal price or volume") from exc
+                if not number.is_finite() or (number < 0 if field == "volume" else number <= 0):
                     raise ValueError("prices must be positive and volume nonnegative, all finite")
-                values[field] = number
+                exact_values[field] = number
+            if not (
+                exact_values["low"]
+                <= min(exact_values["open"], exact_values["close"])
+                <= max(exact_values["open"], exact_values["close"])
+                <= exact_values["high"]
+            ):
+                raise ValueError("exact raw OHLC values do not satisfy low <= open/close <= high")
+            values: dict[str, float] = {}
+            for field, exact_value in exact_values.items():
+                converted = float(exact_value)
+                if not math.isfinite(converted) or (
+                    converted < 0 if field == "volume" else converted <= 0
+                ):
+                    raise ValueError("OHLCV value is outside the supported Bar float range")
+                values[field] = converted
             bar = Bar(
                 symbol="SPY",
                 timeframe=_timeframe(),

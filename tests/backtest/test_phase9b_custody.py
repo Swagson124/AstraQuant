@@ -241,3 +241,62 @@ def test_reparse_introduced_after_preflight_rejected_before_raw_read(tmp_path):
                 calendar=fixture.calendar,
                 read_data_bytes=lambda p: pytest.fail("followed swapped input"),
             )
+
+
+@pytest.mark.parametrize("mutation", ("reordered", "substituted", "duplicate"))
+def test_manifest_allowlist_mismatch_fails_before_policy_or_manifest_hash_and_path_io(
+    tmp_path, mutation
+):
+    fixture = Fixture(tmp_path)
+    manifest = fixture.seal()
+    original = manifest.files[0]
+    second = original.model_copy(update={"relative_path": "second.jsonl"})
+    valid = manifest.model_copy(
+        update={
+            "files": (original, second),
+            "allowed_relative_paths": (original.relative_path, "second.jsonl"),
+        }
+    )
+    capability, context = fixture.authority(valid)
+    if mutation == "reordered":
+        malformed = valid.model_copy(
+            update={"allowed_relative_paths": tuple(reversed(valid.allowed_relative_paths))}
+        )
+    elif mutation == "substituted":
+        malformed = valid.model_copy(
+            update={"allowed_relative_paths": ("other.jsonl", "second.jsonl")}
+        )
+    else:
+        malformed = valid.model_copy(
+            update={
+                "files": (original, original),
+                "allowed_relative_paths": (original.relative_path, original.relative_path),
+            }
+        )
+    calls = []
+
+    def forbidden(name):
+        def record(*args, **kwargs):
+            calls.append(name)
+            pytest.fail(f"{name} occurred before exact allowlist validation")
+
+        return record
+
+    with (
+        patch.object(Path, "lstat", forbidden("stat")),
+        patch("tradebot.backtest.phase9b_custody._checked_policy", forbidden("policy hash/parse")),
+        patch(
+            "tradebot.backtest.phase9b_custody._checked_manifest",
+            forbidden("manifest hash/parse"),
+        ),
+    ):
+        with pytest.raises(Phase9BDataError):
+            validate_manifest_metadata_and_paths(
+                authority=capability,
+                authority_context=context,
+                manifest=malformed,
+                input_root=fixture.input,
+                policy=fixture.policy,
+                path_ops=PathOperations.system(),
+            )
+    assert calls == []
