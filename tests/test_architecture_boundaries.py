@@ -24,6 +24,33 @@ SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "tradebot"
 BROKER_AGNOSTIC_PACKAGES = ["execution", "risk", "strategies", "portfolio"]
 
 
+def test_phase9b_data_modules_have_no_network_broker_credential_or_environment_surface():
+    """Custody can validate local bytes but cannot acquire data or execute a run."""
+    forbidden = (
+        "alpaca",
+        "httpx",
+        "requests",
+        "socket",
+        "urllib",
+        "dotenv",
+        "subprocess",
+        "tradebot.brokers",
+        "tradebot.backtest.phase9b_identity",
+        "tradebot.backtest.runner",
+    )
+    for name in ("phase9b_authority.py", "phase9b_custody.py", "phase9b_dataset.py"):
+        tree = ast.parse((SRC_ROOT / "backtest" / name).read_text(encoding="utf-8"))
+        imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imports.append(node.module)
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in {"environ", "getenv"}
+        assert not {item for item in imports if item.startswith(forbidden)}
+
+
 def _files_importing_alpaca(paths: list[Path]) -> list[Path]:
     offenders = []
     for path in paths:
