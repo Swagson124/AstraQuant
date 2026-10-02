@@ -292,6 +292,10 @@ _EXECUTION_DATA_OPERATIONS = frozenset(
         Phase9BOperation.CUSTODY_PREFLIGHT,
         Phase9BOperation.CUSTODY_MANIFEST_VALIDATE,
         Phase9BOperation.SEAL,
+        Phase9BOperation.LEDGER_APPEND,
+        Phase9BOperation.RECEIPT_READ,
+        Phase9BOperation.RECEIPT_BOUND_FILES,
+        Phase9BOperation.CACHE_READ,
     }
 )
 

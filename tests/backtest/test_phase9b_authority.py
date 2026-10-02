@@ -57,6 +57,12 @@ CUSTODY_OPS = (
     Op.CUSTODY_SEAL_MANIFEST,
 )
 EXECUTION_OPS = (Op.PREFLIGHT, Op.CUSTODY_PREFLIGHT, Op.CUSTODY_MANIFEST_VALIDATE, Op.SEAL)
+TASK_3_EXECUTION_OPS = (
+    Op.LEDGER_APPEND,
+    Op.RECEIPT_READ,
+    Op.RECEIPT_BOUND_FILES,
+    Op.CACHE_READ,
+)
 
 
 class SyntheticCalendar:
@@ -440,7 +446,10 @@ def test_forgery_with_recomputed_internal_hash_still_fails_trusted_anchor(tmp_pa
         require_development_data_authority(forged, fixture.custody_context, Op.CUSTODY_PREFLIGHT)
 
 
-@pytest.mark.parametrize("operation", (Op.PREFLIGHT, Op.SEAL, Op.RUN, Op.CACHE_READ, Op.REPORT))
+@pytest.mark.parametrize(
+    "operation",
+    (Op.PREFLIGHT, Op.SEAL, Op.RUN, Op.REPORT, *TASK_3_EXECUTION_OPS),
+)
 def test_custody_never_grants_execution_even_with_rebound_digest(tmp_path, operation):
     fixture = Fixture(tmp_path)
     cap, ctx = fixture.authority(
@@ -448,6 +457,46 @@ def test_custody_never_grants_execution_even_with_rebound_digest(tmp_path, opera
     )
     with pytest.raises(Phase9BDataError, match="BLOCKED_AUTHORITY"):
         require_development_data_authority(cap, ctx, operation)
+
+
+@pytest.mark.parametrize("operation", TASK_3_EXECUTION_OPS)
+def test_execution_authority_accepts_each_task_3_operation_when_explicitly_pinned(
+    tmp_path, operation
+):
+    fixture = Fixture(tmp_path)
+    manifest = fixture.prepare()[2].manifest
+    capability, context = fixture.authority(
+        manifest,
+        mutate=lambda value: value["context"].update(
+            allowed_operations=(*EXECUTION_OPS, operation)
+        ),
+    )
+
+    authority = require_development_data_authority(capability, context, operation)
+
+    assert authority.payload.authority_kind == "DEVELOPMENT_EXECUTION"
+    assert operation in authority.context.allowed_operations
+
+
+@pytest.mark.parametrize("operation", TASK_3_EXECUTION_OPS)
+def test_execution_authority_rejects_each_omitted_task_3_operation_before_io(tmp_path, operation):
+    fixture = Fixture(tmp_path)
+    manifest = fixture.prepare()[2].manifest
+    capability, context = fixture.authority(
+        manifest,
+        mutate=lambda value: value["context"].update(
+            allowed_operations=tuple(op for op in EXECUTION_OPS if op != operation)
+        ),
+    )
+
+    with (
+        patch("builtins.open", side_effect=AssertionError("unexpected file open")),
+        patch.object(Path, "open", side_effect=AssertionError("unexpected path open")),
+        patch.object(Path, "stat", side_effect=AssertionError("unexpected stat")),
+        patch.object(Path, "lstat", side_effect=AssertionError("unexpected lstat")),
+        pytest.raises(Phase9BDataError, match="BLOCKED_AUTHORITY"),
+    ):
+        require_development_data_authority(capability, context, operation)
 
 
 @pytest.mark.parametrize(
